@@ -42,6 +42,7 @@ from rl_engine.integrations.orchestrators.areal.experiments.outcome import repor
 from rl_engine.integrations.orchestrators.areal.experiments.outcome.cost_quality_evidence import (
     Evidence,
     assess,
+    rejected_by,
 )
 from rl_engine.integrations.orchestrators.areal.experiments.outcome.protocol_view import (
     ProtocolView,
@@ -75,6 +76,8 @@ CORRECTION_FIELDS = (
 STALENESS_FIELDS = ("lag0_fraction", "lag1_fraction", "lag2plus_fraction", "mean_lag", "max_lag")
 TARGET_SOURCES = ("frozen_protocol", "frozen_comparison", "pilot_a_b0", "group_b0", "none")
 CONFIRMATORY_TARGETS = ("frozen_protocol", "frozen_comparison", "pilot_a_b0")
+# Queue outcomes (task 20) that wait for the owner: such a run is analysed only if retained.
+REJECTED_OUTCOMES = ("timeout", "gate_failed", "not_matched", "not_trusted")
 _RERUN_SUFFIX = re.compile(r"-[ra](\d+)$")  # -r2 (this report's fixtures), -a2 (task 20)
 
 VERDICTS = ("worthwhile", "not_worthwhile", "inconclusive", "descriptive")
@@ -214,14 +217,17 @@ def attempt_from_record(record: Mapping[str, Any]) -> Attempt:
 def normalize_full_comparison(data: Mapping[str, Any]) -> dict[str, Any]:
     """Task 20's ``full_comparison.v1`` as this report's comparison form.
 
-    Every attempt becomes a ``runs`` entry; the cell's ``primary`` attempt (task 20's choice:
-    its last attempt that ended, not cancelled) gets ``role: analysis``.
+    Every attempt becomes a ``runs`` entry; the cell's ``primary`` attempt (task 20's choice: its
+    done attempt, or the last one of a cell the owner retained) gets ``role: analysis``, every
+    other one ``role: attempt``, which is never analysed.
     """
 
     runs = []
     for phase, phase_data in (data.get("phases") or {}).items():
         for seed, seed_data in (phase_data.get("seeds") or {}).items():
             for arm, cell in (seed_data.get("arms") or {}).items():
+                retained = cell.get("state") == "retained"
+                decisions = [d for d in cell.get("decisions") or [] if d.get("action") == "retain"]
                 for attempt in cell.get("attempts") or []:
                     runs.append(
                         {
@@ -237,6 +243,8 @@ def normalize_full_comparison(data: Mapping[str, Any]) -> dict[str, Any]:
                             ),
                             "outcome": attempt.get("outcome"),
                             "reason": attempt.get("reason"),
+                            "retained": retained,
+                            "retain_reason": decisions[-1].get("reason") if decisions else None,
                         }
                     )
     selection = data.get("selection") or {}
@@ -271,13 +279,31 @@ def load_comparison(path: Path | None) -> dict[str, Any] | None:
     return data
 
 
+def _rejection(attempt: Attempt, declared: Mapping[str, Any]) -> str | None:
+    """Why an attempt may not be analysed, unless its owner retained it.
+
+    The queue's outcome if comparison.json has one, else the checks in the run's own files. A
+    plain failure is no rejection: the run is analysed as one that did not complete.
+    """
+
+    if declared.get("retained"):
+        return None
+    outcome = declared.get("outcome")
+    if outcome in REJECTED_OUTCOMES:
+        return f"queue outcome {outcome}"
+    if outcome is None and (failed := rejected_by(attempt.run_dir)):
+        return "; ".join(failed)
+    return None
+
+
 def assign_roles(attempts: Sequence[Attempt], comparison: Mapping[str, Any] | None) -> None:
     """Mark each attempt analysis / superseded / unusable / excluded, with a reason.
 
     Per (phase, mode, arm, seed) the analysis run is the attempt comparison.json names with
     ``role: analysis`` (task 20's ``primary``), else the latest attempt that completed its
-    step budget; if neither exists, no attempt is analysed and every attempt is listed as
-    unusable.
+    step budget. An attempt that failed the consistency gate, the matched check or the trust
+    check is not analysed unless the owner retained it. If nothing is left, no attempt is
+    analysed and every attempt is listed as unusable.
     """
 
     ids = [a.run_id for a in attempts]
@@ -303,12 +329,19 @@ def assign_roles(attempts: Sequence[Attempt], comparison: Mapping[str, Any] | No
             by_key[attempt.key].append(attempt)
     for members in by_key.values():
         members.sort(key=lambda a: (a.attempt, a.run_id))
-        declared_primary = [a for a in members if roles.get(a.run_id, {}).get("role") == "analysis"]
-        completed = [a for a in members if a.completed]
+        rejected = {a.run_id: _rejection(a, roles.get(a.run_id, {})) for a in members}
+        usable = [a for a in members if rejected[a.run_id] is None]
+        declared_primary = [a for a in usable if roles.get(a.run_id, {}).get("role") == "analysis"]
+        # Task 20 lists every attempt: one it does not name is not a candidate.
+        completed = [
+            a for a in usable if a.completed and roles.get(a.run_id, {}).get("role") != "attempt"
+        ]
         candidates = declared_primary or completed
         chosen: Attempt | None = candidates[-1] if candidates else None
         for attempt in members:
-            outcome = roles.get(attempt.run_id, {}).get("outcome")
+            declared = roles.get(attempt.run_id, {})
+            outcome = declared.get("outcome")
+            note = rejected[attempt.run_id]
             if attempt is chosen:
                 attempt.role = "analysis"
                 attempt.reason = f"attempt {attempt.attempt}" + (
@@ -316,6 +349,10 @@ def assign_roles(attempts: Sequence[Attempt], comparison: Mapping[str, Any] | No
                 )
                 if declared_primary:
                     attempt.reason += "; named in comparison.json"
+                if declared.get("retained"):
+                    attempt.reason += f"; {outcome or 'retained'}, retained by the owner" + (
+                        f" ({declared['retain_reason']})" if declared.get("retain_reason") else ""
+                    )
                 if not attempt.completed:
                     attempt.reason += (
                         f"; ended {attempt.record.get('status')} at "
@@ -328,7 +365,7 @@ def assign_roles(attempts: Sequence[Attempt], comparison: Mapping[str, Any] | No
                     f"status {attempt.record.get('status')} at "
                     f"{attempt.record.get('steps_completed')}/"
                     f"{attempt.record.get('steps_planned')}"
-                    + (f" (queue outcome {outcome})" if outcome else "")
+                    + (f" (queue outcome {outcome})" if outcome else f" ({note})" if note else "")
                     + f"; {chosen.run_id} used"
                 )
             else:
@@ -336,7 +373,8 @@ def assign_roles(attempts: Sequence[Attempt], comparison: Mapping[str, Any] | No
                 attempt.reason = (
                     f"status {attempt.record.get('status')} at "
                     f"{attempt.record.get('steps_completed')}/"
-                    f"{attempt.record.get('steps_planned')}; no completed attempt"
+                    f"{attempt.record.get('steps_planned')}; "
+                    + (f"{note}, not retained by the owner" if note else "no completed attempt")
                 )
 
 
@@ -700,6 +738,8 @@ def verdict(
         unscored = [s for s in cmp["paired_seeds"] if s not in scores]
         if unscored and margin is not None:
             reasons.append(f"{bench}: no complete evaluation for seeds {unscored}")
+        if margin is None:
+            reasons.append(f"{bench}: the protocol has no margin")
         if margin is None or not scores:
             noninferior[bench] = None
             continue
@@ -709,6 +749,11 @@ def verdict(
             noninferior[bench] = None  # the mean is over every required seed
         else:
             noninferior[bench] = bool(block["mean"] >= -margin - 1e-12)
+    if evidence.stale_records:
+        reasons.append(
+            "run_record.json does not list every evaluation file (capture the run again; task 20: "
+            f"finish-eval): {', '.join(evidence.stale_records)}"
+        )
     cost = cmp["cost"].get(view.primary, {}).get("hours")
     # A run with evaluation gaps may have reached the target where nobody looked.
     decidable = cost is not None and not evidence.eval_gaps.get(view.primary)
@@ -758,6 +803,16 @@ def verdict(
         reasons.append(f"native has no completed run for seeds {cmp['ref_missing_seeds']}")
     if target_note:
         reasons.append(target_note)
+    # The protocol flags this one; it does not decide the verdict.
+    confounded = cmp["staleness_confound_seeds"]
+    flags = (
+        [
+            f"possible confounder: realized staleness differs from native's by more than "
+            f"{rules['staleness_confound']:.2f} lag-0 fraction in seeds {confounded}"
+        ]
+        if confounded
+        else []
+    )
     if cost is None:
         reasons.append(f"no time-to-target for {view.primary} (no informative target)")
 
@@ -765,6 +820,7 @@ def verdict(
         name = "descriptive"
         if n_paired < 2:
             reasons.insert(0, f"{n_paired} paired seed(s): per-seed values only")
+        reasons += flags
         return {"verdict": name, "conditions": conditions, "failed": failed, "reasons": reasons}
     reasons += evidence.missing
     if evidence.invalid:
@@ -782,8 +838,13 @@ def verdict(
         missing = sorted(set(required) - set(cmp["paired_seeds"]), key=str)
         if missing and not any("seeds" in r for r in reasons):
             reasons.append(f"protocol seeds {missing} not paired")
+        if not reasons:
+            undecided = [b for b, v in noninferior.items() if v is None]
+            undecided += [n for n, v in (("faster", faster), ("target", reaches)) if v is None]
+            reasons.append(f"not decided: {', '.join(undecided)}")
     else:
         name = "worthwhile"
+    reasons += flags
     return {"verdict": name, "conditions": conditions, "failed": failed, "reasons": reasons}
 
 

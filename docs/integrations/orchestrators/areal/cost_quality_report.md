@@ -45,7 +45,11 @@ takes the root or run directories; every `run_record.json` below them is read.
   (`attempt`, `rerun_of`), else from an `-a<N>` (task 20) or `-r<N>` suffix of
   the run id. For each (phase, arm, seed) the **analysis run** is the one
   `comparison.json` names, else the latest attempt that completed its step
-  budget; every other attempt is listed with its status. A directory renamed
+  budget; every other attempt is listed with its status. A run that failed the
+  consistency gate, the matched check or the trust check, or that the queue
+  stopped at its time limit, is not analysed unless the owner retained it: the
+  queue's outcome decides, or without one the run's own `consistency.json`,
+  `matching.json` and `check.json`. A directory renamed
   after the run is named by its directory (the record's id is kept as
   `declared_run_id`), and a record left `running` next to `STOP.txt` counts
   as cancelled.
@@ -57,11 +61,12 @@ takes the root or run directories; every `run_record.json` below them is read.
     protocol id and version, frozen targets, selected arms and the pilot
     decision that selected them, seeds, step budgets, the evaluation engine,
     and a role per run (`first`, `rerun`, `analysis`, or `excluded` with a
-    reason). Its optional `matched` block has task 20's form.
+    reason; `retained: true` for the owner's decision to keep a rejected run). Its optional `matched` block has task 20's form.
 
   A run named as the analysis run (task 20's `primary`) is used for its
   (phase, arm, seed) even when it did not complete its budget; the verdict
-  then lists that seed as incomplete. Without the file, everything is
+  then lists that seed as incomplete. A cell without a `primary` has no
+  analysis run: it waits for its owner. Without the file, everything is
   inferred from the records and the report says so; no verdict can then be
   `worthwhile`, because nothing shows that the controls matched.
 - **Excluded runs.** A run that deviates from the protocol
@@ -174,10 +179,11 @@ A verdict also needs runs that can be compared (`cost_quality_evidence.py`):
 
 | Check | Source | Failed | Not recorded |
 | --- | --- | --- | --- |
-| Strict arm consistent in every paired seed | `consistency.json` is `PASS` and the run record has no same-version mismatch; for other arms only a recorded `FAIL` counts | no verdict (`inconclusive`) | blocks `worthwhile` |
-| Controls matched | `matched` in `comparison.json`: each arm against its seed's B0, and each B0 against the first seed's, for exactly the runs analysed | no verdict | blocks `worthwhile` |
+| Strict arm consistent in every paired seed | `consistency.json` is `PASS` and the run record has no same-version mismatch; for other arms and for B0 only a recorded `FAIL` counts | no verdict (`inconclusive`) | blocks `worthwhile` |
+| Controls matched | `matched` in `comparison.json`: each arm against its seed's B0, and each B0 against the first seed's, for exactly the runs analysed; no run's own `matching.json` says otherwise | no verdict | blocks `worthwhile` |
 | Generation and evaluation settings equal across arms and seeds | `run_spec.json` and `launch/config.yaml` (sampling, samples per prompt, batch); protocol, grader hash and sample count of every evaluation | no verdict | blocks `worthwhile` |
-| Every evaluation up to the run's last update present | `run_record.json` | – | that benchmark is undecided for the seed; on the primary benchmark also conditions 2 and 3 |
+| Runs trusted | no run's `check.json` says otherwise | no verdict | – |
+| Every evaluation up to the run's last update present | `run_record.json`; evaluation files that it does not list are named | – | that benchmark is undecided for the seed; on the primary benchmark also conditions 2 and 3 |
 
 A failed check gives no verdict in either direction: a difference between runs
 with other settings says nothing about the arm.
@@ -216,7 +222,8 @@ Mode-specific notes come from #872:
 - **Fewer steps alone are not enough.** When the steps ratio is ≤ 0.90 but the
   time ratio is not ≤ 0.95, the report says so and points to task 22.
 - A realized-staleness confound (lag-0 fraction differs from B0's by more
-  than 0.10 in any seed) is printed next to the recommendation.
+  than 0.10 in any seed) is listed with the verdict's reasons and next to the
+  recommendation. It does not change the verdict: the protocol makes it a flag.
 
 ## Mapping onto #872's summary table
 
@@ -228,7 +235,7 @@ The headline group is `full_async` (else the group with the most seeds).
 | Steps-to-target | median over seeds (censored = +∞), k/n reached, geometric-mean ratio vs native |
 | Time-to-target | same, hours |
 | GPU-hours-to-target | same, GPU-hours |
-| Stability | stability events, failed or cancelled attempts, seed SD of the final score |
+| Stability | stability events, failed, cancelled or rejected attempts, seed SD of the final score |
 | Step time vs native | geometric mean over seeds of the paired steady-state step-time ratio, with interval |
 
 The detailed tables carry AIME 2024, tokens-to-target, the step-time

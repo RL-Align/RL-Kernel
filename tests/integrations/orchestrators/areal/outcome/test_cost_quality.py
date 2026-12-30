@@ -22,6 +22,9 @@ from rl_engine.integrations.orchestrators.areal.experiments.outcome import cost_
 from rl_engine.integrations.orchestrators.areal.experiments.outcome import (
     publication_manifest as PM,
 )
+from rl_engine.integrations.orchestrators.areal.experiments.outcome.cost_quality_evidence import (
+    rejected_by,
+)
 from rl_engine.integrations.orchestrators.areal.experiments.outcome.protocol_view import (
     ProtocolView,
     load_view,
@@ -116,7 +119,8 @@ def test_slower_strict_is_negative_cost_with_the_strict_note(tmp_path, view):
 
 
 def test_strict_note_follows_the_measured_mismatch(tmp_path, view):
-    built = _build(tmp_path, view, _native() + _arm("B1", tau=60, step_s=80.0, mismatch=0.01))
+    strict = _arm("B1", tau=60, step_s=80.0, mismatch=0.01, retained=True)
+    built = _build(tmp_path, view, _native() + strict)
     notes = _row(built, "B1")["recommendation"]["notes"]
     assert CQ.STRICT_NOTE not in notes
     assert any("showed same-version mismatches" in note for note in notes)
@@ -138,9 +142,10 @@ def test_strict_is_worthwhile_only_with_a_passed_gate_in_every_seed(tmp_path, vi
     assert result["verdict"] == "worthwhile", result
     assert result["conditions"]["consistent"] is True
 
-    # One failed gate, although the recorded mismatch rate is zero (a fallback, say).
+    # One failed gate, although the recorded mismatch rate is zero (a fallback, say). The owner
+    # may keep the run in the table; it still supports no verdict.
     arms = _strict()
-    arms[1] = replace(arms[1], gate="FAIL")
+    arms[1] = replace(arms[1], gate="FAIL", retained=True)
     result, rec = _verdict(_build(tmp_path / "fail", view, _native() + arms), "B1")
     assert result["verdict"] == "inconclusive" and result["conditions"]["consistent"] is False
     assert "the consistency gate failed for seeds [2]" in result["reasons"]
@@ -237,6 +242,71 @@ def test_a_matched_check_must_be_recorded_for_the_analysed_runs(tmp_path, view):
     assert "no matched check recorded: seed 2" in result["reasons"]
 
 
+def _reload(root: Path, view, comparison=None):
+    attempts = [CQ.load_attempt(p) for p in CQ.find_records([root])]
+    path = root / "comparison.json"
+    return CQ.build(attempts, view, comparison=comparison or CQ.load_comparison(path))
+
+
+@pytest.mark.parametrize("arm", ["B2", "B0"])  # the arm's run, or the B0 run it is paired with
+@pytest.mark.parametrize(
+    "name, payload, reason",
+    [
+        ("consistency.json", {"verdict": "FAIL"}, "consistency gate FAIL"),
+        (
+            "matching.json",
+            {"matched": False, "mismatched_controls": ["optimizer"]},
+            "controls not matched (optimizer)",
+        ),
+        ("check.json", {"verdict": "NOT_TRUSTED"}, "run not trusted"),
+    ],
+)
+def test_a_rejected_run_is_analysed_only_if_retained(tmp_path, view, arm, name, payload, reason):
+    arms = _native() + _arm("B2")
+    _build(tmp_path, view, arms)
+    run_id = f"full_async-{arm}-s2"
+    (tmp_path / run_id / name).write_text(json.dumps(payload))
+    # Without comparison.json the run's own files decide, although it completed its budget.
+    built = _reload(tmp_path, view, comparison={"seeds": [1, 2, 3]})
+    entry = next(a for a in built["attempts"] if a["run_id"] == run_id)
+    assert entry["role"] == "unusable" and reason in entry["reason"]
+    assert "not retained by the owner" in entry["reason"]
+    row = _row(built, "B2")["vs_native"]
+    assert row["arm_missing_seeds" if arm == "B2" else "ref_missing_seeds"] == [2]
+    # Retained by the owner: analysed, but it supports no verdict.
+    arms = [replace(a, retained=a.run_id == run_id) for a in arms]
+    SC.write_comparison(tmp_path, arms)
+    built = _reload(tmp_path, view)
+    entry = next(a for a in built["attempts"] if a["run_id"] == run_id)
+    assert entry["role"] == "analysis" and "retained by the owner" in entry["reason"]
+    result, _ = _verdict(built, "B2")
+    assert result["verdict"] == "inconclusive"
+
+
+def test_preset_exports_alone_do_not_reject_a_relaxed_run(tmp_path, view):
+    run = SC.write_run(tmp_path, _arm("B2")[0])
+    diff = {"key": "spec.extra_env.RL_KERNEL_GROUPS", "reference": None, "candidate": "G1,G3,G4"}
+    result = {"matched": False, "controls": {"other": {"differences": [diff]}}}
+    (run / "matching.json").write_text(json.dumps(result))
+    assert rejected_by(run) == []
+    result["controls"]["other"]["differences"].append({"key": "config.gconfig.top_p"})
+    (run / "matching.json").write_text(json.dumps(result))
+    assert rejected_by(run) == ["controls not matched (other)"]
+
+
+def test_evaluation_files_missing_from_the_record_are_named(tmp_path, view):
+    arms = _native() + _arm("B2")
+    _build(tmp_path, view, arms)
+    # What a queue leaves that never refreshes the record: scores on disk, none in the record.
+    for run in arms:
+        path = tmp_path / run.run_id / "run_record.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "evals": {}}))
+    result, _ = _verdict(_reload(tmp_path, view), "B2")
+    assert result["verdict"] == "inconclusive"
+    assert any("does not list every evaluation file" in r for r in result["reasons"])
+    assert "math500: no complete evaluation for seeds [1, 2, 3]" in result["reasons"]
+
+
 @pytest.mark.parametrize("where", ["arm", "native", "seed"])
 def test_generation_settings_must_agree_across_arms_and_seeds(tmp_path, view, where):
     arms = _native() + _arm("B2")
@@ -256,7 +326,7 @@ def test_same_cost_is_neutral(tmp_path, view):
 
 
 def test_fewer_steps_alone_is_not_enough(tmp_path, view):
-    built = _build(tmp_path, view, _native() + _arm("B1", tau=42, step_s=78.0))
+    built = _build(tmp_path, view, _native() + _strict(tau=42, step_s=78.0))
     row = _row(built, "B1")
     cost = row["vs_native"]["cost"]["math500"]
     assert cost["steps"]["mean"] <= view.fewer_steps_ratio
@@ -450,10 +520,13 @@ def test_staleness_confound_is_flagged(tmp_path, view):
     row = _row(built, "B2")
     assert row["vs_native"]["staleness_confound_seeds"] == [1, 2, 3]
     assert any("staleness" in note for note in row["recommendation"]["notes"])
+    # A flag among the reasons, as the protocol has it: it does not change the verdict.
+    assert row["verdict"]["verdict"] == "worthwhile"
+    assert any("possible confounder" in reason for reason in row["verdict"]["reasons"])
 
 
 def test_correction_arm_and_comparison_with_it(tmp_path, view):
-    built = _build(tmp_path, view, _native() + _arm("B0+", tau=60, step_s=60.6) + _arm("B1"))
+    built = _build(tmp_path, view, _native() + _arm("B0+", tau=60, step_s=60.6) + _strict())
     group = built["groups"][0]
     assert [c["arm"] for c in group["vs_correction"]] == ["B1"]
     assert group["vs_correction"][0]["ref"] == "B0+"
@@ -584,7 +657,7 @@ def test_renamed_attempt_sharing_a_run_id_is_named_by_its_directory(tmp_path, vi
     assert _row(built, "B2")["verdict"]["verdict"] == "worthwhile"
 
 
-def _task20_comparison(arms, primaries, outcomes):
+def _task20_comparison(arms, primaries, outcomes, states=None):
     """comparison.json as task 20's queue writes it (full_comparison.v1)."""
 
     phases: dict = {}
@@ -599,6 +672,7 @@ def _task20_comparison(arms, primaries, outcomes):
             {"run_id": a.run_id, "attempt": a.attempt, "outcome": outcomes.get(a.run_id, "done")}
         )
         cell["primary"] = primaries.get((a.arm, a.seed), a.run_id)
+        cell["state"] = (states or {}).get((a.arm, a.seed), "done")
     return {
         "schema": CQ.FULL_COMPARISON_SCHEMA,
         "protocol": "areal-dense-v0 0.1.0",
@@ -619,7 +693,15 @@ def test_task20_comparison_format_and_queue_primary(tmp_path, view):
     runs = native + [failed, rerun, arms[1], exhausted]
     for a in runs:
         SC.write_run(tmp_path, a)
-    data = _task20_comparison(runs, {}, {failed.run_id: "failed", exhausted.run_id: "failed"})
+    data = _task20_comparison(
+        runs,
+        {},
+        {failed.run_id: "failed", exhausted.run_id: "failed"},
+        {("B2", 3): "retained"},
+    )
+    data["phases"]["full_async"]["seeds"]["3"]["arms"]["B2"]["decisions"] = [
+        {"action": "retain", "reason": "failed twice"}
+    ]
     (tmp_path / "comparison.json").write_text(json.dumps(data))
     comparison = CQ.load_comparison(tmp_path / "comparison.json")
     assert comparison["seeds"] == [1, 2, 3] and comparison["selected_arms"] == ["B2"]
@@ -629,8 +711,9 @@ def test_task20_comparison_format_and_queue_primary(tmp_path, view):
     assert rerun.run_id.endswith("-a2") and roles[rerun.run_id]["attempt"] == 2
     assert roles[rerun.run_id]["role"] == "analysis"
     assert "queue outcome failed" in roles[failed.run_id]["reason"]
-    # The queue reports an exhausted cell's failed run; it is analysed but incomplete.
+    # The owner retained the cell that failed twice; its run is analysed but incomplete.
     assert roles[exhausted.run_id]["role"] == "analysis"
+    assert "failed, retained by the owner (failed twice)" in roles[exhausted.run_id]["reason"]
     group = built["groups"][0]
     assert group["target_source"] == "frozen_comparison" and group["confirmatory"]
     assert group["target_notes"]["math500"] == (
@@ -640,3 +723,22 @@ def test_task20_comparison_format_and_queue_primary(tmp_path, view):
     assert row["vs_native"]["arm_incomplete_seeds"] == [3]
     assert row["verdict"]["verdict"] in ("inconclusive", "not_worthwhile")
     assert any("did not complete" in r for r in row["verdict"]["reasons"])
+
+
+@pytest.mark.parametrize("outcome", CQ.REJECTED_OUTCOMES)
+@pytest.mark.parametrize("primary", ["null", "named"])  # named: a queue that did not wait
+def test_task20_attempts_that_wait_for_the_owner_are_not_analysed(tmp_path, view, outcome, primary):
+    arms = _native() + _arm("B2")
+    for a in arms:
+        SC.write_run(tmp_path, a)
+    waiting = arms[4]  # B2 seed 2; its record says completed
+    named = None if primary == "null" else waiting.run_id
+    data = _task20_comparison(
+        arms, {("B2", 2): named}, {waiting.run_id: outcome}, {("B2", 2): "needs_owner"}
+    )
+    built = _reload(tmp_path, view, comparison=CQ.normalize_full_comparison(data))
+    entry = next(a for a in built["attempts"] if a["run_id"] == waiting.run_id)
+    assert entry["role"] == "unusable" and f"queue outcome {outcome}" in entry["reason"]
+    row = _row(built, "B2")
+    assert row["vs_native"]["arm_missing_seeds"] == [2]
+    assert row["verdict"]["verdict"] == "inconclusive" and row["verdict"]["reasons"]

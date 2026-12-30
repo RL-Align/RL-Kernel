@@ -117,7 +117,7 @@ def _stability_cell(row: Mapping[str, Any], bench: str) -> str:
     text = f"{stab['events']} events in {stab['runs_with_events']}/{len(row['runs'])} runs"
     if stab["event_kinds"]:
         text += " (" + ", ".join(stab["event_kinds"]) + ")"
-    text += f"; {failed} failed/cancelled attempt(s)"
+    text += f"; {failed} failed/cancelled or rejected attempt(s)"
     if sd is not None:
         text += f"; seed SD {_pt(sd)} pt"
     return text

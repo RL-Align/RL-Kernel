@@ -7,10 +7,13 @@ The statistics of ``cost_quality`` say how an arm compares with native. This mod
 whether the runs behind them can be compared at all:
 
 - **consistent**: the strict arm passed the zero-mismatch gate in every paired seed
-  (``consistency.json``, task 18) and its records show no same-version mismatch;
+  (``consistency.json``, task 18) and its records show no same-version mismatch. A recorded
+  ``FAIL`` counts for every arm and for native;
 - **matched**: task 20's matched check (``matched`` in ``comparison.json``) holds for every arm
-  against its seed's native run and for the native runs across seeds, and the generation and
-  evaluation settings recorded by the runs themselves are equal;
+  against its seed's native run and for the native runs across seeds, no run's own
+  ``matching.json`` says otherwise, and the generation and evaluation settings recorded by the
+  runs themselves are equal;
+- **trusted**: no run's ``check.json`` says otherwise;
 - **evaluated**: every evaluation up to a run's last update is present. The final score is the
   mean of the last evaluations found, so a gap would score an earlier checkpoint.
 
@@ -34,6 +37,8 @@ from rl_engine.integrations.orchestrators.areal.experiments.outcome.protocol_vie
 # Controls of ``matching`` that hold the generation settings of training and evaluation.
 GENERATION_CONTROLS = ("rollout_and_eval_sampling", "effective_batch")
 EVAL_SETTINGS = ("protocol", "grader_sha256", "samples")
+# The relaxed arm exports its preset; task 20 lists these keys apart, a pilot's file does not.
+PRESET_EXPORT = "spec.extra_env.RL_KERNEL_"
 
 
 @dataclass(frozen=True)
@@ -46,21 +51,76 @@ class Evidence:
     missing: tuple[str, ...] = ()
     # benchmark -> seeds where the arm or native lacks evaluations it should have
     eval_gaps: Mapping[str, Sequence[Any]] = field(default_factory=dict)
+    # runs with evaluation files that run_record.json does not list
+    stale_records: tuple[str, ...] = ()
+
+
+def _verdict_file(run_dir: Path | None, name: str) -> dict[str, Any]:
+    path = None if run_dir is None else run_dir / name
+    if path is None or not path.is_file():
+        return {}
+    return dict(json.loads(path.read_text(encoding="utf-8")))
+
+
+def _unmatched_controls(run_dir: Path | None) -> list[str]:
+    """Controls that the run's own ``matching.json`` (after the run) found different."""
+
+    result = _verdict_file(run_dir, "matching.json")
+    if result.get("matched") is not False:
+        return []
+    controls = result.get("controls") or {}
+    differing = {
+        name: [d for d in c.get("differences") or [] if not d["key"].startswith(PRESET_EXPORT)]
+        for name, c in controls.items()
+    }
+    if controls and not any(differing.values()):
+        return []
+    names = [n for n, diffs in differing.items() if diffs] or result.get("mismatched_controls")
+    return list(names or ["?"])
+
+
+def _untrusted(run_dir: Path | None) -> bool:
+    return _verdict_file(run_dir, "check.json").get("verdict", "TRUSTED") != "TRUSTED"
+
+
+def rejected_by(run_dir: Path | None) -> list[str]:
+    """The checks that a run's own files say it failed (empty: none, or none recorded)."""
+
+    out = []
+    if _verdict_file(run_dir, "consistency.json").get("verdict") == "FAIL":
+        out.append("consistency gate FAIL")
+    if names := _unmatched_controls(run_dir):
+        out.append(f"controls not matched ({', '.join(names)})")
+    if _untrusted(run_dir):
+        out.append("run not trusted (check.json)")
+    return out
+
+
+def stale_record(run_dir: Path | None, record: Mapping[str, Any]) -> bool:
+    """Whether the run has evaluation files that its record does not list."""
+
+    if run_dir is None or not (run_dir / "eval").is_dir():
+        return False
+    evals = record.get("evals") or {}
+    listed = {(bench, int(p["updates"])) for bench, points in evals.items() for p in points}
+    return any(
+        (path.parent.name, int(path.stem.partition("_")[2])) not in listed
+        for path in (run_dir / "eval").glob("*/step_*.json")
+    )
 
 
 def _consistency(
-    strict: bool, arm: Mapping[Any, Any], seeds: Sequence[Any]
+    strict: bool, arm: Mapping[Any, Any], native: Mapping[Any, Any], seeds: Sequence[Any]
 ) -> tuple[bool | None, list[str], list[str]]:
     failed, mismatching, unmeasured = [], [], []
+    native_failed = [
+        seed
+        for seed in seeds
+        if _verdict_file(native[seed].attempt.run_dir, "consistency.json").get("verdict") == "FAIL"
+    ]
     for seed in seeds:
         run = arm[seed]
-        run_dir: Path | None = run.attempt.run_dir
-        path = None if run_dir is None else run_dir / "consistency.json"
-        gate = (
-            json.loads(path.read_text(encoding="utf-8")).get("verdict")
-            if path is not None and path.is_file()
-            else None
-        )
+        gate = _verdict_file(run.attempt.run_dir, "consistency.json").get("verdict")
         if gate == "FAIL":
             failed.append(seed)
         elif strict and (run.correction.get("same_version_mismatch_rate") or 0.0) > 0:
@@ -70,6 +130,8 @@ def _consistency(
     invalid = []
     if failed:
         invalid.append(f"the consistency gate failed for seeds {failed}")
+    if native_failed:
+        invalid.append(f"the consistency gate failed for native seeds {native_failed}")
     if mismatching:
         invalid.append(f"strict has same-version mismatches in seeds {mismatching}")
     missing = [f"no strict consistency gate result for seeds {unmeasured}"] if unmeasured else []
@@ -181,12 +243,17 @@ def assess(
     if not seeds:
         return Evidence()
     strict = view.data["arms"].get(arm_name, {}).get("consistency_mode") == "strict"
-    consistent, invalid, missing = _consistency(strict, arm, seeds)
+    consistent, invalid, missing = _consistency(strict, arm, native, seeds)
     match_invalid, match_missing = _recorded_matches(recorded or {}, arm_name, arm, native, seeds)
     runs = [run for seed in seeds for run in (native[seed], arm[seed])]
     own_invalid, own_missing = _generation_settings(view, runs)
     match_invalid += own_invalid
     match_missing += own_missing
+    for run in runs:
+        if names := _unmatched_controls(run.attempt.run_dir):
+            match_invalid.append(f"{run.run_id}: controls not matched ({', '.join(names)})")
+        if _untrusted(run.attempt.run_dir):
+            invalid.append(f"{run.run_id}: run not trusted (check.json)")
     return Evidence(
         consistent=consistent,
         matched=False if match_invalid else (None if match_missing else True),
@@ -204,7 +271,10 @@ def assess(
                 ]
             )
         },
+        stale_records=tuple(
+            run.run_id for run in runs if stale_record(run.attempt.run_dir, run.attempt.record)
+        ),
     )
 
 
-__all__ = ["Evidence", "assess", "eval_gaps"]
+__all__ = ["Evidence", "assess", "eval_gaps", "rejected_by", "stale_record"]

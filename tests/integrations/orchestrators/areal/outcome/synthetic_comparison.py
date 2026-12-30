@@ -58,7 +58,7 @@ class Arm:
     eval_std: float = 0.012
     temperature: float = 1.0
     gate: str | None = "auto"  # consistency.json verdict; "auto": the gate's own rule
-
+    retained: bool = False  # the owner keeps a run that failed a check
     run_suffix: str = "r"  # "a" = task 20's queue naming
 
     @property
@@ -248,6 +248,7 @@ def write_comparison(root: Path, runs: list[Arm], **extra: Any) -> Path:
                 "seed": a.seed,
                 "attempt": a.attempt,
                 "role": "rerun" if a.attempt > 1 else "primary",
+                "retained": a.retained,
             }
             for a in runs
         ],
