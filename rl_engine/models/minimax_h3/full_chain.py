@@ -54,6 +54,7 @@ import platform
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
@@ -61,7 +62,10 @@ import numpy as np
 import torch
 
 from rl_engine.models.minimax_h3 import fingerprint as fp
+from rl_engine.models.minimax_h3 import fl2va
 from rl_engine.models.minimax_h3 import packed_layout as pl
+from rl_engine.models.minimax_h3 import qwen3vl_text as qt
+from rl_engine.models.minimax_h3 import ref2va
 from rl_engine.models.minimax_h3 import trajectory as tj
 from rl_engine.models.minimax_h3.trajectory import _file_sha256, _sha, tensor_digest
 
@@ -354,8 +358,6 @@ class Qwen3VLLayer50Conditioner:
         load_report: Mapping[str, Any] | None = None,
         check_release: bool = True,
     ) -> None:
-        from rl_engine.models.minimax_h3 import qwen3vl_text as qt
-
         if check_release:
             qt.verify_release_tokenizer(tokenizer)
             qt.verify_release_processor(processor)
@@ -371,8 +373,6 @@ class Qwen3VLLayer50Conditioner:
 
         from transformers import AutoProcessor, AutoTokenizer
 
-        from rl_engine.models.minimax_h3 import qwen3vl_text as qt
-
         root = Path(root)
         model, report = qt.load_release_text_encoder(root / "text_encoder", device=device)
         return cls(
@@ -382,46 +382,30 @@ class Qwen3VLLayer50Conditioner:
             load_report=report,
         )
 
-    def _tokenize(self, text: str) -> list[int]:
-        from rl_engine.models.minimax_h3 import qwen3vl_text as qt
+    def _image_inputs(self, images: Sequence[Any]) -> tuple[dict[str, Any], list[int]]:
+        """The processor's image inputs and the vision tokens of each image."""
 
-        return qt.tokenize_prompt(self.tokenizer, text)
-
-    def _token_id(self, token: str) -> int:
-        from rl_engine.models.minimax_h3 import qwen3vl_text as qt
-
-        return qt.vision_token_ids()[token]
+        if not images:
+            return {}, []
+        features = self.processor.image_processor(images=list(images), return_tensors="pt")
+        merge = int(self.processor.image_processor.merge_size) ** 2
+        grids = features["image_grid_thw"]
+        vision = {"pixel_values": features["pixel_values"], "image_grid_thw": grids}
+        return vision, [int(g.prod()) // merge for g in grids]
 
     def presentation(self, request: TextRequest) -> tuple[list[int], list[int], dict[str, Any]]:
         """``(token ids, modality tags, vision inputs)`` of the released presentation."""
 
-        from rl_engine.models.minimax_h3 import fl2va, ref2va
-
-        merge = int(self.processor.image_processor.merge_size) ** 2
-        vision: dict[str, Any] = {}
+        tokenize = partial(qt.tokenize_prompt, self.tokenizer)
+        token_id = qt.vision_token_ids().__getitem__
         if request.workflow in ("fl2va", "t2va"):
-            counts: list[int] = []
-            if request.media:
-                features = self.processor.image_processor(
-                    images=list(request.media), return_tensors="pt"
-                )
-                vision = {
-                    "pixel_values": features["pixel_values"],
-                    "image_grid_thw": features["image_grid_thw"],
-                }
-                counts = [int(g.prod()) // merge for g in features["image_grid_thw"]]
-            ids, tags = fl2va.fl2va_presentation(
-                self._tokenize, self._token_id, request.prompt, counts
-            )
+            vision, counts = self._image_inputs(request.media)
+            ids, tags = fl2va.fl2va_presentation(tokenize, token_id, request.prompt, counts)
             return ids, tags, vision
         references = list(request.media)
-        image_counts: list[int] = []
-        images = [r.image for r in references if isinstance(r, ref2va.ImageReference)]
-        if images:
-            features = self.processor.image_processor(images=images, return_tensors="pt")
-            vision["pixel_values"] = features["pixel_values"]
-            vision["image_grid_thw"] = features["image_grid_thw"]
-            image_counts = [int(g.prod()) // merge for g in features["image_grid_thw"]]
+        vision, image_counts = self._image_inputs(
+            [r.image for r in references if isinstance(r, ref2va.ImageReference)]
+        )
         block_counts: list[int] = []
         block_times: list[list[float]] = []
         videos = [r for r in references if isinstance(r, ref2va.VideoReference)]
@@ -439,6 +423,7 @@ class Qwen3VLLayer50Conditioner:
             )
             vision["pixel_values_videos"] = features["pixel_values_videos"]
             vision["video_grid_thw"] = features["video_grid_thw"]
+            merge = int(self.processor.image_processor.merge_size) ** 2
             block_counts = [int(g[1]) * int(g[2]) // merge for g in features["video_grid_thw"]]
             for times, grid in zip(block_times, features["video_grid_thw"], strict=True):
                 if int(grid[0]) != len(times):
@@ -447,8 +432,8 @@ class Qwen3VLLayer50Conditioner:
                         f"the presentation labels {len(times)}"
                     )
         ids, tags = ref2va.ref2va_presentation(
-            self._tokenize,
-            self._token_id,
+            tokenize,
+            token_id,
             request.prompt,
             [(r.kind, bool(r.has_audio)) for r in references],
             image_counts,
@@ -458,8 +443,6 @@ class Qwen3VLLayer50Conditioner:
         return ids, tags, vision
 
     def encode(self, request: TextRequest) -> TextConditions:
-        from rl_engine.models.minimax_h3 import qwen3vl_text as qt
-
         ids, tags, vision = self.presentation(request)
         out = self.encoder.encode(ids, vision or None)
         return TextConditions(
@@ -980,8 +963,6 @@ class PreparedMedia:
 def prepare_fl2va(request: FL2VARequest) -> PreparedMedia:
     """Canvas, keyframe pixels and the conditioner input (``fl2va_pipeline_contract``)."""
 
-    from rl_engine.models.minimax_h3 import fl2va
-
     keyframes = fl2va.prepare_keyframes(
         request.image,
         request.last_image,
@@ -1015,8 +996,6 @@ def prepare_fl2va(request: FL2VARequest) -> PreparedMedia:
 
 def prepare_ref2va(request: Ref2VARequest) -> PreparedMedia:
     """Canvas, normalized references, VAE inputs and the conditioner input."""
-
-    from rl_engine.models.minimax_h3 import ref2va
 
     height, width, num_frames = ref2va.resolve_ref2va_plan(
         num_frames=request.num_frames,
@@ -1087,8 +1066,6 @@ def _record_media(
 def _fl2va_front(
     request: FL2VARequest, components: ChainComponents, rec: ChainRecorder
 ) -> tuple[TextConditions, pl.PackedLayout, list[torch.Tensor], list[torch.Tensor]]:
-    from rl_engine.models.minimax_h3 import fl2va
-
     raw = [
         (a, k) for a, k in (("first", request.image), ("last", request.last_image)) if k is not None
     ]
@@ -1125,13 +1102,12 @@ def _fl2va_front(
 def _ref2va_front(
     request: Ref2VARequest, components: ChainComponents, rec: ChainRecorder
 ) -> tuple[TextConditions, pl.PackedLayout, list[torch.Tensor], list[torch.Tensor]]:
-    from rl_engine.models.minimax_h3 import ref2va
-
     kinds = ref2va.validate_references(request.references)
     raw: list[tuple[str, Any]] = [("spec", request.spec()), ("prompt", text_sha256(request.prompt))]
     for i, ref in enumerate(request.references):
         if ref.kind in ("image", "video"):
-            raw.append((f"reference.{i}.{ref.kind}", media_digest(_ref_visual(ref))))
+            visual = ref.image if ref.kind == "image" else ref.frames
+            raw.append((f"reference.{i}.{ref.kind}", media_digest(visual)))
         if ref.has_audio:
             raw.append((f"reference.{i}.audio", media_digest(ref.audio)))
     rec.record("request", raw, {"workflow": "ref2va", "variant": "Ref2VA"})
@@ -1179,10 +1155,6 @@ def _ref2va_front(
         span_summation=request.span_summation,
     )
     return text, layout, condition_latents, audio_rows
-
-
-def _ref_visual(ref: Any) -> Any:
-    return ref.image if ref.kind == "image" else ref.frames
 
 
 def _text_stage(
@@ -1362,14 +1334,10 @@ def run_chain(
 
     generator = torch.Generator("cpu").manual_seed(int(request.seed))
     if variant == "FL2VA":
-        from rl_engine.models.minimax_h3 import fl2va
-
         video_rows, audio_rows = fl2va.fl2va_initial_rows(
             layout, visual, generator=generator, device=device
         )
     else:
-        from rl_engine.models.minimax_h3 import ref2va
-
         video_rows, audio_rows = ref2va.ref2va_initial_rows(
             layout, visual, soundtracks, generator=generator, device=device
         )
@@ -1480,9 +1448,7 @@ def run_chain(
     if keep_tensors:
         for key, value in recorder.tensors.items():
             rec.tensors[f"trajectory/{key}"] = value
-        if probe_obj is not None:
-            rec.tensors.update(probe_obj.tensors)
-    elif probe_obj is not None:
+    if probe_obj is not None:
         rec.tensors.update(probe_obj.tensors)
 
     # --- unpack and decode ----------------------------------------------------------------
