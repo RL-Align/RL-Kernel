@@ -337,3 +337,32 @@ def test_trainable_scales_are_refused(which):
     (scales if which == "scales" else ws).requires_grad_()
     with pytest.raises(RuntimeError, match="forward-only"):
         K.linear_prequantized(q, scales, w, ws, dtype=torch.bfloat16)
+
+
+@cuda
+@pytest.mark.parametrize("skew", [1, 2, 3])
+def test_scales_may_start_on_any_float(skew):
+    m, n, k, group = 40, 48, 512, 64  # 8 groups: the kernel reads whole quads when it can
+    w, ws = _layer(n, k, group, device="cuda")
+    q, s = K.quantize(_acts(m, k, device="cuda"), group)
+
+    def shifted(t):
+        flat = torch.empty(t.numel() + skew, device=t.device)
+        flat[skew:] = t.flatten()
+        return flat[skew:].view(t.shape)
+
+    want = K.linear_prequantized(q, s, w, ws, dtype=torch.bfloat16)
+    got = K.linear_prequantized(q, shifted(s), w, shifted(ws), dtype=torch.bfloat16)
+    assert _same(got, want)
+
+
+@cuda
+def test_more_rows_than_the_grid_holds_are_refused():
+    k, rows = 64, 65535 * 32 + 1
+    w, ws = _layer(8, k, 64, device="cuda")
+    q = torch.zeros(rows, k, dtype=torch.int8, device="cuda")
+    s = torch.ones(rows, 1, device="cuda")
+    with pytest.raises(RuntimeError, match="project them in parts"):
+        K.linear_prequantized(q, s, w, ws, dtype=torch.bfloat16, tile_rows=32)
+    whole = K.linear_prequantized(q, s, w, ws, dtype=torch.bfloat16)  # automatic: 64-row tiles
+    assert whole.shape == (rows, 8)

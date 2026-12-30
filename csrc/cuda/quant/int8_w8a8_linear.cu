@@ -101,9 +101,11 @@ __global__ void __launch_bounds__(kQuantThreads)
     v[i] = widen(in[i]);
     amax = max(amax, __float_as_int(v[i]) & 0x7fffffff);
   }
+  // Only this group's lanes: the last warp may hold groups that have already left.
+  const unsigned lanes = ((1u << kLanes) - 1u) << ((threadIdx.x & 31) & ~(kLanes - 1));
 #pragma unroll
   for (int d = kLanes / 2; d > 0; d /= 2) {
-    amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, d, kLanes));
+    amax = max(amax, __shfl_xor_sync(lanes, amax, d, kLanes));
   }
   const float peak = amax > 0x7f800000 ? __int_as_float(0x7fffffff)
                                        : fmaxf(__int_as_float(amax), 1.0e-6f);
@@ -204,7 +206,10 @@ __global__ void __launch_bounds__(kThreads, 2)
   const int lane = threadIdx.x & 31;
   const int warp_n = (threadIdx.x >> 5) * kWarpN;
   const int stages = (groups + kGroupsPerStage - 1) / kGroupsPerStage;
-  const bool whole_quads = groups % 4 == 0;  // then every quad of scales is 16-byte aligned
+  // Then every quad of scales is 16-byte aligned; a view may start on any float.
+  const bool whole_quads = groups % 4 == 0 && ((reinterpret_cast<uintptr_t>(act_scales) |
+                                                reinterpret_cast<uintptr_t>(weight_scales)) &
+                                               15) == 0;
 
   auto fetch = [&](int stage) {
     const int buf = stage % kStages;
@@ -216,6 +221,8 @@ __global__ void __launch_bounds__(kThreads, 2)
   };
   if (threadIdx.x == 0) {
     for (int s = 0; s < kStages; ++s) barrier_init(bars + s * 8);
+    // The TMA unit completes these barriers: make their state visible to it first.
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -416,6 +423,8 @@ void launch_matmul(const torch::Tensor& q, const torch::Tensor& scales, const to
   C10_CUDA_CHECK(
       cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem<TM>));
   const int64_t m = q.size(0), n = weight.size(0);
+  TORCH_CHECK((m + TM - 1) / TM <= 65535, "int8_w8a8: ", m, " rows need more than 65535 tiles of ",
+              TM, " rows; project them in parts");
   const dim3 grid(static_cast<unsigned>((n + kTileN - 1) / kTileN),
                   static_cast<unsigned>((m + TM - 1) / TM));
   const CUtensorMap q_map = byte_rows_map(q, TM);
