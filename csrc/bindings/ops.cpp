@@ -338,35 +338,24 @@ void rmsnorm_backward_reduce_dw_cuda(
 
 int64_t rmsnorm_backward_dw_chunks_cuda(int64_t rows);
 
-#if !defined(USE_ROCM)
-void reduce_rows_fp32_left_fold_cuda(
-  torch::Tensor rows,
-  torch::Tensor output);
-#endif
+void rmsnorm_gated_forward_cuda(
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor y,
+  torch::Tensor rstd,
+  double eps);
 
-void gdn_recurrence_backward_cuda(
-  torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g, torch::Tensor beta,
-  torch::Tensor dout, torch::Tensor ckpt, c10::optional<torch::Tensor> dnew, torch::Tensor cu_seqlens,
-  torch::Tensor slots, torch::Tensor scratch_s, torch::Tensor scratch_a, torch::Tensor dq_hv,
-  torch::Tensor dk_hv, torch::Tensor dv, torch::Tensor dg, torch::Tensor dbeta, torch::Tensor dstate,
-  int64_t interval, int64_t nchunks);
+void rmsnorm_gated_backward_cuda(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor rstd,
+  torch::Tensor dx,
+  torch::Tensor dgate,
+  torch::Tensor dw_rows);
 
-void gdn_conv_backward_cuda(
-  torch::Tensor x, torch::Tensor weight, c10::optional<torch::Tensor> bias, torch::Tensor state,
-  torch::Tensor cu_seqlens, torch::Tensor slots, torch::Tensor dout, torch::Tensor dnew_state_f32,
-  torch::Tensor dacc, torch::Tensor dx, torch::Tensor dstate, torch::Tensor dweight_f32,
-  torch::Tensor dbias_f32, bool silu, int64_t product_round);
-
-void gdn_gates_l2norm_backward_cuda(
-  torch::Tensor mixed_qkv, torch::Tensor a, torch::Tensor b, torch::Tensor A_log,
-  torch::Tensor dt_bias, torch::Tensor dq, torch::Tensor dk, torch::Tensor dg, torch::Tensor dbeta,
-  torch::Tensor dqkv, torch::Tensor da, torch::Tensor db, torch::Tensor dA_rows,
-  torch::Tensor ddt_rows, int64_t heads, int64_t head_dim, double scale, bool normalize);
-
-void gdn_recurrence_token_serial_cuda(
-  torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g, torch::Tensor beta,
-  torch::Tensor state, torch::Tensor cu_seqlens, torch::Tensor slots, torch::Tensor out,
-  torch::Tensor new_state, torch::Tensor ckpt, int64_t interval, int64_t nchunks);
 void gdn_gates_l2norm_cuda(
   torch::Tensor mixed_qkv,
   torch::Tensor a,
@@ -381,6 +370,13 @@ void gdn_gates_l2norm_cuda(
   int64_t head_dim,
   double scale,
   bool normalize);
+
+#if !defined(USE_ROCM)
+void reduce_rows_fp32_left_fold_cuda(
+  torch::Tensor rows,
+  torch::Tensor output);
+#endif
+
 void causal_conv1d_packed_forward_cuda(
   torch::Tensor x,
   torch::Tensor weight,
@@ -475,6 +471,119 @@ torch::Tensor rmsnorm_backward_dw(
   return dw;
 }
 
+std::vector<torch::Tensor> rmsnorm_gated_forward(
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  double eps)
+{
+  rmsnorm_check_input(x, "x");
+  rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_input(gate, "gate");
+  TORCH_CHECK(weight.device() == x.device() && gate.device() == x.device(),
+              "x, weight and gate must be on the same device");
+
+  TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
+  TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
+  TORCH_CHECK(x.size(1) == weight.size(0), "x.size(1) must equal weight.size(0)");
+  TORCH_CHECK(gate.sizes() == x.sizes(), "gate and x must have same shape");
+  TORCH_CHECK(gate.scalar_type() == x.scalar_type(), "gate and x must have the same dtype");
+
+  auto y = torch::empty_like(x);
+  auto rstd = torch::empty({x.size(0)}, x.options().dtype(torch::kFloat32));
+
+  rmsnorm_gated_forward_cuda(x, weight, gate, y, rstd, eps);
+
+  return {y, rstd};
+}
+
+std::vector<torch::Tensor> rmsnorm_gated_backward(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor rstd)
+{
+  rmsnorm_check_input(dy, "dy");
+  rmsnorm_check_input(x, "x");
+  rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_input(gate, "gate");
+  rmsnorm_check_input(rstd, "rstd");
+  for (const auto& t : {std::make_pair(dy, "dy"), std::make_pair(weight, "weight"),
+                        std::make_pair(gate, "gate"), std::make_pair(rstd, "rstd")}) {
+    TORCH_CHECK(t.first.device() == x.device(), t.second, " must be on the device of x");
+  }
+
+  TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
+  TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
+  TORCH_CHECK(x.size(1) == weight.size(0), "x.size(1) must equal weight.size(0)");
+  TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
+  TORCH_CHECK(gate.sizes() == x.sizes(), "gate and x must have same shape");
+  TORCH_CHECK(dy.scalar_type() == x.scalar_type(), "dy and x must have the same dtype");
+  TORCH_CHECK(gate.scalar_type() == x.scalar_type(), "gate and x must have the same dtype");
+  TORCH_CHECK(rstd.dim() == 1 && rstd.size(0) == x.size(0), "rstd must be [T]");
+  TORCH_CHECK(rstd.scalar_type() == torch::kFloat32, "rstd must be float32");
+
+  auto dx = torch::empty_like(x);
+  auto dgate = torch::empty_like(x);
+  auto dw_rows = torch::empty(x.sizes(), x.options().dtype(torch::kFloat32));
+
+  rmsnorm_gated_backward_cuda(dy, x, weight, gate, rstd, dx, dgate, dw_rows);
+
+  return {dx, dgate, dw_rows};
+}
+
+// Gated DeltaNet gates and Q/K L2 norm (RFC #954 row 19).
+// mixed_qkv [T, 2*H*K + HV*V] (q|k|v), a / b [T, HV] in the input dtype, A_log / dt_bias [HV]
+// (FP32, BF16 or FP16, widened exactly). Returns {q [T, H, K] (normalized, times scale),
+// k [T, H, K] (normalized), g [T, HV], beta [T, HV]}, all FP32.
+std::vector<torch::Tensor> gdn_gates_l2norm(
+  torch::Tensor mixed_qkv,
+  torch::Tensor a,
+  torch::Tensor b,
+  torch::Tensor A_log,
+  torch::Tensor dt_bias,
+  int64_t heads,
+  int64_t head_dim,
+  double scale,
+  bool normalize)
+{
+  rmsnorm_check_input(mixed_qkv, "mixed_qkv");
+  rmsnorm_check_input(a, "a");
+  rmsnorm_check_input(b, "b");
+  rmsnorm_check_input(A_log, "A_log");
+  rmsnorm_check_input(dt_bias, "dt_bias");
+  TORCH_CHECK(a.device() == mixed_qkv.device() && b.device() == mixed_qkv.device() &&
+              A_log.device() == mixed_qkv.device() && dt_bias.device() == mixed_qkv.device(),
+              "all inputs must be on the same CUDA device");
+  TORCH_CHECK(mixed_qkv.dim() == 2 && a.dim() == 2 && a.sizes() == b.sizes(),
+              "mixed_qkv must be [T, W] and a / b must be [T, HV]");
+  TORCH_CHECK(a.size(0) == mixed_qkv.size(0), "a and mixed_qkv must have the same T");
+  TORCH_CHECK(A_log.dim() == 1 && A_log.size(0) == a.size(1) && dt_bias.sizes() == A_log.sizes() &&
+              A_log.scalar_type() == dt_bias.scalar_type(), "A_log and dt_bias must be [HV] of one dtype");
+  TORCH_CHECK(a.scalar_type() == mixed_qkv.scalar_type() && b.scalar_type() == mixed_qkv.scalar_type(),
+              "a and b must have the dtype of mixed_qkv");
+  TORCH_CHECK(mixed_qkv.is_contiguous() && a.is_contiguous() && b.is_contiguous() &&
+              A_log.is_contiguous() && dt_bias.is_contiguous(), "inputs must be contiguous");
+  TORCH_CHECK(heads > 0 && head_dim > 0 && head_dim % 32 == 0, "head_dim must be a positive multiple of 32");
+  TORCH_CHECK(a.size(1) > 0 && a.size(1) % heads == 0,
+              "HV must be a positive multiple of the q/k head count");
+  TORCH_CHECK(mixed_qkv.size(1) == 2 * heads * head_dim + a.size(1) * head_dim,
+              "mixed_qkv width must be 2*H*K + HV*V with V == K");
+  for (const auto& t : {std::make_pair(mixed_qkv, "mixed_qkv"), std::make_pair(A_log, "A_log")}) {
+    TORCH_CHECK(t.first.scalar_type() == torch::kFloat32 ||
+                t.first.scalar_type() == torch::kBFloat16 || t.first.scalar_type() == torch::kHalf,
+                t.second, " must be FP32, BF16 or FP16");
+  }
+  auto f32 = mixed_qkv.options().dtype(torch::kFloat32);
+  auto q = torch::empty({mixed_qkv.size(0), heads, head_dim}, f32);
+  auto k = torch::empty({mixed_qkv.size(0), heads, head_dim}, f32);
+  auto g = torch::empty(a.sizes(), f32);
+  auto beta = torch::empty(a.sizes(), f32);
+  gdn_gates_l2norm_cuda(mixed_qkv, a, b, A_log, dt_bias, q, k, g, beta, heads, head_dim, scale, normalize);
+  return {q, k, g, beta};
+}
+
 #if !defined(USE_ROCM)
 torch::Tensor reduce_rows_fp32_left_fold(torch::Tensor rows)
 {
@@ -489,6 +598,118 @@ torch::Tensor reduce_rows_fp32_left_fold(torch::Tensor rows)
   return output;
 }
 #endif
+
+// Packed causal depthwise conv1d with a boundary-state bank (RFC #954 row 18).
+// x [T, C], weight [C, W], state [slots, C, W-1] (cache dtype), cu_seqlens [N + 1] int32,
+// slots [N] int64. Returns {out [T, C] in x.dtype, new_state}: the state is out of place.
+std::vector<torch::Tensor> causal_conv1d_packed_forward(
+  torch::Tensor x,
+  torch::Tensor weight,
+  c10::optional<torch::Tensor> bias,
+  torch::Tensor state,
+  torch::Tensor cu_seqlens,
+  torch::Tensor slots,
+  bool silu)
+{
+  rmsnorm_check_input(x, "x");
+  rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_input(state, "state");
+  rmsnorm_check_input(cu_seqlens, "cu_seqlens");
+  rmsnorm_check_input(slots, "slots");
+  for (const auto& t : {std::make_pair(x, "x"), std::make_pair(weight, "weight"),
+                        std::make_pair(state, "state")}) {
+    TORCH_CHECK(t.first.scalar_type() == torch::kFloat32 ||
+                t.first.scalar_type() == torch::kBFloat16 || t.first.scalar_type() == torch::kHalf,
+                t.second, " must be FP32, BF16 or FP16");
+  }
+  for (const auto& t : {std::make_pair(weight, "weight"), std::make_pair(state, "state"),
+                        std::make_pair(cu_seqlens, "cu_seqlens"), std::make_pair(slots, "slots")}) {
+    TORCH_CHECK(t.first.device() == x.device(), t.second, " must be on the device of x");
+  }
+  TORCH_CHECK(x.dim() == 2 && x.size(1) > 0, "x must be 2D [T, C] with C > 0");
+  TORCH_CHECK(weight.dim() == 2 && weight.size(0) == x.size(1), "weight must be [C, W]");
+  TORCH_CHECK(state.dim() == 3 && state.size(1) == x.size(1) && state.size(2) == weight.size(1) - 1,
+              "state must be [slots, C, W-1]");
+  TORCH_CHECK(cu_seqlens.dim() == 1 && cu_seqlens.scalar_type() == torch::kInt32,
+              "cu_seqlens must be a 1D int32 CUDA tensor");
+  TORCH_CHECK(slots.dim() == 1 && slots.scalar_type() == torch::kInt64 &&
+              slots.size(0) + 1 == cu_seqlens.size(0),
+              "slots must be a 1D int64 CUDA tensor with one entry per sequence");
+  TORCH_CHECK(x.size(0) == 0 || slots.size(0) > 0, "tokens need at least one sequence");
+  gdn_check_packing(cu_seqlens, slots, x.size(0), state.size(0));
+  TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && state.is_contiguous(),
+              "x, weight and state must be contiguous");
+  if (bias.has_value()) {
+    rmsnorm_check_input(*bias, "bias");
+    TORCH_CHECK(bias->is_contiguous() && bias->dim() == 1 && bias->size(0) == x.size(1) &&
+                bias->scalar_type() == weight.scalar_type(),
+                "bias must be [C] with the weight dtype");
+    TORCH_CHECK(bias->device() == x.device(), "bias must be on the device of x");
+  }
+  const auto promoted = at::promote_types(state.scalar_type(), weight.scalar_type());
+  int64_t product_round = 0;
+  if (promoted == torch::kBFloat16) product_round = 1;
+  else if (promoted == torch::kHalf) product_round = 2;
+  auto out = torch::empty_like(x);
+  auto new_state = state.clone();
+  causal_conv1d_packed_forward_cuda(
+      x, weight, bias, state, cu_seqlens, slots, out, new_state, silu, product_round);
+  return {out, new_state};
+}
+
+// SiLU / SwiGLU wrappers (WS1 elementwise activations)
+torch::Tensor silu_forward(torch::Tensor x) {
+  return silu_forward_cuda(x);
+}
+
+torch::Tensor silu_backward(torch::Tensor dy, torch::Tensor x) {
+  return silu_backward_cuda(dy, x);
+}
+
+torch::Tensor swiglu_forward(torch::Tensor gate, torch::Tensor up) {
+  return swiglu_forward_cuda(gate, up);
+}
+
+std::vector<torch::Tensor> swiglu_backward(
+    torch::Tensor dy,
+    torch::Tensor gate,
+    torch::Tensor up) {
+  return swiglu_backward_cuda(dy, gate, up);
+}
+
+torch::Tensor swiglu_packed_forward(torch::Tensor gate_up) {
+  return swiglu_packed_forward_cuda(gate_up);
+}
+
+std::vector<torch::Tensor> swiglu_packed_backward(
+    torch::Tensor dy,
+    torch::Tensor gate_up) {
+  return swiglu_packed_backward_cuda(dy, gate_up);
+}
+
+void gdn_recurrence_backward_cuda(
+  torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g, torch::Tensor beta,
+  torch::Tensor dout, torch::Tensor ckpt, c10::optional<torch::Tensor> dnew, torch::Tensor cu_seqlens,
+  torch::Tensor slots, torch::Tensor scratch_s, torch::Tensor scratch_a, torch::Tensor dq_hv,
+  torch::Tensor dk_hv, torch::Tensor dv, torch::Tensor dg, torch::Tensor dbeta, torch::Tensor dstate,
+  int64_t interval, int64_t nchunks);
+
+void gdn_conv_backward_cuda(
+  torch::Tensor x, torch::Tensor weight, c10::optional<torch::Tensor> bias, torch::Tensor state,
+  torch::Tensor cu_seqlens, torch::Tensor slots, torch::Tensor dout, torch::Tensor dnew_state_f32,
+  torch::Tensor dacc, torch::Tensor dx, torch::Tensor dstate, torch::Tensor dweight_f32,
+  torch::Tensor dbias_f32, bool silu, int64_t product_round);
+
+void gdn_gates_l2norm_backward_cuda(
+  torch::Tensor mixed_qkv, torch::Tensor a, torch::Tensor b, torch::Tensor A_log,
+  torch::Tensor dt_bias, torch::Tensor dq, torch::Tensor dk, torch::Tensor dg, torch::Tensor dbeta,
+  torch::Tensor dqkv, torch::Tensor da, torch::Tensor db, torch::Tensor dA_rows,
+  torch::Tensor ddt_rows, int64_t heads, int64_t head_dim, double scale, bool normalize);
+
+void gdn_recurrence_token_serial_cuda(
+  torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g, torch::Tensor beta,
+  torch::Tensor state, torch::Tensor cu_seqlens, torch::Tensor slots, torch::Tensor out,
+  torch::Tensor new_state, torch::Tensor ckpt, int64_t interval, int64_t nchunks);
 
 // The backward kernels read raw pointers: every tensor must be a contiguous CUDA tensor on the
 // device of the first input.
@@ -701,145 +922,6 @@ std::vector<torch::Tensor> gdn_recurrence_token_serial(
   gdn_recurrence_token_serial_cuda(q, k, v, g, beta, state, cu_seqlens, slots, out, new_state, ckpt,
                                    ckpt_interval, nchunks);
   return {out, new_state, ckpt};
-}
-
-// Gated DeltaNet gates and Q/K L2 norm (RFC #954 row 19).
-// mixed_qkv [T, 2*H*K + HV*V] (q|k|v), a / b [T, HV] in the input dtype, A_log / dt_bias [HV]
-// (FP32, BF16 or FP16, widened exactly). Returns {q [T, H, K] (normalized, times scale),
-// k [T, H, K] (normalized), g [T, HV], beta [T, HV]}, all FP32.
-std::vector<torch::Tensor> gdn_gates_l2norm(
-  torch::Tensor mixed_qkv,
-  torch::Tensor a,
-  torch::Tensor b,
-  torch::Tensor A_log,
-  torch::Tensor dt_bias,
-  int64_t heads,
-  int64_t head_dim,
-  double scale,
-  bool normalize)
-{
-  rmsnorm_check_input(mixed_qkv, "mixed_qkv");
-  rmsnorm_check_input(a, "a");
-  rmsnorm_check_input(b, "b");
-  rmsnorm_check_input(A_log, "A_log");
-  rmsnorm_check_input(dt_bias, "dt_bias");
-  TORCH_CHECK(a.device() == mixed_qkv.device() && b.device() == mixed_qkv.device() &&
-              A_log.device() == mixed_qkv.device() && dt_bias.device() == mixed_qkv.device(),
-              "all inputs must be on the same CUDA device");
-  TORCH_CHECK(mixed_qkv.dim() == 2 && a.dim() == 2 && a.sizes() == b.sizes(),
-              "mixed_qkv must be [T, W] and a / b must be [T, HV]");
-  TORCH_CHECK(a.size(0) == mixed_qkv.size(0), "a and mixed_qkv must have the same T");
-  TORCH_CHECK(A_log.dim() == 1 && A_log.size(0) == a.size(1) && dt_bias.sizes() == A_log.sizes() &&
-              A_log.scalar_type() == dt_bias.scalar_type(), "A_log and dt_bias must be [HV] of one dtype");
-  TORCH_CHECK(a.scalar_type() == mixed_qkv.scalar_type() && b.scalar_type() == mixed_qkv.scalar_type(),
-              "a and b must have the dtype of mixed_qkv");
-  TORCH_CHECK(mixed_qkv.is_contiguous() && a.is_contiguous() && b.is_contiguous() &&
-              A_log.is_contiguous() && dt_bias.is_contiguous(), "inputs must be contiguous");
-  TORCH_CHECK(heads > 0 && head_dim > 0 && head_dim % 32 == 0, "head_dim must be a positive multiple of 32");
-  TORCH_CHECK(a.size(1) > 0 && a.size(1) % heads == 0,
-              "HV must be a positive multiple of the q/k head count");
-  TORCH_CHECK(mixed_qkv.size(1) == 2 * heads * head_dim + a.size(1) * head_dim,
-              "mixed_qkv width must be 2*H*K + HV*V with V == K");
-  for (const auto& t : {std::make_pair(mixed_qkv, "mixed_qkv"), std::make_pair(A_log, "A_log")}) {
-    TORCH_CHECK(t.first.scalar_type() == torch::kFloat32 ||
-                t.first.scalar_type() == torch::kBFloat16 || t.first.scalar_type() == torch::kHalf,
-                t.second, " must be FP32, BF16 or FP16");
-  }
-  auto f32 = mixed_qkv.options().dtype(torch::kFloat32);
-  auto q = torch::empty({mixed_qkv.size(0), heads, head_dim}, f32);
-  auto k = torch::empty({mixed_qkv.size(0), heads, head_dim}, f32);
-  auto g = torch::empty(a.sizes(), f32);
-  auto beta = torch::empty(a.sizes(), f32);
-  gdn_gates_l2norm_cuda(mixed_qkv, a, b, A_log, dt_bias, q, k, g, beta, heads, head_dim, scale, normalize);
-  return {q, k, g, beta};
-}
-
-// Packed causal depthwise conv1d with a boundary-state bank (RFC #954 row 18).
-// x [T, C], weight [C, W], state [slots, C, W-1] (cache dtype), cu_seqlens [N + 1] int32,
-// slots [N] int64. Returns {out [T, C] in x.dtype, new_state}: the state is out of place.
-std::vector<torch::Tensor> causal_conv1d_packed_forward(
-  torch::Tensor x,
-  torch::Tensor weight,
-  c10::optional<torch::Tensor> bias,
-  torch::Tensor state,
-  torch::Tensor cu_seqlens,
-  torch::Tensor slots,
-  bool silu)
-{
-  rmsnorm_check_input(x, "x");
-  rmsnorm_check_input(weight, "weight");
-  rmsnorm_check_input(state, "state");
-  rmsnorm_check_input(cu_seqlens, "cu_seqlens");
-  rmsnorm_check_input(slots, "slots");
-  for (const auto& t : {std::make_pair(x, "x"), std::make_pair(weight, "weight"),
-                        std::make_pair(state, "state")}) {
-    TORCH_CHECK(t.first.scalar_type() == torch::kFloat32 ||
-                t.first.scalar_type() == torch::kBFloat16 || t.first.scalar_type() == torch::kHalf,
-                t.second, " must be FP32, BF16 or FP16");
-  }
-  for (const auto& t : {std::make_pair(weight, "weight"), std::make_pair(state, "state"),
-                        std::make_pair(cu_seqlens, "cu_seqlens"), std::make_pair(slots, "slots")}) {
-    TORCH_CHECK(t.first.device() == x.device(), t.second, " must be on the device of x");
-  }
-  TORCH_CHECK(x.dim() == 2 && x.size(1) > 0, "x must be 2D [T, C] with C > 0");
-  TORCH_CHECK(weight.dim() == 2 && weight.size(0) == x.size(1), "weight must be [C, W]");
-  TORCH_CHECK(state.dim() == 3 && state.size(1) == x.size(1) && state.size(2) == weight.size(1) - 1,
-              "state must be [slots, C, W-1]");
-  TORCH_CHECK(cu_seqlens.dim() == 1 && cu_seqlens.scalar_type() == torch::kInt32,
-              "cu_seqlens must be a 1D int32 CUDA tensor");
-  TORCH_CHECK(slots.dim() == 1 && slots.scalar_type() == torch::kInt64 &&
-              slots.size(0) + 1 == cu_seqlens.size(0),
-              "slots must be a 1D int64 CUDA tensor with one entry per sequence");
-  TORCH_CHECK(x.size(0) == 0 || slots.size(0) > 0, "tokens need at least one sequence");
-  gdn_check_packing(cu_seqlens, slots, x.size(0), state.size(0));
-  TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && state.is_contiguous(),
-              "x, weight and state must be contiguous");
-  if (bias.has_value()) {
-    rmsnorm_check_input(*bias, "bias");
-    TORCH_CHECK(bias->is_contiguous() && bias->dim() == 1 && bias->size(0) == x.size(1) &&
-                bias->scalar_type() == weight.scalar_type(),
-                "bias must be [C] with the weight dtype");
-    TORCH_CHECK(bias->device() == x.device(), "bias must be on the device of x");
-  }
-  const auto promoted = at::promote_types(state.scalar_type(), weight.scalar_type());
-  int64_t product_round = 0;
-  if (promoted == torch::kBFloat16) product_round = 1;
-  else if (promoted == torch::kHalf) product_round = 2;
-  auto out = torch::empty_like(x);
-  auto new_state = state.clone();
-  causal_conv1d_packed_forward_cuda(
-      x, weight, bias, state, cu_seqlens, slots, out, new_state, silu, product_round);
-  return {out, new_state};
-}
-
-// SiLU / SwiGLU wrappers (WS1 elementwise activations)
-torch::Tensor silu_forward(torch::Tensor x) {
-  return silu_forward_cuda(x);
-}
-
-torch::Tensor silu_backward(torch::Tensor dy, torch::Tensor x) {
-  return silu_backward_cuda(dy, x);
-}
-
-torch::Tensor swiglu_forward(torch::Tensor gate, torch::Tensor up) {
-  return swiglu_forward_cuda(gate, up);
-}
-
-std::vector<torch::Tensor> swiglu_backward(
-    torch::Tensor dy,
-    torch::Tensor gate,
-    torch::Tensor up) {
-  return swiglu_backward_cuda(dy, gate, up);
-}
-
-torch::Tensor swiglu_packed_forward(torch::Tensor gate_up) {
-  return swiglu_packed_forward_cuda(gate_up);
-}
-
-std::vector<torch::Tensor> swiglu_packed_backward(
-    torch::Tensor dy,
-    torch::Tensor gate_up) {
-  return swiglu_packed_backward_cuda(dy, gate_up);
 }
 
 // Deterministic standard-softmax attention (issue #147)
@@ -1401,23 +1483,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rmsnorm_forward", &rmsnorm_forward, "Batch-invariant RMSNorm forward CUDA");
     m.def("rmsnorm_backward_dx", &rmsnorm_backward_dx, "Batch-invariant RMSNorm backward dx CUDA");
     m.def("rmsnorm_backward_dw", &rmsnorm_backward_dw, "Deterministic RMSNorm backward dweight CUDA");
-    m.def("gdn_recurrence_backward", &gdn_recurrence_backward,
-          "Gated DeltaNet token-serial recurrence backward CUDA");
-    m.def("gdn_conv_backward", &gdn_conv_backward, "Gated DeltaNet packed causal conv backward CUDA");
-    m.def("gdn_gates_l2norm_backward", &gdn_gates_l2norm_backward,
-          "Gated DeltaNet gates and Q/K L2 norm backward CUDA");
-    m.def("gdn_recurrence_token_serial", &gdn_recurrence_token_serial,
-          "Gated DeltaNet FP32 token-serial canonical recurrence CUDA");
+    m.def("rmsnorm_gated_forward", &rmsnorm_gated_forward, "Gated RMSNorm (GDN output norm) forward CUDA");
+    m.def("rmsnorm_gated_backward", &rmsnorm_gated_backward, "Gated RMSNorm backward CUDA: dx, dgate, FP32 dweight rows");
     m.def("gdn_gates_l2norm", &gdn_gates_l2norm,
           "Gated DeltaNet FP32 gates and Q/K L2 norm CUDA");
-    m.def("causal_conv1d_packed_forward", &causal_conv1d_packed_forward,
-          "Packed causal depthwise conv1d with a boundary-state bank CUDA");
 #if !defined(USE_ROCM)
     m.def(
         "reduce_rows_fp32_left_fold",
         &reduce_rows_fp32_left_fold,
         "Ascending-row FP32 left-fold reduction CUDA");
 #endif
+    m.def("causal_conv1d_packed_forward", &causal_conv1d_packed_forward,
+          "Packed causal depthwise conv1d with a boundary-state bank CUDA");
 
     // registry SiLU / SwiGLU (elementwise activation)
     m.def("silu_forward", &silu_forward, "Batch-invariant SiLU forward CUDA");
@@ -1428,6 +1505,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Batch-invariant SwiGLU forward for [rows, 2 * intermediate]");
     m.def("swiglu_packed_backward", &swiglu_packed_backward,
           "Batch-invariant SwiGLU backward for [rows, 2 * intermediate]");
+    m.def("gdn_recurrence_backward", &gdn_recurrence_backward,
+          "Gated DeltaNet token-serial recurrence backward CUDA");
+    m.def("gdn_conv_backward", &gdn_conv_backward, "Gated DeltaNet packed causal conv backward CUDA");
+    m.def("gdn_gates_l2norm_backward", &gdn_gates_l2norm_backward,
+          "Gated DeltaNet gates and Q/K L2 norm backward CUDA");
+    m.def("gdn_recurrence_token_serial", &gdn_recurrence_token_serial,
+          "Gated DeltaNet FP32 token-serial canonical recurrence CUDA");
 
     // SM90 fused routed-expert MLP (profile p5-sm90-fused-mlp-v1)
     m.def("fused_shared_expert_fc1_swiglu", &fused_shared_expert_fc1_swiglu,
