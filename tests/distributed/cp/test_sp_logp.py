@@ -86,8 +86,13 @@ def _backend_skip_reason(name: str) -> str | None:
         return None
     try:
         _construct_backend(name)
-    except Exception as exc:  # pragma: no cover - availability is host dependent
+    except ImportError as exc:  # pragma: no cover - optional deps are host dependent
         return f"{name} fused logp backend unavailable: {type(exc).__name__}: {exc}"
+    except RuntimeError as exc:
+        # FusedLogpGenericOp reports a missing compiled extension with this exact reason.
+        if "fused_logp" in str(exc) and "unavailable" in str(exc):
+            return f"{name} fused logp backend unavailable: {type(exc).__name__}: {exc}"
+        raise
     return None
 
 
