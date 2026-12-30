@@ -30,16 +30,21 @@ TEXT, GRID = "#1f1f1f", "#d9d9d9"
 
 
 def _impl(name: str) -> tuple[str, str]:
-    """``(label without the impl token, impl)`` of a timing name."""
-    parts = name.split(".")
-    for token, impl in (("eager_cublas", "eager"), ("eager", "eager"), ("ieee", "ieee")):
+    """``(label without the impl token, impl)`` of a timing name.
+
+    Names are split at dots and spaces. The GEMM of one of our own kernels (``tc``, ``tma``)
+    stays in the label: it says which of them ran.
+    """
+    sep = " " if " " in name else "."
+    parts = name.replace(" ", ".").split(".")
+    impls = {"eager_cublas": "eager", "eager": "eager", "native": "eager", "ieee": "ieee"}
+    for token, impl in impls.items():
         if token in parts:
             parts.remove(token)
-            return ".".join(parts), impl
-    for token in ("strict", "tc"):
-        if token in parts:
-            parts.remove(token)
-    return ".".join(parts), "ours"
+            return sep.join(parts), impl
+    if "strict" in parts:
+        parts.remove("strict")
+    return sep.join(parts), "ours"
 
 
 def _style(ax) -> None:

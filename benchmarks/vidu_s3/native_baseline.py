@@ -167,6 +167,33 @@ def attention_path(capability: tuple[int, int]) -> str:
     return "unsupported"
 
 
+def merge_consistency(ranks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Per engine call, the worst RL-Kernel vs native attention distance over ranks."""
+    merged: dict[tuple[str, int], dict[str, Any]] = {}
+    for r in ranks:
+        for row in r["arm"]["attention"]["per_engine_call"]:
+            if "max_abs" not in row:
+                continue
+            m = merged.setdefault(
+                (row["role"], row["index"]),
+                {
+                    "role": row["role"],
+                    "index": row["index"],
+                    "calls": 0,
+                    "max_abs": 0.0,
+                    "max_rel_l2": 0.0,
+                    "mean_rel_l2": 0.0,
+                    "mean_equal_fraction": 1.0,
+                },
+            )
+            m["calls"] += row["calls"]
+            m["max_abs"] = max(m["max_abs"], row["max_abs"])
+            m["max_rel_l2"] = max(m["max_rel_l2"], row["max_rel_l2"])
+            m["mean_rel_l2"] = max(m["mean_rel_l2"], row["mean_rel_l2"])
+            m["mean_equal_fraction"] = min(m["mean_equal_fraction"], row["mean_equal_fraction"])
+    return [merged[k] for k in sorted(merged)]
+
+
 def summarize_run(run: Path) -> dict[str, Any]:
     """Public report of one finished run directory (no digests, no paths)."""
     ranks = [json.loads((run / f"chunk_log-rank{r}.json").read_text()) for r in range(WORLD)]
@@ -206,6 +233,19 @@ def summarize_run(run: Path) -> dict[str, Any]:
                 "refiner and decode are not overlapped here"
             ),
         }
+    arm = ranks[0].get("arm", {"name": "native", "shadow": False, "patched": [], "attention": None})
+    out["arm"] = {
+        "name": arm["name"],
+        "backend": arm.get("backend", "native"),
+        "shadow": arm["shadow"],
+        "patched": arm["patched"],
+    }
+    if arm.get("attention"):
+        out["arm"]["attention_calls_per_rank"] = [
+            r["arm"]["attention"]["calls"] for r in ranks if r.get("arm", {}).get("attention")
+        ]
+        if arm["shadow"]:
+            out["arm"]["consistency"] = merge_consistency(ranks)
     out["outputs"] = ranks[0]["outputs"]
     out["finite"] = all(r["all_finite"] for r in ranks)
     up = json.loads((run / "private" / "upstream_report.json").read_text())
@@ -242,13 +282,20 @@ def summarize_run(run: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------------------
 # worker (runs inside torchrun, on every rank)
 # ---------------------------------------------------------------------------------------------
-def _load_ledger_module():
-    path = REPO / "rl_engine" / "validation" / "models" / "vidu_s3_trajectory.py"
-    spec = importlib.util.spec_from_file_location("_vs3_trajectory", path)
+def _load_file(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
+    sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+def _load_ledger_module():
+    return _load_file(
+        "_vs3_trajectory", REPO / "rl_engine" / "validation" / "models" / "vidu_s3_trajectory.py"
+    )
 
 
 def worker(vt_args: list[str]) -> None:
@@ -268,6 +315,29 @@ def worker(vt_args: list[str]) -> None:
     from engine.apps import validate_transformers as vt
     from engine.video_vae.wvae.wvae_processor import WVAEProcessor
 
+    arm = os.environ.get("VS3_ARM", "native")
+    shadow = os.environ.get("VS3_SHADOW") == "1"
+    keep_dir = Path(os.environ["VS3_KEEP_DIR"]) if os.environ.get("VS3_KEEP_DIR") else None
+    backend_name = "none"
+    arm_stats = None
+    arm_patched: list[str] = []
+    if arm == "rlkernel":
+        # RFC #1015 row 55: RL-Kernel golden attention at the engine's attention call sites
+        from engine.transformer.modules import dense as _dense
+        from engine.transformer.modules import moe as _moe
+
+        arm_mod = _load_file("_vs3_arm", HERE.parent / "native_rlkernel_arm.py")
+        ops_mod = _load_file("_vs3_ops", REPO / "rl_engine" / "reference" / "vidu_s3" / "ops.py")
+        torch.backends.cuda.matmul.allow_tf32 = False  # the arm states fp32 score and softmax math
+        arm_stats = arm_mod.ArmStats()
+        backend_name = os.environ.get("VS3_BACKEND", "golden")
+        if backend_name not in arm_mod.BACKENDS:
+            raise SystemExit(f"unknown attention backend {backend_name!r}")
+        backend = ops_mod.attention if backend_name == "golden" else arm_mod.sage_ref_attention
+        arm_patched = arm_mod.install([_dense, _moe], backend, arm_stats, shadow=shadow)
+    elif arm != "native":
+        raise SystemExit(f"unknown arm {arm!r}")
+
     def sync() -> None:
         torch.cuda.synchronize()
 
@@ -285,6 +355,8 @@ def worker(vt_args: list[str]) -> None:
         def infer(self, request):
             i = counters.get(self._role, 0)
             counters[self._role] = i + 1
+            if arm_stats is not None:
+                arm_stats.current = (self._role, i)
             sync()
             t0 = time.perf_counter()
             out = self._m.infer(request)
@@ -292,6 +364,8 @@ def worker(vt_args: list[str]) -> None:
             dt = time.perf_counter() - t0
             calls.append({"role": self._role, "index": i, "seconds": dt})
             record(out.video_latent, chunk=i, stream="video", name=f"{self._role}_latent")
+            if keep_dir is not None and int(os.environ.get("RANK", "0")) == 0:
+                torch.save(out.video_latent.detach().cpu(), keep_dir / f"{self._role}_{i}.pt")
             return out
 
         def __getattr__(self, name):
@@ -330,6 +404,8 @@ def worker(vt_args: list[str]) -> None:
         sync()
         calls.append({"role": "decode", "index": i, "seconds": time.perf_counter() - t0})
         record(frames, chunk=i, stream="pixels", name="decoded_frames")
+        if keep_dir is not None and int(os.environ.get("RANK", "0")) == 0:
+            torch.save(frames.detach().cpu(), keep_dir / f"decode_{i}.pt")
         return frames
 
     WVAEProcessor.streaming_decode_chunk = decode
@@ -359,12 +435,24 @@ def worker(vt_args: list[str]) -> None:
                     "calls": calls,
                     "all_finite": finite["ok"],
                     "outputs": outputs,
+                    "arm": {
+                        "name": arm,
+                        "backend": backend_name if arm == "rlkernel" else "native",
+                        "shadow": shadow,
+                        "patched": arm_patched,
+                        "attention": None if arm_stats is None else arm_stats.report(),
+                    },
                     "env": {
                         "torch": torch.__version__,
                         "cuda": torch.version.cuda,
                         "gpu": torch.cuda.get_device_name(),
                         "capability": list(cap),
-                        "attention_path": attention_path(cap),
+                        "tf32_matmul": bool(torch.backends.cuda.matmul.allow_tf32),
+                        "attention_path": (
+                            attention_path(cap)
+                            if arm == "native"
+                            else "rl_engine golden attention (fp32 math, non-causal)"
+                        ),
                         **{
                             n: ver(n)
                             for n in (
@@ -459,12 +547,19 @@ def run(args: argparse.Namespace, cli_args: list[str]) -> int:
         ]
         # Re-run the released CLI parser for every repeat so its argument handling is the real one.
         cmd = _spawn_command(upstream, cli)
+        keep = sub / "private" / "latents"
+        if args.keep_latents:
+            keep.mkdir(parents=True)
         env = dict(
             os.environ,
             VS3_UPSTREAM=str(upstream),
             VS3_PRIVATE=str(sub / "private"),
             VS3_RUN=str(sub),
-            VS3_LABEL=f"native-rep{rep}",
+            VS3_LABEL=f"{args.arm}-rep{rep}",
+            VS3_ARM=args.arm,
+            VS3_SHADOW="1" if args.shadow else "0",
+            VS3_BACKEND=args.backend,
+            **({"VS3_KEEP_DIR": str(keep)} if args.keep_latents else {}),
             PYTHONPATH=str(upstream),
         )
         meta = {
@@ -473,6 +568,9 @@ def run(args: argparse.Namespace, cli_args: list[str]) -> int:
                 "variant": _flag(cli_args, "--variant", "pro"),
                 "duration": _flag(cli_args, "--duration", None),
                 "seed": spawned_seed(cmd),
+                "arm": args.arm,
+                "backend": args.backend,
+                "shadow": args.shadow,
                 "repeat_index": rep,
                 "repeat": args.repeat,
                 "upstream_code_revision": rev,
@@ -603,6 +701,28 @@ def main() -> int:
     p.add_argument("--model-root", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--repeat", type=int, default=1)
+    p.add_argument(
+        "--arm",
+        choices=("native", "rlkernel"),
+        default="native",
+        help="rlkernel: RL-Kernel golden attention at the engine's attention call sites (row 55)",
+    )
+    p.add_argument(
+        "--backend",
+        choices=("golden", "sage_ref"),
+        default="golden",
+        help="rlkernel arm attention: golden (BF16 in, fp32 math) or sage_ref (row 23 quantisers)",
+    )
+    p.add_argument(
+        "--keep-latents",
+        action="store_true",
+        help="save rank 0 backbone / refiner latents and decoded frames under private/latents",
+    )
+    p.add_argument(
+        "--shadow",
+        action="store_true",
+        help="rlkernel arm only: also run the native kernel and record the distance",
+    )
     p = sub.add_parser("compare")
     p.add_argument("run_a")
     p.add_argument("run_b")
@@ -627,6 +747,10 @@ def main() -> int:
         Path(args.out).write_text(json.dumps(report, indent=1) + "\n")
         print(json.dumps({"bitwise_equal": report["bitwise_equal"]}))
         return 0 if report["bitwise_equal"] else 1
+    if args.shadow and args.arm != "rlkernel":
+        parser.error("--shadow needs --arm rlkernel")
+    if args.backend != "golden" and args.arm != "rlkernel":
+        parser.error("--backend needs --arm rlkernel")
     return run(args, rest)
 
 
