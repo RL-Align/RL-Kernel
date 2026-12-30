@@ -16,6 +16,7 @@ from safetensors.torch import load_file, save_file
 from rl_engine.models.flux3_klein.checkpoint_identity import (
     F3K,
     RELEASE,
+    SHAPE_ARCH,
     condition_tensors,
     parameter_dtype,
     pinned_shapes,
@@ -52,7 +53,7 @@ def json_digest(value):
 def test_release_pins():
     """The pinned JSON files and fixtures have stable digests."""
     assert (
-        json_digest(RELEASE) == "71789d8d60f45fc10159c23539d17a71d0ab616f78d0257741e59e97d823fb58"
+        json_digest(RELEASE) == "c85d69bc3547bde0aecc417ae62729bfa9076091257183e7e03c4efc08e2d0e6"
     )
     assert json_digest(F3K) == "cbeb4a7a753c005039c65c60e6bd738795052a0b86f4eb2388a0588f190606a8"
 
@@ -60,6 +61,7 @@ def test_release_pins():
 def test_tensor_shapes():
     """The transformer has 357 BF16 tensors, split into 314 text-to-image and 43 condition."""
     shapes = pinned_shapes()
+    assert tensor_shapes(SHAPE_ARCH) == shapes
     assert len(shapes) == 357
     assert len(RELEASE["tensor_shapes"]) == 357
     assert sorted(shapes) == RELEASE["bf16_tensors"]
