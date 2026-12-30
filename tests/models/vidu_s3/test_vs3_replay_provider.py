@@ -168,3 +168,17 @@ def test_without_an_adapter_the_base_weights_train_like_row_14():
     out = p.forward(p.rollout().trace, (1, 2))
     grads = p.backward(S.probe_loss(out.velocities()))
     assert grads and any(g is not None and bool((g != 0).any()) for g in grads.values())
+
+
+def test_the_version_belongs_to_the_trace_not_to_the_last_rollout():
+    p = make()
+    v0 = p.rollout().trace
+    p.adapter.version += 1
+    v1 = p.rollout().trace
+    old, new = p.forward(v0, (1, 2)), p.forward(v1, (1, 2))
+    assert (old.trace_version, old.adapter_version, old.on_policy) == (0, 1, False)
+    assert (new.trace_version, new.adapter_version, new.on_policy) == (1, 1, True)
+    with pytest.raises(ProviderError, match="the trace is from version 0"):
+        p.forward(v0, (1, 2), trace_version=1)
+    with pytest.raises(ProviderError, match="mixes adapter versions"):
+        p.forward([*v0[:1], *v1[1:]], (1, 2))

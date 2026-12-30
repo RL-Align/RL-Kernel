@@ -501,7 +501,9 @@ def lora(
     def tail() -> L.SweepResult:
         ledger = L.HostLedger("continued")
         more = loop.engine.forward(ro0.trace, (at, last), grad=False, ledger=ledger)
-        stream = L.Stream(ledger, [*ro0.trace[:at], *more.trace])
+        # the replay rebuilt the prefix KV under the new adapter: it is that version now
+        prefix = [replace(c, adapter_version=more.adapter_version) for c in ro0.trace[:at]]
+        stream = L.Stream(ledger, [*prefix, *more.trace])
         s.digests["lora.continued"] = L.ledger_digest(ledger)
         windows = [(a + at, b + at) for a, b in L.tile_windows(n - at, before_window, first=0)]
         return sweep(loop.trainer, stream, windows)
