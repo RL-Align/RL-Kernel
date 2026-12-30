@@ -5,9 +5,20 @@ import math
 import re
 
 DIGEST = re.compile(r"[0-9a-f]{64}")
-IDENTITY = ("platform", "hardware", "gpu_count", "checkpoint_sha256", "dataset_sha256",
-            "recipe_sha256", "miles_revision", "sglang_revision", "precision",
-            "steps", "ep", "rollout_tp")
+IDENTITY = (
+    "platform",
+    "hardware",
+    "gpu_count",
+    "checkpoint_sha256",
+    "dataset_sha256",
+    "recipe_sha256",
+    "miles_revision",
+    "sglang_revision",
+    "precision",
+    "steps",
+    "ep",
+    "rollout_tp",
+)
 
 
 def validate_pair(native: dict, strict: dict, *, platform: str, steps: int) -> dict:
@@ -55,6 +66,11 @@ def validate_pair(native: dict, strict: dict, *, platform: str, steps: int) -> d
             count += n
             mismatches += m
         counts[mode] = {"selected_tokens": count, "bit_mismatches": mismatches}
-    return {"platform": platform, "steps": steps, "counts": counts,
-            "strict_zero_mismatch": counts["strict"]["bit_mismatches"] == 0,
-            "acceptance_from_reports_only": True, "independently_certified": False}
+    return {
+        "platform": platform,
+        "steps": steps,
+        "counts": counts,
+        "strict_zero_mismatch": counts["strict"]["bit_mismatches"] == 0,
+        "acceptance_from_reports_only": True,
+        "independently_certified": False,
+    }
