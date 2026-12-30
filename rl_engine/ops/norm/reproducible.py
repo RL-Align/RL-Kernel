@@ -251,8 +251,10 @@ def clip_grad_norm_exact_(parameters, max_norm: float, *, counted=None, group=No
     ``clamp(max_norm / (norm + 1e-6), max=1)`` computed in FP32, as PyTorch does, and multiplied at
     FP32 whatever the gradients' dtype. Finite gradients can have a norm above FP32's range, where
     PyTorch's coefficient is 0 and clears every gradient; the coefficient is then computed in FP64
-    from the exact norm. A non-finite norm leaves the gradients unchanged and is
-    returned, so that the caller can skip the step (verl's FSDP2 clip does the same).
+    from the exact norm. A coefficient below FP32's normal range would lose its digits or become 0;
+    the gradients are then multiplied at FP64 and rounded back to their dtype. A non-finite norm
+    leaves the gradients unchanged and is returned, so that the caller can skip the step (verl's
+    FSDP2 clip does the same).
     """
 
     if isinstance(parameters, torch.Tensor):  # one parameter, as torch.nn.utils.clip_grad_norm_
@@ -262,8 +264,14 @@ def clip_grad_norm_exact_(parameters, max_norm: float, *, counted=None, group=No
     total = exact_norm([p.grad for p in keep], group)
     if not math.isfinite(total):
         return total
+    exact = min(max_norm / (total + 1e-6), 1.0)
+    if 0 < exact < torch.finfo(torch.float32).tiny:
+        # The foreach multiply would round the scalar to an FP32 subnormal or to 0.
+        for p in params:
+            p.grad.copy_(p.grad.double().mul_(exact))
+        return total
     if total > torch.finfo(torch.float32).max:
-        coef = min(max_norm / (total + 1e-6), 1.0)
+        coef = exact
     else:
         coef = torch.clamp(
             torch.tensor(max_norm, dtype=torch.float32)

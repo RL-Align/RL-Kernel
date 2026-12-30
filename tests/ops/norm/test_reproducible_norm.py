@@ -6,6 +6,7 @@ from fractions import Fraction
 import pytest
 import torch
 
+from rl_engine.ops.norm import reproducible
 from rl_engine.ops.norm.reproducible import (
     clip_grad_norm_exact_,
     exact_norm,
@@ -212,7 +213,7 @@ def test_one_tensor_is_one_parameter(shape):
 
 
 @CUDA
-@pytest.mark.parametrize("max_norm", [1.0, 1e39])
+@pytest.mark.parametrize("max_norm", [1.0, 1e39, 1e-6, 1e-7])
 def test_a_norm_above_fp32_range_still_scales(max_norm):
     """Four gradients of 3e38 have the norm 6e38. In FP32 it is inf, and the coefficient 0."""
 
@@ -222,6 +223,21 @@ def test_a_norm_above_fp32_range_still_scales(max_norm):
     assert total == pytest.approx(6e38, rel=1e-6)
     want = 3e38 * min(1.0, max_norm / 6e38)
     assert p.grad.tolist() == pytest.approx([want] * 4, rel=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("value", [3e38, 1e38])  # a norm above FP32's range, and one inside it
+@pytest.mark.parametrize("max_norm", [1e-5, 1e-6, 1e-7, 1e-20])
+def test_a_coefficient_below_fp32_normals_keeps_the_gradients(value, max_norm, dtype, monkeypatch):
+    """The FP32 value of the coefficient is subnormal or 0. The norm is given: no GPU is needed."""
+
+    p = torch.nn.Parameter(torch.zeros(4, dtype=dtype))
+    p.grad = torch.full((4,), value, dtype=dtype)
+    total = 2 * p.grad[0].item()
+    monkeypatch.setattr(reproducible, "exact_norm", lambda values, group=None: total)
+    assert clip_grad_norm_exact_(p, max_norm) == total
+    want = torch.full((4,), max_norm / 2, dtype=torch.float64).to(dtype)
+    assert torch.equal(p.grad, want) and p.grad.min() > 0
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two accelerators required")
