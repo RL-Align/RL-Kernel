@@ -356,3 +356,51 @@ def test_staging_failure_releases_views_and_drains_before_raising():
         )
     assert pipeline._wan_failed
     assert acknowledgements == [1, 2, 3]
+
+
+@pytest.mark.parametrize("spec", [None, {}, {"unrelated": 0.7}])
+def test_lora_binding_requires_target_scales(spec):
+    engine = Engine()
+
+    def report(**kwargs):
+        rows = engine.report(**kwargs)
+        for row in rows:
+            if spec is None:
+                del row["specs"]["scales"]
+            else:
+                row["specs"]["scales"] = spec
+        return rows
+
+    with pytest.raises(ValueError, match="adapter scales"):
+        WanSync(report, 2, engine.base)
+
+
+def test_base_only_binding_without_adapter_scales():
+    engine = Engine()
+
+    def report(**kwargs):
+        rows = engine.report(**kwargs)
+        for row in rows:
+            row["specs"]["lora"] = {}
+            del row["specs"]["scales"]
+        return rows
+
+    WanSync(report, 2, engine.base)
+
+
+@pytest.mark.parametrize("scale", [True, float("nan"), float("inf"), "0.7"])
+def test_invalid_bound_scale(scale):
+    engine = Engine()
+    engine.scales = dict.fromkeys(engine.scales, scale)
+    with pytest.raises(ValueError, match="invalid LoRA scale"):
+        WanSync(engine.report, 2, engine.base)
+
+
+def test_scale_drift_is_rejected_before_transfer():
+    engine = Engine()
+    session = WanSync(engine.report, 2, engine.base)
+    asyncio.run(session.update(engine, version=1, lora=engine.factors, scales=engine.scales))
+    engine.scales = dict.fromkeys(engine.scales, 1.0)
+    with pytest.raises(ValueError, match="unexpected adapter scales"):
+        asyncio.run(session.update(engine, version=2, lora=engine.factors, scales=engine.scales))
+    assert engine.version == 1

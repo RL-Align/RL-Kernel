@@ -68,6 +68,11 @@ include digests for every active tensor, including the base. Use
 }
 ```
 
+When binding LoRA targets, report one finite numeric scale per worker layer
+in `specs["scales"]`, even before any adapter is active. The trainer checks
+these keys against the A/B pairs at binding and rejects scale changes before
+transfer. A base-only worker can omit the scale map.
+
 ## Validation
 
 Use the RFC versions of VeRL-Omni (`c5e99261b882`), verl (`f4fb2b63`)

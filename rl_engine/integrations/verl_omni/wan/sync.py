@@ -66,13 +66,24 @@ def export_weights(weights, shapes, *, adapter=False):
     return result
 
 
+def _adapter_layers(shapes):
+    layers = {name.rsplit(".lora_", 1)[0] for name in shapes}
+    if set(shapes) != {f"{layer}.lora_{side}.weight" for layer in layers for side in "AB"}:
+        raise ValueError("incomplete adapter specification")
+    return layers
+
+
+def _checked_scale(scale):
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale):
+        raise ValueError("invalid LoRA scale")
+    return float(scale)
+
+
 def export_lora(factors, scales, shapes):
     """Keep A/B independent, including output and feed-forward projections."""
     if not shapes:
         raise ValueError("no adapter targets")
-    layers = {name.rsplit(".lora_", 1)[0] for name in shapes}
-    if set(shapes) != {f"{layer}.lora_{side}.weight" for layer in layers for side in "AB"}:
-        raise ValueError("incomplete adapter specification")
+    layers = _adapter_layers(shapes)
     source = _index(f"{name}.weight" for name in scales)
     targets = _index(f"{name}.weight" for name in layers)
     if source.keys() != targets.keys():
@@ -80,13 +91,7 @@ def export_lora(factors, scales, shapes):
     mapped = {}
     for key, name in targets.items():
         scale = scales[source[key].removesuffix(".weight")]
-        if (
-            isinstance(scale, bool)
-            or not isinstance(scale, (int, float))
-            or not math.isfinite(scale)
-        ):
-            raise ValueError("invalid LoRA scale")
-        mapped[name.removesuffix(".weight")] = float(scale)
+        mapped[name.removesuffix(".weight")] = _checked_scale(scale)
     return export_weights(factors, shapes, adapter=True), mapped
 
 
@@ -129,7 +134,10 @@ class WanSync:
         if not self._base or self._base.keys() & self._lora.keys():
             raise ValueError("invalid base specification")
         base = export_weights(checkpoint, self._base)
-        self._scales = dict(specs.get("scales", {}))
+        scales = specs.get("scales", {})
+        if not isinstance(scales, Mapping) or _adapter_layers(self._lora) != scales.keys():
+            raise ValueError("adapter scales do not cover the target layers")
+        self._scales = {name: _checked_scale(value) for name, value in scales.items()}
         self._state = Snapshot(None, {k: tensor_sha256(t) for k, t in base.items()}, {})
         self._state.verify(reports, world_size)
         self._ready = True
@@ -170,7 +178,7 @@ class WanSync:
         mapped = {}
         if lora is not None:
             factors, mapped = export_lora(lora, scales, self._lora)
-            if self._scales and self._scales != mapped:
+            if self._scales != mapped:
                 raise ValueError("unexpected adapter scales")
             payload.update(factors)
             options["rlk_scales"] = mapped
