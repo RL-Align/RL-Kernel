@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
 """FlashAttention-derived, stride-aware rotation under a frozen FP32 profile."""
 
 import torch
 import triton
 
 from rl_engine.ops.rope._registration import register_rotation
-from rl_engine.ops.rope.multi_axis_rope import MultiAxisRoPEMetadata
+from rl_engine.ops.rope.multi_axis_rope import MultiAxisRoPEMetadata, validate_inputs
 
 from ._flash_attn_rotary import rotary_kernel
 
@@ -32,6 +34,7 @@ def _apply(x, cos, sin, transpose):
                 sin.stride(-2),
                 sin.stride(-1),
                 head_dim,
+                triton.next_power_of_2(head_dim),
                 transpose,
                 BLOCK_H=block_h,
                 BLOCK_M=block_m,
@@ -41,7 +44,7 @@ def _apply(x, cos, sin, transpose):
 
 
 _rotation = register_rotation(
-    "qwen_image_rope_triton",
+    "multi_axis_rope_triton",
     _apply,
     kernel_id="rl_engine.backends.shared.triton.rope._flash_attn_rotary.rotary_kernel",
     family="triton",
@@ -49,14 +52,17 @@ _rotation = register_rotation(
 
 
 class MultiAxisRoPETritonOp(MultiAxisRoPEMetadata):
-    backend_id = "rlkernel.triton.qwenimage_multi_axis_rope.v1"
+    backend_id = "rlkernel.triton.multi_axis_rope.v1"
     kernel_id = "rl_engine.backends.shared.triton.rope._flash_attn_rotary.rotary_kernel"
+    backend_alias = "triton"
+    default_architecture = "cuda"
 
     def __init__(self):
         if torch.version.hip is not None or not torch.cuda.is_available():
             raise RuntimeError("this multi_axis_rope Triton profile requires NVIDIA CUDA")
 
     def __call__(self, x, cos, sin):
+        validate_inputs(x, cos, sin)
         if x.device.type != "cuda":
             raise ValueError("Triton multi_axis_rope requires CUDA tensors")
         return _rotation(x, cos, sin, False)

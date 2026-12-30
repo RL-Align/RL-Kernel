@@ -1,85 +1,127 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen-Image interleaved three-axis RoPE (RFC #386).
+# Copyright (c) 2026 RL-Kernel Contributors
 
-Tables are immutable inputs, built before capture/replay. The rotation accepts
-BSHD tensors, unlike the legacy BHSD, rotate-half RoPE operator.
+"""Interleaved multi-axis RoPE with fixed FP32 tables and one output rounding.
+
+The rotation accepts BSHD tensors and adjacent channel pairs. Tables are
+immutable inputs built on the CPU from integer positions, so a caller can
+share one CPU-built table across devices without changing its bits.
 """
 
 from __future__ import annotations
 
+import copy
+from functools import lru_cache
+
 import torch
 
-CONTRACT = "qwenimage-interleaved-rope-fp32-v1"
-AXES_DIMS = (16, 56, 56)
-UPSTREAM_REVISION = "40f63690da440e8c382ab53e67508835deb1ed2f"
+CONTRACT = "multi-axis-rope-interleaved-fp32-one-rounding-v1"
 
 
-def qwen_image_positions(
-    height: int, width: int, text_length: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """CPU int64 positions for one image's *packed latent* H/W, then text.
+@lru_cache(maxsize=32)
+def _axis_tables(
+    axes_dims: tuple[int, ...],
+    theta: float,
+    min_position: int,
+    max_position: int,
+) -> tuple[torch.Tensor, ...]:
+    """Build CPU complex64 axis tables in positive-then-negative order.
 
-    Matches QwenEmbedRope(scale_rope=True), single-frame text-to-image. Odd
-    grids have the extra negative coordinate: H=3 gives [-2, -1, 0].
-    Return separate tables so callers explicitly choose their stream order.
+    Axis widths, theta, and position bounds come from the caller. The
+    construction uses ``torch.outer`` and ``torch.polar`` on CPU FP32.
     """
-    for name, value in (
-        ("height", height),
-        ("width", width),
-        ("text_length", text_length),
-    ):
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise TypeError(f"{name} must be an integer")
-    if not 1 <= height <= 8192 or not 1 <= width <= 8192 or text_length < 0:
-        raise ValueError("height/width must be in [1, 8192], text_length must be nonnegative")
-    start = max(height // 2, width // 2)
-    if start + text_length > 4096:
-        raise ValueError("text positions exceed the pinned upstream 4096-entry table")
-    h = torch.arange(-(height - height // 2), height // 2, device="cpu")
-    w = torch.arange(-(width - width // 2), width // 2, device="cpu")
-    hh, ww = torch.meshgrid(h, w, indexing="ij")
-    image = torch.stack((torch.zeros_like(hh), hh, ww), dim=-1).reshape(-1, 3)
-    text = (
-        torch.arange(start, start + text_length, device="cpu")[:, None].expand(-1, 3).contiguous()
-    )
-    return image, text
+    pos_index = torch.arange(max_position + 1, dtype=torch.long, device="cpu")
+    neg_count = -min_position
+    neg_index = torch.arange(neg_count, dtype=torch.long, device="cpu").flip(0) * -1 - 1
+    tables = []
+    for dim in axes_dims:
+        if dim <= 0 or dim % 2:
+            raise ValueError(f"axis width must be a positive even integer, got {dim}")
+        inv_freq = 1.0 / torch.pow(
+            theta,
+            torch.arange(0, dim, 2, dtype=torch.float32, device="cpu").div(dim),
+        )
+        pos_phase = torch.outer(pos_index.to(torch.float32), inv_freq)
+        neg_phase = torch.outer(neg_index.to(torch.float32), inv_freq)
+        tables.append(
+            torch.cat(
+                (
+                    torch.polar(torch.ones_like(pos_phase), pos_phase),
+                    torch.polar(torch.ones_like(neg_phase), neg_phase),
+                ),
+                dim=0,
+            )
+        )
+    return tuple(tables)
 
 
 def build_multi_axis_cos_sin(
-    positions: torch.Tensor, *, device=None
+    positions: torch.Tensor,
+    *,
+    axes_dims: tuple[int, ...],
+    theta: float,
+    min_position: int,
+    max_position: int,
+    device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build canonical FP32 tables on CPU, then copy to the requested device.
+    """Gather canonical FP32 cos/sin tables for integer positions.
 
-    positions: int32/int64 [S, 3] or [B, S, 3], range [-4096, 4095].
-    The CPU torch.polar construction follows the pinned Diffusers reference;
-    no GPU transcendental or per-batch table recomputation enters the hot path.
+    ``positions`` is int32/int64 ``[S, A]`` or ``[B, S, A]``, where ``A`` is
+    ``len(axes_dims)``. Every coordinate must lie in ``[min_position,
+    max_position]``. The output has shape ``[..., sum(axis_dims) // 2]`` and
+    is contiguous FP32 on ``device`` (default: ``positions.device``). Axis
+    widths, theta and position bounds are caller-supplied so the shared operator
+    carries no model-specific defaults.
     """
     if positions.dtype not in (torch.int32, torch.int64):
         raise TypeError("positions must be int32 or int64")
-    if positions.ndim not in (2, 3) or positions.shape[-1] != 3:
-        raise ValueError("positions must be [S, 3] or [B, S, 3]")
-    cpu = positions.detach().to(device="cpu", dtype=torch.float32)
-    if torch.any((cpu < -4096) | (cpu >= 4096)):
-        raise ValueError("positions exceed the pinned upstream [-4096, 4095] range")
-    phases = []
-    for axis, dim in enumerate(AXES_DIMS):
-        inv_freq = 1.0 / torch.pow(10000, torch.arange(0, dim, 2, device="cpu").float().div(dim))
-        phases.append(cpu[..., axis, None] * inv_freq)
-    phase = torch.cat(phases, dim=-1)
-    cis = torch.polar(torch.ones_like(phase), phase)
-    target = positions.device if device is None else device
-    return cis.real.contiguous().to(target), cis.imag.contiguous().to(target)
+    if positions.ndim not in (2, 3):
+        raise ValueError("positions must be [S, A] or [B, S, A]")
+    axes_dims_tuple = tuple(int(dim) for dim in axes_dims)
+    if len(axes_dims_tuple) != positions.shape[-1]:
+        raise ValueError(
+            f"positions last dimension {positions.shape[-1]} does not match "
+            f"len(axes_dims)={len(axes_dims_tuple)}"
+        )
+    if not axes_dims_tuple or any(dim <= 0 or dim % 2 for dim in axes_dims_tuple):
+        raise ValueError("axes_dims must contain positive even integers")
+    if min_position > -1 or max_position < 0:
+        raise ValueError("position range must include both negative and non-negative indices")
+    cpu = positions.detach().to(device="cpu", dtype=torch.long)
+    if cpu.numel():
+        low, high = int(min_position), int(max_position)
+        if bool(((cpu < low) | (cpu > high)).any()):
+            raise ValueError(f"positions exceed the pinned [{low}, {high}] range")
+    tables = _axis_tables(axes_dims_tuple, float(theta), int(min_position), int(max_position))
+    positive_count = int(max_position) + 1
+    cos_parts: list[torch.Tensor] = []
+    sin_parts: list[torch.Tensor] = []
+    for axis, table in enumerate(tables):
+        index = cpu[..., axis]
+        lookup = torch.where(
+            index >= 0,
+            index,
+            positive_count + (index - int(min_position)),
+        )
+        gathered = table.index_select(0, lookup.reshape(-1)).reshape(*lookup.shape, table.shape[-1])
+        cos_parts.append(gathered.real.contiguous())
+        sin_parts.append(gathered.imag.contiguous())
+    cos = torch.cat(cos_parts, dim=-1)
+    sin = torch.cat(sin_parts, dim=-1)
+    target = positions.device if device is None else torch.device(device)
+    return cos.contiguous().to(target), sin.contiguous().to(target)
 
 
 def validate_inputs(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> None:
-    if x.ndim != 4 or x.shape[-1] != 128 or x.shape[2] <= 0:
-        raise ValueError("x must be [B, S, H, 128] with H > 0")
+    if x.ndim != 4 or x.shape[2] <= 0 or x.shape[3] <= 0 or x.shape[3] % 2:
+        raise ValueError("x must be [B, S, H, D] with H > 0 and positive even D")
     if x.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         raise TypeError("x must be float16, bfloat16 or float32")
-    shared = (x.shape[1], 64)
-    batched = (x.shape[0], x.shape[1], 64)
+    half = x.shape[3] // 2
+    shared = (x.shape[1], half)
+    batched = (x.shape[0], x.shape[1], half)
     if cos.shape not in (shared, batched) or sin.shape != cos.shape:
-        raise ValueError("cos/sin must have matching [S, 64] or [B, S, 64] shapes")
+        raise ValueError(f"cos/sin must have matching [S, {half}] or [B, S, {half}] shapes")
     if cos.dtype != torch.float32 or sin.dtype != torch.float32:
         raise TypeError("cos/sin must be float32")
     if x.device != cos.device or x.device != sin.device:
@@ -89,11 +131,7 @@ def validate_inputs(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> No
 
 
 def get_multi_axis_rope_op(backend: str = "auto", *, device="cpu"):
-    """Resolve an op exposing trace(); explicit backends never silently fall back.
-
-    Strict callers must request cuda or triton and retain the returned trace.
-    auto is a diagnostic/convenience mode with a PyTorch reference fallback.
-    """
+    """Resolve an op exposing trace(); explicit backends never silently fall back."""
     if backend == "auto":
         from rl_engine.runtime.registry import kernel_registry
 
@@ -117,16 +155,125 @@ def multi_axis_rope(x, cos, sin, *, backend="auto"):
     return get_multi_axis_rope_op(backend, device=x.device)(x, cos, sin)
 
 
+def _dtype_name(dtype: torch.dtype) -> str:
+    return str(dtype).replace("torch.", "")
+
+
 class MultiAxisRoPEMetadata:
     backend_id: str
     kernel_id: str
+    backend_alias: str = "reference"
+    default_architecture: str = "cpu"
 
-    def trace(self) -> dict:
-        return {
+    def bind_resolution(
+        self, *, requested_backend: str, primary_backend: object, fallback: bool
+    ) -> "MultiAxisRoPEMetadata":
+        """Return a shallow copy carrying registry selection provenance."""
+        resolved = copy.copy(self)
+        resolved._resolution = {
+            "requested_backend": str(requested_backend),
+            "primary_backend": str(primary_backend),
+            "fallback": bool(fallback),
+        }
+        return resolved
+
+    def trace(
+        self,
+        *,
+        requested_backend: str | None = None,
+        dtype: str = "float32",
+        shape: tuple[int, ...] | None = None,
+        architecture: str | None = None,
+        input_dtype: str | None = None,
+        output_dtype: str | None = None,
+        table_revision: str | None = None,
+    ) -> dict:
+        resolution = getattr(self, "_resolution", None)
+        if requested_backend is None and resolution is not None:
+            requested = resolution["requested_backend"]
+            fallback = resolution["fallback"]
+            if fallback:
+                fallback_reason = (
+                    f"primary backend {resolution['primary_backend']!r} unavailable; "
+                    f"using {self.backend_id!r}"
+                )
+            else:
+                fallback_reason = None
+        else:
+            requested = "auto" if requested_backend is None else str(requested_backend)
+            fallback = requested not in ("auto", self.backend_alias)
+            fallback_reason = (
+                None
+                if not fallback
+                else f"requested backend {requested!r} does not match {self.backend_alias!r}"
+            )
+        actual_architecture = (
+            self.default_architecture if architecture is None else str(architecture)
+        )
+        payload = {
+            "operator": "rope",
             "contract": CONTRACT,
+            "requested_backend": requested,
             "actual_backend": self.backend_id,
+            "requested_architecture": actual_architecture,
+            "actual_architecture": actual_architecture,
+            "architecture": actual_architecture,
+            "kernel": self.kernel_id,
             "kernel_id": self.kernel_id,
+            "dtype": dtype,
+            "working_dtype": dtype,
+            "input_dtype": dtype if input_dtype is None else input_dtype,
+            "output_dtype": dtype if output_dtype is None else output_dtype,
+            "shape": None if shape is None else tuple(int(dim) for dim in shape),
+            "topology": "bshd_adjacent_pairs",
+            "compiled": False,
+            "prefix_cache": False,
+            "fallback": fallback,
+            "fallback_reason": fallback_reason,
             "layout": "BSHD, adjacent channel pairs",
             "arithmetic": "fp32 separate multiply/add, one output cast, no reduction",
-            "table_revision": UPSTREAM_REVISION,
         }
+        if table_revision is not None:
+            payload["table_revision"] = str(table_revision)
+        return payload
+
+    def readback(
+        self,
+        x: torch.Tensor,
+        *,
+        requested_backend: str | None = None,
+        table_revision: str | None = None,
+    ) -> dict:
+        # ``dtype`` is the FP32 working/compute dtype required by row 03;
+        # input_dtype/output_dtype report the tensor storage dtype.
+        return self.trace(
+            requested_backend=requested_backend,
+            dtype="float32",
+            shape=(int(x.shape[-1]),),
+            architecture=x.device.type,
+            input_dtype=_dtype_name(x.dtype),
+            output_dtype=_dtype_name(x.dtype),
+            table_revision=table_revision,
+        )
+
+
+def multi_axis_rope_readback(
+    x: torch.Tensor,
+    *,
+    backend: str = "auto",
+    requested_backend: str | None = None,
+    table_revision: str | None = None,
+) -> dict:
+    op = get_multi_axis_rope_op(backend, device=x.device)
+    return op.readback(x, requested_backend=requested_backend, table_revision=table_revision)
+
+
+__all__ = [
+    "CONTRACT",
+    "MultiAxisRoPEMetadata",
+    "build_multi_axis_cos_sin",
+    "get_multi_axis_rope_op",
+    "multi_axis_rope",
+    "multi_axis_rope_readback",
+    "validate_inputs",
+]
