@@ -137,6 +137,8 @@ class ViduS3Config:
     # ------------------------------------------------------------------ checks
     def check_supported(self) -> None:
         """Fail closed on anything the strict contract does not cover."""
+        if self.hidden_size <= 0 or self.num_attention_heads <= 0:
+            raise ValueError("hidden_size and num_attention_heads must be positive")
         if self.hidden_size % self.num_attention_heads:
             raise ValueError("hidden_size must divide evenly into heads")
         if self.head_dim % 16:
@@ -155,6 +157,8 @@ class ViduS3Config:
         n = self.numerics
         if not 1 <= n.sink_frames < n.cache_frames:
             raise ValueError("cache must keep the sink and a nonempty window")
+        if n.chunk_frames <= 0:
+            raise ValueError("chunk_frames must be positive")
         if (n.sink_frames - 1) % n.chunk_frames or (
             n.cache_frames - n.sink_frames
         ) % n.chunk_frames:
