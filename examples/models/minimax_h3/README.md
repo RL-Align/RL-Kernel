@@ -33,8 +33,8 @@ attention workspace while retaining all keys for each query; it is inference onl
 
 An independent reference run from `2681cadb` completed the FP32/BF16 full-model
 passes (638 parameter gradients each), three-seed generation and repeat comparisons.
-`reference-manifest.json` anchors its 1,635 evidence files; `full-model-thresholds.json`
-contains the unchanged 764 tensor bounds. These provider results do not establish
+`reference-manifest.json` anchors its 1,635 evidence files; one of them is
+`full-model-thresholds.json` with the unchanged 764 tensor bounds. These provider results do not establish
 candidate acceptance.
 
 **Acceptance rule (2026-10-14).** The single-configuration bounds in
@@ -53,7 +53,8 @@ gradient that is exactly zero where the reference is not (the candidate comparis
 norms as `tensor_l2`; a comparison without them is refused). A full-model node-swap diagnostic
 (`--provider-nodes`) found no single node responsible for the candidate's high
 tensors: swapping any group moves which tensors land high rather than removing them.
-The single-configuration file is kept and still compared, as a record.
+The single-configuration file is still compared, as a record; `candidate.sbatch` reads it
+from the reference root.
 
 **Regenerated reference (2026-10-16).** The artifacts of the first reference run (about 200 GB)
 were deleted to save disk space, so the reference was regenerated with the original commands at
@@ -65,7 +66,7 @@ thresholds file that embeds their hashes, and the twelve `video.mp4` / `audio.wa
 which also differ between two runs of one job (the two WAVs differ in two header bytes).
 The calibrated bounds are identical to the first run's, and the ensemble rule re-derived from
 the regenerated reference (six provider runs compared with it) is identical in every numeric
-field. `reference-manifest.json`, `full-model-thresholds.json` and `full-model-ensemble-rule.json`
+field. `reference-manifest.json`, which pins the thresholds file, and `full-model-ensemble-rule.json`
 are re-pinned to the regenerated run; the first run's SHA-256 were: manifest `1640d5c7fccb`,
 thresholds `3064c7eb8924`, rule `2e2a4ac58471` and `fp32-reference/report.json` `4fd74feb00ad`
 (first 12 hex digits).
