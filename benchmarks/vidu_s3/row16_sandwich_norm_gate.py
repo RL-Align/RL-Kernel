@@ -7,13 +7,16 @@ usage: python benchmarks/vidu_s3/row16_sandwich_norm_gate.py --out row16.json [-
 Checks, for both statistic orders (``pro`` = ``square().mean()``, ``mini`` =
 ``F.rms_norm``), at Vidu geometry (H = 4096):
 
-The forward reuses the released eager expressions, ``mini`` also eager autograd for
-``dx``/``dy``; ``pro``'s norm backward and both table gradients are ours. The gate is
-also the batch-invariance measurement behind that split:
+``mini`` reuses the released eager norm and eager autograd for ``dx``/``dy``. ``pro``'s
+norm is ours in both directions (row-local kernels), and so are both table gradients. The
+gate is also the batch-invariance measurement behind that split:
 
 * forward bitwise vs the eager golden (``rl_engine.reference.vidu_s3.ops``) for norm,
-  ``norm(x) * scale`` and ``x + norm(y) * gate``; below 16 rows (PyTorch launches its
-  reduction differently there) the golden is run on a 16+-row batch;
+  ``norm(x) * scale`` and ``x + norm(y) * gate``; below 16 rows eager ``pro`` adds in
+  another order, so the golden is run on a 16+-row batch there;
+* ``pro``'s fp32 statistic: independent of the row count for ours (gated), not for eager
+  (reported), and bitwise eager's at 16 rows or more. A bf16 output hides most of its
+  one-ulp changes, so comparing outputs alone misses them;
 * a dense sweep: every sub-batch of 1..64 rows (and 300) at three offsets vs the full
   batch, forward and ``dy``, both orders, for ours (gated) and for the eager released
   expressions (reported: eager ``pro`` ``dy`` is not batch-invariant);
@@ -23,11 +26,11 @@ also the batch-invariance measurement behind that split:
   gradient is where they differ);
 * forward/backward time vs eager.
 
-Arch notes: the forward (and ``mini``'s ``dx``/``dy``) are PyTorch's eager kernels,
-whose launch configuration PyTorch picks per device, so the gate checks equality with
-eager and batch invariance on the GPU it runs on. ``pro``'s ``dx`` kernel and the
-table-gradient fold are Triton without tensor cores and a compile-time reduction
-shape; their digests should match across GPUs for the same inputs and Triton build.
+Arch notes: ``mini``'s norm and ``dx``/``dy`` are PyTorch's eager kernels, whose launch
+configuration PyTorch picks per device, so the gate checks equality with eager and batch
+invariance on the GPU it runs on. ``pro``'s two norm kernels and the table-gradient fold
+are Triton without tensor cores and a compile-time reduction shape; their digests should
+match across GPUs for the same inputs and Triton build.
 """
 
 from __future__ import annotations
@@ -124,6 +127,30 @@ def main() -> int:
                 failing=len(bad),
                 first=bad[:6],
             )
+        if order == "pro":
+            # The fp32 statistic itself: bf16 outputs hide most of its one-ulp changes.
+            def eager_rstd(v):
+                return torch.rsqrt(v.float().square().mean(-1, keepdim=True) + 1e-6)
+
+            slices = [(i, m) for m in [*range(1, 65), 300] for i in (0, 5, big - m)]
+            for tag, fn, gated in (
+                ("strict", lambda v: sn.pro_norm(v)[1], True),
+                ("eager_prior_art", eager_rstd, False),
+            ):
+                whole = fn(x)
+                bad = [
+                    (i, m) for i, m in slices if not torch.equal(fn(x[i : i + m]), whole[i : i + m])
+                ]
+                gate.flag(
+                    f"{tag}.statistic_row_invariance.pro",
+                    not bad,
+                    kind="invariant",
+                    gated=gated,
+                    cases=len(slices),
+                    failing=len(bad),
+                    first=bad[:6],
+                )
+            gate.bitwise("pro.statistic_vs_eager", sn.pro_norm(x)[1], eager_rstd(x))
         full = sn.rms_norm(x, order=order)
         ok = all(
             torch.equal(sn.rms_norm(x[i : i + 1], order=order), full[i : i + 1])
