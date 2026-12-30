@@ -32,6 +32,12 @@ rollout). Gradients under TP/CP through the PDD head belong to ``h3_image_lora_g
 every request first goes through ``h3_image_geometry.plan``
 (``ws2_image_arbitrary_geometry``), which accepts it with every rank's rows or refuses it, with
 every broken rule, before any collective (e.g. SP needs every CP rank's rows divisible by ``tp``).
+
+**One strict transformer per attention.** :func:`strict_transformer_for` is what a one-GPU run
+(``final_e2e_h3_image_cuda``: every strict arm, the R bundle and every replay) binds for a named
+attention: the WS1 strict transformer itself for ``h3_full``, its bytes unchanged, and this
+module's transformer on :func:`canonical_grid` for any other (``fa4``). :func:`attention_record`
+is what such a run writes down of it.
 """
 
 from __future__ import annotations
@@ -59,6 +65,10 @@ class TopologyError(ValueError):
 
 HIDDEN = 5376
 DEFAULT_COLLECTIVE_BYTES = 256 << 20  # h3_tp.make_grid's default
+
+
+# The attention of the WS1 strict transformer on its own (``require_attention_row``): #553.
+STRICT_ATTENTION = "h3_full"
 
 
 def canonical_grid(attention: str = "h3_full") -> h3_tp.Grid:
@@ -131,6 +141,13 @@ class ParallelImageTransformer:
             sp = False  # one TP rank: its share is the CP rows themselves
         self.strict, self.grid, self.sp = strict, grid, sp
         self.device = strict.device
+        # read off the transformer a runtime binds, as off the strict one: its PDD heads (the
+        # SGLang binding compares them with the engine's) and its name in an adapter's report
+        self.heads = strict.heads
+        self.backend_id = (
+            f"rl-kernel:ParallelImageTransformer(tp={grid.tp}, cp={grid.cp}, "
+            f"attention={grid.attention})"
+        )
         self.calls = 0
         self.plan: geo.GeometryPlan | None = None  # the last request's geometry plan
         self.bindings = self._bindings()
@@ -202,6 +219,43 @@ class ParallelImageTransformer:
         return velocity
 
     __call__ = forward
+
+
+def strict_transformer_for(
+    strict: hs.StrictImageTransformer, attention: str = STRICT_ATTENTION
+) -> hs.StrictImageTransformer | ParallelImageTransformer:
+    """The one-GPU strict transformer that runs ``attention``.
+
+    ``h3_full`` is ``strict`` itself (the WS1 graph, #553 attention), not the grid block: the
+    canonical grid differs from it in bytes (the 8-unit tree of O and FFN-down, see the module
+    docstring). Any other grid attention (``fa4``) is ``strict`` on :func:`canonical_grid`, with
+    the strict transformer's call interface, ``device``, ``heads`` and ``bindings``. Runs that
+    are compared bit for bit must name the same attention.
+    """
+
+    if attention == STRICT_ATTENTION:
+        return strict
+    if attention not in h3_tp.ATTENTIONS:
+        raise ValueError(f"unknown attention {attention!r}; one of {h3_tp.ATTENTIONS}")
+    return ParallelImageTransformer(strict, canonical_grid(attention))
+
+
+def attention_record(transformer: Any) -> dict[str, Any]:
+    """What a run records of its strict transformer's attention.
+
+    ``{"attention": name}``: the grid's for a :class:`ParallelImageTransformer`, ``h3_full`` for
+    the strict transformer on its own. With ``fa4`` also ``attention_readback``, the FA4 build
+    that runs (API source, package version, fixed knobs; ``h3_parallel_model.grid_readback``'s
+    field), which raises when FA4 is unavailable.
+    """
+
+    grid = getattr(transformer, "grid", None)
+    attention = STRICT_ATTENTION if grid is None else str(grid.attention)
+    out: dict[str, Any] = {"attention": attention}
+    readback = pm._attention_readback(attention)
+    if readback is not None:
+        out["attention_readback"] = readback
+    return out
 
 
 def block_first_drift(
