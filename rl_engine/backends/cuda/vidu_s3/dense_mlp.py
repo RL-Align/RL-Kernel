@@ -109,6 +109,8 @@ def mm(a: Tensor, b: Tensor, gemm: Gemm) -> Tensor:
     k2, n = b.shape
     if k != k2:
         raise ValueError(f"GEMM K mismatch: {k} vs {k2}")
+    if not a.is_cuda or a.device != b.device:
+        raise ValueError(f"GEMM operands must share one GPU, got {a.device} and {b.device}")
     c = torch.empty((m, n), device=a.device, dtype=F32)
     if m == 0 or n == 0:
         return c
@@ -342,6 +344,8 @@ def _check(x: Tensor, w1: Tensor, w2: Tensor, kind: Kind, lora1, lora2, gemm: Ge
             continue
         if gemm == "torch":
             raise ValueError("gemm='torch' is the released reference path; it takes no LoRA")
+        if lora.a.dim() != 2 or not lora.a.is_floating_point() or not lora.b.is_floating_point():
+            raise ValueError("LoRA A and B must be floating-point matrices")
         r = lora.a.shape[0]
         if gemm == "tma" and (lora.a.dtype != BF or lora.b.dtype != BF):
             raise TypeError("gemm='tma' takes bf16 LoRA factors")

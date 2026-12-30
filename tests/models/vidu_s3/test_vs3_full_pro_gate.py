@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 import torch
 
@@ -50,3 +52,35 @@ def test_pro_training_view_keeps_placement_and_clones_only_probe_weights():
                 assert view[name].requires_grad and view[name].data_ptr() != t.data_ptr()
             else:
                 assert view[name].data_ptr() == t.data_ptr()
+
+
+def test_layout_gate_reference_round_trip_and_mismatch():
+    from benchmarks.vidu_s3 import row54_full_layout_gate as G
+    from rl_engine.validation.models.vidu_s3_trajectory import gate_report
+
+    cfg = S.tiny_config("editing-pro", 2)
+    fx = S.random_fixture(cfg, seed=3)
+    inputs = S.random_editing_inputs(cfg, chunks=2, seed=5, references=2)
+    ledger = S.rollout(fx, inputs).ledger
+    back = G.ledger_from_json(json.loads(json.dumps(ledger.to_json())))
+    assert gate_report(ledger, back)["pass"]
+    back.entries[3].digest = "0"
+    assert not gate_report(ledger, back)["pass"]
+
+    run = {k: 1 for k in G.SAME_RUN}
+    G.check_same_run({**run, "layout": "tp4"}, {**run, "layout": "tp1"})
+    with pytest.raises(ValueError, match="not tp1"):
+        G.check_same_run({**run, "layout": "tp4"}, {**run, "layout": "tp2"})
+    with pytest.raises(ValueError, match="different run"):
+        G.check_same_run({**run, "layout": "tp4"}, {**run, "layout": "tp1", "layers": 2})
+
+
+@pytest.mark.parametrize("variant,last", [("avatar-pro", 9), ("editing-pro", 9)])
+def test_pro_sessions_evict_and_end_at_the_last_window(variant, last):
+    from benchmarks.vidu_s3.row53_full_mini_gate import session_for
+
+    cfg = S.tiny_config(variant, 2)
+    _, inputs, windows = session_for(cfg, None, "cpu")
+    assert windows[-1][1] == last == inputs.num_chunks - 1
+    ro = S.rollout(S.random_fixture(cfg, seed=2), inputs, record_layers=False)
+    assert ro.evicted
