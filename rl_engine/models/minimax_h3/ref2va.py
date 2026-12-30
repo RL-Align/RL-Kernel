@@ -44,6 +44,7 @@ import numpy as np
 import torch
 
 from rl_engine.models.minimax_h3 import checkpoint_mapper
+from rl_engine.models.minimax_h3 import fingerprint as fp
 from rl_engine.models.minimax_h3 import packed_layout as pl
 
 if TYPE_CHECKING:  # Pillow is not a base dependency; only the media normalisation imports it
@@ -578,13 +579,13 @@ def map_transformer_ref(
     """
 
     if source_variant != "Ref2VA":
-        known = pl.PIPELINES.get(source_variant)
-        where = f"{known.transformer_dir}/" if known is not None else "unknown variant"
+        known = fp.VARIANTS.get(source_variant)
+        where = f"{known}/" if known is not None else "unknown variant"
         raise pl.VariantMismatch(
             f"{source_variant} weights ({where}) are not the transformer_ref partition"
         )
     native = checkpoint_mapper.diffusers_to_native(state, qkv_layout=qkv_layout)
-    return VariantState("Ref2VA", pl.PIPELINES["Ref2VA"].transformer_dir, native)
+    return VariantState("Ref2VA", fp.VARIANTS["Ref2VA"], native)
 
 
 def check_layout_weights(layout: pl.PackedLayout, weights: VariantState) -> None:

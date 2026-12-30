@@ -716,18 +716,6 @@ def draw_initial_rows(
 # --- pipeline identity (H16) --------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class PipelineIdentity:
-    variant: str
-    transformer_dir: str
-    wrapper_dir: str
-    workflows: tuple[str, ...]
-    recipe: Mapping[str, Any]
-
-    def recipe_sha256(self) -> str:
-        return _sha(self.recipe)
-
-
 _COMMON_RECIPE: Mapping[str, Any] = {
     "provider": PROVIDER,
     "provider_revision": PROVIDER_REVISION,
@@ -748,39 +736,28 @@ _COMMON_RECIPE: Mapping[str, Any] = {
     "text_encoder_layer": 50,
 }
 
-PIPELINES: dict[str, PipelineIdentity] = {
-    "FL2VA": PipelineIdentity(
-        variant="FL2VA",
-        transformer_dir=fp.VARIANTS["FL2VA"],
-        wrapper_dir="FL2VA",
-        workflows=("t2va", "fl2va"),
-        recipe={
-            **_COMMON_RECIPE,
-            "layout": "[text | keyframes | target audio | target video]",
-            "anchors": ["first", "last"],
-            "last_anchor_span": "numpy pairwise sum",
-            "keyframe_resize": "first stretched LANCZOS; follower cover-cropped, (src-w)//2",
-            "presentation": "<Picture i>: + vision block per keyframe, then prompt; no template",
-        },
-    ),
-    "Ref2VA": PipelineIdentity(
-        variant="Ref2VA",
-        transformer_dir=fp.VARIANTS["Ref2VA"],
-        wrapper_dir="Ref2VA",
-        workflows=("ref2va",),
-        recipe={
-            **_COMMON_RECIPE,
-            "layout": "[text | reference blocks | target audio | target video]",
-            "limits": {"image": 9, "video": 3, "audio": 3, "total": 12},
-            "clock": "image +1; audio +latents; video max(audio latents, video span)",
-            "video_span_summation_default": DEFAULT_SPAN_SUMMATION,
-            "reference_image_short_edge": 2048,
-            "video_reference": "fps resample, truncate, own-aspect canvas LANCZOS; VAE snap down",
-            "audio_reference": "truncate at source rate, upmix, one torchaudio resample; mode",
-            "conditioner_video_sample_fps": 2.0,
-            "presentation": "<Audio j>/<Picture i>/<Video k> + <x.x seconds> blocks, then prompt",
-        },
-    ),
+# Variant -> preprocessing recipe, sealed into every layout artifact by its sha256.
+RECIPES: Mapping[str, Mapping[str, Any]] = {
+    "FL2VA": {
+        **_COMMON_RECIPE,
+        "layout": "[text | keyframes | target audio | target video]",
+        "anchors": ["first", "last"],
+        "last_anchor_span": "numpy pairwise sum",
+        "keyframe_resize": "first stretched LANCZOS; follower cover-cropped, (src-w)//2",
+        "presentation": "<Picture i>: + vision block per keyframe, then prompt; no template",
+    },
+    "Ref2VA": {
+        **_COMMON_RECIPE,
+        "layout": "[text | reference blocks | target audio | target video]",
+        "limits": {"image": 9, "video": 3, "audio": 3, "total": 12},
+        "clock": "image +1; audio +latents; video max(audio latents, video span)",
+        "video_span_summation_default": DEFAULT_SPAN_SUMMATION,
+        "reference_image_short_edge": 2048,
+        "video_reference": "fps resample, truncate, own-aspect canvas LANCZOS; VAE snap down",
+        "audio_reference": "truncate at source rate, upmix, one torchaudio resample; mode",
+        "conditioner_video_sample_fps": 2.0,
+        "presentation": "<Audio j>/<Picture i>/<Video k> + <x.x seconds> blocks, then prompt",
+    },
 }
 
 
@@ -795,26 +772,24 @@ def _strip_prefix(files: Iterable[Mapping[str, Any]], prefix: str) -> list[dict[
 def checkpoint_component_hashes(variant: str) -> dict[str, str]:
     """Pinned component hashes a variant's pipeline runs on (transformer, shared, schedulers)."""
 
-    identity = PIPELINES[variant]
+    transformer_dir = fp.VARIANTS[variant]
     dirs = fp.pinned_checkpoint()["dirs"]
     out = {
         "transformer": fp.component_hash(
-            _strip_prefix(dirs[identity.transformer_dir], identity.transformer_dir + "/")
+            _strip_prefix(dirs[transformer_dir], transformer_dir + "/")
         ),
         "scheduler": fp.component_hash(dirs["scheduler"]),
         "audio_scheduler": fp.component_hash(dirs["audio_scheduler"]),
     }
     for component in SHARED_COMPONENTS:
-        out[component] = fp.component_hash(
-            _strip_prefix(dirs[identity.wrapper_dir], f"{identity.wrapper_dir}/{component}/")
-        )
+        out[component] = fp.component_hash(_strip_prefix(dirs[variant], f"{variant}/{component}/"))
     return out
 
 
 def transformer_shard_hashes(variant: str) -> dict[str, str]:
     """Pinned ``{file name: sha256}`` of a variant's transformer safetensors shards."""
 
-    directory = PIPELINES[variant].transformer_dir
+    directory = fp.VARIANTS[variant]
     return {
         f["path"][len(directory) + 1 :]: f["sha256"]
         for f in fp.pinned_checkpoint()["dirs"][directory]
@@ -860,7 +835,7 @@ def identify_transformer_dir(directory: str | Path, *, full_hash: bool = False) 
     """
 
     directory = Path(directory)
-    expected = {v: transformer_shard_hashes(v) for v in PIPELINES}
+    expected = {v: transformer_shard_hashes(v) for v in fp.VARIANTS}
     names = sorted(next(iter(expected.values())))
     observed: dict[str, str] = {}
     for name in names:
@@ -933,14 +908,14 @@ def check_pipeline_identity(
         raise VariantMismatch(
             f"layout declares {declared!r} but its structure is a {structural!r} layout"
         )
-    if transformer_variant is not None and transformer_variant not in PIPELINES:
+    if transformer_variant is not None and transformer_variant not in fp.VARIANTS:
         raise VariantMismatch(
-            f"unknown transformer variant {transformer_variant!r}; one of {sorted(PIPELINES)}"
+            f"unknown transformer variant {transformer_variant!r}; one of {sorted(fp.VARIANTS)}"
         )
     if transformer_variant is not None and transformer_variant != layout.variant:
         raise VariantMismatch(
             f"{layout.variant} layout ({declared}) paired with the {transformer_variant} "
-            f"transformer ({PIPELINES[transformer_variant].transformer_dir}/)"
+            f"transformer ({fp.VARIANTS[transformer_variant]}/)"
         )
     if artifact is not None:
         verify_artifact(artifact)
@@ -991,17 +966,17 @@ def layout_artifact(
     """
 
     layout.validate()
-    identity = PIPELINES[layout.variant]
+    variant = layout.variant
     body = {
         "schema_version": SCHEMA_VERSION,
         "checkpoint": {"repo": fp.REPO, "revision": fp.REVISION},
         "pipeline_identity": {
-            "variant": identity.variant,
+            "variant": variant,
             "workflow": layout.workflow,
             "structural_workflow": structural_workflow(layout),
-            "transformer_dir": identity.transformer_dir,
-            "preprocessing_recipe_sha256": identity.recipe_sha256(),
-            "checkpoint_component_sha256": checkpoint_component_hashes(identity.variant),
+            "transformer_dir": fp.VARIANTS[variant],
+            "preprocessing_recipe_sha256": _sha(RECIPES[variant]),
+            "checkpoint_component_sha256": checkpoint_component_hashes(variant),
         },
         "geometry": _jsonable(layout.geometry),
         "sequence_length": layout.sequence_length,

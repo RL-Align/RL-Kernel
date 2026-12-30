@@ -102,8 +102,9 @@ the module imports it only on the keyframe path, so `t2va` runs without it.
 
 ## Variant Identity (H16)
 
-- **`PIPELINES`.** Each variant has its transformer directory, its wrapper directory, its
-  workflows and a preprocessing recipe. The recipe hash differs between the variants.
+- **`RECIPES`.** Each variant has its own preprocessing recipe, so the recipe hash differs
+  between the variants. `WORKFLOWS` maps the workflows to the variants, and
+  `fingerprint.VARIANTS` the variants to their transformer directories.
 - **`checkpoint_component_hashes(variant)`.**
   - Covers the pinned transformer, the schedulers and the shared components (text encoder,
     processor, tokenizer, both VAEs).

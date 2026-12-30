@@ -216,7 +216,7 @@ def test_variants_share_components_except_the_transformer():
     assert fl2va["transformer"] != ref2va["transformer"]
     for name in set(fl2va) - {"transformer"}:
         assert fl2va[name] == ref2va[name], name
-    assert pl.PIPELINES["FL2VA"].recipe_sha256() != pl.PIPELINES["Ref2VA"].recipe_sha256()
+    assert pl.RECIPES["FL2VA"] != pl.RECIPES["Ref2VA"]
     # Same config and tensor table, so nothing but the shards can tell them apart.
     assert fp.transformer_config("FL2VA") == fp.transformer_config("Ref2VA")
     shards = {v: pl.transformer_shard_hashes(v) for v in ("FL2VA", "Ref2VA")}
