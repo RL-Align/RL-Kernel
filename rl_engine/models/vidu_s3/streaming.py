@@ -307,6 +307,7 @@ class ChunkTrace:
     chunk: int
     commit_step: int
     committed_latent: Tensor  # the evaluation input whose KV was committed
+    adapter_version: int | None = None  # adapter that generated the chunk (set by the provider)
 
 
 @dataclass
