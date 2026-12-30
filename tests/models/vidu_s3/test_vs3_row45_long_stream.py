@@ -111,16 +111,18 @@ def test_rolling_window_never_grows_past_the_cache(long_session):
 def test_non_strict_arms_show_the_metric_is_sensitive(variant, arm):
     cfg, fx = _fx(variant)
     make = S.random_inputs if cfg.is_avatar else S.random_editing_inputs
-    inputs = make(cfg, chunks=24, seed=3, grid=(2, 2))
+    # A reordered FP32 sum often rounds to the same BF16 value. On a 2 x 2 grid that can hide
+    # the arm completely, depending on the seed and the CPU's vector width; 6 x 6 shows it.
+    grid = (6, 6) if arm == "reordered-accumulation" else (2, 2)
+    inputs = make(cfg, chunks=24, seed=3, grid=grid)
     ro = S.rollout(fx, inputs, keep=True)
     windows = L.tile_windows(inputs.num_chunks, 8, first=1 if cfg.is_avatar else 0)
     if arm == "reordered-accumulation":
         res = L.sweep(
             fx, inputs, ro, windows, lambda: Kernels(attention=L.reordered_attention), grad=False
         )
-        # tiny early sessions can round to the same bytes; the drift shows up once the
-        # history is long enough to reorder real sums
-        assert res.first_differing_chunk is not None
+        differing = sum(not r["bitwise_equal"] for r in res.per_chunk)
+        assert differing > len(res.per_chunk) // 2, (differing, len(res.per_chunk))
     else:
         short = L.with_cache_frames(fx, cfg.numerics.cache_frames - cfg.numerics.chunk_frames)
         res = L.sweep(
@@ -420,7 +422,8 @@ def test_an_update_during_the_last_chunk_is_refused():
 @pytest.mark.parametrize("variant", G.VARIANTS)
 def test_every_gate_check_passes_on_a_tiny_fixture(variant):
     _, fx = _fx(variant)
-    s = G.make_session(fx, chunks=22, window=8, grid=(2, 3), seed=1, device="cpu", arm="golden")
+    # 6 x 6: a smaller grid can hide the reversed-order control (see the arm test above)
+    s = G.make_session(fx, chunks=22, window=8, grid=(6, 6), seed=1, device="cpu", arm="golden")
     g = Gate("t")
     # a large step: the tiny fixture must show the update in every chunk
     G.run(g, s, G.PARTS, rank=4, lr=2e-2, grad_chunks=2, switch_frames=9, linear_fn=fake_lora)
