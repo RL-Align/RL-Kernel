@@ -15,7 +15,7 @@ step that turns a recorded run into their inputs, and one summary over both arms
 | Weights | Miles BF16 converter output | same files (same `checkpoint_sha256`) |
 | Recipe | `scripts/run_inkling2_mini.py` | same file and arguments; strict only by environment |
 | Hardware | 8×B200, one node | same |
-| Status | recorded (below) | waiting for the strict worker (INK-56) |
+| Status | recorded (below) | recorded in #879 (called arm C there) |
 
 Recipe settings for both arms: 32 prompts × 8 samples, response length 4096, Adam
 lr 1e-6, eps-clip 0.2/0.28, KL and entropy coefficients 0, dapo-math-17k. Each run
@@ -102,7 +102,8 @@ them, with the recipe's SHA-256, in `run.json`.
   commits earlier, with no change to the Inkling 2 model files or
   `scripts/run_inkling2_mini.py`). Both arms run on this revision.
 - Without the RL-Kernel packages, Miles routing replay (R3) does not run for this model:
-  the rollout reports `routed_experts payload is all zeros` and retries. Arm A runs without it.
+  the rollout reports `routed_experts payload is all zeros` and retries. Arm A runs without R3, also
+  now that the packages make it possible, so its numbers stay comparable.
 - Native Miles exposes no 48-visit routes, so arm A carries no per-visit route hashes.
 
 ## Routing replay (R3)
@@ -130,6 +131,9 @@ A run fails when:
 | not 48 visits, or a token or visit without eight distinct experts | `check_route_rows`, when a microbatch is loaded |
 | a strict router did not take its replayed routes | end of the trainer forward |
 | strict routes differ from the trainer's own | the old-log-prob pass (`RL_KERNEL_INKLING2_ROUTE_CHECK=record` only counts them) |
+
+Keep the default `enforce` when rollouts come from the trainer's current weights. Rollouts from
+older weights (asynchronous training) can differ for a good reason; set `record` there.
 
 The count per forward is in the trainer readback line as `routing_replay`
 (`visits`, `tokens`, `differing`).
