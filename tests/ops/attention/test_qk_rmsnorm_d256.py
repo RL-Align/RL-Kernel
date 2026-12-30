@@ -120,7 +120,7 @@ def test_forward_matches_fp64_golden(backend, zero_centered):
         print(
             f"[qknorm-vs-fp64] {backend} heads={heads} zero_centered={zero_centered} err={err:.3e}"
         )
-        assert err < 2e-2
+        assert err < 8e-3
 
 
 @requires_cuda
@@ -264,7 +264,7 @@ def test_cuda_dw_equals_the_independent_ascending_row_left_fold(zero_centered):
     _, _, dw = _backward("cuda", zero_centered, x, w, dy)
     rows_x = x.reshape(-1, HEAD_DIM).contiguous()
     rows_dy = dy.reshape(-1, HEAD_DIM).contiguous()
-    _, rstd = _C.rmsnorm_forward(rows_x, w, EPS, zero_centered, False)
+    _, rstd = _C.rmsnorm_forward(rows_x, w, EPS, float(zero_centered))
     ref = reduce_rows_fp32(rmsnorm_dweight_rows_fp32(rows_x, rows_dy, rstd=rstd)).to(w.dtype)
     assert _equal(dw, ref)
 
@@ -287,7 +287,7 @@ def test_backward_matches_fp64_autograd(backend, zero_centered):
         f"[qknorm-bwd-vs-fp64] {backend} zero_centered={zero_centered} "
         f"dx={err_dx:.3e} dw={err_dw:.3e}"
     )
-    assert err_dx < 2e-2 and err_dw < 2e-2
+    assert err_dx < 8e-3 and err_dw < 8e-3
 
 
 @requires_cuda
@@ -348,17 +348,18 @@ def test_canonical_session_dw_is_invariant_to_chunking_and_order(backend):
 def test_cast_point_of_one_plus_w_is_fp32(backend):
     _skip_unavailable(backend)
     # w = 2**-9 is exact in BF16; a BF16 (1 + w) would round it away.
-    x = torch.ones(1, HEAD_DIM, device="cuda", dtype=torch.float32)
-    w = torch.zeros(HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-    w[0] = 2.0**-9
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    x = torch.randn(1, HEAD_DIM, generator=gen, device="cuda").to(torch.bfloat16)
+    w = torch.full((HEAD_DIM,), 2.0**-9, device="cuda", dtype=torch.bfloat16)
     if backend == "cuda":
-        y, rstd = _C.rmsnorm_forward(x, w, EPS, True, False)
+        y, rstd = _C.rmsnorm_forward(x, w, EPS, 1.0)
     else:
         y, rstd = rmsnorm_triton_forward_with_rstd(x, w, EPS, zero_centered=True)
-    fp32_add = (x * rstd) * (1.0 + w.float())
-    bf16_add = (x * rstd) * (1.0 + w.float()).to(w.dtype).float()
-    assert not torch.allclose(fp32_add, bf16_add, atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(y, fp32_add, atol=1e-6, rtol=1e-6)
+    normed = x.float() * rstd[:, None]
+    fp32_add = (normed * (1.0 + w.float())).to(torch.bfloat16)
+    bf16_add = (normed * (1.0 + w.float()).to(torch.bfloat16).float()).to(torch.bfloat16)
+    assert not _equal(fp32_add, bf16_add)
+    assert _equal(y, fp32_add)
 
 
 # ---- helpers and plumbing that need no GPU ----------------------------------------
@@ -377,7 +378,12 @@ def test_probe_id_is_unchanged_for_plain_weights_and_differs_for_zero_centered()
 def test_qk_rmsnorm_per_head_rejects_an_unknown_backend():
     with pytest.raises(ValueError, match="backend"):
         pp.qk_rmsnorm_per_head(
-            torch.zeros(2, 2, 8), torch.zeros(2, 1, 8), torch.zeros(8), torch.zeros(8), backend="x"
+            torch.zeros(2, 2, 8),
+            torch.zeros(2, 1, 8),
+            torch.zeros(8),
+            torch.zeros(8),
+            zero_centered=True,
+            backend="x",
         )
 
 
@@ -388,7 +394,23 @@ def test_qk_rmsnorm_per_head_rejects_a_weight_of_the_wrong_length():
     good = torch.zeros(8, device="cuda", dtype=torch.bfloat16)
     bad = torch.zeros(7, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="k_weight"):
-        pp.qk_rmsnorm_per_head(q, k, good, bad)
+        pp.qk_rmsnorm_per_head(q, k, good, bad, zero_centered=True)
+
+
+def test_qk_rmsnorm_per_head_requires_an_explicit_weight_form():
+    with pytest.raises(TypeError, match="zero_centered"):
+        pp.qk_rmsnorm_per_head(
+            torch.zeros(2, 2, 8), torch.zeros(2, 1, 8), torch.zeros(8), torch.zeros(8)
+        )
+
+
+@requires_cuda
+def test_qk_rmsnorm_per_head_rejects_q_and_k_of_different_dtypes():
+    q = torch.zeros(2, 2, 8, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(2, 1, 8, device="cuda", dtype=torch.float32)
+    w = torch.zeros(8, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="share one device"):
+        pp.qk_rmsnorm_per_head(q, k, w, w, zero_centered=True)
 
 
 def test_transformer_engine_op_records_the_weight_form(monkeypatch):

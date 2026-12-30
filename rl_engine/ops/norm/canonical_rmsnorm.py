@@ -23,7 +23,12 @@ class _CanonicalCudaRMSNorm(torch.autograd.Function):
         session = active_session()
         if session is None:
             raise RuntimeError("canonical RMSNorm requires an active backward session")
-        y, rstd = _C.rmsnorm_forward(x.contiguous(), weight.contiguous(), float(eps), zero_centered)
+        y, rstd = _C.rmsnorm_forward(
+            x.contiguous(),
+            weight.contiguous(),
+            float(eps),
+            1.0 if zero_centered else 0.0,
+        )
         ctx.save_for_backward(x, weight, rstd)
         ctx.session = session
         ctx.parameter_id = str(parameter_id)
@@ -35,7 +40,9 @@ class _CanonicalCudaRMSNorm(torch.autograd.Function):
     def backward(ctx, grad_out):
         x, weight, rstd = ctx.saved_tensors
         dy = grad_out.contiguous()
-        dx = _C.rmsnorm_backward_dx(dy, x, weight, rstd, ctx.zero_centered)
+        dx = _C.rmsnorm_backward_dx(
+            dy, x, weight, rstd, 1.0 if ctx.zero_centered else 0.0
+        )
         dw = None
         if ctx.needs_input_grad[1]:
             rows = dy.float() * x.float() * rstd.float().unsqueeze(-1)
