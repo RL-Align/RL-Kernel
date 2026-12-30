@@ -1,0 +1,197 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""One adapter update on one GPU against FSDP on two GPUs (RFC #1209 row 30)."""
+
+import socket
+from dataclasses import replace
+from functools import partial
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch import nn
+
+from rl_engine.models.kandinsky.av_layout import KANDINSKY_LITE_VIDEO_SPEC as VIDEO
+from rl_engine.models.kandinsky.fsdp_parity import compare_updates, run_update, shard_factors
+from rl_engine.models.kandinsky.lora_target_map import LORA_TARGETS, add_lora
+from rl_engine.models.kandinsky.objective import StreamInputs, joint_flow_objective
+from rl_engine.models.kandinsky.strict_cuda_profile import (
+    ensure_deterministic_cublas_workspace,
+    strict_cuda_environment,
+)
+
+pytestmark = [
+    pytest.mark.cuda_only,
+    pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs"),
+]
+WIDTH, LR = 128, 1e-3
+SAMPLE_MAP = ((0,), (1,))
+SETTINGS = {"lr": LR, "weight_decay": 1e-2, "max_norm": 0.01}
+
+
+class Attention(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.to_query, self.to_key, self.to_value, self.out_layer = (
+            nn.Linear(WIDTH, WIDTH) for _ in range(4)
+        )
+
+    def forward(self, x, context):
+        scores = self.to_query(x) @ self.to_key(context).mT / WIDTH**0.5
+        return x + self.out_layer(scores.softmax(dim=-1) @ self.to_value(context))
+
+
+class PairedBlock(nn.Module):
+    """Stands in for the block of row 19 (#1562) until it is merged."""
+
+    def __init__(self):
+        super().__init__()
+        self.video_attention, self.audio_attention = Attention(), Attention()
+        self.va_cross_attention, self.av_cross_attention = Attention(), Attention()
+
+    def forward(self, video, audio):
+        video, audio = self.video_attention(video, video), self.audio_attention(audio, audio)
+        return self.va_cross_attention(video, audio), self.av_cross_attention(audio, video)
+
+
+class PairedStack(nn.Module):
+    """Two blocks between plain linear layers, all frozen in BF16, with nonzero FP32 factors."""
+
+    def __init__(self):
+        super().__init__()
+        self.video_in, self.audio_in = nn.Linear(64, WIDTH), nn.Linear(40, WIDTH)
+        self.blocks = nn.ModuleList(PairedBlock() for _ in range(2))
+        self.video_head, self.audio_head = nn.Linear(WIDTH, 64), nn.Linear(WIDTH, 40)
+        self.bfloat16()
+        names = [name for name, _ in self.named_modules() if LORA_TARGETS.fullmatch(name)]
+        add_lora(self, names, rank=8, alpha=8)
+        for name, factor in self.named_parameters():
+            if "lora_b" in name:
+                nn.init.normal_(factor, std=0.02)
+
+    def forward(self, video, audio):
+        shape = video.shape
+        video = self.video_in(VIDEO.patchify_input(video.bfloat16()))
+        audio = self.audio_in(audio.bfloat16().mT)
+        for block in self.blocks:
+            video, audio = block(video, audio)
+        return VIDEO.unpatchify_output(self.video_head(video), shape), self.audio_head(audio).mT
+
+
+def sample_loss(model, sample, wrong_scale=1.0):
+    """The loss of row 26. Its two samples have other valid lengths."""
+    generator = torch.Generator("cuda").manual_seed(sample)
+    randn = partial(torch.randn, generator=generator, device="cuda")
+    clean = {"video": randn(1, 16, 4, 8, 8), "audio": randn(1, 40, 24)}
+    noise = {name: randn(x.shape) for name, x in clean.items()}
+    sigma = torch.tensor([0.3 + 0.4 * sample], device="cuda")
+    noised = [sigma * noise[name] + (1 - sigma) * clean[name] for name in clean]
+    streams = []
+    for (name, x), prediction in zip(clean.items(), model(*noised)):
+        mask = torch.arange(x.shape[2], device="cuda")[None] < x.shape[2] // (1 + sample)
+        streams.append(StreamInputs(x, noise[name], prediction, mask))
+    return wrong_scale * joint_flow_objective(sigma, *streams).loss
+
+
+def run_layout(samples, used=None, wrong_scale=1.0, **settings):
+    """``used`` are the samples that really run in place of ``samples``."""
+    torch.manual_seed(0)
+    model = PairedStack().cuda()
+    if dist.is_initialized():
+        shard_factors(model.blocks)
+    used = dict(zip(samples, used or samples))
+    with strict_cuda_environment():
+        return run_update(
+            model,
+            lambda sample: sample_loss(model, used[sample], wrong_scale),
+            samples,
+            **{**SETTINGS, **settings},
+        )
+
+
+CASES = {
+    "right": lambda rank: run_layout([rank]),
+    "repeated": lambda rank: run_layout([rank]),
+    "swapped": lambda rank: run_layout([1 - rank]),
+    "sample 0 twice": lambda rank: run_layout([rank], used=[0]),
+    "sum of losses": lambda rank: run_layout([rank], wrong_scale=2.0),
+    "no clipping": lambda rank: run_layout([rank], max_norm=1e9),
+    "no weight decay": lambda rank: run_layout([rank], weight_decay=0.0),
+}
+
+
+def run_rank(rank, port, path):
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    torch.save({name: case(rank) for name, case in CASES.items()}, path / f"{rank}.pt")
+    dist.destroy_process_group()
+
+
+@pytest.fixture(scope="module")
+def layouts(tmp_path_factory):
+    """The update on one GPU, and those of ``CASES`` as each of the two ranks has them."""
+    ensure_deterministic_cublas_workspace()
+    path = tmp_path_factory.mktemp("ranks")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    mp.spawn(run_rank, (port, path), nprocs=2)
+    ranks = [torch.load(path / f"{rank}.pt", weights_only=False) for rank in range(2)]
+    return run_layout([0, 1]), ranks
+
+
+def equal_bits(left, right):
+    tensors = [
+        [
+            update.norm,
+            *update.gradients.values(),
+            *update.clipped.values(),
+            *update.changes.values(),
+        ]
+        for update in (left, right)
+    ]
+    return all(map(torch.equal, *tensors))
+
+
+def test_parity(layouts):
+    one, ranks = layouts
+    assert len(one.gradients) == 64 and one.norm > SETTINGS["max_norm"]
+    for rank in ranks:
+        assert compare_updates(rank["right"], one, SAMPLE_MAP, LR) == []
+    # A first AdamW step moves no value by much more than the learning rate.
+    assert all(change.abs().max() < 2 * LR for change in one.changes.values())
+    wrong = replace(one, sample_map=SAMPLE_MAP, norm=1.01 * one.norm)
+    assert compare_updates(wrong, one, SAMPLE_MAP, LR) == ["norm"]
+
+
+def test_repeats(layouts):
+    """Each layout repeats its bits, and both ranks clip with the same norm."""
+    one, ranks = layouts
+    assert equal_bits(run_layout([0, 1]), one)
+    for update in (ranks[0]["repeated"], ranks[1]["right"], ranks[1]["repeated"]):
+        assert equal_bits(update, ranks[0]["right"])
+
+
+def test_changed_map(layouts):
+    """The swapped samples give the same gradients, so only the map shows them."""
+    one, ranks = layouts
+    with pytest.raises(ValueError, match="samples of the ranks"):
+        compare_updates(ranks[0]["swapped"], one, SAMPLE_MAP, LR)
+
+
+@pytest.mark.parametrize(
+    "case, field",
+    [
+        ("sample 0 twice", "gradients"),
+        ("sum of losses", "gradients"),
+        ("no clipping", "clipped"),
+        ("no weight decay", "changes"),
+    ],
+)
+def test_wrong_update(layouts, case, field):
+    """Every factor fails, not only one of them."""
+    one, ranks = layouts
+    failed = compare_updates(ranks[0][case], one, SAMPLE_MAP, LR)
+    assert {f"{field} {name}" for name in one.gradients} <= set(failed)
