@@ -16,6 +16,8 @@ Guarantees **0-bit parity** between CP1, CP2, and CP4 (both forward and backward
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import Tensor
 
@@ -90,6 +92,8 @@ if _TRITON_AVAILABLE:
         WINDOW_SIZE: tl.constexpr,
         D_QK: tl.constexpr,
         D_V: tl.constexpr,
+        BLOCK_D_QK: tl.constexpr,
+        BLOCK_D_V: tl.constexpr,
         BLOCK_N: tl.constexpr,
         OUT_BF16: tl.constexpr,
     ):
@@ -101,20 +105,26 @@ if _TRITON_AVAILABLE:
         s_start = tl.load(q_sample_start_ptr + q_idx).to(tl.int64)
         local_q = g_pos - s_start
 
-        d_qk = tl.arange(0, D_QK).to(tl.int64)
-        d_v = tl.arange(0, D_V).to(tl.int64)
-        q_vec = tl.load(q_ptr + q_idx * stride_qt + h * stride_qh + d_qk * stride_qd).to(tl.float32)
+        d_qk = tl.arange(0, BLOCK_D_QK).to(tl.int64)
+        d_v = tl.arange(0, BLOCK_D_V).to(tl.int64)
+        dqk_mask = d_qk < D_QK
+        dv_mask = d_v < D_V
+        q_vec = tl.load(
+            q_ptr + q_idx * stride_qt + h * stride_qh + d_qk * stride_qd,
+            mask=dqk_mask,
+            other=0.0,
+        ).to(tl.float32)
 
+        neg_inf = float("-inf")
         sink_h = tl.load(sink_ptr + h).to(tl.float32)
         m_i = sink_h
-        l_i = 1.0
-        acc = tl.zeros((D_V,), dtype=tl.float32)
+        l_i = tl.where(sink_h == neg_inf, 0.0, 1.0)
+        acc = tl.zeros((BLOCK_D_V,), dtype=tl.float32)
 
         k_lo = tl.maximum(0, local_q - (WINDOW_SIZE - 1))
         k_hi = local_q
         k0_start = (k_lo // BLOCK_N) * BLOCK_N
         on_base = tl.arange(0, BLOCK_N).to(tl.int64)
-        neg_inf = float("-inf")
 
         for k0 in range(k0_start, k_hi + 1, BLOCK_N):
             on = k0 + on_base
@@ -124,12 +134,12 @@ if _TRITON_AVAILABLE:
             safe_k = tl.where(valid, phys_k, 0)
             k_blk = tl.load(
                 k_ext_ptr + safe_k[:, None] * stride_kt + h * stride_kh + d_qk[None, :] * stride_kd,
-                mask=valid[:, None],
+                mask=valid[:, None] & dqk_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             v_blk = tl.load(
                 v_ext_ptr + safe_k[:, None] * stride_vt + h * stride_vh + d_v[None, :] * stride_vd,
-                mask=valid[:, None],
+                mask=valid[:, None] & dv_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             qk = tl.sum(q_vec[None, :] * k_blk, axis=1) * scale
@@ -137,17 +147,18 @@ if _TRITON_AVAILABLE:
 
             m_ij = tl.max(qk, axis=0)
             m_new = tl.maximum(m_i, m_ij)
-            alpha = libdevice.exp(m_i - m_new)
-            p = tl.where(valid, libdevice.exp(qk - m_new), 0.0)
+            alpha = tl.where(m_new == neg_inf, 0.0, libdevice.exp(m_i - m_new))
+            p = tl.where(valid & (m_new != neg_inf), libdevice.exp(qk - m_new), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=0)
             acc = acc * alpha + tl.sum(p[:, None] * v_blk, axis=0)
             m_i = m_new
 
-        out = acc / l_i
-        lse = m_i + libdevice.log(l_i)
+        out = tl.where(l_i > 0.0, acc / l_i, 0.0)
+        lse = tl.where(l_i > 0.0, m_i + libdevice.log(l_i), neg_inf)
         tl.store(
             out_ptr + q_idx * stride_ot + h * stride_oh + d_v * stride_od,
             out.to(tl.bfloat16) if OUT_BF16 else out,
+            mask=dv_mask,
         )
         tl.store(lse_ptr + q_idx * stride_lt + h * stride_lh, lse)
 
@@ -170,19 +181,30 @@ if _TRITON_AVAILABLE:
         stride_lt,
         stride_lh,
         D_V: tl.constexpr,
+        BLOCK_D_V: tl.constexpr,
     ):
         q_idx = tl.program_id(0).to(tl.int64)
         h = tl.program_id(1).to(tl.int64)
         if q_idx >= S_Q or h >= H:
             return
-        d_v = tl.arange(0, D_V).to(tl.int64)
-        o = tl.load(o_ptr + q_idx * stride_ot + h * stride_oh + d_v * stride_od).to(tl.float32)
-        do = tl.load(do_ptr + q_idx * stride_dot + h * stride_doh + d_v * stride_dod).to(tl.float32)
+        d_v = tl.arange(0, BLOCK_D_V).to(tl.int64)
+        dv_mask = d_v < D_V
+        o = tl.load(
+            o_ptr + q_idx * stride_ot + h * stride_oh + d_v * stride_od,
+            mask=dv_mask,
+            other=0.0,
+        ).to(tl.float32)
+        do = tl.load(
+            do_ptr + q_idx * stride_dot + h * stride_doh + d_v * stride_dod,
+            mask=dv_mask,
+            other=0.0,
+        ).to(tl.float32)
         delta = tl.sum(o * do, axis=0)
         lse = tl.load(lse_ptr + q_idx * stride_lt + h * stride_lh).to(tl.float32)
         sink_h = tl.load(sink_ptr + h).to(tl.float32)
-        p_sink = libdevice.exp(sink_h - lse)
-        idx = q_idx * H + h
+        neg_inf = float("-inf")
+        p_sink = tl.where((sink_h == neg_inf) | (lse == neg_inf), 0.0, libdevice.exp(sink_h - lse))
+        idx = q_idx * tl.cast(H, tl.int64) + h
         tl.store(delta_ptr + idx, delta)
         tl.store(dsink_tok_ptr + idx, -p_sink * delta)
 
@@ -196,9 +218,10 @@ if _TRITON_AVAILABLE:
         h = tl.program_id(0).to(tl.int64)
         if h >= H:
             return
+        h_i64 = tl.cast(H, tl.int64)
         acc = 0.0
         for t in range(T_TOTAL):
-            acc = acc + tl.load(dsink_tok_ptr + t * H + h).to(tl.float32)
+            acc = acc + tl.load(dsink_tok_ptr + tl.cast(t, tl.int64) * h_i64 + h).to(tl.float32)
         tl.store(dsink_ptr + h, acc)
 
     @triton.jit
@@ -237,6 +260,8 @@ if _TRITON_AVAILABLE:
         WINDOW_SIZE: tl.constexpr,
         D_QK: tl.constexpr,
         D_V: tl.constexpr,
+        BLOCK_D_QK: tl.constexpr,
+        BLOCK_D_V: tl.constexpr,
         BLOCK_N: tl.constexpr,
         OUT_BF16: tl.constexpr,
     ):
@@ -248,20 +273,29 @@ if _TRITON_AVAILABLE:
         s_start = tl.load(q_sample_start_ptr + q_idx).to(tl.int64)
         local_q = g_pos - s_start
 
-        d_qk = tl.arange(0, D_QK).to(tl.int64)
-        d_v = tl.arange(0, D_V).to(tl.int64)
-        q_vec = tl.load(q_ptr + q_idx * stride_qt + h * stride_qh + d_qk * stride_qd).to(tl.float32)
-        do_vec = tl.load(do_ptr + q_idx * stride_dot + h * stride_doh + d_v * stride_dod).to(
-            tl.float32
-        )
+        d_qk = tl.arange(0, BLOCK_D_QK).to(tl.int64)
+        d_v = tl.arange(0, BLOCK_D_V).to(tl.int64)
+        dqk_mask = d_qk < D_QK
+        dv_mask = d_v < D_V
+        q_vec = tl.load(
+            q_ptr + q_idx * stride_qt + h * stride_qh + d_qk * stride_qd,
+            mask=dqk_mask,
+            other=0.0,
+        ).to(tl.float32)
+        do_vec = tl.load(
+            do_ptr + q_idx * stride_dot + h * stride_doh + d_v * stride_dod,
+            mask=dv_mask,
+            other=0.0,
+        ).to(tl.float32)
         lse = tl.load(lse_ptr + q_idx * stride_lt + h * stride_lh).to(tl.float32)
-        delta = tl.load(delta_ptr + q_idx * H + h).to(tl.float32)
+        delta = tl.load(delta_ptr + q_idx * tl.cast(H, tl.int64) + h).to(tl.float32)
 
-        dq = tl.zeros((D_QK,), dtype=tl.float32)
+        dq = tl.zeros((BLOCK_D_QK,), dtype=tl.float32)
         k_lo = tl.maximum(0, local_q - (WINDOW_SIZE - 1))
         k_hi = local_q
         k0_start = (k_lo // BLOCK_N) * BLOCK_N
         on_base = tl.arange(0, BLOCK_N).to(tl.int64)
+        neg_inf = float("-inf")
 
         for k0 in range(k0_start, k_hi + 1, BLOCK_N):
             on = k0 + on_base
@@ -271,16 +305,16 @@ if _TRITON_AVAILABLE:
             safe_k = tl.where(valid, phys_k, 0)
             k_blk = tl.load(
                 k_ext_ptr + safe_k[:, None] * stride_kt + h * stride_kh + d_qk[None, :] * stride_kd,
-                mask=valid[:, None],
+                mask=valid[:, None] & dqk_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             v_blk = tl.load(
                 v_ext_ptr + safe_k[:, None] * stride_vt + h * stride_vh + d_v[None, :] * stride_vd,
-                mask=valid[:, None],
+                mask=valid[:, None] & dv_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             qk = tl.sum(q_vec[None, :] * k_blk, axis=1) * scale
-            p = tl.where(valid, libdevice.exp(qk - lse), 0.0)
+            p = tl.where(valid & (lse != neg_inf), libdevice.exp(qk - lse), 0.0)
             dp = tl.sum(do_vec[None, :] * v_blk, axis=1)
             ds = p * (dp - delta) * scale
             dq = dq + tl.sum(ds[:, None] * k_blk, axis=0)
@@ -288,6 +322,7 @@ if _TRITON_AVAILABLE:
         tl.store(
             dq_ptr + q_idx * stride_dqt + h * stride_dqh + d_qk * stride_dqd,
             dq.to(tl.bfloat16) if OUT_BF16 else dq,
+            mask=dqk_mask,
         )
 
     @triton.jit
@@ -330,6 +365,8 @@ if _TRITON_AVAILABLE:
         WINDOW_SIZE: tl.constexpr,
         D_QK: tl.constexpr,
         D_V: tl.constexpr,
+        BLOCK_D_QK: tl.constexpr,
+        BLOCK_D_V: tl.constexpr,
         BLOCK_M: tl.constexpr,
         OUT_BF16: tl.constexpr,
     ):
@@ -340,17 +377,29 @@ if _TRITON_AVAILABLE:
         g_k = tl.load(k_global_pos_ptr + k_idx).to(tl.int64)
         s_end = tl.load(k_sample_end_ptr + k_idx).to(tl.int64)
 
-        d_qk = tl.arange(0, D_QK).to(tl.int64)
-        d_v = tl.arange(0, D_V).to(tl.int64)
-        k_vec = tl.load(k_ptr + k_idx * stride_kt + h * stride_kh + d_qk * stride_kd).to(tl.float32)
-        v_vec = tl.load(v_ptr + k_idx * stride_vt + h * stride_vh + d_v * stride_vd).to(tl.float32)
+        d_qk = tl.arange(0, BLOCK_D_QK).to(tl.int64)
+        d_v = tl.arange(0, BLOCK_D_V).to(tl.int64)
+        dqk_mask = d_qk < D_QK
+        dv_mask = d_v < D_V
+        k_vec = tl.load(
+            k_ptr + k_idx * stride_kt + h * stride_kh + d_qk * stride_kd,
+            mask=dqk_mask,
+            other=0.0,
+        ).to(tl.float32)
+        v_vec = tl.load(
+            v_ptr + k_idx * stride_vt + h * stride_vh + d_v * stride_vd,
+            mask=dv_mask,
+            other=0.0,
+        ).to(tl.float32)
 
-        dk = tl.zeros((D_QK,), dtype=tl.float32)
-        dv = tl.zeros((D_V,), dtype=tl.float32)
+        dk = tl.zeros((BLOCK_D_QK,), dtype=tl.float32)
+        dv = tl.zeros((BLOCK_D_V,), dtype=tl.float32)
 
         q_lo = g_k
         q_hi = tl.minimum(s_end - 1, g_k + (WINDOW_SIZE - 1))
         om_base = tl.arange(0, BLOCK_M).to(tl.int64)
+        h_i64 = tl.cast(H, tl.int64)
+        neg_inf = float("-inf")
 
         for q0 in range(q_lo, q_hi + 1, BLOCK_M):
             g_q = q0 + om_base
@@ -359,7 +408,7 @@ if _TRITON_AVAILABLE:
             safe_q = tl.where(valid, phys_q, 0)
             q_blk = tl.load(
                 q_ext_ptr + safe_q[:, None] * stride_qt + h * stride_qh + d_qk[None, :] * stride_qd,
-                mask=valid[:, None],
+                mask=valid[:, None] & dqk_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             do_blk = tl.load(
@@ -367,16 +416,18 @@ if _TRITON_AVAILABLE:
                 + safe_q[:, None] * stride_dot
                 + h * stride_doh
                 + d_v[None, :] * stride_dod,
-                mask=valid[:, None],
+                mask=valid[:, None] & dv_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             lse = tl.load(
                 lse_ext_ptr + safe_q * stride_lt + h * stride_lh, mask=valid, other=0.0
             ).to(tl.float32)
-            delta = tl.load(delta_ext_ptr + safe_q * H + h, mask=valid, other=0.0).to(tl.float32)
+            delta = tl.load(delta_ext_ptr + safe_q * h_i64 + h, mask=valid, other=0.0).to(
+                tl.float32
+            )
 
             qk = tl.sum(q_blk * k_vec[None, :], axis=1) * scale
-            p = tl.where(valid, libdevice.exp(qk - lse), 0.0)
+            p = tl.where(valid & (lse != neg_inf), libdevice.exp(qk - lse), 0.0)
             dv = dv + tl.sum(p[:, None] * do_blk, axis=0)
             dp = tl.sum(do_blk * v_vec[None, :], axis=1)
             ds = p * (dp - delta) * scale
@@ -385,10 +436,12 @@ if _TRITON_AVAILABLE:
         tl.store(
             dk_ptr + k_idx * stride_dkt + h * stride_dkh + d_qk * stride_dkd,
             dk.to(tl.bfloat16) if OUT_BF16 else dk,
+            mask=dqk_mask,
         )
         tl.store(
             dv_ptr + k_idx * stride_dvt + h * stride_dvh + d_v * stride_dvd,
             dv.to(tl.bfloat16) if OUT_BF16 else dv,
+            mask=dv_mask,
         )
 
     @triton.jit
@@ -423,6 +476,8 @@ if _TRITON_AVAILABLE:
         BUDGET: tl.constexpr,
         D_QK: tl.constexpr,
         D_V: tl.constexpr,
+        BLOCK_D_QK: tl.constexpr,
+        BLOCK_D_V: tl.constexpr,
         BLOCK_S: tl.constexpr,
         OUT_BF16: tl.constexpr,
     ):
@@ -430,17 +485,23 @@ if _TRITON_AVAILABLE:
         h = tl.program_id(1).to(tl.int64)
         if q_idx >= S_Q or h >= H:
             return
-        d_qk = tl.arange(0, D_QK).to(tl.int64)
-        d_v = tl.arange(0, D_V).to(tl.int64)
-        q_vec = tl.load(q_ptr + q_idx * stride_qt + h * stride_qh + d_qk * stride_qd).to(tl.float32)
+        d_qk = tl.arange(0, BLOCK_D_QK).to(tl.int64)
+        d_v = tl.arange(0, BLOCK_D_V).to(tl.int64)
+        dqk_mask = d_qk < D_QK
+        dv_mask = d_v < D_V
+        q_vec = tl.load(
+            q_ptr + q_idx * stride_qt + h * stride_qh + d_qk * stride_qd,
+            mask=dqk_mask,
+            other=0.0,
+        ).to(tl.float32)
 
+        neg_inf = float("-inf")
         sink_h = tl.load(sink_ptr + h).to(tl.float32)
         m_i = sink_h
-        l_i = 1.0
-        acc = tl.zeros((D_V,), dtype=tl.float32)
+        l_i = tl.where(sink_h == neg_inf, 0.0, 1.0)
+        acc = tl.zeros((BLOCK_D_V,), dtype=tl.float32)
 
         os_base = tl.arange(0, BLOCK_S).to(tl.int64)
-        neg_inf = float("-inf")
         for s0 in range(0, BUDGET, BLOCK_S):
             os_ = s0 + os_base
             s_mask = os_ < BUDGET
@@ -456,7 +517,7 @@ if _TRITON_AVAILABLE:
                 + safe_k[:, None] * stride_kt
                 + h * stride_kh
                 + d_qk[None, :] * stride_kd,
-                mask=valid[:, None],
+                mask=valid[:, None] & dqk_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             v_blk = tl.load(
@@ -464,24 +525,25 @@ if _TRITON_AVAILABLE:
                 + safe_k[:, None] * stride_vt
                 + h * stride_vh
                 + d_v[None, :] * stride_vd,
-                mask=valid[:, None],
+                mask=valid[:, None] & dv_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             qk = tl.sum(q_vec[None, :] * k_blk, axis=1) * scale
             qk = tl.where(valid, qk, neg_inf)
             m_ij = tl.max(qk, axis=0)
             m_new = tl.maximum(m_i, m_ij)
-            alpha = libdevice.exp(m_i - m_new)
-            p = tl.where(valid, libdevice.exp(qk - m_new), 0.0)
+            alpha = tl.where(m_new == neg_inf, 0.0, libdevice.exp(m_i - m_new))
+            p = tl.where(valid & (m_new != neg_inf), libdevice.exp(qk - m_new), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=0)
             acc = acc * alpha + tl.sum(p[:, None] * v_blk, axis=0)
             m_i = m_new
 
-        out = acc / l_i
-        lse = m_i + libdevice.log(l_i)
+        out = tl.where(l_i > 0.0, acc / l_i, 0.0)
+        lse = tl.where(l_i > 0.0, m_i + libdevice.log(l_i), neg_inf)
         tl.store(
             out_ptr + q_idx * stride_ot + h * stride_oh + d_v * stride_od,
             out.to(tl.bfloat16) if OUT_BF16 else out,
+            mask=dv_mask,
         )
         tl.store(lse_ptr + q_idx * stride_lt + h * stride_lh, lse)
 
@@ -521,6 +583,8 @@ if _TRITON_AVAILABLE:
         BUDGET: tl.constexpr,
         D_QK: tl.constexpr,
         D_V: tl.constexpr,
+        BLOCK_D_QK: tl.constexpr,
+        BLOCK_D_V: tl.constexpr,
         BLOCK_S: tl.constexpr,
         OUT_BF16: tl.constexpr,
     ):
@@ -528,17 +592,26 @@ if _TRITON_AVAILABLE:
         h = tl.program_id(1).to(tl.int64)
         if q_idx >= S_Q or h >= H:
             return
-        d_qk = tl.arange(0, D_QK).to(tl.int64)
-        d_v = tl.arange(0, D_V).to(tl.int64)
-        q_vec = tl.load(q_ptr + q_idx * stride_qt + h * stride_qh + d_qk * stride_qd).to(tl.float32)
-        do_vec = tl.load(do_ptr + q_idx * stride_dot + h * stride_doh + d_v * stride_dod).to(
-            tl.float32
-        )
+        d_qk = tl.arange(0, BLOCK_D_QK).to(tl.int64)
+        d_v = tl.arange(0, BLOCK_D_V).to(tl.int64)
+        dqk_mask = d_qk < D_QK
+        dv_mask = d_v < D_V
+        q_vec = tl.load(
+            q_ptr + q_idx * stride_qt + h * stride_qh + d_qk * stride_qd,
+            mask=dqk_mask,
+            other=0.0,
+        ).to(tl.float32)
+        do_vec = tl.load(
+            do_ptr + q_idx * stride_dot + h * stride_doh + d_v * stride_dod,
+            mask=dv_mask,
+            other=0.0,
+        ).to(tl.float32)
         lse = tl.load(lse_ptr + q_idx * stride_lt + h * stride_lh).to(tl.float32)
-        delta = tl.load(delta_ptr + q_idx * H + h).to(tl.float32)
+        delta = tl.load(delta_ptr + q_idx * tl.cast(H, tl.int64) + h).to(tl.float32)
 
-        dq = tl.zeros((D_QK,), dtype=tl.float32)
+        dq = tl.zeros((BLOCK_D_QK,), dtype=tl.float32)
         os_base = tl.arange(0, BLOCK_S).to(tl.int64)
+        neg_inf = float("-inf")
         for s0 in range(0, BUDGET, BLOCK_S):
             os_ = s0 + os_base
             s_mask = os_ < BUDGET
@@ -554,7 +627,7 @@ if _TRITON_AVAILABLE:
                 + safe_k[:, None] * stride_kt
                 + h * stride_kh
                 + d_qk[None, :] * stride_kd,
-                mask=valid[:, None],
+                mask=valid[:, None] & dqk_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             v_blk = tl.load(
@@ -562,11 +635,11 @@ if _TRITON_AVAILABLE:
                 + safe_k[:, None] * stride_vt
                 + h * stride_vh
                 + d_v[None, :] * stride_vd,
-                mask=valid[:, None],
+                mask=valid[:, None] & dv_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             qk = tl.sum(q_vec[None, :] * k_blk, axis=1) * scale
-            p = tl.where(valid, libdevice.exp(qk - lse), 0.0)
+            p = tl.where(valid & (lse != neg_inf), libdevice.exp(qk - lse), 0.0)
             dp = tl.sum(do_vec[None, :] * v_blk, axis=1)
             ds = p * (dp - delta) * scale
             dq = dq + tl.sum(ds[:, None] * k_blk, axis=0)
@@ -574,6 +647,7 @@ if _TRITON_AVAILABLE:
         tl.store(
             dq_ptr + q_idx * stride_dqt + h * stride_dqh + d_qk * stride_dqd,
             dq.to(tl.bfloat16) if OUT_BF16 else dq,
+            mask=dqk_mask,
         )
 
     @triton.jit
@@ -614,6 +688,8 @@ if _TRITON_AVAILABLE:
         scale,
         D_QK: tl.constexpr,
         D_V: tl.constexpr,
+        BLOCK_D_QK: tl.constexpr,
+        BLOCK_D_V: tl.constexpr,
         BLOCK_Q: tl.constexpr,
         OUT_BF16: tl.constexpr,
     ):
@@ -624,18 +700,26 @@ if _TRITON_AVAILABLE:
             return
         q_start = tl.load(k_q_starts_ptr + k_idx).to(tl.int64)
         q_count = tl.load(k_q_counts_ptr + k_idx).to(tl.int64)
-        d_qk = tl.arange(0, D_QK).to(tl.int64)
-        d_v = tl.arange(0, D_V).to(tl.int64)
-        k_vec = tl.load(k_local_ptr + k_idx * stride_kt + h * stride_kh + d_qk * stride_kd).to(
-            tl.float32
-        )
-        v_vec = tl.load(v_local_ptr + k_idx * stride_vt + h * stride_vh + d_v * stride_vd).to(
-            tl.float32
-        )
+        d_qk = tl.arange(0, BLOCK_D_QK).to(tl.int64)
+        d_v = tl.arange(0, BLOCK_D_V).to(tl.int64)
+        dqk_mask = d_qk < D_QK
+        dv_mask = d_v < D_V
+        k_vec = tl.load(
+            k_local_ptr + k_idx * stride_kt + h * stride_kh + d_qk * stride_kd,
+            mask=dqk_mask,
+            other=0.0,
+        ).to(tl.float32)
+        v_vec = tl.load(
+            v_local_ptr + k_idx * stride_vt + h * stride_vh + d_v * stride_vd,
+            mask=dv_mask,
+            other=0.0,
+        ).to(tl.float32)
 
-        dk = tl.zeros((D_QK,), dtype=tl.float32)
-        dv = tl.zeros((D_V,), dtype=tl.float32)
+        dk = tl.zeros((BLOCK_D_QK,), dtype=tl.float32)
+        dv = tl.zeros((BLOCK_D_V,), dtype=tl.float32)
         oq_base = tl.arange(0, BLOCK_Q).to(tl.int64)
+        h_i64 = tl.cast(H, tl.int64)
+        neg_inf = float("-inf")
 
         for off in range(0, q_count, BLOCK_Q):
             pos = off + oq_base
@@ -646,7 +730,7 @@ if _TRITON_AVAILABLE:
                 + q_ids[:, None] * stride_qt
                 + h * stride_qh
                 + d_qk[None, :] * stride_qd,
-                mask=valid[:, None],
+                mask=valid[:, None] & dqk_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             do_blk = tl.load(
@@ -654,16 +738,18 @@ if _TRITON_AVAILABLE:
                 + q_ids[:, None] * stride_dot
                 + h * stride_doh
                 + d_v[None, :] * stride_dod,
-                mask=valid[:, None],
+                mask=valid[:, None] & dv_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
             lse = tl.load(
                 lse_global_ptr + q_ids * stride_lt + h * stride_lh, mask=valid, other=0.0
             ).to(tl.float32)
-            delta = tl.load(delta_global_ptr + q_ids * H + h, mask=valid, other=0.0).to(tl.float32)
+            delta = tl.load(delta_global_ptr + q_ids * h_i64 + h, mask=valid, other=0.0).to(
+                tl.float32
+            )
 
             qk = tl.sum(q_blk * k_vec[None, :], axis=1) * scale
-            p = tl.where(valid, libdevice.exp(qk - lse), 0.0)
+            p = tl.where(valid & (lse != neg_inf), libdevice.exp(qk - lse), 0.0)
             dv = dv + tl.sum(p[:, None] * do_blk, axis=0)
             dp = tl.sum(do_blk * v_vec[None, :], axis=1)
             ds = p * (dp - delta) * scale
@@ -672,10 +758,12 @@ if _TRITON_AVAILABLE:
         tl.store(
             dk_ptr + k_idx * stride_dkt + h * stride_dkh + d_qk * stride_dkd,
             dk.to(tl.bfloat16) if OUT_BF16 else dk,
+            mask=dqk_mask,
         )
         tl.store(
             dv_ptr + k_idx * stride_dvt + h * stride_dvh + d_v * stride_dvd,
             dv.to(tl.bfloat16) if OUT_BF16 else dv,
+            mask=dv_mask,
         )
 
     @triton.jit
@@ -822,10 +910,9 @@ if _TRITON_AVAILABLE:
         BLOCK_D: tl.constexpr,
     ):
         """Pinned-tile deterministic FP32 multi-head ReLU-weighted indexer scoring."""
-        pid = tl.program_id(0).to(tl.int64)
-        q_idx = pid // num_g_tiles
-        g_tile = pid - q_idx * num_g_tiles
-        if q_idx >= S_Q:
+        q_idx = tl.program_id(0).to(tl.int64)
+        g_tile = tl.program_id(1).to(tl.int64)
+        if q_idx >= S_Q or g_tile >= num_g_tiles:
             return
         g_offs = g_tile * BLOCK_G + tl.arange(0, BLOCK_G).to(tl.int64)
         g_mask = g_offs < G
@@ -849,7 +936,8 @@ if _TRITON_AVAILABLE:
                     other=0.0,
                 ).to(tl.float32)
                 dot = dot + tl.sum(gk_blk * q_vec[None, :], axis=1)
-            score_acc = score_acc + tl.maximum(dot, 0.0) * w_qh
+            # Preserve NaN semantics matching CPU torch.relu (PTX max.f32 suppresses NaN).
+            score_acc = score_acc + tl.where(dot < 0.0, 0.0, dot) * w_qh
 
         tl.store(
             scores_ptr + q_idx * stride_st + g_offs * stride_sg,
@@ -859,6 +947,7 @@ if _TRITON_AVAILABLE:
 
 
 _MAX_CUDA_GRID_Y = 65535
+_MAX_HEAD_DIM = 256
 
 
 def _require_triton() -> None:
@@ -869,6 +958,28 @@ def _require_triton() -> None:
 def _check_grid_y(grid_y: int, label: str) -> None:
     if grid_y > _MAX_CUDA_GRID_Y:
         raise ValueError(f"{label}={grid_y} exceeds CUDA gridDim.y limit ({_MAX_CUDA_GRID_Y})")
+
+
+def _require_cuda(tensor: Tensor, name: str) -> None:
+    if not tensor.is_cuda:
+        raise ValueError(f"{name} must be a CUDA tensor, got device {tensor.device}")
+
+
+def _require_same_device(ref_dev: torch.device, *pairs: tuple[str, Tensor]) -> None:
+    for name, tensor in pairs:
+        if tensor.device != ref_dev:
+            raise ValueError(f"{name} must be on device {ref_dev}, got {tensor.device}")
+
+
+def _require_attn_dtype(tensor: Tensor, name: str) -> None:
+    if tensor.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"{name} must have dtype bfloat16 or float32, got {tensor.dtype}")
+
+
+def _require_head_dim(dim: int, name: str) -> int:
+    if dim < 1 or dim > _MAX_HEAD_DIM:
+        raise ValueError(f"{name} must be in [1, {_MAX_HEAD_DIM}], got {dim}")
+    return max(16, int(triton.next_power_of_2(dim)))
 
 
 def _require_index_dtype(indices: Tensor, name: str = "indices") -> None:
@@ -888,21 +999,49 @@ def _require_valid_window(window_size: int) -> None:
         raise ValueError(f"window_size must be >= 1, got {window_size}")
 
 
+def _require_positive_finite_eps(eps: float) -> float:
+    val = float(eps)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"eps must be finite and > 0, got {eps}")
+    return val
+
+
+def _require_valid_sparse_indices(indices: Tensor, s_k: int, name: str = "indices") -> None:
+    if indices.numel() == 0:
+        return
+    lo = int(indices.min().item())
+    hi = int(indices.max().item())
+    if lo < -1 or hi >= s_k:
+        raise ValueError(f"{name} entries must be in [-1, {s_k - 1}], got min={lo}, max={hi}")
+
+
 def cp_bwd_prep_triton(
     out: Tensor, grad_out: Tensor, lse: Tensor, sinks: Tensor
 ) -> tuple[Tensor, Tensor]:
     _require_triton()
+    _require_cuda(out, "out")
+    if out.ndim != 3:
+        raise ValueError(f"out must be 3D (S_q, H, D_v), got {tuple(out.shape)}")
     s_q, h_size, d_v = out.shape
     _check_grid_y(h_size, "h_size")
+    block_d_v = _require_head_dim(int(d_v), "d_v")
     _require_fp32_sinks(sinks, h_size)
+    if grad_out.shape != (s_q, h_size, d_v):
+        raise ValueError(
+            f"grad_out must have shape {(s_q, h_size, d_v)}, got {tuple(grad_out.shape)}"
+        )
+    if lse.shape != (s_q, h_size):
+        raise ValueError(f"lse must have shape {(s_q, h_size)}, got {tuple(lse.shape)}")
+    dev = out.device
+    _require_same_device(dev, ("grad_out", grad_out), ("lse", lse), ("sinks", sinks))
     oc = out.contiguous()
     doc = grad_out.contiguous()
     lsec = lse.to(torch.float32).contiguous()
     sc = sinks.contiguous()
-    delta = torch.empty((s_q, h_size), device=out.device, dtype=torch.float32)
-    dsink_tok = torch.empty((s_q, h_size), device=out.device, dtype=torch.float32)
+    delta = torch.empty((s_q, h_size), device=dev, dtype=torch.float32)
+    dsink_tok = torch.empty((s_q, h_size), device=dev, dtype=torch.float32)
     if s_q > 0 and h_size > 0:
-        with torch.cuda.device(out.device):
+        with torch.cuda.device(dev):
             _hy41_cp_bwd_prep_kernel[(s_q, h_size)](
                 oc,
                 doc,
@@ -921,6 +1060,7 @@ def cp_bwd_prep_triton(
                 lsec.stride(0),
                 lsec.stride(1),
                 D_V=int(d_v),
+                BLOCK_D_V=block_d_v,
                 num_warps=4,
                 enable_fp_fusion=False,
             )
@@ -929,6 +1069,11 @@ def cp_bwd_prep_triton(
 
 def cp_dsink_reduce_triton(dsink_tok_global: Tensor) -> Tensor:
     _require_triton()
+    _require_cuda(dsink_tok_global, "dsink_tok_global")
+    if dsink_tok_global.ndim != 2:
+        raise ValueError(
+            f"dsink_tok_global must be 2D (T_total, H), got {tuple(dsink_tok_global.shape)}"
+        )
     t_total, h_size = dsink_tok_global.shape
     dsink = torch.zeros((h_size,), device=dsink_tok_global.device, dtype=torch.float32)
     if t_total > 0 and h_size > 0:
@@ -958,24 +1103,57 @@ def cp_swa_fwd_triton(
 ) -> tuple[Tensor, Tensor]:
     _require_triton()
     _require_valid_window(window_size)
+    _require_cuda(q_local, "q_local")
+    if q_local.ndim != 3 or k_ext.ndim != 3 or v_ext.ndim != 3:
+        raise ValueError(
+            f"q_local, k_ext, v_ext must be 3D, got "
+            f"q={tuple(q_local.shape)}, k={tuple(k_ext.shape)}, v={tuple(v_ext.shape)}"
+        )
     s_q, h_size, d_qk = q_local.shape
     ext_len, _, d_v = v_ext.shape
     _check_grid_y(h_size, "h_size")
+    block_d_qk = _require_head_dim(int(d_qk), "d_qk")
+    block_d_v = _require_head_dim(int(d_v), "d_v")
+    _require_attn_dtype(q_local, "q_local")
+    _require_attn_dtype(k_ext, "k_ext")
+    _require_attn_dtype(v_ext, "v_ext")
+    if k_ext.shape != (ext_len, h_size, d_qk):
+        raise ValueError(
+            f"k_ext must have shape {(ext_len, h_size, d_qk)}, got {tuple(k_ext.shape)}"
+        )
+    if v_ext.shape[1] != h_size:
+        raise ValueError(f"v_ext head count {v_ext.shape[1]} != {h_size}")
     _require_fp32_sinks(sinks, h_size)
+    _require_index_dtype(q_global_pos, "q_global_pos")
+    _require_index_dtype(q_sample_start, "q_sample_start")
+    if q_global_pos.shape != (s_q,) or q_sample_start.shape != (s_q,):
+        raise ValueError(
+            f"q_global_pos/q_sample_start must have shape ({s_q},), got "
+            f"{tuple(q_global_pos.shape)} and {tuple(q_sample_start.shape)}"
+        )
+    dev = q_local.device
+    _require_same_device(
+        dev,
+        ("k_ext", k_ext),
+        ("v_ext", v_ext),
+        ("sinks", sinks),
+        ("q_global_pos", q_global_pos),
+        ("q_sample_start", q_sample_start),
+    )
     qc, kc, vc = q_local.contiguous(), k_ext.contiguous(), v_ext.contiguous()
     sc = sinks.contiguous()
-    out = torch.empty((s_q, h_size, d_v), device=q_local.device, dtype=q_local.dtype)
-    lse = torch.empty((s_q, h_size), device=q_local.device, dtype=torch.float32)
+    out = torch.empty((s_q, h_size, d_v), device=dev, dtype=q_local.dtype)
+    lse = torch.empty((s_q, h_size), device=dev, dtype=torch.float32)
     if s_q == 0 or h_size == 0:
         return out, lse
-    with torch.cuda.device(q_local.device):
+    with torch.cuda.device(dev):
         _hy41_cp_swa_fwd_kernel[(s_q, h_size)](
             qc,
             kc,
             vc,
             sc,
-            q_global_pos.to(torch.int32).contiguous(),
-            q_sample_start.to(torch.int32).contiguous(),
+            q_global_pos.to(torch.int64).contiguous(),
+            q_sample_start.to(torch.int64).contiguous(),
             out,
             lse,
             s_q,
@@ -1000,6 +1178,8 @@ def cp_swa_fwd_triton(
             WINDOW_SIZE=int(window_size),
             D_QK=int(d_qk),
             D_V=int(d_v),
+            BLOCK_D_QK=block_d_qk,
+            BLOCK_D_V=block_d_v,
             BLOCK_N=32,
             OUT_BF16=(q_local.dtype == torch.bfloat16),
             num_warps=4,
@@ -1024,9 +1204,48 @@ def cp_swa_bwd_dq_triton(
 ) -> Tensor:
     _require_triton()
     _require_valid_window(window_size)
+    _require_cuda(q_local, "q_local")
+    if q_local.ndim != 3 or k_ext.ndim != 3 or v_ext.ndim != 3 or do_local.ndim != 3:
+        raise ValueError("q_local, k_ext, v_ext, do_local must all be 3D")
     s_q, h_size, d_qk = q_local.shape
     ext_len, _, d_v = v_ext.shape
     _check_grid_y(h_size, "h_size")
+    block_d_qk = _require_head_dim(int(d_qk), "d_qk")
+    block_d_v = _require_head_dim(int(d_v), "d_v")
+    _require_attn_dtype(q_local, "q_local")
+    if k_ext.shape != (ext_len, h_size, d_qk):
+        raise ValueError(
+            f"k_ext must have shape {(ext_len, h_size, d_qk)}, got {tuple(k_ext.shape)}"
+        )
+    if v_ext.shape[1] != h_size:
+        raise ValueError(f"v_ext head count {v_ext.shape[1]} != {h_size}")
+    if do_local.shape != (s_q, h_size, d_v):
+        raise ValueError(
+            f"do_local must have shape {(s_q, h_size, d_v)}, got {tuple(do_local.shape)}"
+        )
+    if lse_local.shape != (s_q, h_size) or delta_local.shape != (s_q, h_size):
+        raise ValueError(
+            f"lse_local/delta_local must have shape {(s_q, h_size)}, got "
+            f"{tuple(lse_local.shape)} and {tuple(delta_local.shape)}"
+        )
+    _require_index_dtype(q_global_pos, "q_global_pos")
+    _require_index_dtype(q_sample_start, "q_sample_start")
+    if q_global_pos.shape != (s_q,) or q_sample_start.shape != (s_q,):
+        raise ValueError(
+            f"q_global_pos/q_sample_start must have shape ({s_q},), got "
+            f"{tuple(q_global_pos.shape)} and {tuple(q_sample_start.shape)}"
+        )
+    dev = q_local.device
+    _require_same_device(
+        dev,
+        ("k_ext", k_ext),
+        ("v_ext", v_ext),
+        ("do_local", do_local),
+        ("lse_local", lse_local),
+        ("delta_local", delta_local),
+        ("q_global_pos", q_global_pos),
+        ("q_sample_start", q_sample_start),
+    )
     qc, kc, vc, doc = (
         q_local.contiguous(),
         k_ext.contiguous(),
@@ -1038,7 +1257,7 @@ def cp_swa_bwd_dq_triton(
     dq = torch.empty_like(qc)
     if s_q == 0 or h_size == 0:
         return dq
-    with torch.cuda.device(q_local.device):
+    with torch.cuda.device(dev):
         _hy41_cp_swa_bwd_dq_kernel[(s_q, h_size)](
             qc,
             kc,
@@ -1046,8 +1265,8 @@ def cp_swa_bwd_dq_triton(
             doc,
             lsec,
             dc,
-            q_global_pos.to(torch.int32).contiguous(),
-            q_sample_start.to(torch.int32).contiguous(),
+            q_global_pos.to(torch.int64).contiguous(),
+            q_sample_start.to(torch.int64).contiguous(),
             dq,
             s_q,
             h_size,
@@ -1074,6 +1293,8 @@ def cp_swa_bwd_dq_triton(
             WINDOW_SIZE=int(window_size),
             D_QK=int(d_qk),
             D_V=int(d_v),
+            BLOCK_D_QK=block_d_qk,
+            BLOCK_D_V=block_d_v,
             BLOCK_N=32,
             OUT_BF16=(q_local.dtype == torch.bfloat16),
             num_warps=4,
@@ -1098,9 +1319,50 @@ def cp_swa_bwd_dkv_triton(
 ) -> tuple[Tensor, Tensor]:
     _require_triton()
     _require_valid_window(window_size)
+    _require_cuda(k_local, "k_local")
+    if q_ext.ndim != 3 or k_local.ndim != 3 or v_local.ndim != 3 or do_ext.ndim != 3:
+        raise ValueError("q_ext, k_local, v_local, do_ext must all be 3D")
     s_k, h_size, d_qk = k_local.shape
     q_ext_len, _, d_v = do_ext.shape
     _check_grid_y(h_size, "h_size")
+    block_d_qk = _require_head_dim(int(d_qk), "d_qk")
+    block_d_v = _require_head_dim(int(d_v), "d_v")
+    _require_attn_dtype(k_local, "k_local")
+    if v_local.dtype != k_local.dtype:
+        raise TypeError(f"v_local dtype {v_local.dtype} != k_local dtype {k_local.dtype}")
+    if q_ext.shape != (q_ext_len, h_size, d_qk):
+        raise ValueError(
+            f"q_ext must have shape {(q_ext_len, h_size, d_qk)}, got {tuple(q_ext.shape)}"
+        )
+    if v_local.shape != (s_k, h_size, d_v):
+        raise ValueError(
+            f"v_local must have shape {(s_k, h_size, d_v)}, got {tuple(v_local.shape)}"
+        )
+    if do_ext.shape[1] != h_size:
+        raise ValueError(f"do_ext head count {do_ext.shape[1]} != {h_size}")
+    if lse_ext.shape != (q_ext_len, h_size) or delta_ext.shape != (q_ext_len, h_size):
+        raise ValueError(
+            f"lse_ext/delta_ext must have shape {(q_ext_len, h_size)}, got "
+            f"{tuple(lse_ext.shape)} and {tuple(delta_ext.shape)}"
+        )
+    _require_index_dtype(k_global_pos, "k_global_pos")
+    _require_index_dtype(k_sample_end, "k_sample_end")
+    if k_global_pos.shape != (s_k,) or k_sample_end.shape != (s_k,):
+        raise ValueError(
+            f"k_global_pos/k_sample_end must have shape ({s_k},), got "
+            f"{tuple(k_global_pos.shape)} and {tuple(k_sample_end.shape)}"
+        )
+    dev = k_local.device
+    _require_same_device(
+        dev,
+        ("q_ext", q_ext),
+        ("v_local", v_local),
+        ("do_ext", do_ext),
+        ("lse_ext", lse_ext),
+        ("delta_ext", delta_ext),
+        ("k_global_pos", k_global_pos),
+        ("k_sample_end", k_sample_end),
+    )
     qc, kc, vc, doc = (
         q_ext.contiguous(),
         k_local.contiguous(),
@@ -1113,7 +1375,7 @@ def cp_swa_bwd_dkv_triton(
     dv = torch.empty_like(vc)
     if s_k == 0 or h_size == 0:
         return dk, dv
-    with torch.cuda.device(k_local.device):
+    with torch.cuda.device(dev):
         _hy41_cp_swa_bwd_dkv_kernel[(s_k, h_size)](
             qc,
             kc,
@@ -1121,8 +1383,8 @@ def cp_swa_bwd_dkv_triton(
             doc,
             lsec,
             dc,
-            k_global_pos.to(torch.int32).contiguous(),
-            k_sample_end.to(torch.int32).contiguous(),
+            k_global_pos.to(torch.int64).contiguous(),
+            k_sample_end.to(torch.int64).contiguous(),
             dk,
             dv,
             s_k,
@@ -1153,6 +1415,8 @@ def cp_swa_bwd_dkv_triton(
             WINDOW_SIZE=int(window_size),
             D_QK=int(d_qk),
             D_V=int(d_v),
+            BLOCK_D_QK=block_d_qk,
+            BLOCK_D_V=block_d_v,
             BLOCK_M=32,
             OUT_BF16=(k_local.dtype == torch.bfloat16),
             num_warps=4,
@@ -1171,20 +1435,47 @@ def cp_sparse_fwd_triton(
     scale: float,
 ) -> tuple[Tensor, Tensor]:
     _require_triton()
+    _require_cuda(q_local, "q_local")
     _require_index_dtype(indices_local, "indices_local")
+    if q_local.ndim != 3 or k_global.ndim != 3 or v_global.ndim != 3:
+        raise ValueError("q_local, k_global, v_global must all be 3D")
     s_q, h_size, d_qk = q_local.shape
     s_k, _, d_v = v_global.shape
     _check_grid_y(h_size, "h_size")
+    block_d_qk = _require_head_dim(int(d_qk), "d_qk")
+    block_d_v = _require_head_dim(int(d_v), "d_v")
+    _require_attn_dtype(q_local, "q_local")
+    _require_attn_dtype(k_global, "k_global")
+    _require_attn_dtype(v_global, "v_global")
+    if k_global.shape != (s_k, h_size, d_qk):
+        raise ValueError(
+            f"k_global must have shape {(s_k, h_size, d_qk)}, got {tuple(k_global.shape)}"
+        )
+    if v_global.shape[1] != h_size:
+        raise ValueError(f"v_global head count {v_global.shape[1]} != {h_size}")
+    if indices_local.ndim != 2 or indices_local.shape[0] != s_q:
+        raise ValueError(
+            f"indices_local must have shape ({s_q}, budget), got {tuple(indices_local.shape)}"
+        )
     _require_fp32_sinks(sinks, h_size)
+    dev = q_local.device
+    _require_same_device(
+        dev,
+        ("k_global", k_global),
+        ("v_global", v_global),
+        ("sinks", sinks),
+        ("indices_local", indices_local),
+    )
+    _require_valid_sparse_indices(indices_local, s_k, "indices_local")
     budget = indices_local.shape[1]
     qc, kc, vc = q_local.contiguous(), k_global.contiguous(), v_global.contiguous()
-    ic = indices_local.to(torch.int32).contiguous()
+    ic = indices_local.to(torch.int64).contiguous()
     sc = sinks.contiguous()
-    out = torch.empty((s_q, h_size, d_v), device=q_local.device, dtype=q_local.dtype)
-    lse = torch.empty((s_q, h_size), device=q_local.device, dtype=torch.float32)
+    out = torch.empty((s_q, h_size, d_v), device=dev, dtype=q_local.dtype)
+    lse = torch.empty((s_q, h_size), device=dev, dtype=torch.float32)
     if s_q == 0 or h_size == 0:
         return out, lse
-    with torch.cuda.device(q_local.device):
+    with torch.cuda.device(dev):
         _hy41_cp_sparse_fwd_kernel[(s_q, h_size)](
             qc,
             kc,
@@ -1216,6 +1507,8 @@ def cp_sparse_fwd_triton(
             BUDGET=int(budget),
             D_QK=int(d_qk),
             D_V=int(d_v),
+            BLOCK_D_QK=block_d_qk,
+            BLOCK_D_V=block_d_v,
             BLOCK_S=32,
             OUT_BF16=(q_local.dtype == torch.bfloat16),
             num_warps=4,
@@ -1236,10 +1529,46 @@ def cp_sparse_bwd_dq_triton(
     scale: float,
 ) -> Tensor:
     _require_triton()
+    _require_cuda(q_local, "q_local")
     _require_index_dtype(indices_local, "indices_local")
+    if q_local.ndim != 3 or k_global.ndim != 3 or v_global.ndim != 3 or do_local.ndim != 3:
+        raise ValueError("q_local, k_global, v_global, do_local must all be 3D")
     s_q, h_size, d_qk = q_local.shape
     s_k, _, d_v = v_global.shape
     _check_grid_y(h_size, "h_size")
+    block_d_qk = _require_head_dim(int(d_qk), "d_qk")
+    block_d_v = _require_head_dim(int(d_v), "d_v")
+    _require_attn_dtype(q_local, "q_local")
+    if k_global.shape != (s_k, h_size, d_qk):
+        raise ValueError(
+            f"k_global must have shape {(s_k, h_size, d_qk)}, got {tuple(k_global.shape)}"
+        )
+    if v_global.shape[1] != h_size:
+        raise ValueError(f"v_global head count {v_global.shape[1]} != {h_size}")
+    if do_local.shape != (s_q, h_size, d_v):
+        raise ValueError(
+            f"do_local must have shape {(s_q, h_size, d_v)}, got {tuple(do_local.shape)}"
+        )
+    if lse_local.shape != (s_q, h_size) or delta_local.shape != (s_q, h_size):
+        raise ValueError(
+            f"lse_local/delta_local must have shape {(s_q, h_size)}, got "
+            f"{tuple(lse_local.shape)} and {tuple(delta_local.shape)}"
+        )
+    if indices_local.ndim != 2 or indices_local.shape[0] != s_q:
+        raise ValueError(
+            f"indices_local must have shape ({s_q}, budget), got {tuple(indices_local.shape)}"
+        )
+    dev = q_local.device
+    _require_same_device(
+        dev,
+        ("k_global", k_global),
+        ("v_global", v_global),
+        ("do_local", do_local),
+        ("lse_local", lse_local),
+        ("delta_local", delta_local),
+        ("indices_local", indices_local),
+    )
+    _require_valid_sparse_indices(indices_local, s_k, "indices_local")
     budget = indices_local.shape[1]
     qc, kc, vc, doc = (
         q_local.contiguous(),
@@ -1249,11 +1578,11 @@ def cp_sparse_bwd_dq_triton(
     )
     lsec = lse_local.to(torch.float32).contiguous()
     dc = delta_local.to(torch.float32).contiguous()
-    ic = indices_local.to(torch.int32).contiguous()
+    ic = indices_local.to(torch.int64).contiguous()
     dq = torch.empty_like(qc)
     if s_q == 0 or h_size == 0:
         return dq
-    with torch.cuda.device(q_local.device):
+    with torch.cuda.device(dev):
         _hy41_cp_sparse_bwd_dq_kernel[(s_q, h_size)](
             qc,
             kc,
@@ -1289,6 +1618,8 @@ def cp_sparse_bwd_dq_triton(
             BUDGET=int(budget),
             D_QK=int(d_qk),
             D_V=int(d_v),
+            BLOCK_D_QK=block_d_qk,
+            BLOCK_D_V=block_d_v,
             BLOCK_S=32,
             OUT_BF16=(q_local.dtype == torch.bfloat16),
             num_warps=4,
@@ -1311,19 +1642,61 @@ def cp_sparse_bwd_dkv_canonical_triton(
 ) -> tuple[Tensor, Tensor]:
     """Build CSR of attending global queries in ascending global Q order for each local key."""
     _require_triton()
+    _require_cuda(k_local, "k_local")
     _require_index_dtype(indices_global, "indices_global")
+    if int(k_rank_start) < 0:
+        raise ValueError(f"k_rank_start must be >= 0, got {k_rank_start}")
+    if q_global.ndim != 3 or k_local.ndim != 3 or v_local.ndim != 3 or do_global.ndim != 3:
+        raise ValueError("q_global, k_local, v_local, do_global must all be 3D")
     s_k_local, h_size, d_qk = k_local.shape
+    s_q_total = int(q_global.shape[0])
     _, _, d_v = v_local.shape
     _check_grid_y(h_size, "h_size")
+    block_d_qk = _require_head_dim(int(d_qk), "d_qk")
+    block_d_v = _require_head_dim(int(d_v), "d_v")
+    _require_attn_dtype(k_local, "k_local")
+    if v_local.dtype != k_local.dtype:
+        raise TypeError(f"v_local dtype {v_local.dtype} != k_local dtype {k_local.dtype}")
+    if q_global.shape != (s_q_total, h_size, d_qk):
+        raise ValueError(
+            f"q_global must have shape {(s_q_total, h_size, d_qk)}, got {tuple(q_global.shape)}"
+        )
+    if v_local.shape != (s_k_local, h_size, d_v):
+        raise ValueError(
+            f"v_local must have shape {(s_k_local, h_size, d_v)}, got {tuple(v_local.shape)}"
+        )
+    if do_global.shape != (s_q_total, h_size, d_v):
+        raise ValueError(
+            f"do_global must have shape {(s_q_total, h_size, d_v)}, got {tuple(do_global.shape)}"
+        )
+    if lse_global.shape != (s_q_total, h_size) or delta_global.shape != (s_q_total, h_size):
+        raise ValueError(
+            f"lse_global/delta_global must have shape {(s_q_total, h_size)}, got "
+            f"{tuple(lse_global.shape)} and {tuple(delta_global.shape)}"
+        )
+    if indices_global.ndim != 2 or indices_global.shape[0] != s_q_total:
+        raise ValueError(
+            f"indices_global must have shape ({s_q_total}, budget), "
+            f"got {tuple(indices_global.shape)}"
+        )
     dev = k_local.device
+    _require_same_device(
+        dev,
+        ("q_global", q_global),
+        ("v_local", v_local),
+        ("do_global", do_global),
+        ("lse_global", lse_global),
+        ("delta_global", delta_global),
+        ("indices_global", indices_global),
+    )
     dk = torch.zeros_like(k_local)
     dv = torch.zeros_like(v_local)
-    if s_k_local == 0 or h_size == 0 or q_global.shape[0] == 0:
+    if s_k_local == 0 or h_size == 0 or s_q_total == 0:
         return dk, dv
 
     # Map every valid (global_q, k_id) hitting local range [k_rank_start, k_rank_start + s_k_local)
     # and sort stably by (local_k, global_q) -> exact ascending global_q order per local key!
-    s_q_total, budget = indices_global.shape
+    budget = int(indices_global.shape[1])
     k_ids_flat = indices_global.to(torch.int64).reshape(-1)
     q_ids_flat = (
         torch.arange(s_q_total, device=dev, dtype=torch.int64)
@@ -1331,22 +1704,23 @@ def cp_sparse_bwd_dkv_canonical_triton(
         .expand(s_q_total, budget)
         .reshape(-1)
     )
-    local_mask = (k_ids_flat >= k_rank_start) & (k_ids_flat < k_rank_start + s_k_local)
-    local_k = k_ids_flat[local_mask] - int(k_rank_start)
+    k_start = int(k_rank_start)
+    local_mask = (k_ids_flat >= k_start) & (k_ids_flat < k_start + s_k_local)
+    local_k = k_ids_flat[local_mask] - k_start
     attending_q = q_ids_flat[local_mask]
 
     if local_k.numel() == 0:
         return dk, dv
 
-    # Composite key sorts strictly by local_k then ascending global q.
+    # Composite key sorts strictly by local_k then ascending global q; keep CSR in int64.
     sort_key = local_k * s_q_total + attending_q
     order = torch.argsort(sort_key, stable=True)
     sorted_k = local_k[order]
-    q_list = attending_q[order].to(torch.int32).contiguous()
-    counts = torch.bincount(sorted_k, minlength=s_k_local).to(torch.int32).contiguous()
-    starts = torch.zeros((s_k_local,), device=dev, dtype=torch.int32)
+    q_list = attending_q[order].to(torch.int64).contiguous()
+    counts = torch.bincount(sorted_k, minlength=s_k_local).to(torch.int64).contiguous()
+    starts = torch.zeros((s_k_local,), device=dev, dtype=torch.int64)
     if s_k_local > 1:
-        starts[1:] = torch.cumsum(counts[:-1], dim=0, dtype=torch.int32)
+        starts[1:] = torch.cumsum(counts[:-1], dim=0, dtype=torch.int64)
 
     qc = q_global.contiguous()
     kc, vc = k_local.contiguous(), v_local.contiguous()
@@ -1391,6 +1765,8 @@ def cp_sparse_bwd_dkv_canonical_triton(
             float(scale),
             D_QK=int(d_qk),
             D_V=int(d_v),
+            BLOCK_D_QK=block_d_qk,
+            BLOCK_D_V=block_d_v,
             BLOCK_Q=32,
             OUT_BF16=(k_local.dtype == torch.bfloat16),
             num_warps=4,
@@ -1411,6 +1787,8 @@ def cp_indexpool_compress_triton(
 ) -> Tensor:
     """Pinned-tile deterministic FP32 4-token gated IndexPool key compression."""
     _require_triton()
+    eps_val = _require_positive_finite_eps(eps)
+    _require_cuda(k_all, "k_all")
     if k_all.ndim != 2:
         raise ValueError(f"k_all must be 2D (S, D_idx), got {tuple(k_all.shape)}")
     if group_token_starts.ndim != 1:
@@ -1418,6 +1796,7 @@ def cp_indexpool_compress_triton(
             f"group_token_starts must be 1D (G,), got {tuple(group_token_starts.shape)}"
         )
     _require_index_dtype(group_token_starts, "group_token_starts")
+    s_k = int(k_all.shape[0])
     g_count = int(group_token_starts.shape[0])
     d_idx = int(k_all.shape[-1])
     dev = k_all.device
@@ -1435,15 +1814,25 @@ def cp_indexpool_compress_triton(
         )
     if norm_weight.shape != (d_idx,):
         raise ValueError(f"norm_weight must have shape ({d_idx},), got {tuple(norm_weight.shape)}")
-    for name, tensor in (
+    _require_same_device(
+        dev,
         ("group_token_starts", group_token_starts),
         ("value_proj_w", value_proj_w),
         ("gate_proj_w", gate_proj_w),
         ("position_bias", position_bias),
         ("norm_weight", norm_weight),
-    ):
-        if tensor.device != dev:
-            raise ValueError(f"{name} must be on device {dev}, got {tensor.device}")
+    )
+    if g_count > 0:
+        if s_k < 4:
+            raise ValueError(
+                f"k_all must have at least 4 rows when g_count={g_count} > 0, got {s_k}"
+            )
+        lo = int(group_token_starts.min().item())
+        hi = int(group_token_starts.max().item())
+        if lo < 0 or hi > s_k - 4:
+            raise ValueError(
+                f"group_token_starts must be in [0, {s_k - 4}], got min={lo}, max={hi}"
+            )
     out = torch.empty((g_count, d_idx), device=dev, dtype=torch.float32)
     if g_count == 0 or d_idx == 0:
         return out
@@ -1474,7 +1863,7 @@ def cp_indexpool_compress_triton(
             pb.stride(1),
             out.stride(0),
             out.stride(1),
-            float(eps),
+            eps_val,
             BLOCK_O=32,
             BLOCK_K=32,
             num_warps=2,
@@ -1490,6 +1879,7 @@ def cp_indexpool_score_triton(
 ) -> Tensor:
     """Pinned-tile deterministic FP32 multi-head ReLU-weighted indexer scoring."""
     _require_triton()
+    _require_cuda(q_idx_local, "q_idx_local")
     if q_idx_local.ndim != 3:
         raise ValueError(
             f"q_idx_local must be 3D (S_q, H_idx, D_idx), got {tuple(q_idx_local.shape)}"
@@ -1504,12 +1894,11 @@ def cp_indexpool_score_triton(
         raise ValueError(
             f"group_keys_global must have shape (G, {d_idx}), got {tuple(group_keys_global.shape)}"
         )
-    for name, tensor in (
+    _require_same_device(
+        dev,
         ("q_weights_local", q_weights_local),
         ("group_keys_global", group_keys_global),
-    ):
-        if tensor.device != dev:
-            raise ValueError(f"{name} must be on device {dev}, got {tensor.device}")
+    )
     g_count = int(group_keys_global.shape[0])
     scores = torch.empty((s_q, g_count), device=dev, dtype=torch.float32)
     if s_q == 0 or g_count == 0:
@@ -1519,8 +1908,9 @@ def cp_indexpool_score_triton(
     gkc = group_keys_global.to(torch.float32).contiguous()
     block_g = 32
     num_g_tiles = triton.cdiv(g_count, block_g)
+    _check_grid_y(num_g_tiles, "num_g_tiles")
     with torch.cuda.device(dev):
-        _hy41_cp_indexpool_score_kernel[(s_q * num_g_tiles,)](
+        _hy41_cp_indexpool_score_kernel[(s_q, num_g_tiles)](
             qc,
             qwc,
             gkc,

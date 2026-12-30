@@ -22,6 +22,7 @@ backward (``out``, ``lse``, ``dQ``, ``dK``, ``dV``, ``d_sink``):
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -66,6 +67,44 @@ class Hy41CPShardPlan:
     rank_starts: tuple[int, ...]
     total_len: int
     cu_seqlens: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if self.cp_world_size < 1 or not (0 <= self.cp_rank < self.cp_world_size):
+            raise ValueError(f"invalid cp_rank={self.cp_rank}, cp_world_size={self.cp_world_size}")
+        if self.total_len < 0:
+            raise ValueError(f"total_len must be >= 0, got {self.total_len}")
+        if (
+            len(self.rank_lengths) != self.cp_world_size
+            or len(self.rank_starts) != self.cp_world_size
+        ):
+            raise ValueError(
+                f"rank_lengths/rank_starts length must equal cp_world_size={self.cp_world_size}"
+            )
+        if any(ln < 0 for ln in self.rank_lengths):
+            raise ValueError(f"rank_lengths must be non-negative, got {self.rank_lengths}")
+        if sum(self.rank_lengths) != self.total_len:
+            raise ValueError(
+                f"sum(rank_lengths)={sum(self.rank_lengths)} != total_len={self.total_len}"
+            )
+        expected_starts = [0]
+        for ln in self.rank_lengths[:-1]:
+            expected_starts.append(expected_starts[-1] + ln)
+        if tuple(expected_starts) != tuple(self.rank_starts):
+            raise ValueError(
+                f"rank_starts {self.rank_starts} != prefix sums {tuple(expected_starts)}"
+            )
+        if (
+            len(self.cu_seqlens) < 2
+            or self.cu_seqlens[0] != 0
+            or self.cu_seqlens[-1] != self.total_len
+        ):
+            raise ValueError(
+                f"cu_seqlens must start at 0 and end at {self.total_len}, got {self.cu_seqlens}"
+            )
+        if any(
+            self.cu_seqlens[i] > self.cu_seqlens[i + 1] for i in range(len(self.cu_seqlens) - 1)
+        ):
+            raise ValueError(f"cu_seqlens must be non-decreasing, got {self.cu_seqlens}")
 
     @classmethod
     def even(
@@ -135,6 +174,8 @@ class Hy41CPShardPlan:
             - ``token_sample_group_offset``: int64 ``[total_len]`` giving the
               starting global group ID of each token's sample.
         """
+        if int(group_size) < 1:
+            raise ValueError(f"group_size must be >= 1, got {group_size}")
         starts: list[int] = []
         tok_g_offset = torch.empty(self.total_len, device=device, dtype=torch.int64)
         cur_gid = 0
@@ -153,16 +194,37 @@ def _all_gather_varlen_dim0(
     local_tensor: Tensor,
     rank_lengths: Sequence[int],
     cp_group: Any,
+    *,
+    cp_rank: int | None = None,
 ) -> Tensor:
     """Gather dim-0 sharded tensors across CP ranks in canonical rank order ``0..CP-1``."""
     world = len(rank_lengths)
     if world == 1:
+        if int(local_tensor.shape[0]) != int(rank_lengths[0]):
+            raise ValueError(
+                f"local_tensor dim 0 ({local_tensor.shape[0]}) != "
+                f"rank_lengths[0] ({rank_lengths[0]})"
+            )
         return local_tensor.contiguous()
     if not dist.is_available() or not dist.is_initialized():
         raise RuntimeError("CP > 1 requires an initialized torch.distributed process group")
-    max_len = max(rank_lengths)
+    actual_world = dist.get_world_size(cp_group)
+    if actual_world != world:
+        raise ValueError(f"cp_group world_size={actual_world} != len(rank_lengths)={world}")
+    actual_rank = dist.get_rank(cp_group)
+    if cp_rank is not None and actual_rank != int(cp_rank):
+        raise ValueError(f"cp_group rank={actual_rank} != plan.cp_rank={cp_rank}")
+    expected_len = int(rank_lengths[actual_rank])
     cur_len = int(local_tensor.shape[0])
+    if cur_len != expected_len:
+        raise ValueError(
+            f"local_tensor dim 0 ({cur_len}) != rank_lengths[{actual_rank}] ({expected_len})"
+        )
+    max_len = max(rank_lengths)
     tail_shape = local_tensor.shape[1:]
+    total_len = sum(int(r) for r in rank_lengths)
+    if max_len == 0 or (local_tensor.numel() == 0 and any(d == 0 for d in tail_shape)):
+        return local_tensor.new_empty((total_len, *tail_shape))
     if cur_len < max_len:
         pad = torch.zeros(
             (max_len - cur_len, *tail_shape),
@@ -188,11 +250,28 @@ def exchange_swa_kv_halo(
     """Gather preceding KV halo ``[max(0, start - (W - 1)), end)`` cleanly across CP ranks."""
     if int(window_size) < 1:
         raise ValueError(f"window_size must be >= 1, got {window_size}")
+    if k_local.ndim != 3 or v_local.ndim != 3:
+        raise ValueError(
+            f"k_local and v_local must be 3D, got {tuple(k_local.shape)} and {tuple(v_local.shape)}"
+        )
+    if k_local.shape[0] != plan.local_len or v_local.shape[0] != plan.local_len:
+        raise ValueError(
+            f"k_local/v_local length mismatch: k={k_local.shape[0]}, v={v_local.shape[0]}, "
+            f"plan.local_len={plan.local_len}"
+        )
+    if k_local.shape[1] != v_local.shape[1]:
+        raise ValueError(
+            f"k_local/v_local head count mismatch: {k_local.shape[1]} != {v_local.shape[1]}"
+        )
+    if k_local.device != v_local.device:
+        raise ValueError(f"k_local device {k_local.device} != v_local device {v_local.device}")
+    if k_local.dtype != v_local.dtype:
+        raise TypeError(f"k_local dtype {k_local.dtype} != v_local dtype {v_local.dtype}")
     ext_start = max(0, plan.local_start - (int(window_size) - 1))
     if plan.cp_world_size == 1:
         return k_local.contiguous(), v_local.contiguous(), 0
-    k_all = _all_gather_varlen_dim0(k_local, plan.rank_lengths, cp_group)
-    v_all = _all_gather_varlen_dim0(v_local, plan.rank_lengths, cp_group)
+    k_all = _all_gather_varlen_dim0(k_local, plan.rank_lengths, cp_group, cp_rank=plan.cp_rank)
+    v_all = _all_gather_varlen_dim0(v_local, plan.rank_lengths, cp_group, cp_rank=plan.cp_rank)
     return (
         k_all[ext_start : plan.local_end].contiguous(),
         v_all[ext_start : plan.local_end].contiguous(),
@@ -308,18 +387,18 @@ class _Hy41CPSwaHaloFn(torch.autograd.Function):
                 lse_ext = lse_local
                 delta_ext = delta_local
             else:
-                q_ext = _all_gather_varlen_dim0(q_local, plan.rank_lengths, ctx.cp_group)[
-                    plan.local_start : q_ext_end
-                ].contiguous()
-                do_ext = _all_gather_varlen_dim0(grad_out_local, plan.rank_lengths, ctx.cp_group)[
-                    plan.local_start : q_ext_end
-                ].contiguous()
-                lse_ext = _all_gather_varlen_dim0(lse_local, plan.rank_lengths, ctx.cp_group)[
-                    plan.local_start : q_ext_end
-                ].contiguous()
-                delta_ext = _all_gather_varlen_dim0(delta_local, plan.rank_lengths, ctx.cp_group)[
-                    plan.local_start : q_ext_end
-                ].contiguous()
+                q_ext = _all_gather_varlen_dim0(
+                    q_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
+                )[plan.local_start : q_ext_end].contiguous()
+                do_ext = _all_gather_varlen_dim0(
+                    grad_out_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
+                )[plan.local_start : q_ext_end].contiguous()
+                lse_ext = _all_gather_varlen_dim0(
+                    lse_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
+                )[plan.local_start : q_ext_end].contiguous()
+                delta_ext = _all_gather_varlen_dim0(
+                    delta_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
+                )[plan.local_start : q_ext_end].contiguous()
             dk, dv = cp_swa_bwd_dkv_triton(
                 q_ext,
                 k_local,
@@ -338,7 +417,7 @@ class _Hy41CPSwaHaloFn(torch.autograd.Function):
 
         if need_dsink:
             dsink_tok_all = _all_gather_varlen_dim0(
-                dsink_tok_local, plan.rank_lengths, ctx.cp_group
+                dsink_tok_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
             )
             dsink = cp_dsink_reduce_triton(dsink_tok_all)
             if dsink_tok_all.shape[0] > 0 and h_size > 0:
@@ -394,6 +473,10 @@ def _validate_cp_attention_inputs(
         )
     if k_local.shape[2] != q_local.shape[2]:
         raise ValueError(f"q/k head_dim mismatch: q={q_local.shape[2]}, k={k_local.shape[2]}")
+    if q_local.shape[2] < 1 or q_local.shape[2] > 256:
+        raise ValueError(f"d_qk must be in [1, 256], got {q_local.shape[2]}")
+    if v_local.shape[2] < 1 or v_local.shape[2] > 256:
+        raise ValueError(f"d_v must be in [1, 256], got {v_local.shape[2]}")
     if q_local.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError(f"q_local must have dtype bfloat16 or float32, got {q_local.dtype}")
     if k_local.dtype != q_local.dtype or v_local.dtype != q_local.dtype:
@@ -413,6 +496,8 @@ def _validate_cp_attention_inputs(
         raise TypeError(f"sinks must have dtype torch.float32, got {sinks.dtype}")
     if sinks.ndim != 1 or sinks.shape[0] != q_local.shape[1]:
         raise ValueError(f"sinks must have shape ({q_local.shape[1]},), got {tuple(sinks.shape)}")
+    if not q_local.is_cuda:
+        raise ValueError(f"q_local must be a CUDA tensor, got device {q_local.device}")
 
 
 def hy41_cp_swa_attention(
@@ -458,6 +543,8 @@ def cp_indexpool_compress_fp32(
     """
     if group_size != HY41_INDEX_KPOOL:
         raise ValueError(f"Hy4.1-flash IndexPool uses group_size=4, got {group_size}")
+    if not math.isfinite(float(eps)) or float(eps) <= 0.0:
+        raise ValueError(f"eps must be finite and > 0, got {eps}")
     if k_idx_local.ndim != 2 or k_idx_local.shape[0] != plan.local_len:
         raise ValueError(
             f"k_idx_local must have shape ({plan.local_len}, D_idx), got {tuple(k_idx_local.shape)}"
@@ -490,7 +577,9 @@ def cp_indexpool_compress_fp32(
 
     # Gather global sequence keys in canonical rank order so cross-rank 0-3 tail
     # tokens within a sample form exact 4-token groups identical to CP1.
-    k_all = _all_gather_varlen_dim0(k_idx_local.detach(), plan.rank_lengths, cp_group)
+    k_all = _all_gather_varlen_dim0(
+        k_idx_local.detach(), plan.rank_lengths, cp_group, cp_rank=plan.cp_rank
+    )
     group_starts, _ = plan.sample_indexpool_groups(dev, group_size=group_size)
     num_groups = int(group_starts.shape[0])
     if num_groups == 0:
@@ -517,7 +606,7 @@ def cp_indexpool_compress_fp32(
                 eps=eps,
             )
         else:
-            with torch.amp.autocast(device_type=dev.type, enabled=False):
+            with torch.no_grad(), torch.amp.autocast(device_type=dev.type, enabled=False):
                 offs = torch.arange(group_size, device=dev, dtype=torch.int64)[None, :]
                 tok_idx = local_starts[:, None] + offs
                 grouped = k_all[tok_idx].float()
@@ -530,7 +619,7 @@ def cp_indexpool_compress_fp32(
     else:
         local_groups = torch.empty((0, d_idx), device=dev, dtype=torch.float32)
 
-    return _all_gather_varlen_dim0(local_groups, g_lens, cp_group)
+    return _all_gather_varlen_dim0(local_groups, g_lens, cp_group, cp_rank=plan.cp_rank)
 
 
 def cp_indexpool_select_global(
@@ -559,6 +648,8 @@ def cp_indexpool_select_global(
     """
     if group_size != HY41_INDEX_KPOOL:
         raise ValueError(f"Hy4.1-flash IndexPool uses group_size=4, got {group_size}")
+    if int(prior_group_budget) < 0:
+        raise ValueError(f"prior_group_budget must be >= 0, got {prior_group_budget}")
     if q_idx_local.ndim != 3 or q_idx_local.shape[0] != plan.local_len:
         raise ValueError(
             f"q_idx_local must have shape ({plan.local_len}, H_idx, D_idx), "
@@ -602,7 +693,7 @@ def cp_indexpool_select_global(
                 q_idx_local.detach(), q_weights_local.detach(), group_keys_global.detach()
             )
         else:
-            with torch.amp.autocast(device_type=dev.type, enabled=False):
+            with torch.no_grad(), torch.amp.autocast(device_type=dev.type, enabled=False):
                 q_f = q_idx_local.float()
                 gk_f = group_keys_global.float()
                 head_scores = torch.einsum("qhd,gd->qhg", q_f, gk_f)
@@ -613,16 +704,17 @@ def cp_indexpool_select_global(
         scores = torch.empty((s_q, num_groups), device=dev, dtype=torch.float32)
 
     prior_slots = prior_group_budget * group_size
-    if num_groups > 0 and s_q > 0:
+    if num_groups > 0 and s_q > 0 and prior_group_budget > 0:
         cand = torch.arange(num_groups, device=dev, dtype=torch.int64)[None, :]
         valid_g = (cand >= q_sample_g0[:, None]) & (cand < own_gid[:, None])
         if buggy_rank_local_only:
             valid_g = valid_g & (group_starts[None, :] >= int(plan.local_start))
         masked_scores = scores.masked_fill(~valid_g, float("-inf"))
         k_sel = min(prior_group_budget, num_groups)
-        top_vals, top_g = torch.sort(masked_scores, dim=-1, descending=True, stable=True)
-        top_vals = top_vals[:, :k_sel]
-        top_g = top_g[:, :k_sel].masked_fill(top_vals == float("-inf"), -1)
+        _, top_g = torch.sort(masked_scores, dim=-1, descending=True, stable=True)
+        top_g = top_g[:, :k_sel]
+        sel_valid = valid_g.gather(1, top_g)
+        top_g = top_g.masked_fill(~sel_valid, -1)
         offs = torch.arange(group_size, device=dev, dtype=torch.int64)[None, None, :]
         safe_top_g = top_g.clamp(min=0)
         base_tok = group_starts[safe_top_g]
@@ -664,8 +756,12 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
         cp_group: Any,
         scale: float,
     ) -> tuple[Tensor, Tensor]:
-        k_global = _all_gather_varlen_dim0(k_local.detach(), plan.rank_lengths, cp_group)
-        v_global = _all_gather_varlen_dim0(v_local.detach(), plan.rank_lengths, cp_group)
+        k_global = _all_gather_varlen_dim0(
+            k_local.detach(), plan.rank_lengths, cp_group, cp_rank=plan.cp_rank
+        )
+        v_global = _all_gather_varlen_dim0(
+            v_local.detach(), plan.rank_lengths, cp_group, cp_rank=plan.cp_rank
+        )
         out_local, lse_local = cp_sparse_fwd_triton(
             q_local.detach(), k_global, v_global, sinks.detach(), indices_local, scale=scale
         )
@@ -731,11 +827,21 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
                 launched.append(CP_SPARSE_BWD_DQ_KERNEL_ID)
 
         if need_dk or need_dv:
-            q_global = _all_gather_varlen_dim0(q_local, plan.rank_lengths, ctx.cp_group)
-            do_global = _all_gather_varlen_dim0(grad_out_local, plan.rank_lengths, ctx.cp_group)
-            lse_global = _all_gather_varlen_dim0(lse_local, plan.rank_lengths, ctx.cp_group)
-            delta_global = _all_gather_varlen_dim0(delta_local, plan.rank_lengths, ctx.cp_group)
-            idx_global = _all_gather_varlen_dim0(indices_local, plan.rank_lengths, ctx.cp_group)
+            q_global = _all_gather_varlen_dim0(
+                q_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
+            )
+            do_global = _all_gather_varlen_dim0(
+                grad_out_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
+            )
+            lse_global = _all_gather_varlen_dim0(
+                lse_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
+            )
+            delta_global = _all_gather_varlen_dim0(
+                delta_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
+            )
+            idx_global = _all_gather_varlen_dim0(
+                indices_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
+            )
             dk, dv = cp_sparse_bwd_dkv_canonical_triton(
                 q_global,
                 k_local,
@@ -747,7 +853,15 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
                 k_rank_start=plan.local_start,
                 scale=ctx.scale,
             )
-            if s_k_local > 0 and h_size > 0 and q_global.shape[0] > 0:
+            has_local_hits = (
+                s_k_local > 0
+                and h_size > 0
+                and q_global.shape[0] > 0
+                and bool(
+                    ((idx_global >= plan.local_start) & (idx_global < plan.local_end)).any().item()
+                )
+            )
+            if has_local_hits:
                 launched.append(
                     "rl_engine.backends.shared.triton.hy41_flash.cp_attn."
                     "_hy41_cp_sparse_bwd_dkv_canonical_kernel"
@@ -755,7 +869,7 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
 
         if need_dsink:
             dsink_tok_all = _all_gather_varlen_dim0(
-                dsink_tok_local, plan.rank_lengths, ctx.cp_group
+                dsink_tok_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
             )
             dsink = cp_dsink_reduce_triton(dsink_tok_all)
             if dsink_tok_all.shape[0] > 0 and h_size > 0:
@@ -805,6 +919,14 @@ def hy41_cp_sparse_attention(
         raise ValueError(
             f"indices_local device {indices_local.device} != q_local device {q_local.device}"
         )
+    if indices_local.numel() > 0:
+        lo = int(indices_local.min().item())
+        hi = int(indices_local.max().item())
+        if lo < -1 or hi >= plan.total_len:
+            raise ValueError(
+                f"indices_local entries must be in [-1, {plan.total_len - 1}], "
+                f"got min={lo}, max={hi}"
+            )
     resolved_scale = q_local.shape[-1] ** (-0.5) if scale is None else float(scale)
     out, lse = _Hy41CPSparseMlaFn.apply(
         q_local, k_local, v_local, sinks, indices_local, plan, cp_group, resolved_scale

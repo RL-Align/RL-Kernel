@@ -153,7 +153,29 @@ def test_hy41_cp_indexpool_validation_and_autocast_off_cpu():
     with pytest.raises(ValueError, match="group_keys_global"):
         cp_indexpool_select_global(q_idx, qw, gk_ref[:, :-2], plan=plan, prior_group_budget=4)
 
-    # CPU BF16 autocast must not downcast IndexPool compression or selection!
+    # CPU BF16 autocast must not downcast IndexPool compression or selection, and CPU
+    # fallback must return requires_grad=False matching CUDA!
+    vp_req = vp_w.clone().requires_grad_(True)
+    gk_req = cp_indexpool_compress_fp32(k_idx, vp_req, gp_w, pb, nw, plan=plan)
+    assert not gk_req.requires_grad
+
+    # Direct Hy41CPShardPlan.__post_init__, eps <= 0, and prior_group_budget < 0 fail closed.
+    with pytest.raises(ValueError, match="cu_seqlens"):
+        Hy41CPShardPlan(
+            cp_rank=0,
+            cp_world_size=2,
+            rank_lengths=(4, 6),
+            rank_starts=(0, 4),
+            total_len=10,
+            cu_seqlens=(0, 8),
+        )
+    with pytest.raises(ValueError, match="eps"):
+        cp_indexpool_compress_fp32(k_idx, vp_w, gp_w, pb, nw, plan=plan, eps=0.0)
+    with pytest.raises(ValueError, match="eps"):
+        cp_indexpool_compress_fp32(k_idx, vp_w, gp_w, pb, nw, plan=plan, eps=-1e-5)
+    with pytest.raises(ValueError, match="prior_group_budget"):
+        cp_indexpool_select_global(q_idx, qw, gk_ref, plan=plan, prior_group_budget=-1)
+
     sel_ref = cp_indexpool_select_global(q_idx, qw, gk_ref, plan=plan, prior_group_budget=4)
     with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
         gk_ac = cp_indexpool_compress_fp32(k_idx, vp_w, gp_w, pb, nw, plan=plan)
@@ -771,3 +793,65 @@ def test_hy41_cp_validation_empty_telemetry_and_grid_y_guard():
         cp_indexpool_compress_triton(k_ip, gs_ip, vp_ip.cpu(), gp_ip, pb_ip, nw_ip)
     with pytest.raises(ValueError, match="device"):
         cp_indexpool_compress_fp32(k_ip, vp_ip, gp_ip, pb_ip, nw_ip.cpu(), plan=plan_ip)
+
+    # Proactive hardening regressions: non-power-of-2 MLA D_QK=192/D_V=96, group_token_starts
+    # bounds, int64->int32 index wraparound, k_rank_start<0, sinks=-inf no NaN, empty local_k!
+    from rl_engine.backends.shared.triton.hy41_flash.cp_attn import (
+        cp_sparse_bwd_dkv_canonical_triton,
+    )
+
+    with pytest.raises(ValueError, match="group_token_starts"):
+        cp_indexpool_compress_triton(
+            k_ip, torch.tensor([6], device=dev, dtype=torch.int64), vp_ip, gp_ip, pb_ip, nw_ip
+        )
+    with pytest.raises(ValueError, match="eps"):
+        cp_indexpool_compress_triton(k_ip, gs_ip, vp_ip, gp_ip, pb_ip, nw_ip, eps=0.0)
+
+    # Non-power-of-2 MLA head dims (D_QK=192, D_V=96) work cleanly on both SWA and Sparse!
+    plan_np2 = Hy41CPShardPlan.even(16, 0, 1)
+    q_np2 = torch.randn(16, 4, 192, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    k_np2 = torch.randn(16, 4, 192, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    v_np2 = torch.randn(16, 4, 96, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    s_np2 = torch.zeros(4, device=dev, dtype=torch.float32, requires_grad=True)
+    out_np2, lse_np2 = hy41_cp_swa_attention(
+        q_np2, k_np2, v_np2, s_np2, plan=plan_np2, return_lse=True
+    )
+    assert out_np2.shape == (16, 4, 96) and torch.isfinite(out_np2).all()
+    out_np2.sum().backward()
+    assert torch.isfinite(q_np2.grad).all() and torch.isfinite(v_np2.grad).all()
+
+    # Out-of-range / int64-wraparound indices and k_rank_start < 0 fail closed!
+    with pytest.raises(ValueError, match="indices_local"):
+        hy41_cp_sparse_attention(
+            q,
+            k,
+            v,
+            sinks,
+            torch.tensor([[2**32], [0], [0], [0]], device=dev, dtype=torch.int64),
+            plan=plan_small,
+        )
+    with pytest.raises(ValueError, match="k_rank_start"):
+        cp_sparse_bwd_dkv_canonical_triton(
+            q,
+            k,
+            v,
+            v,
+            torch.zeros((4, 4), device=dev),
+            torch.zeros((4, 4), device=dev),
+            torch.full((4, 4), -1, device=dev, dtype=torch.int32),
+            k_rank_start=-1,
+            scale=0.1,
+        )
+
+    # sinks=-inf with all -1 sparse indices returns finite 0 (no NaN) & omits dkv telemetry!
+    q_s = torch.randn(4, 4, 64, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    k_s = torch.randn_like(q_s, requires_grad=True)
+    v_s = torch.randn_like(q_s, requires_grad=True)
+    s_ninf = torch.full((4,), float("-inf"), device=dev, dtype=torch.float32, requires_grad=True)
+    all_neg1 = torch.full((4, 8), -1, device=dev, dtype=torch.int32)
+    reset_backward_runtime()
+    o_s = hy41_cp_sparse_attention(q_s, k_s, v_s, s_ninf, all_neg1, plan=plan_small)
+    assert torch.isfinite(o_s).all() and float(o_s.abs().max().item()) == 0.0
+    o_s.sum().backward()
+    snap = snapshot_backward_runtime()
+    assert "_hy41_cp_sparse_bwd_dkv_canonical_kernel" not in str(snap)
