@@ -13,6 +13,9 @@ from rl_engine.integrations.common import inkling2_strict_env as strict_env
 
 MILES_REVISION = "1e1d3fe833fcd79c072c35149a56937536492559"
 RECIPE_SCRIPT = "scripts/run_inkling2_mini.py"
+# The recipe turns the prefix cache off, so Miles' default cache-aware policy finds no
+# cache hits and can overload one engine, up to the memory limit of its GPU.
+ROUTER_POLICY = "round_robin"
 # Do not invoke the upstream prepare() path: it downloads an unpinned revision.
 # CUDA native and strict both run this entry with the same arguments; strict
 # differs only in the RL_KERNEL_INKLING2_* environment (inkling2_strict_env).
@@ -45,11 +48,11 @@ def plan(
     expert group over all GPUs. A smaller degree is passed to the CUDA recipe as
     one extra argument and leaves ``gpus // ep`` replicas of every expert.
 
-    CUDA: both modes run the pinned upstream recipe unchanged (same argv,
-    same ``recipe_sha256``); strict only adds the strict worker environment,
-    which ``launch`` records in ``run.json``. ROCm still needs a separately
-    qualified worker launcher because the upstream recipe hardcodes FA4; it
-    consumes this same explicit manifest.
+    CUDA: both modes run the pinned upstream recipe script with ``ROUTER_POLICY``
+    as an extra argument (same argv, same ``recipe_sha256``); strict only adds
+    the strict worker environment, which ``launch`` records in ``run.json``. ROCm
+    still needs a separately qualified worker launcher because the upstream recipe
+    hardcodes FA4; it consumes this same explicit manifest.
     """
     if platform not in ("cuda", "rocm") or mode not in ("native", "strict"):
         raise ValueError("unknown platform or execution mode")
@@ -89,6 +92,7 @@ def plan(
         algorithm="grpo",
         ep=ep,
         rollout_tp=1,
+        router_policy=ROUTER_POLICY,
         prompts=32,
         samples=8,
         response_length=4096,
@@ -119,6 +123,8 @@ def plan(
             str(model_dir),
             str(data_dir),
             str(output_dir),
+            "--sglang-router-policy",
+            ROUTER_POLICY,
         ]
         if ep != gpus:
             argv += ["--expert-model-parallel-size", str(ep)]

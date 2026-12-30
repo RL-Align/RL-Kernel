@@ -104,7 +104,8 @@ and torch as arm A.
 
 The recipe itself, `inkling2_recipe.py --platform cuda --mode strict --ep 4|2 --steps 10 --arith v3
 --execute` (plus `--dump-details` for the bit count). The recipe does not set
-`RL_KERNEL_INKLING2_DETERMINISTIC`, so this is its default gradient path:
+`RL_KERNEL_INKLING2_DETERMINISTIC`, so this is its default gradient path. These two runs were made
+before the recipe passed `--sglang-router-policy round_robin`; they used Miles' default router:
 
 | Measure | EP4 | EP2 |
 | --- | --- | --- |
@@ -118,12 +119,11 @@ The recipe itself, `inkling2_recipe.py --platform cuda --mode strict --ep 4|2 --
 | Rollout / training time, medians of the same steps | 449.0 s / 48.8 s | 396.9 s / 50.6 s |
 | Peak GPU memory, busiest GPU / the other seven | 177.3 GiB / 115.9 GiB | 177.6 GiB / 114.7 GiB |
 
-The recipe sets no router policy and has no option for one. With Miles' default, one of the eight
-engines processed 34% (EP4) and 33% (EP2) of the rollout tokens, and its GPU came within 2 GiB of
-the card's 179 GiB. The [design page](../architecture/inkling2-design.md) asks for
-`--sglang-router-policy round_robin`; the end-to-end runs below used it, had 12% to 13% on every
-engine and stayed below 126 GiB. The recipe also leaves decode CUDA
-graphs off, so its rollout times do not compare with the runs below.
+With Miles' default router, one of the eight engines processed 34% (EP4) and 33% (EP2) of the
+rollout tokens, and its GPU came within 2 GiB of the card's 179 GiB. The end-to-end runs below used
+`round_robin`, had 12% to 13% on every engine and stayed below 126 GiB; the recipe now passes
+`round_robin` in both arms and records it as `router_policy` in `run.json`. The recipe leaves decode
+CUDA graphs off, so its rollout times do not compare with the runs below.
 
 With `RL_KERNEL_INKLING2_DETERMINISTIC=1`, `round_robin` and decode CUDA graphs, launched without
 the recipe script, 3 steps per arm:

@@ -52,6 +52,18 @@ def test_expert_parallel_degree(tmp_path):
         plan(*args, platform="rocm", mode="strict", steps=200, ep=4, qualified_entry="w.py")
 
 
+def test_both_arms_route_round_robin(tmp_path):
+    args = (tmp_path, tmp_path, tmp_path, tmp_path / "out")
+    for mode in ("native", "strict"):
+        for ep in (2, 4, 8):
+            run = plan(*args, platform="cuda", mode=mode, steps=10, ep=ep)
+            # argv: python -c ENTRY gpus steps model data output, then the extra Miles arguments
+            extra = run["argv"][8:]
+            assert extra[:2] == ["--sglang-router-policy", "round_robin"]
+            assert extra.count("--sglang-router-policy") == 1
+            assert run["manifest"]["router_policy"] == "round_robin"
+
+
 def test_launch_environment_drops_inherited_strict_variables():
     base = {
         strict_env.STRICT: "1",
