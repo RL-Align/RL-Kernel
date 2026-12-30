@@ -250,6 +250,8 @@ def test_rounding_points(width: int, seed: int) -> None:
 
     # The final output is counted against FP64 that starts from the SiLU output of the operator:
     # one SiLU value that rounds the other way shifts every output of its row.
+    # The 1 % limit on it holds for these random weights, not for every checkpoint: do not reuse it
+    # in a test on published weights.
     from_activated = activated.double() @ weight_out.double().T
     counts = {
         "SiLU output": _changed(activated, reference["hidden"]).mean().item(),
