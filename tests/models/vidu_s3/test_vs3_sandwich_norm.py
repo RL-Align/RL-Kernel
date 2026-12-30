@@ -284,3 +284,36 @@ def test_pro_norm_refuses_other_widths():
     for hidden in (64, 384):
         with pytest.raises(ValueError, match="power-of-two"):
             sn.pro_norm(_rand(4, hidden))
+
+
+@pytest.mark.parametrize("hidden", [0, 64])
+def test_pro_norm_refuses_a_width_below_one_strip(hidden):
+    with pytest.raises(ValueError, match="power-of-two width"):
+        _sn().pro_norm(torch.zeros(2, hidden, dtype=BF))
+
+
+def test_pro_norm_trains_on_the_cpu():
+    x = torch.randn(5, 256, generator=torch.Generator().manual_seed(1)).to(BF)
+    g = torch.randn(5, 256, generator=torch.Generator().manual_seed(2)).to(BF)
+    leaf = x.clone().requires_grad_(True)
+    _sn().rms_norm(leaf, order="pro").backward(g)
+    ref = x.double().requires_grad_(True)
+    (ref * torch.rsqrt(ref.square().mean(-1, keepdim=True) + 1e-6)).backward(g.double())
+    assert (leaf.grad.double() - ref.grad).norm() / ref.grad.norm() < 1e-2
+    one = x[2:3].clone().requires_grad_(True)
+    _sn().rms_norm(one, order="pro").backward(g[2:3])
+    assert leaf.grad.dtype == BF and torch.equal(one.grad, leaf.grad[2:3])
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_pro_norm_runs_on_a_gpu_that_is_not_the_current_one():
+    x, table = _rand(9, H, seed=3), _table(3)
+    index = torch.arange(9, device="cuda") % 3
+    want = _grads(lambda a, t: _sn().modulate(a, t, index, 0, order="pro"), x, table)
+    far = _grads(
+        lambda a, t: _sn().modulate(a, t, index.to("cuda:1"), 0, order="pro"),
+        x.to("cuda:1"),
+        table.to("cuda:1"),
+    )
+    assert torch.cuda.current_device() == 0
+    assert all(torch.equal(a, b.to("cuda:0")) for a, b in zip(want, far, strict=True))
