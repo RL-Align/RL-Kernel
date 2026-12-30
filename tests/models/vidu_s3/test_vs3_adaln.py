@@ -169,3 +169,13 @@ def test_bias_gradient_keeps_the_bias_device_and_dtype(device, dtype):
     got = run(b.clone().to(device, dtype).requires_grad_(True))
     assert (got.device.type, got.dtype) == (device, dtype)
     assert torch.equal(got.to("cuda", BF), run(b.cuda().requires_grad_(True)))
+
+
+def test_cpu_weights_train_but_a_temb_gradient_is_refused():
+    temb, w, b = _proj()
+    w, b = w.requires_grad_(True), b.requires_grad_(True)
+    _adaln().step_table(temb, w, b, fp32_silu=True).sum().backward()
+    assert w.grad is not None and b.grad is not None
+    table = _adaln().step_table(temb.requires_grad_(True), w, b, fp32_silu=True)
+    with pytest.raises(RuntimeError, match="weight must be on CUDA"):
+        table.sum().backward()
