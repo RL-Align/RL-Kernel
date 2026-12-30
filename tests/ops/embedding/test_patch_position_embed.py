@@ -47,7 +47,7 @@ def test_patch_embed(monkeypatch):
     assert 0.8 < reference.square().mean().sqrt() < 1.25
 
     def fp32_output():
-        return ops.wan_token_linear(patches, weight.flatten(1), bias, out_dtype=torch.float32)
+        return ops.token_linear(patches, weight.flatten(1), bias, out_dtype=torch.float32)
 
     fp32 = fp32_output()
     assert _within_fp32_reduction_tier(fp32, reference)
@@ -57,13 +57,21 @@ def test_patch_embed(monkeypatch):
         output = ops.patch_embed(patches, weight.contiguous(memory_format=layout), bias)
         assert output.dtype == BF16 and torch.equal(output, fp32.to(BF16))
 
-    linear = ops.wan_token_linear
+    linear, options = ops.token_linear, []
+    monkeypatch.setattr(
+        ops, "token_linear", lambda *args, **kw: options.append(kw) or linear(*args, **kw)
+    )
+    ops.patch_embed(patches, weight, bias)
+    assert options == [{"fixed_tile": True}]
+
     wrong_linears = {
         "bias dropped": lambda x, w, b, **kw: linear(x, w, None, **kw),
-        "bias after the cast": lambda x, w, b, out_dtype=BF16: (linear(x, w) + b).to(out_dtype),
+        "bias after the cast": lambda x, w, b, out_dtype=BF16, **kw: (linear(x, w, **kw) + b).to(
+            out_dtype
+        ),
     }
     for name, wrong in wrong_linears.items():
-        monkeypatch.setattr(ops, "wan_token_linear", wrong)
+        monkeypatch.setattr(ops, "token_linear", wrong)
         assert not _within_fp32_reduction_tier(fp32_output(), reference), name
         assert not torch.equal(ops.patch_embed(patches, weight, bias), fp32.to(BF16)), name
 

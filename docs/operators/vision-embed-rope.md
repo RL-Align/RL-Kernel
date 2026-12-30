@@ -42,7 +42,7 @@ All are plain functions and are not in the kernel registry. Their arithmetic run
 
 | Function | Backend | Without CUDA |
 | --- | --- | --- |
-| `patch_embed`, `patch_position_embed` | `wan_token_linear` (QUACK or Triton) | `ValueError`, no fallback |
+| `patch_embed`, `patch_position_embed` | `token_linear` with `fixed_tile=True` (Triton) | `ValueError`, no fallback |
 | The others | PyTorch (tested on CPU and CUDA) | Run |
 
 ## Tensor Contract
