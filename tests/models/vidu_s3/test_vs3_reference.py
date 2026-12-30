@@ -180,6 +180,25 @@ def test_apply_rotary_split_half_and_tail_passthrough():
     torch.testing.assert_close(out[..., 16:32], second * c + first * s)
 
 
+def test_fused_rotary_equals_the_exact_fma_and_has_a_backward():
+    """``torch.nextafter`` inside ``fma_f32`` has no backward in PyTorch 2.10."""
+    g = torch.Generator().manual_seed(3)
+    a, b, c = (torch.randn(4096, generator=g) for _ in range(3))
+    a[0], b[0], c[0] = 205 / 128, 10475530 * 2.0**-48, 1 + 2**-8  # rounds twice without the fix
+    a[1], b[1], c[1] = 0.0, -1.0, -0.0
+    dy = torch.randn(4096, generator=g)
+    leaves = [t.clone().requires_grad_() for t in (a, b, c)]
+    out = rope._fma_with_grad(*leaves)
+    assert torch.equal(out.view(torch.int32), rope.fma_f32(a, b, c).view(torch.int32))
+    assert out[0].item() == 1 + 2**-8 + 2**-23
+    da, db, dc = torch.autograd.grad(out, leaves, dy)
+    assert torch.equal(da, dy * b) and torch.equal(db, dy * a) and torch.equal(dc, dy)
+    x = torch.randn(5, 2, 32, generator=g).to(torch.bfloat16).requires_grad_()
+    p = temporal_rotary(0, 5, 32, "cpu", mode="pow")
+    apply_rotary(x, p, fused=True).float().sum().backward()
+    assert x.grad.isfinite().all() and x.grad.any()
+
+
 def test_apply_rotary_low_precision_and_fused_close_to_default():
     torch.manual_seed(1)
     x = torch.randn(6, 2, 128).to(BF)
