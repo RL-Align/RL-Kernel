@@ -19,10 +19,24 @@ rotation with the sine negated::
 
     grad_x = grad_out * cos - rotate_half(grad_out) * sin
 
-which the same kernel produces when called with ``sin_sign = -1``.
+which the same kernel produces when called with the backward path.
+
+Performance notes:
+- One fused kernel launch evaluates the trig once per token position and loops
+  over the heads inside the program. No cos/sin table allocation or transpose
+  copy is made per call.
+- The frequency table is cached per (device, head_dim, theta, angle_form).
+- ``angle_form="divide"`` uses exact IEEE division (``tl.div_rn``) and disables
+  FMA contraction to match RLinf's eager forward bytewise output. Its backward
+  computes the inverse rotation in FP32 and rounds once to the input dtype.
+  Divide requires an explicit layout (``"bhsd"`` or ``"bshd"``).
+- The historical ``inverse`` path keeps default fusion; backward negates via
+  ``sin = sin * -1.0`` to preserve its pre-row-10 bit pattern.
 """
 
 from __future__ import annotations
+
+from functools import lru_cache
 
 import torch
 import triton
@@ -33,149 +47,314 @@ from torch import Tensor
 @triton.jit
 def _rope_kernel(
     x_ptr,  # [n_rows, D] flattened input
-    cos_ptr,  # [S, HALF] fp32 cosine cache
-    sin_ptr,  # [S, HALF] fp32 sine cache
+    positions_ptr,  # [table_len] flattened positions
+    freq_ptr,  # [HALF] fp32 frequency table
     out_ptr,  # [n_rows, D] output
-    n_rows,
-    S,
-    SIN_SIGN: tl.constexpr,  # +1.0 forward, -1.0 backward
+    n_tokens,
+    heads,
+    seq_len,
+    table_len,
     HALF: tl.constexpr,  # D // 2, power-of-two block width
+    DIVIDE: tl.constexpr,
+    LAYOUT: tl.constexpr,  # 0 = BSHD/flat, 1 = BHSD
+    BACKWARD: tl.constexpr,
     stride_row,
     stride_d,
 ):
-    """One program per row (a single [B, H, S] token vector of width D)."""
-    row = tl.program_id(0)
-    if row >= n_rows:
+    """One program per token; loads x/cos/sin once and loops over heads."""
+    token = tl.program_id(0)
+    if token >= n_tokens:
         return
 
-    # Row layout is [..., S, D] contiguous, so the sequence index is row % S.
-    seq_idx = row % S
+    pos_idx = token % table_len
+    pos = tl.load(positions_ptr + pos_idx).to(tl.float32)
     d = tl.arange(0, HALF)
-    cos = tl.load(cos_ptr + seq_idx * HALF + d)
-    sin = tl.load(sin_ptr + seq_idx * HALF + d) * SIN_SIGN
-
-    base = row * stride_row
-    x1 = tl.load(x_ptr + base + d * stride_d).to(tl.float32)
-    x2 = tl.load(x_ptr + base + (d + HALF) * stride_d).to(tl.float32)
-
-    out1 = x1 * cos - x2 * sin
-    out2 = x2 * cos + x1 * sin
+    freq = tl.load(freq_ptr + d)
+    if DIVIDE:
+        # RLinf evaluates ``pos / timescale``; Triton's default ``/`` lowers to
+        # an approximate divide on CUDA and is not byte-identical to torch.
+        angles = tl.div_rn(pos, freq)
+    else:
+        angles = pos * freq
+    cos = tl.cos(angles)
+    sin = tl.sin(angles)
+    if BACKWARD:
+        # Use a multiply so the historical inverse path keeps its exact
+        # pre-row-10 fusion pattern; unary negation changed BF16/FP32 bits.
+        sin = sin * -1.0
 
     out_dtype = out_ptr.dtype.element_ty
-    tl.store(out_ptr + base + d * stride_d, out1.to(out_dtype))
-    tl.store(out_ptr + base + (d + HALF) * stride_d, out2.to(out_dtype))
+    for h in range(0, heads):
+        if LAYOUT == 0:
+            row = token * heads + h
+        else:
+            row = (token // seq_len) * (heads * seq_len) + h * seq_len + (token % seq_len)
+        base = row * stride_row
+        x1 = tl.load(x_ptr + base + d * stride_d).to(tl.float32)
+        x2 = tl.load(x_ptr + base + (d + HALF) * stride_d).to(tl.float32)
+
+        out1 = (x1 * cos - x2 * sin).to(out_dtype)
+        out2 = (x2 * cos + x1 * sin).to(out_dtype)
+
+        tl.store(out_ptr + base + d * stride_d, out1)
+        tl.store(out_ptr + base + (d + HALF) * stride_d, out2)
 
 
-def _build_cos_sin(positions: Tensor, half: int, theta: float, device: torch.device):
-    """fp32 cos/sin caches of shape [S, half], identical math to NativeRoPEOp."""
-    inv_freq = 1.0 / (theta ** (torch.arange(0, half, dtype=torch.float32, device=device) / half))
-    pos = positions.to(device=device, dtype=torch.float32).reshape(-1, 1)
-    freqs = pos * inv_freq  # [S, half]
-    return freqs.cos().contiguous(), freqs.sin().contiguous()
+_ANGLE_FORMS = ("inverse", "divide")
+_LAYOUTS = ("auto", "bhsd", "bshd")
 
 
-def _launch_rope(x: Tensor, cos: Tensor, sin: Tensor, S: int, sin_sign: float) -> Tensor:
-    D = x.shape[-1]
-    half = D // 2
-    x_2d = x.contiguous().reshape(-1, D)
-    n_rows = x_2d.shape[0]
-
-    out = torch.empty_like(x_2d)
-    grid = (n_rows,)
-    _rope_kernel[grid](
-        x_2d,
-        cos,
-        sin,
-        out,
-        n_rows,
-        S,
-        SIN_SIGN=float(sin_sign),
-        HALF=half,
-        stride_row=x_2d.stride(0),
-        stride_d=x_2d.stride(1),
-    )
-    return out.reshape(x.shape)
+def _validate_rope_options(angle_form: str, layout: str) -> None:
+    if angle_form not in _ANGLE_FORMS:
+        raise ValueError(f"angle_form must be one of {_ANGLE_FORMS}, got {angle_form!r}")
+    if layout not in _LAYOUTS:
+        raise ValueError(f"layout must be one of {_LAYOUTS}, got {layout!r}")
+    if angle_form == "divide" and layout == "auto":
+        raise ValueError("angle_form='divide' requires an explicit layout: 'bhsd' or 'bshd'")
 
 
-def _rope_table(x: Tensor, positions: Tensor, theta: float) -> tuple[Tensor, Tensor, Tensor, int]:
-    """Build (x_2d, cos, sin, table_len) for [S] or [B, S] positions.
+def _resolve_layout(x: Tensor, positions: Tensor, layout: str) -> str:
+    if layout != "auto":
+        return layout
+    if positions.dim() == 1 and x.dim() == 4 and x.shape[1] == positions.shape[0]:
+        if x.shape[-2] != positions.shape[0]:
+            return "bshd"
+        return "bhsd"
+    if (
+        positions.dim() == 2
+        and x.ndim >= 3
+        and x.shape[0] == positions.shape[0]
+        and x.shape[1] == positions.shape[1]
+        and x.shape[-2] != positions.shape[1]
+    ):
+        return "bshd"
+    return "bhsd"
 
-    ``[B, H, S, D]`` + ``[B, S]`` is permuted to ``[H, B, S, D]`` so the existing
-    ``row % table_len`` index equals ``b * S + s``.
-    """
+
+@lru_cache(maxsize=64)
+def _freq_table(
+    device: torch.device,
+    half: int,
+    theta: float,
+    angle_form: str,
+) -> Tensor:
+    """Cached FP32 frequency table (timescale for divide, inverse freq otherwise)."""
+    # inference_mode(False) keeps a cache populated during inference reusable
+    # by later training calls (inference tensors cannot be saved for backward).
+    with torch.inference_mode(False), torch.no_grad():
+        if angle_form == "divide":
+            head_dim = 2 * half
+            freq_exponents = (2.0 / head_dim) * torch.arange(
+                0, half, dtype=torch.float32, device=device
+            )
+            return (theta**freq_exponents).contiguous()
+        inv_freq = 1.0 / (
+            theta ** (torch.arange(0, half, dtype=torch.float32, device=device) / half)
+        )
+        return inv_freq.contiguous()
+
+
+def _num_warps(half: int) -> int:
+    """One lane per element when possible; capped for wide head dimensions."""
+    return max(1, min(4, half // 32))
+
+
+def _rope_geometry(
+    x: Tensor, positions: Tensor, layout: str
+) -> tuple[str, int, int, int, int, int]:
+    """Validate inputs and return (layout, layout_mode, heads, seq_len, table_len, n_tokens)."""
+    layout = _resolve_layout(x, positions, layout)
     D = x.shape[-1]
     if D % 2 != 0:
         raise ValueError(f"RoPE head_dim must be even, got {D}")
     if positions.dim() == 1:
-        table_len = int(positions.shape[0])
-        n_rows = x.numel() // D
-        if n_rows % table_len != 0:
-            raise ValueError(
-                f"row count {n_rows} not divisible by seq length {table_len}; "
-                "expected a [..., S, D] contiguous layout."
-            )
-        x_2d = x.contiguous().reshape(-1, D)
-        cos, sin = _build_cos_sin(positions, D // 2, float(theta), x.device)
-        return x_2d, cos, sin, table_len
+        seq_len = int(positions.shape[0])
+        table_len = seq_len
+        if layout == "bshd" and x.dim() == 4:
+            batch, seq, heads, _ = x.shape
+            if seq != seq_len:
+                raise ValueError(
+                    f"positions {tuple(positions.shape)} is incompatible with x {tuple(x.shape)}; "
+                    f"expected sequence length {seq_len} on dim 1 for layout='bshd'"
+                )
+            n_tokens = int(batch) * seq_len
+            return layout, 0, int(heads), seq_len, table_len, n_tokens
+        if x.dim() == 4:
+            if x.shape[2] != seq_len:
+                raise ValueError(
+                    f"positions {tuple(positions.shape)} is incompatible with x {tuple(x.shape)}; "
+                    "expected a [B, H, S, D] layout"
+                )
+            batch, heads = x.shape[0], x.shape[1]
+            n_tokens = int(batch) * seq_len
+            return layout, 1, int(heads), seq_len, table_len, n_tokens
+        if x.dim() in (2, 3):
+            n_rows = x.numel() // D
+            if n_rows % seq_len != 0:
+                raise ValueError(
+                    f"row count {n_rows} not divisible by seq length {seq_len}; "
+                    "expected a [..., S, D] contiguous layout."
+                )
+            return layout, 0, 1, seq_len, table_len, int(n_rows)
+        raise ValueError(
+            f"positions {tuple(positions.shape)} is incompatible with x {tuple(x.shape)}; "
+            "expected a [..., S, D] layout"
+        )
+
     if positions.dim() != 2:
         raise ValueError(f"positions must be [S] or [B, S], got shape {tuple(positions.shape)}")
-    batch, seq = positions.shape
-    if x.shape[0] != batch or x.shape[-2] != seq:
+    batch, seq_len = positions.shape
+    batch, seq_len = int(batch), int(seq_len)
+    table_len = batch * seq_len
+    if layout == "bshd":
+        if x.ndim not in (3, 4) or x.shape[0] != batch or x.shape[1] != seq_len:
+            raise ValueError(
+                f"positions {tuple(positions.shape)} is incompatible with x {tuple(x.shape)}; "
+                "expected x [B, S, ..., D] for layout='bshd'"
+            )
+        heads = int(x.shape[2]) if x.ndim == 4 else 1
+        return layout, 0, heads, seq_len, table_len, batch * seq_len
+    if x.ndim not in (3, 4) or x.shape[0] != batch or x.shape[-2] != seq_len:
         raise ValueError(
             f"positions {tuple(positions.shape)} is incompatible with x {tuple(x.shape)}; "
             "expected x [B, ..., S, D]"
         )
-    if x.dim() == 4:
-        x_2d = x.permute(1, 0, 2, 3).contiguous().reshape(-1, D)
-    elif x.dim() == 3:
-        x_2d = x.contiguous().reshape(-1, D)
-    else:
+    heads = int(x.shape[1]) if x.ndim == 4 else 1
+    return layout, 1, heads, seq_len, table_len, batch * seq_len
+
+
+def _prepare_rope(
+    x: Tensor,
+    positions: Tensor,
+    theta: float,
+    angle_form: str,
+    layout: str,
+) -> tuple[Tensor, Tensor, int, int, int, int, int, int]:
+    """Validate and build compact metadata/frequency table for kernel launch."""
+    _validate_rope_options(angle_form, layout)
+    (
+        layout,
+        layout_mode,
+        heads,
+        seq_len,
+        table_len,
+        n_tokens,
+    ) = _rope_geometry(x, positions, layout)
+    D = x.shape[-1]
+    positions_flat = positions.to(device=x.device).contiguous().reshape(-1)
+    if positions_flat.numel() != table_len:
         raise ValueError(
-            f"RoPE [B, S] positions require x [B, S, D] or [B, H, S, D], got {x.dim()}D"
+            f"positions {tuple(positions.shape)} is incompatible with x {tuple(x.shape)}"
         )
-    table_len = batch * seq
-    if x_2d.shape[0] % table_len != 0:
-        raise ValueError(f"row count {x_2d.shape[0]} not divisible by B*S={table_len}")
-    cos, sin = _build_cos_sin(positions.reshape(-1), D // 2, float(theta), x.device)
-    return x_2d, cos, sin, table_len
+    freq = _freq_table(x.device, D // 2, float(theta), angle_form)
+    return positions_flat, freq, layout_mode, heads, seq_len, table_len, n_tokens, D
 
 
-def _restore_rope(out_2d: Tensor, x: Tensor, positions: Tensor) -> Tensor:
-    if positions.dim() == 1 or x.dim() != 4:
-        return out_2d.reshape(x.shape)
-    heads, batch, seq, dim = x.shape[1], x.shape[0], x.shape[2], x.shape[3]
-    return out_2d.reshape(heads, batch, seq, dim).permute(1, 0, 2, 3).contiguous()
+def _launch_rope(
+    x: Tensor,
+    positions_flat: Tensor,
+    freq: Tensor,
+    *,
+    layout_mode: int,
+    heads: int,
+    seq_len: int,
+    table_len: int,
+    n_tokens: int,
+    D: int,
+    angle_form: str,
+    backward: bool,
+) -> Tensor:
+    half = D // 2
+    x_rows = x.contiguous().reshape(-1, D)
+    if n_tokens == 0:
+        return torch.empty_like(x).contiguous()
+
+    out_rows = torch.empty_like(x_rows)
+    _rope_kernel[(n_tokens,)](
+        x_rows,
+        positions_flat,
+        freq,
+        out_rows,
+        n_tokens,
+        heads,
+        seq_len,
+        table_len,
+        HALF=half,
+        DIVIDE=angle_form == "divide",
+        LAYOUT=layout_mode,
+        BACKWARD=bool(backward),
+        stride_row=x_rows.stride(0),
+        stride_d=x_rows.stride(1),
+        num_warps=_num_warps(half),
+        # RLinf's eager rotation rounds both products before the add/sub.
+        # Contracting them into one FMA changes 1 ULP in some BF16 outputs.
+        # The historical inverse path keeps Triton's default fusion.
+        enable_fp_fusion=angle_form != "divide",
+    )
+    return out_rows.reshape(x.shape)
 
 
 class _RoPEFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: Tensor, positions: Tensor, theta: float) -> Tensor:
-        x_2d, cos, sin, table_len = _rope_table(x, positions, theta)
-        ctx.save_for_backward(cos, sin)
-        ctx.seq_len = table_len
-        ctx.x_shape = tuple(x.shape)
-        ctx.pos_dim = positions.dim()
-        out_2d = _launch_rope(x_2d, cos, sin, table_len, sin_sign=1.0)
-        return _restore_rope(out_2d, x, positions)
+    def forward(
+        ctx,
+        x: Tensor,
+        positions: Tensor,
+        theta: float,
+        angle_form: str,
+        layout: str,
+    ) -> Tensor:
+        (
+            positions_flat,
+            freq,
+            layout_mode,
+            heads,
+            seq_len,
+            table_len,
+            n_tokens,
+            D,
+        ) = _prepare_rope(x, positions, theta, angle_form, layout)
+        ctx.save_for_backward(positions_flat, freq)
+        ctx.layout_mode = layout_mode
+        ctx.heads = heads
+        ctx.seq_len = seq_len
+        ctx.table_len = table_len
+        ctx.n_tokens = n_tokens
+        ctx.D = D
+        ctx.angle_form = angle_form
+        return _launch_rope(
+            x,
+            positions_flat,
+            freq,
+            layout_mode=layout_mode,
+            heads=heads,
+            seq_len=seq_len,
+            table_len=table_len,
+            n_tokens=n_tokens,
+            D=D,
+            angle_form=angle_form,
+            backward=False,
+        )
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
-        cos, sin = ctx.saved_tensors
+        positions_flat, freq = ctx.saved_tensors
         grad_x = None
         if ctx.needs_input_grad[0]:
-            if ctx.pos_dim == 2 and len(ctx.x_shape) == 4:
-                grad_2d = grad_out.permute(1, 0, 2, 3).contiguous().reshape(-1, ctx.x_shape[-1])
-                out_2d = _launch_rope(grad_2d, cos, sin, ctx.seq_len, sin_sign=-1.0)
-                heads, batch, seq, dim = (
-                    ctx.x_shape[1],
-                    ctx.x_shape[0],
-                    ctx.x_shape[2],
-                    ctx.x_shape[3],
-                )
-                grad_x = out_2d.reshape(heads, batch, seq, dim).permute(1, 0, 2, 3).contiguous()
-            else:
-                grad_x = _launch_rope(grad_out, cos, sin, ctx.seq_len, sin_sign=-1.0)
-        return grad_x, None, None
+            grad_x = _launch_rope(
+                grad_out,
+                positions_flat,
+                freq,
+                layout_mode=ctx.layout_mode,
+                heads=ctx.heads,
+                seq_len=ctx.seq_len,
+                table_len=ctx.table_len,
+                n_tokens=ctx.n_tokens,
+                D=ctx.D,
+                angle_form=ctx.angle_form,
+                backward=True,
+            )
+        return grad_x, None, None, None, None
 
 
 class TritonRoPEOp:
@@ -184,14 +363,68 @@ class TritonRoPEOp:
     Qwen3 defaults: theta=1e6, head_dim=128, full-dimension rotation. cos/sin are
     computed in fp32 from ``positions`` and ``theta`` (matching the reference) and
     the rotation runs in a Triton kernel -- no external cos/sin cache is accepted.
+
+    ``angle_form`` selects the angle construction: ``"inverse"`` keeps the
+    historical ``pos * (1 / theta ** (2*i/head_dim))`` path; ``"divide"`` uses
+    RLinf's pi0.5 ``pos / theta ** (2*i/head_dim)`` formula. ``layout`` is the
+    4D input layout for 2D positions or 1D BSHD positions: ``"bhsd"`` or
+    ``"bshd"``; ``"divide"`` requires an explicit layout.
     """
 
     op_class = "elementwise"
 
-    def __call__(self, x: Tensor, positions: Tensor, *, theta: float = 1_000_000.0) -> Tensor:
-        return self.forward(x, positions, theta=theta)
+    def __init__(self, *, angle_form: str = "inverse", layout: str = "auto") -> None:
+        _validate_rope_options(angle_form, layout)
+        self.angle_form = angle_form
+        self.layout = layout
 
-    def forward(self, x: Tensor, positions: Tensor, *, theta: float = 1_000_000.0) -> Tensor:
+    def __call__(
+        self,
+        x: Tensor,
+        positions: Tensor,
+        *,
+        theta: float = 1_000_000.0,
+        angle_form: str | None = None,
+        layout: str | None = None,
+    ) -> Tensor:
+        return self.forward(x, positions, theta=theta, angle_form=angle_form, layout=layout)
+
+    def forward(
+        self,
+        x: Tensor,
+        positions: Tensor,
+        *,
+        theta: float = 1_000_000.0,
+        angle_form: str | None = None,
+        layout: str | None = None,
+    ) -> Tensor:
         if x.device.type not in ("cuda", "hip", "xpu", "musa"):
             raise RuntimeError(f"TritonRoPEOp requires a GPU tensor, got device '{x.device}'.")
-        return _RoPEFunction.apply(x, positions, theta)
+        use_angle_form = self.angle_form if angle_form is None else angle_form
+        use_layout = self.layout if layout is None else layout
+        _validate_rope_options(use_angle_form, use_layout)
+        if not (torch.is_grad_enabled() and x.requires_grad):
+            (
+                positions_flat,
+                freq,
+                layout_mode,
+                heads,
+                seq_len,
+                table_len,
+                n_tokens,
+                D,
+            ) = _prepare_rope(x, positions, theta, use_angle_form, use_layout)
+            return _launch_rope(
+                x,
+                positions_flat,
+                freq,
+                layout_mode=layout_mode,
+                heads=heads,
+                seq_len=seq_len,
+                table_len=table_len,
+                n_tokens=n_tokens,
+                D=D,
+                angle_form=use_angle_form,
+                backward=False,
+            )
+        return _RoPEFunction.apply(x, positions, theta, use_angle_form, use_layout)
