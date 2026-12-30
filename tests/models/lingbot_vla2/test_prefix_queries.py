@@ -236,7 +236,7 @@ def test_vision_features(device):
         ):
             assert not torch.equal(wrong, out)
     for layer in (3, 35):
-        _same_bits(add_vision_features(states, layer, levels, cameras), states)
+        assert add_vision_features(states, layer, levels, cameras) is states
     _same_bits(states, before)
 
     if device == "cuda":
