@@ -127,6 +127,9 @@ def fma_f32(a: Tensor, b: Tensor, c: Tensor) -> Tensor:
     rounding it to float64 and then to FP32 can land on an FP32 midpoint the exact sum
     is not on (double rounding). TwoSum keeps the float64 error term, which breaks
     such ties in the right direction. Works on any device.
+
+    The correction is a constant for autograd (``torch.nextafter`` has no backward in
+    every supported PyTorch), so the gradient is that of ``a * b + c``.
     """
     p = a.double() * b.double()
     cd = c.double()
@@ -134,11 +137,14 @@ def fma_f32(a: Tensor, b: Tensor, c: Tensor) -> Tensor:
     bb = s - p
     err = (p - (s - bb)) + (cd - bb)
     r = s.float()
-    d = s - r.double()
-    toward = torch.where(d > 0, torch.full_like(r, math.inf), torch.full_like(r, -math.inf))
-    other = torch.nextafter(r, toward)
-    midpoint = (d != 0) & ((other.double() - s).abs() == d.abs())
-    return torch.where(midpoint & (err != 0) & ((err > 0) == (d > 0)), other, r)
+    with torch.no_grad():
+        d = s - r.double()
+        toward = torch.where(d > 0, torch.full_like(r, math.inf), torch.full_like(r, -math.inf))
+        other = torch.nextafter(r, toward)
+        midpoint = (d != 0) & ((other.double() - s).abs() == d.abs())
+        wrong_side = midpoint & (err != 0) & ((err > 0) == (d > 0))
+        step = other - r  # exact: neighbouring FP32 values
+    return torch.where(wrong_side, r + step, r)
 
 
 class Routing(NamedTuple):
