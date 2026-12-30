@@ -73,6 +73,11 @@ def _restore_rope(out_2d: Tensor, x: Tensor, positions: Tensor) -> Tensor:
 class _RoPEFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: Tensor, positions: Tensor, theta: float) -> Tensor:
+        if x.numel() == 0:
+            # Empty S=0 / B=0 / D=0 inputs would hit ``% table_len`` (division by
+            # zero) or ``reshape(-1, 0)`` before the C++ zero-grid guard, so
+            # return the input-shaped empty output directly.
+            return torch.empty_like(x)
         x_2d, cos, sin = _rope_table(x, positions, theta)
         ctx.save_for_backward(cos, sin)
         ctx.x_shape = tuple(x.shape)
@@ -82,6 +87,8 @@ class _RoPEFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
+        if grad_out.numel() == 0:
+            return torch.empty_like(grad_out), None, None
         cos, sin = ctx.saved_tensors
         grad_x = None
         if ctx.needs_input_grad[0]:
@@ -130,17 +137,21 @@ def _probe_rope_kernel_runnable() -> None:
         cos = torch.zeros((1, 1), dtype=torch.float32, device="cuda")
         sin = torch.zeros((1, 1), dtype=torch.float32, device="cuda")
         _C.rope_apply_sm90(x, cos, sin, 1.0)
-        torch.cuda.synchronize()
-    except Exception as exc:  # e.g. cudaErrorNoKernelImageForDevice
-        raise RuntimeError(f"rope_apply_sm90 kernel is not runnable on this device: {exc}") from exc
+    except RuntimeError as exc:  # only a wrong-image error means "not runnable"
+        message = str(exc)
+        if "no kernel image" in message or "invalid device function" in message:
+            raise RuntimeError(
+                f"rope_apply_sm90 kernel is not runnable on this device: {exc}"
+            ) from exc
+        raise
 
 
 class RoPESM90Op:
     """Custom CUDA RoPE op (GPT-NeoX rotate-half), differentiable w.r.t. ``x``.
 
     Originally gated to Hopper (SM90); the underlying kernel is a plain
-    elementwise rotate-half, so it also runs on Blackwell (SM100 data-center,
-    SM120 consumer / RTX 5090). Qwen3 defaults: theta=1e6, head_dim=128,
+    elementwise rotate-half, so it also runs on Blackwell (SM120 consumer /
+    RTX 5090). Qwen3 defaults: theta=1e6, head_dim=128,
     full-dimension rotation. cos/sin are computed in fp32 from ``positions`` and
     ``theta`` (matching the reference); the rotation runs in the precompiled
     ``_C.rope_apply_sm90`` CUDA kernel.
@@ -174,7 +185,7 @@ class RoPESM90Op:
             raise RuntimeError(f"RoPESM90Op requires a CUDA tensor, got device '{x.device}'.")
         if not _supports_cuda_rope(x.device):
             raise RuntimeError(
-                "RoPESM90Op requires SM90/SM100/SM120 CUDA; "
+                "RoPESM90Op requires SM90/SM120 CUDA; "
                 f"got compute capability {torch.cuda.get_device_capability(x.device)}"
             )
         return _RoPEFunction.apply(x, positions, theta)

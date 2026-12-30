@@ -43,6 +43,9 @@ def _load_extension_config(
     monkeypatch.delenv("KERNEL_ALIGN_DET_GEMM_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_MOE_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_USE_FAST_MATH", raising=False)
+    # Keep the default host-based gencode deterministic; tests opt into an arch
+    # list explicitly via ``env``.
+    monkeypatch.delenv("TORCH_CUDA_ARCH_LIST", raising=False)
     for name, value in (env or {}).items():
         monkeypatch.setenv(name, value)
     if hip is None:
@@ -73,6 +76,37 @@ def test_cuda_build_keeps_existing_ipc_collective(monkeypatch) -> None:
     assert "-DKERNEL_ALIGN_WITH_CUDA" in extension["extra_compile_args"]["cxx"]
     assert "-DKERNEL_ALIGN_WITH_ROCM" not in extension["extra_compile_args"]["cxx"]
     assert "-lcuda" in extension["extra_link_args"]
+
+
+ROPE_SM90_SOURCE = "csrc/cuda/rope/rope_sm90.cu"
+
+
+def test_cuda_build_honors_torch_cuda_arch_list_over_host(monkeypatch) -> None:
+    # A pre-existing -gencode suppresses BuildExtension's own TORCH_CUDA_ARCH_LIST
+    # handling, so an SM80 builder targeting 12.0 must still emit sm_120 (not the
+    # host's sm_80) and compile the SM90/SM120 RoPE source.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "12.0"}, capability=(8, 0)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+
+    assert "-gencode=arch=compute_120,code=sm_120" in nvcc
+    assert not any("sm_80" in flag for flag in nvcc)
+    assert ROPE_SM90_SOURCE in extension["sources"]
+    assert "-DKERNEL_ALIGN_WITH_ROPE" in extension["extra_compile_args"]["cxx"]
+
+
+def test_cuda_build_named_arch_alias_drives_gencode_and_inclusion(monkeypatch) -> None:
+    # A named alias mixed with a numeric target must expand for both -gencode and
+    # the RoPE source-inclusion gate, overriding the SM86 build host.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "8.6;Hopper"}, capability=(8, 6)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
+    assert "-gencode=arch=compute_90,code=sm_90" in nvcc
+    assert ROPE_SM90_SOURCE in extension["sources"]
 
 
 SM90_MOE_SOURCE = "csrc/cuda/moe/sm90_fused_moe_mlp.cu"

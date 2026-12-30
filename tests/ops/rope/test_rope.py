@@ -348,6 +348,31 @@ class TestCandidateRoPELayouts:
         torch.ones(1, device="cuda").add_(1).item()
 
 
+@pytest.mark.parametrize(
+    "x_shape,pos",
+    [
+        ((1, 2, 0, QWEN3_HEAD_DIM), lambda: torch.empty(0, dtype=torch.long)),
+        ((0, 2, 8, QWEN3_HEAD_DIM), lambda: torch.zeros(0, 8, dtype=torch.long)),
+        ((1, 2, 8, 0), lambda: torch.arange(8, dtype=torch.long)),
+    ],
+)
+def test_cuda_rope_empty_inputs_return_shaped_empty(x_shape, pos):
+    # S=0 / B=0 / D=0 have zero elements; the op must return the input-shaped
+    # empty output instead of hitting ``% table_len`` (division by zero) or
+    # ``reshape(-1, 0)`` before the C++ zero-grid guard.
+    from rl_engine.backends.cuda.rope.rope import RoPESM90Op
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if torch.cuda.get_device_capability()[0] not in (9, 12):
+        pytest.skip("RoPESM90Op requires SM90/SM120")
+    op = RoPESM90Op()
+    x = torch.empty(*x_shape, device="cuda", dtype=torch.bfloat16)
+    out = op.forward(x, pos().cuda(), theta=QWEN3_THETA)
+    assert out.shape == x.shape
+    assert out.dtype == x.dtype
+
+
 # ---------------------------------------------------------------------------
 # Ascend C candidate
 # ---------------------------------------------------------------------------
@@ -463,6 +488,8 @@ def test_rope_probe_raises_on_incompatible_image(monkeypatch):
 
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
+    if torch.cuda.get_device_capability()[0] not in (9, 12):
+        pytest.skip("probe image check requires an SM90/SM120 device")
     if not (rope_mod._EXT_AVAILABLE and hasattr(rope_mod._C, "rope_apply_sm90")):
         pytest.skip("rope_apply_sm90 not compiled")
 
