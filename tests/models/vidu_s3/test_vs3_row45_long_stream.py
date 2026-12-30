@@ -488,3 +488,18 @@ def test_strict_long_stream_matches_on_cuda(variant):
         )
     assert res.first_differing_chunk is None, res.windows
     assert res.max_abs == 0.0
+
+
+def test_reports_of_different_lengths_do_not_compare_as_equal():
+    a = {"variants": ["avatar-mini"], "chunks": 104, "stream_digests": {"avatar-mini.v": "d"}}
+    assert G.compare(a, dict(a))["pass"]
+    short = G.compare(a, a | {"chunks": 26})
+    assert not short["same_source"] and not short["pass"]
+
+
+def test_an_unknown_arm_is_an_error(monkeypatch, tmp_path, capsys):
+    argv = ["gate", "--out", str(tmp_path / "r.json"), "--arms", "strict,goldn"]
+    monkeypatch.setattr(G.sys, "argv", argv)
+    with pytest.raises(SystemExit):
+        G.main()
+    assert "arms are strict and golden" in capsys.readouterr().err

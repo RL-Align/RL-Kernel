@@ -646,11 +646,12 @@ def compare(a: dict, b: dict) -> dict:
     """Digests of every stream and sweep of two reports; empty or different key sets fail."""
     da, db = a["stream_digests"], b["stream_digests"]
     differing = sorted(k for k in set(da) | set(db) if da.get(k) != db.get(k))
+    same_source = a["variants"] == b["variants"] and a["chunks"] == b["chunks"]
     return {
         "compared": len(set(da) & set(db)),
         "differing": differing,
-        "same_source": a["variants"] == b["variants"] and a["chunks"] == b["chunks"],
-        "pass": bool(da) and not differing and a["variants"] == b["variants"],
+        "same_source": same_source,
+        "pass": bool(da) and not differing and same_source,
     }
 
 
@@ -683,6 +684,8 @@ def main() -> int:
     if set(parts) - set(PARTS) or set(variants) - set(VARIANTS):
         ap.error(f"parts are {PARTS}, variants are {VARIANTS}")
     arms = (args.arms or ("strict" if args.weights else "strict,golden")).split(",")
+    if set(arms) - {"strict", "golden"}:
+        ap.error("arms are strict and golden")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     g = Gate("vidu_s3.long_stream_drift (RFC #1015 row 45)")
@@ -693,7 +696,7 @@ def main() -> int:
         "weights": "released bf16" if args.weights else "synthetic",
         "inputs": "seeded random conditioning tensors",
         "grid": list(args.grid),
-        "strict": readback(),
+        "strict": readback() if "strict" in arms else None,
         "sessions": {},
         "stream_digests": {},
         "peak_memory_gib": {},
