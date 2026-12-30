@@ -306,6 +306,34 @@ def skipped_cell(name: str, layer: int, exc: BaseException) -> dict:
     }
 
 
+def summarize_cells(cells: list[dict]) -> dict[str, dict]:
+    """Per-cell verdict over all ranks. A rank that skipped a cell compared nothing, so it is
+    never counted as equal and the cell does not pass."""
+    summary: dict[str, dict] = {}
+    for c in cells:
+        s = summary.setdefault(
+            f"{c['cell']}/L{c['layer']}",
+            {
+                "cell": c["cell"],
+                "layer": c["layer"],
+                "ranks": 0,
+                "equal_ranks": 0,
+                "reported_only": c.get("reported_only", False),
+                "ms_max": 0.0,
+                "skipped_ranks": 0,
+            },
+        )
+        skipped = "skipped" in c
+        equal = c.get("equal", all(r.get("equal", True) for r in c["rows"]))
+        s["ranks"] += 1
+        s["skipped_ranks"] += int(skipped)
+        s["equal_ranks"] += int(equal and not skipped)
+        s["ms_max"] = max(s["ms_max"], c.get("ms", 0.0))
+    for s in summary.values():
+        s["pass"] = s["equal_ranks"] == s["ranks"]
+    return summary
+
+
 # ----------------------------------------------------------------------------- main
 
 
@@ -516,29 +544,8 @@ def main() -> int:
     ok = True
     if rank == 0:
         flat = [c for per in gathered for c in per]
-        summary: dict[str, dict] = {}
-        for c in flat:
-            key = f"{c['cell']}/L{c['layer']}"
-            s = summary.setdefault(
-                key,
-                {
-                    "cell": c["cell"],
-                    "layer": c["layer"],
-                    "ranks": 0,
-                    "equal_ranks": 0,
-                    "reported_only": c.get("reported_only", False),
-                    "ms_max": 0.0,
-                    "skipped_ranks": 0,
-                },
-            )
-            s["ranks"] += 1
-            s["skipped_ranks"] += int("skipped" in c)
-            s["equal_ranks"] += int(c.get("equal", all(r.get("equal", True) for r in c["rows"])))
-            s["ms_max"] = max(s["ms_max"], c.get("ms", 0.0))
-        for s in summary.values():
-            s["pass"] = s["equal_ranks"] == s["ranks"]
-            if not s["reported_only"] and not s["pass"]:
-                ok = False
+        summary = summarize_cells(flat)
+        ok = all(s["pass"] for s in summary.values() if not s["reported_only"])
         report = {
             "schema": SCHEMA,
             "world": world,
