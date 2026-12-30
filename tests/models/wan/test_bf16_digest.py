@@ -118,7 +118,7 @@ def test_name_shape_and_bit_changes_change_digest():
     reshaped["blocks.0.weight"] = values["blocks.0.weight"].reshape(4)
     assert weights_digest(reshaped) != GOLDEN_DIGEST
     modified = {name: t.clone() for name, t in values.items()}
-    words = modified["z.bias"].reshape(-1).view(torch.uint16)
+    words = modified["z.bias"].reshape(-1).view(torch.int16)
     words[0] ^= 1
     assert weights_digest(modified) != GOLDEN_DIGEST
 
