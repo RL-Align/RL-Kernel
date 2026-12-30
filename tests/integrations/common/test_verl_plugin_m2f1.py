@@ -14,6 +14,7 @@ from rl_engine.integrations.orchestrators.verl.m2f1 import (
 )
 from rl_engine.integrations.orchestrators.verl.m2f1_report import verify_run
 from rl_engine.integrations.orchestrators.verl.plugin_launch import (
+    EXECUTABLE_PROFILES,
     launch_plan,
     load_profile,
     m2f1_arguments,
@@ -21,13 +22,19 @@ from rl_engine.integrations.orchestrators.verl.plugin_launch import (
 )
 
 
+def node_ips(name):
+    return [f"node{i}" for i in range(load_profile(name)["hardware"]["nodes"])]
+
+
 def placement(name="M2F-1"):
     """Records as Megatron orders ranks (tp-cp-ep-dp-pp, TP=CP=1): EP rank = dp % EP, expert DP = dp // EP."""  # noqa: E501
     actor = load_profile(name)["actor"]
+    architecture = "gfx950" if name.startswith("M1F") else "gfx942"
     dense, ep, stages = actor["dense_dp"], actor["ep"], actor["pp"]
     records = []
     for rank in range(stages * dense):
         pp, dp = divmod(rank, dense)
+        node, gpu = divmod(rank, 8)
         stage = pp * dense
         records.append(
             dict(
@@ -36,9 +43,9 @@ def placement(name="M2F-1"):
                 dp=dp,
                 ep=dp % ep,
                 expert_dp=dp // ep,
-                node_ip=f"node{pp}",
-                physical_gpu=dp,
-                device=dict(pci_bus_id=str(dp), architecture="gfx942:sramecc+"),
+                node_ip=f"node{node}",
+                physical_gpu=gpu,
+                device=dict(pci_bus_id=str(gpu), architecture=f"{architecture}:sramecc+"),
                 runtime=dict(commit="CPU_FIXTURE"),
                 groups=dict(
                     dp=list(range(stage, stage + dense)),
@@ -58,19 +65,28 @@ def placement(name="M2F-1"):
         ("physical_gpu", 7),
         ("ep", 1),
         ("expert_dp", 1),
-        ("device", dict(pci_bus_id="0", architecture="gfx950")),
+        ("device", dict(pci_bus_id="0", architecture="gfx90a")),
         ("runtime", dict(commit="other")),
         ("groups", {}),
     ],
 )
-@pytest.mark.parametrize("name", ["M2F-1", "M2F-2", "M2F-3"])
+@pytest.mark.parametrize("name", EXECUTABLE_PROFILES)
 def test_actual_placement_rejects_different_physical_or_communicator_map(name, field, value):
     profile = load_profile(name)
     records = placement(name)
-    validate_actor_placement(records, ["node0", "node1"], profile)
+    validate_actor_placement(records, node_ips(name), profile)
     records[0][field] = value
     with pytest.raises(ValueError):
-        validate_actor_placement(records, ["node0", "node1"], profile)
+        validate_actor_placement(records, node_ips(name), profile)
+
+
+@pytest.mark.parametrize("name,other", [("M1F-1", "gfx942"), ("M2F-1", "gfx950")])
+def test_placement_rejects_the_architecture_of_the_other_profiles(name, other):
+    records = placement(name)
+    for record in records:
+        record["device"]["architecture"] = other
+    with pytest.raises(ValueError, match="operator path"):
+        validate_actor_placement(records, node_ips(name), load_profile(name))
 
 
 def test_expert_dp2_placement_names_the_replica_groups():
@@ -125,13 +141,36 @@ def test_execution_command_requires_explicit_optimizer_and_three_updates(tmp_pat
     ):
         with pytest.raises(ValueError):
             m2f1_arguments(plan, **dict(kwargs, **bad))
+    one_node = launch_plan(
+        load_profile("M1F-1"), checkpoint="/model path", train="/train", validation="/val"
+    )
+    m2f1_arguments(one_node, **dict(kwargs, node_ips=["node0"]))
+    with pytest.raises(ValueError, match="supply 1 ordered"):
+        m2f1_arguments(one_node, **kwargs)
 
 
 def test_preflight_cannot_execute_on_cpu():
     if torch.version.hip:
         pytest.skip("CPU-only negative preflight")
+    profile = load_profile("M2F-1")
     with pytest.raises(ValueError, match="pinned ROCm torch"):
-        runtime_preflight("/missing", "/missing", "/missing", ["node0", "node1"], "auto")
+        runtime_preflight(profile, "/missing", "/missing", "/missing", ["node0", "node1"], "auto")
+
+
+@pytest.mark.parametrize("name", EXECUTABLE_PROFILES)
+@pytest.mark.parametrize(
+    "family,build", [("M1F", "2.12.0+rocm7.14.0a20260608"), ("M2F", "2.13.0+rocm10.0.0")]
+)
+def test_each_profile_accepts_only_the_runtime_of_its_architecture(
+    monkeypatch, name, family, build
+):
+    monkeypatch.setattr(torch, "__version__", build)
+    monkeypatch.setattr(torch.version, "hip", "double")
+    monkeypatch.delenv("RL_KERNEL_COMMIT", raising=False)
+    # With an accepted torch build the next check is the missing commit.
+    match = "RL_KERNEL_COMMIT" if name.startswith(family) else "pinned ROCm torch"
+    with pytest.raises(ValueError, match=match):
+        runtime_preflight(load_profile(name), "/missing", "/missing", "/missing", [], "auto")
 
 
 def write_raw_records(root, profile, version, world):
@@ -187,7 +226,7 @@ def build_receipts(tmp_path, name, with_recording=True):
     world = len(actors)
     write(
         "launch.json",
-        dict(profile=name, record_raw_data=with_recording, steps=3, node_ips=["node0", "node1"]),
+        dict(profile=name, record_raw_data=with_recording, steps=3, node_ips=node_ips(name)),
     )
     write("actor-placement.json", dict(ranks=actors))
     metrics = []
@@ -231,7 +270,7 @@ def build_receipts(tmp_path, name, with_recording=True):
                 write(f"rollout-engine{engine}-tp{tp}-v{version}.json", record)
         if not version:
             continue
-        for rank in range(16):
+        for rank in range(world):
             write(
                 f"actor-rank{rank}-v{version}.json",
                 dict(
@@ -254,7 +293,7 @@ def build_receipts(tmp_path, name, with_recording=True):
                     peak_allocated_bytes=2048,
                     parity=(
                         []
-                        if rank < 8
+                        if rank < world - profile["actor"]["dense_dp"]
                         else [
                             dict(
                                 compared_tokens=9,
@@ -275,7 +314,7 @@ def build_receipts(tmp_path, name, with_recording=True):
             )
         )
     (tmp_path / "metrics.jsonl").write_text("\n".join(json.dumps(m) for m in metrics))
-    for ip in ("node0", "node1") if with_recording else ():
+    for ip in node_ips(name) if with_recording else ():
         line = dict(t_epoch=1.0, node_ip=ip, phases={"actor-rank0": "actor_idle"}, gpus=[])
         (tmp_path / f"hbm-{ip}.jsonl").write_text(json.dumps(line) + "\n")
     return tmp_path
@@ -286,11 +325,12 @@ def receipts(tmp_path):
     return build_receipts(tmp_path, "M2F-1")
 
 
-@pytest.mark.parametrize("name", ["M2F-2", "M2F-3"])
+@pytest.mark.parametrize("name", [n for n in EXECUTABLE_PROFILES if n != "M2F-1"])
 def test_complete_receipts_for_other_executable_profiles(tmp_path, name):
     report = verify_run(build_receipts(tmp_path, name))
     assert report["effective_updates"] == 3 and report["mismatch_count"] == 0
-    assert report["steps"][0]["compared_tokens"] == 72
+    dense_dp = load_profile(name)["actor"]["dense_dp"]
+    assert report["steps"][0]["compared_tokens"] == 9 * dense_dp
 
 
 def test_four_tp4_engines_must_all_report_and_agree(tmp_path):
@@ -466,7 +506,7 @@ def test_checkpoint_identity_is_read_from_the_two_lock_files(tmp_path):
         checkpoint_identity("/models/other", sources, lock)
 
 
-@pytest.mark.parametrize("name", ["M2F-1", "M2F-2", "M2F-3"])
+@pytest.mark.parametrize("name", EXECUTABLE_PROFILES)
 def test_receipts_without_recording_need_no_recording_files(tmp_path, name):
     root = build_receipts(tmp_path, name, with_recording=False)
     assert not list(root.glob("hbm-*")) and not list(root.glob("v*-generate"))
