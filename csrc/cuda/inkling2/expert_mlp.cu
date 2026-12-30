@@ -206,6 +206,7 @@ std::vector<torch::Tensor> inkling2_expert_gate_up_forward(
   TORCH_CHECK(gate_weight.dim() == 2 && up_weight.sizes() == gate_weight.sizes(),
               "gate/up weights must be [intermediate, hidden]");
   TORCH_CHECK(hidden.size(1) == gate_weight.size(1), "hidden size mismatch");
+  TORCH_CHECK(hidden.size(1) > 0, "hidden size must be positive");
   TORCH_CHECK(gate_cap > 0.0 && up_cap > 0.0, "softcaps must be positive");
   TORCH_CHECK(gate_bias.numel() == 0 || gate_bias.dim() == 1, "gate_bias must be [intermediate]");
   TORCH_CHECK(up_bias.numel() == 0 || up_bias.dim() == 1, "up_bias must be [intermediate]");
@@ -270,6 +271,7 @@ std::vector<torch::Tensor> inkling2_expert_gate_up_backward(
               "saved preactivations must be float32");
   TORCH_CHECK(dy.sizes() == gate_pre.sizes() && gate_pre.sizes() == up_pre.sizes(),
               "dy and saved preactivations must share shape");
+  TORCH_CHECK(hidden.dim() == 2 && hidden.size(1) > 0, "hidden size must be positive");
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(hidden));
   auto d_hidden = torch::empty_like(hidden);

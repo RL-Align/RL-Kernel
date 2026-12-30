@@ -145,6 +145,7 @@ torch::Tensor inkling2_grouped_gemm_forward(
   TORCH_CHECK(expert_indices.dim() == 1 && expert_indices.size(0) == tokens.size(0),
               "expert_indices must have one entry per token");
   TORCH_CHECK(expert_weights.size(2) == tokens.size(1), "hidden size mismatch");
+  TORCH_CHECK(tokens.size(1) > 0, "hidden size must be positive");
   TORCH_CHECK(bias.numel() == 0 || bias.is_cuda() && bias.is_contiguous(),
               "bias must be empty or contiguous CUDA");
   if (bias.numel() != 0) {
@@ -194,6 +195,7 @@ std::vector<torch::Tensor> inkling2_grouped_gemm_backward(
               "expert_indices must be int32 or int64");
   TORCH_CHECK(dy.dim() == 2 && dy.size(0) == tokens.size(0) && dy.size(1) == expert_weights.size(1),
               "dy shape must match grouped GEMM output");
+  TORCH_CHECK(tokens.size(1) > 0, "hidden size must be positive");
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(tokens));
   auto expert_ids = expert_indices.to(torch::kInt64);

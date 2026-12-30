@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Native CUDA backward functions with no token: weight and bias gradients are zero."""
+"""Native CUDA backward functions with no token (zero gradients) or no hidden width (refused)."""
 
 import pytest
 import torch
@@ -87,3 +87,32 @@ def test_attention_o_residual(dtype):
         "bias": _leaf((OUT,), dtype),
     }
     _assert_zero_grads(attention_o_residual_cuda(*leaves.values()), leaves)
+
+
+@pytest.mark.parametrize("name", ["grouped_gemm", "expert_gate_up"])
+def test_zero_hidden_size_is_refused(name):
+    """Without a hidden width the output is the bias, so its gradient would not be zero."""
+    from rl_engine.backends.extension import _C
+    from rl_engine.models.inkling2.expert_mlp import expert_gate_up_cuda
+    from rl_engine.models.inkling2.grouped_gemm import grouped_expert_gemm_cuda
+
+    _native(f"inkling2_{name}_backward")
+    tokens, dy = torch.ones(2, 0, device="cuda"), torch.ones(2, OUT, device="cuda")
+    with pytest.raises(RuntimeError, match="hidden size must be positive"):
+        if name == "grouped_gemm":
+            ids = torch.zeros(2, device="cuda", dtype=torch.int64)
+            grouped_expert_gemm_cuda(
+                tokens, ids, torch.ones(1, OUT, 0, device="cuda"), torch.ones(1, OUT, device="cuda")
+            )
+        else:
+            weight, bias = torch.ones(OUT, 0, device="cuda"), torch.ones(OUT, device="cuda")
+            expert_gate_up_cuda(tokens, weight, weight, bias, bias)
+    with pytest.raises(RuntimeError, match="hidden size must be positive"):
+        if name == "grouped_gemm":
+            _C.inkling2_grouped_gemm_backward(
+                dy, tokens, ids, torch.ones(1, OUT, 0, device="cuda"), True
+            )
+        else:
+            _C.inkling2_expert_gate_up_backward(
+                dy, tokens, weight, weight, dy, dy, 4.0, 25.0, True, True
+            )
