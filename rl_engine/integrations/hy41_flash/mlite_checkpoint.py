@@ -53,7 +53,7 @@ _SKIP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _DSV4_FORBIDDEN_RE = re.compile(
-    r"^(embed\.weight|head\.weight|norm\.weight|hc_head_(fn|base|scale)|"
+    r"^(embed\.weight|head\.weight|hc_head_(fn|base|scale)|"
     r"layers\.\d+\.(attn_norm|ffn_norm|attn\.|ffn\.|hc_attn_|hc_ffn_))"
 )
 
@@ -103,6 +103,14 @@ _TF50903_LAYER_RENAMES: tuple[tuple[str, str], ...] = (
     ("mlp.pre_expert_proj.", "mlp.routed_expert_down_proj."),
     ("mlp.post_expert_proj.", "mlp.routed_expert_up_proj."),
     ("mlp.post_experts_norm.", "mlp.combine_output_norm."),
+    ("mlp.router.gate.", "mlp.gate."),
+    ("ple_layer.", "engram_layer."),
+    ("hc_attn_layer.hc_fn", "hc_attn_layer.hc_pre.hc_fn"),
+    ("hc_attn_layer.hc_base", "hc_attn_layer.hc_pre.hc_base"),
+    ("hc_attn_layer.hc_scale", "hc_attn_layer.hc_pre.hc_scale"),
+    ("hc_mlp_layer.hc_fn", "hc_mlp_layer.hc_pre.hc_fn"),
+    ("hc_mlp_layer.hc_base", "hc_mlp_layer.hc_pre.hc_base"),
+    ("hc_mlp_layer.hc_scale", "hc_mlp_layer.hc_pre.hc_scale"),
     ("attn_hc.fn", "hc_attn_layer.hc_pre.hc_fn"),
     ("attn_hc.base", "hc_attn_layer.hc_pre.hc_base"),
     ("attn_hc.scale", "hc_attn_layer.hc_pre.hc_scale"),
@@ -185,19 +193,25 @@ def canonicalize_release_key(raw_key: str) -> str:
         raise Hy41ModelProtocolError(
             f"DeepSeek-V4 checkpoint key {raw_key!r} is forbidden in Hy4.1-flash protocol"
         )
-    # Strip optional VL wrapper `model.language_model.` -> `model.`
+    # Strip optional VL wrapper `model.language_model.(model.)?` / `language_model.(model.)?`
     key = raw_key
-    if key.startswith("model.language_model."):
-        key = "model." + key.removeprefix("model.language_model.")
-    elif key.startswith("language_model."):
-        key = "model." + key.removeprefix("language_model.")
+    for prefix in (
+        "model.language_model.model.",
+        "language_model.model.",
+        "model.language_model.",
+        "language_model.",
+    ):
+        if key.startswith(prefix):
+            rest = key.removeprefix(prefix)
+            key = rest if rest == "lm_head.weight" else f"model.{rest}"
+            break
 
     # Top-level exact aliases
     if key in ("embed_tokens.weight", "model.embed_tokens.weight"):
         return "model.embed_tokens.weight"
     if key in ("norm.weight", "model.norm.weight"):
         return "model.norm.weight"
-    if key in ("lm_head.weight",):
+    if key in ("lm_head.weight", "model.lm_head.weight"):
         return "lm_head.weight"
     if key.startswith("hc_head."):
         key = "model." + key
@@ -208,12 +222,20 @@ def canonicalize_release_key(raw_key: str) -> str:
     m = _LAYER_PREFIX_RE.match(key)
     if m is None:
         return key
-    layer_idx, suffix = m.group(1), m.group(2)
+    layer_idx_str, suffix = m.group(1), m.group(2)
+    # vLLM 0b62ea77 also accepts 1-based `model.layers.{id}.engram.{leaf}` -> 0-based engram_layer.
+    if suffix.startswith("engram."):
+        lid_1based = int(layer_idx_str)
+        if lid_1based < 1:
+            raise Hy41ModelProtocolError(
+                f"1-based engram key {raw_key!r} has invalid layer index {lid_1based}"
+            )
+        return f"model.layers.{lid_1based - 1}.engram_layer.{suffix.removeprefix('engram.')}"
     for src, dst in _TF50903_LAYER_RENAMES:
         if suffix == src or suffix.startswith(src):
             suffix = dst + suffix[len(src) :]
             break
-    return f"model.layers.{layer_idx}.{suffix}"
+    return f"model.layers.{layer_idx_str}.{suffix}"
 
 
 def _read_safetensors_dir(path: str | Path) -> dict[str, torch.Tensor]:
@@ -267,6 +289,8 @@ def map_checkpoint_to_native(
     report = CheckpointLoadReport()
     mapped: dict[str, torch.Tensor] = {}
     unpacked_experts: dict[tuple[int, str], dict[int, torch.Tensor]] = {}
+    deferred_down_proj: dict[int, tuple[str, torch.Tensor]] = {}
+    transposed_expert_layers: set[int] = set()
 
     for raw_key, tensor in raw_tensors.items():
         skip_reason = classify_skip_reason(raw_key)
@@ -296,7 +320,7 @@ def map_checkpoint_to_native(
             bucket[exp_idx] = tensor
             continue
 
-        if canon in mapped:
+        if canon in mapped or any(k == canon for k, _ in deferred_down_proj.values()):
             raise Hy41ModelProtocolError(
                 f"Duplicate canonical checkpoint key {canon!r} (from {raw_key!r})"
             )
@@ -307,12 +331,74 @@ def map_checkpoint_to_native(
 
         expected = expected_state_dict[canon]
         val = tensor
-        if (
-            allow_transposed_experts
-            and canon.endswith((".experts.gate_up_proj", ".experts.down_proj"))
-            and val.ndim == 3
+        # Support compressed lookup_table (0 < len < vocab_size) by padding with pad_id entry.
+        if canon.endswith(".engram_layer.lookup_table") and val.ndim == 1:
+            if val.dtype.is_floating_point or val.dtype == torch.bool:
+                raise Hy41ModelProtocolError(
+                    f"Engram lookup_table {canon!r} must have integer dtype, got {val.dtype}"
+                )
+            if val.numel() == 0 or val.numel() > expected.numel():
+                raise Hy41ModelProtocolError(
+                    f"Shape mismatch for {canon!r}: got {tuple(val.shape)}, "
+                    f"expected length in [1, {expected.numel()}]"
+                )
+            if int(val.min().item()) < 0:
+                raise Hy41ModelProtocolError(
+                    f"Engram lookup_table {canon!r} contains negative token ID"
+                )
+            if val.numel() < expected.numel():
+                if config.engram_pad_id >= val.numel():
+                    raise Hy41ModelProtocolError(
+                        f"engram_pad_id={config.engram_pad_id} out of range for compressed "
+                        f"lookup_table length {val.numel()}"
+                    )
+                padded = torch.full(
+                    expected.shape,
+                    int(val[config.engram_pad_id].item()),
+                    dtype=val.dtype,
+                    device=val.device,
+                )
+                padded[: val.numel()] = val
+                val = padded
+        elif allow_transposed_experts and canon.endswith(".experts.gate_up_proj"):
+            if (
+                val.ndim == 3
+                and tuple(val.shape) != tuple(expected.shape)
+                and val.shape == (expected.shape[0], expected.shape[2], expected.shape[1])
+            ):
+                val = val.transpose(1, 2).contiguous()
+                report.transposed_keys.append(canon)
+                lm = _LAYER_PREFIX_RE.match(canon)
+                if lm is not None:
+                    transposed_expert_layers.add(int(lm.group(1)))
+        elif allow_transposed_experts and canon.endswith(".experts.down_proj"):
+            lm = _LAYER_PREFIX_RE.match(canon)
+            if lm is not None:
+                deferred_down_proj[int(lm.group(1))] = (canon, val)
+                continue
+
+        if tuple(val.shape) != tuple(expected.shape):
+            raise Hy41ModelProtocolError(
+                f"Shape mismatch for {canon!r}: got {tuple(val.shape)}, "
+                f"expected {tuple(expected.shape)}"
+            )
+        mapped[canon] = val
+
+    # Resolve packed down_proj transposition using non-square gate_up_proj decision per layer
+    # so square down_proj weights (routed_expert_hidden_size == moe_intermediate_size) are never
+    # corrupted when gate_up_proj is already in canonical [E, 2*I, L] layout!
+    for layer_idx, (canon, val) in sorted(deferred_down_proj.items()):
+        expected = expected_state_dict[canon]
+        is_square = expected.ndim == 3 and expected.shape[1] == expected.shape[2]
+        should_transpose = (
+            val.ndim == 3
             and val.shape == (expected.shape[0], expected.shape[2], expected.shape[1])
-        ):
+            and (
+                (not is_square and tuple(val.shape) != tuple(expected.shape))
+                or (is_square and layer_idx in transposed_expert_layers)
+            )
+        )
+        if should_transpose:
             val = val.transpose(1, 2).contiguous()
             report.transposed_keys.append(canon)
         if tuple(val.shape) != tuple(expected.shape):
@@ -332,6 +418,10 @@ def map_checkpoint_to_native(
 
         if gate_bucket or up_bucket:
             gu_key = f"model.layers.{layer_idx}.mlp.experts.gate_up_proj"
+            if gu_key not in expected_state_dict:
+                raise Hy41ModelProtocolError(
+                    f"Layer {layer_idx} does not expect routed experts ({gu_key!r})"
+                )
             if gu_key in mapped:
                 raise Hy41ModelProtocolError(
                     f"Duplicate expert representation: both packed and unpacked for {gu_key!r}"
@@ -353,6 +443,10 @@ def map_checkpoint_to_native(
 
         if down_bucket:
             dn_key = f"model.layers.{layer_idx}.mlp.experts.down_proj"
+            if dn_key not in expected_state_dict:
+                raise Hy41ModelProtocolError(
+                    f"Layer {layer_idx} does not expect routed experts ({dn_key!r})"
+                )
             if dn_key in mapped:
                 raise Hy41ModelProtocolError(
                     f"Duplicate expert representation: both packed and unpacked for {dn_key!r}"
@@ -371,6 +465,14 @@ def map_checkpoint_to_native(
             mapped[dn_key] = packed_dn
             report.packed_expert_groups.append(dn_key)
 
+    if (
+        config.tie_word_embeddings
+        and "lm_head.weight" in expected_state_dict
+        and "lm_head.weight" not in mapped
+        and "model.embed_tokens.weight" in mapped
+    ):
+        mapped["lm_head.weight"] = mapped["model.embed_tokens.weight"]
+
     missing = sorted(set(expected_state_dict.keys()) - set(mapped.keys()))
     if missing:
         raise Hy41ModelProtocolError(
@@ -382,6 +484,10 @@ def map_checkpoint_to_native(
 
 
 def _export_dtype_for_key(key: str, tensor: torch.Tensor, export_dtype: str | None) -> torch.dtype:
+    if export_dtype not in (None, "bfloat16", "float32"):
+        raise Hy41ModelProtocolError(
+            f"Unsupported export_dtype={export_dtype!r}; expected None, 'bfloat16', or 'float32'"
+        )
     if key.endswith(".lookup_table"):
         return torch.int32
     if any(key.endswith(suf) for suf in _FP32_SUFFIXES):
@@ -487,7 +593,8 @@ def save_hf_weights(
 
     out_dir = Path(path)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tensors = dict(export_hf_weights(chunks, model_cfg, ps, cpu=True, **kwargs))
+    cpu = bool(kwargs.pop("cpu", True))
+    tensors = dict(export_hf_weights(chunks, model_cfg, ps, cpu=cpu, **kwargs))
     out_file = out_dir / "model.safetensors"
     save_file(tensors, str(out_file), metadata={"format": "pt", "contract": CONTRACT})
     return out_file

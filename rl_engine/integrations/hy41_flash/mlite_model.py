@@ -185,6 +185,28 @@ def _exact_fp32_matmul(a: Tensor, b: Tensor, *, disable_tf32: bool = True) -> Te
     return _ExactFP32MatmulFn.apply(a.float(), b.float(), disable_tf32)
 
 
+def _det_linear(mod: nn.Module, x: Tensor, *, deterministic: bool) -> Tensor:
+    """Route FP32 nn.Linear calls through TF32-disabled exact matmul when deterministic=True."""
+    if (
+        deterministic
+        and x.dtype == torch.float32
+        and isinstance(mod, nn.Linear)
+        and mod.weight.dtype == torch.float32
+    ):
+        return _exact_fp32_linear(x, mod.weight, mod.bias, disable_tf32=True)
+    return mod(x)
+
+
+def _normalize_seq_lens(seq_lens: Sequence[int] | Tensor, seq_len: int) -> list[int]:
+    raw = seq_lens.tolist() if isinstance(seq_lens, Tensor) else list(seq_lens)
+    lens = [int(x) for x in raw]
+    if any(x < 0 for x in lens):
+        raise Hy41ModelProtocolError(f"seq_lens entries must be >= 0, got {lens}")
+    if sum(lens) != int(seq_len):
+        raise Hy41ModelProtocolError(f"sum(seq_lens)={sum(lens)} != seq_len={seq_len}")
+    return lens
+
+
 class Hy41HyperConnectionPre(nn.Module):
     """Strict autocast-off FP32 4-stream iHC pre/post mix (no Sinkhorn ``comb``)."""
 
@@ -195,13 +217,14 @@ class Hy41HyperConnectionPre(nn.Module):
         hc_magnitude: float,
         hc_eps: float,
         *,
+        rms_eps: float = 1e-5,
         deterministic: bool = True,
     ) -> None:
         super().__init__()
         self.hc_mult = int(hc_mult)
         self.hc_magnitude = float(hc_magnitude)
         self.hc_eps = float(hc_eps)
-        self.rms_eps = 1e-5
+        self.rms_eps = float(rms_eps)
         self.deterministic = bool(deterministic)
         self.hc_fn = nn.Parameter(
             torch.zeros(2 * self.hc_mult, self.hc_mult * hidden_size, dtype=torch.float32)
@@ -235,11 +258,17 @@ class Hy41HyperConnectionWrapper(nn.Module):
         hc_magnitude: float,
         hc_eps: float,
         *,
+        rms_eps: float = 1e-5,
         deterministic: bool = True,
     ) -> None:
         super().__init__()
         self.hc_pre = Hy41HyperConnectionPre(
-            hidden_size, hc_mult, hc_magnitude, hc_eps, deterministic=deterministic
+            hidden_size,
+            hc_mult,
+            hc_magnitude,
+            hc_eps,
+            rms_eps=rms_eps,
+            deterministic=deterministic,
         )
 
     def forward(self, hidden_streams: Tensor) -> tuple[Tensor, Tensor]:
@@ -255,12 +284,13 @@ class Hy41HyperHead(nn.Module):
         hc_mult: int,
         hc_eps: float,
         *,
+        rms_eps: float = 1e-5,
         deterministic: bool = True,
     ) -> None:
         super().__init__()
         self.hc_mult = int(hc_mult)
         self.hc_eps = float(hc_eps)
-        self.rms_eps = 1e-5
+        self.rms_eps = float(rms_eps)
         self.deterministic = bool(deterministic)
         self.hc_head_fn = nn.Parameter(
             torch.zeros(self.hc_mult, self.hc_mult * hidden_size, dtype=torch.float32)
@@ -299,7 +329,13 @@ class _Hy41EngramTable(nn.Module):
 class Hy41EngramLayer(nn.Module):
     """Engram n-gram lookup + 4-stream gated residual injection (exact release keys)."""
 
-    def __init__(self, config: Hy41FlashConfig, layer_id_1based: int) -> None:
+    def __init__(
+        self,
+        config: Hy41FlashConfig,
+        layer_id_1based: int,
+        *,
+        deterministic: bool = True,
+    ) -> None:
         super().__init__()
         self.layer_id = int(layer_id_1based)
         self.hidden_size = config.hidden_size
@@ -308,6 +344,7 @@ class Hy41EngramLayer(nn.Module):
         self.heads_per_ngram = config.engram_n_head_per_ngram
         self.pad_id = config.engram_pad_id
         self.seed = config.engram_seed
+        self.deterministic = bool(deterministic)
 
         orders = config.engram_layer_head_vocab_sizes[str(self.layer_id)]
         head_vocab_sizes = [int(sz) for order in orders for sz in order]
@@ -399,26 +436,45 @@ class Hy41EngramLayer(nn.Module):
             self.refresh_hash_multipliers()
 
     def build_ple_input_ids(
-        self, input_ids: Tensor, *, position_ids: Tensor | None = None
+        self,
+        input_ids: Tensor,
+        *,
+        position_ids: Tensor | None = None,
+        seq_lens: Sequence[int] | Tensor | None = None,
     ) -> Tensor:
         """Build ``[B, S, ngram_size]`` causal shifted n-gram windows isolated at THD boundaries."""
-        pos_2d: Tensor | None = None
-        if position_ids is not None:
-            pos_2d = position_ids[0] if position_ids.ndim == 3 else position_ids
+        del position_ids
+        bsz, seq_len = input_ids.shape
+        device = input_ids.device
+        if seq_lens is not None:
+            lens = _normalize_seq_lens(seq_lens, seq_len)
+            parts = [
+                torch.arange(length, device=device, dtype=torch.int64)
+                for length in lens
+                if length > 0
+            ]
+            local_pos = (
+                torch.cat(parts, dim=0).unsqueeze(0).expand(bsz, -1)
+                if parts
+                else torch.empty((bsz, 0), device=device, dtype=torch.int64)
+            )
+        else:
+            local_pos = (
+                torch.arange(seq_len, device=device, dtype=torch.int64).unsqueeze(0).expand(bsz, -1)
+            )
         shifts = [input_ids]
         for k in range(1, self.ngram_size):
             pad = torch.full(
-                (input_ids.shape[0], k),
+                (bsz, k),
                 self.pad_id,
-                device=input_ids.device,
+                device=device,
                 dtype=input_ids.dtype,
             )
-            if input_ids.shape[1] > k:
+            if seq_len > k:
                 shifted = torch.cat([pad, input_ids[:, :-k]], dim=1)
             else:
-                shifted = pad[:, : input_ids.shape[1]]
-            if pos_2d is not None:
-                shifted = torch.where(pos_2d < k, self.pad_id, shifted)
+                shifted = pad[:, :seq_len]
+            shifted = torch.where(local_pos < k, self.pad_id, shifted)
             shifts.append(shifted)
         return torch.stack(shifts, dim=-1)
 
@@ -445,8 +501,9 @@ class Hy41EngramLayer(nn.Module):
         ple_mask: Tensor | None = None,
         *,
         position_ids: Tensor | None = None,
+        seq_lens: Sequence[int] | Tensor | None = None,
     ) -> Tensor:
-        ple_ids = self.build_ple_input_ids(input_ids, position_ids=position_ids)
+        ple_ids = self.build_ple_input_ids(input_ids, position_ids=position_ids, seq_lens=seq_lens)
         hash_ids = self.hash_ngrams(ple_ids)
         emb = self.multi_head_embedding(hash_ids).to(hidden_streams.dtype)
         emb = torch.stack(
@@ -456,14 +513,16 @@ class Hy41EngramLayer(nn.Module):
         gates = []
         scale = self.hidden_size**-0.5
         for s in range(self.hc_mult):
-            k = self.norm_key[s](self.key_projs[s](emb))
+            k = self.norm_key[s](
+                _det_linear(self.key_projs[s], emb, deterministic=self.deterministic)
+            )
             q = self.norm_query[s](hidden_streams[:, :, s])
             g = (k.float() * q.float()).sum(dim=-1) * scale
             g = g.abs().clamp_min(1e-6).sqrt() * g.sign()
             gates.append(torch.sigmoid(g))
         gates_t = torch.stack(gates, dim=2).unsqueeze(-1)
 
-        val = self.value_proj(emb).float()
+        val = _det_linear(self.value_proj, emb, deterministic=self.deterministic).float()
         val_norm = val * torch.rsqrt(
             val.pow(2).mean(dim=-1, keepdim=True) + HY41_ENGRAM_RMSNORM_EPS
         )
@@ -472,6 +531,9 @@ class Hy41EngramLayer(nn.Module):
             [main_signal.float() * sc.float() for sc in self.unified_per_hc_scales], dim=2
         )
         out = gates_t * main_signal.float().unsqueeze(2) + branch
+        valid_tok = (
+            (input_ids != self.pad_id) & (input_ids >= 0) & (input_ids < self.lookup_table.shape[0])
+        )
         if ple_mask is not None:
             if ple_mask.dtype != torch.bool:
                 raise Hy41ModelProtocolError(
@@ -482,7 +544,8 @@ class Hy41EngramLayer(nn.Module):
                     f"ple_mask must have shape {tuple(hidden_streams.shape[:2])}, "
                     f"got {tuple(ple_mask.shape)}"
                 )
-            out = out.masked_fill(~ple_mask[:, :, None, None], 0.0)
+            valid_tok = valid_tok & ple_mask
+        out = out.masked_fill(~valid_tok[:, :, None, None], 0.0)
         return out.to(hidden_streams.dtype)
 
 
@@ -629,16 +692,23 @@ class Hy41CompressedIndexer(nn.Module):
         """Return boolean ``[B, S, S]`` sample-isolated causal sparse mask."""
         bsz, seq_len, _ = hidden_states.shape
         device = hidden_states.device
+        if seq_lens is not None and bsz != 1:
+            raise Hy41ModelProtocolError(
+                f"Packed seq_lens requires batch size 1, got batch size {bsz}"
+            )
+        lens = _normalize_seq_lens(seq_lens, seq_len) if seq_lens is not None else None
         if position_ids is None:
-            if seq_lens is not None:
-                lens = [
-                    int(x)
-                    for x in (seq_lens.tolist() if isinstance(seq_lens, Tensor) else seq_lens)
+            if lens is not None:
+                parts = [
+                    torch.arange(length, device=device, dtype=torch.int64)
+                    for length in lens
+                    if length > 0
                 ]
-                position_ids = torch.cat(
-                    [torch.arange(length, device=device, dtype=torch.int64) for length in lens],
-                    dim=0,
-                ).unsqueeze(0)
+                position_ids = (
+                    torch.cat(parts, dim=0).unsqueeze(0)
+                    if parts
+                    else torch.empty((1, 0), device=device, dtype=torch.int64)
+                )
             else:
                 position_ids = (
                     torch.arange(seq_len, device=device, dtype=torch.int64)
@@ -646,14 +716,9 @@ class Hy41CompressedIndexer(nn.Module):
                     .expand(bsz, -1)
                 )
 
-        if seq_lens is None:
+        if lens is None:
             return self._select_sample_mask(hidden_states, q_resid, position_ids)
 
-        lens = [int(x) for x in (seq_lens.tolist() if isinstance(seq_lens, Tensor) else seq_lens)]
-        if sum(lens) != seq_len:
-            raise Hy41ModelProtocolError(
-                f"sum(seq_lens)={sum(lens)} != seq_len={seq_len} in Hy41CompressedIndexer"
-            )
         if len(lens) == 1:
             return self._select_sample_mask(hidden_states, q_resid, position_ids)
 
@@ -694,6 +759,13 @@ def _apply_interleaved_mrope(
         raise Hy41ModelProtocolError(
             f"position_ids must be [B, S] or [3, B, S], got {tuple(position_ids.shape)}"
         )
+    if pos_3d.shape[1] not in (1, bsz) or pos_3d.shape[2] != seq_len:
+        raise Hy41ModelProtocolError(
+            f"position_ids shape {tuple(position_ids.shape)} incompatible with "
+            f"(B={bsz}, S={seq_len})"
+        )
+    if pos_3d.shape[1] == 1 and bsz > 1:
+        pos_3d = pos_3d.expand(3, bsz, seq_len)
 
     inv_freq = 1.0 / (
         float(rope_theta)
@@ -791,16 +863,20 @@ class Hy41GatedMLA(nn.Module):
         bsz, seq_len, _ = hidden_states.shape
         device = hidden_states.device
 
-        gate = self.linear_gate(hidden_states).view(bsz, seq_len, self.num_heads, self.v_head_dim)
-        q_resid = self.q_a_layernorm(self.q_a_proj(hidden_states))
+        gate = _det_linear(self.linear_gate, hidden_states, deterministic=self.deterministic).view(
+            bsz, seq_len, self.num_heads, self.v_head_dim
+        )
+        q_resid = self.q_a_layernorm(
+            _det_linear(self.q_a_proj, hidden_states, deterministic=self.deterministic)
+        )
         q = (
-            self.q_b_proj(q_resid)
+            _det_linear(self.q_b_proj, q_resid, deterministic=self.deterministic)
             .view(bsz, seq_len, self.num_heads, self.qk_head_dim)
             .transpose(1, 2)
         )
         q_nope, q_rope = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
 
-        kv_a = self.kv_a_proj_with_mqa(hidden_states)
+        kv_a = _det_linear(self.kv_a_proj_with_mqa, hidden_states, deterministic=self.deterministic)
         kv_latent, k_rope = torch.split(
             kv_a, [self.config.kv_lora_rank, self.qk_rope_head_dim], dim=-1
         )
@@ -822,7 +898,7 @@ class Hy41GatedMLA(nn.Module):
             mrope_interleaved=self.spec.mrope_interleaved,
         )
 
-        kv_b = self.kv_b_proj(kv_latent).view(
+        kv_b = _det_linear(self.kv_b_proj, kv_latent, deterministic=self.deterministic).view(
             bsz, seq_len, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
         )
         kv_b = kv_b.transpose(1, 2)
@@ -871,22 +947,37 @@ class Hy41GatedMLA(nn.Module):
 
         attn_out = attn_out.transpose(1, 2)  # [B, S, H, D_v]
         gated = (attn_out.float() * torch.sigmoid(gate.float())).to(hidden_states.dtype)
-        proj = self.o_proj(gated.reshape(bsz, seq_len, self.num_heads * self.v_head_dim))
+        proj = _det_linear(
+            self.o_proj,
+            gated.reshape(bsz, seq_len, self.num_heads * self.v_head_dim),
+            deterministic=self.deterministic,
+        )
         return self.post_proj_norm(proj)
 
 
 class Hy41DenseMLP(nn.Module):
     """Plain SwiGLU MLP used for both Dense layer-0 and MoE ``shared_experts``."""
 
-    def __init__(self, hidden_size: int, intermediate_size: int, *, with_post_norm: bool) -> None:
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        *,
+        with_post_norm: bool,
+        rms_norm_eps: float = 1e-5,
+        deterministic: bool = True,
+    ) -> None:
         super().__init__()
+        self.deterministic = bool(deterministic)
         self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
-        self.post_fc2_norm = Hy41RMSNorm(hidden_size, eps=1e-5) if with_post_norm else None
+        self.post_fc2_norm = Hy41RMSNorm(hidden_size, eps=rms_norm_eps) if with_post_norm else None
 
     def forward(self, x: Tensor) -> Tensor:
-        out = self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate = _det_linear(self.gate_proj, x, deterministic=self.deterministic)
+        up = _det_linear(self.up_proj, x, deterministic=self.deterministic)
+        out = _det_linear(self.down_proj, F.silu(gate) * up, deterministic=self.deterministic)
         if self.post_fc2_norm is not None:
             out = self.post_fc2_norm(out)
         return out
@@ -926,12 +1017,13 @@ class Hy41TopkRouter(nn.Module):
 class Hy41RoutedExperts(nn.Module):
     """Packed latent-space routed experts with asymmetric Clamp-SwiGLU & unmerged LoRA hook."""
 
-    def __init__(self, config: Hy41FlashConfig) -> None:
+    def __init__(self, config: Hy41FlashConfig, *, deterministic: bool = True) -> None:
         super().__init__()
         self.num_experts = config.n_routed_experts
         self.latent_dim = config.routed_expert_hidden_size
         self.intermediate_dim = config.moe_intermediate_size
         self.swiglu_limit = config.swiglu_limit
+        self.deterministic = bool(deterministic)
         self.gate_up_proj = nn.Parameter(
             torch.empty(self.num_experts, 2 * self.intermediate_dim, self.latent_dim)
         )
@@ -943,7 +1035,10 @@ class Hy41RoutedExperts(nn.Module):
         self._lora_adapters: dict[tuple[int, str], Hy41LoraDelta] = {}
 
     def _apply_expert_proj(self, x: Tensor, weight: Tensor, expert: int, leaf: str) -> Tensor:
-        base = F.linear(x, weight)
+        if self.deterministic and x.dtype == torch.float32 and weight.dtype == torch.float32:
+            base = _exact_fp32_linear(x, weight, disable_tf32=True)
+        else:
+            base = F.linear(x, weight)
         adapter = self._lora_adapters.get((expert, leaf))
         if adapter is None:
             return base
@@ -970,16 +1065,23 @@ class Hy41LatentMoE(nn.Module):
 
     def __init__(self, config: Hy41FlashConfig, *, deterministic: bool = True) -> None:
         super().__init__()
+        self.deterministic = bool(deterministic)
         self.gate = Hy41TopkRouter(config, deterministic=deterministic)
         self.routed_expert_down_proj = nn.Linear(
             config.hidden_size, config.routed_expert_hidden_size, bias=False
         )
-        self.experts = Hy41RoutedExperts(config)
+        self.experts = Hy41RoutedExperts(config, deterministic=deterministic)
         self.routed_expert_up_proj = nn.Linear(
             config.routed_expert_hidden_size, config.hidden_size, bias=False
         )
         shared_width = config.moe_intermediate_size * config.n_shared_experts
-        self.shared_experts = Hy41DenseMLP(config.hidden_size, shared_width, with_post_norm=False)
+        self.shared_experts = Hy41DenseMLP(
+            config.hidden_size,
+            shared_width,
+            with_post_norm=False,
+            rms_norm_eps=config.rms_norm_eps,
+            deterministic=deterministic,
+        )
         self.combine_output_norm = Hy41RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(self, hidden_states: Tensor, providers: Hy41ProviderSlots | None = None) -> Tensor:
@@ -989,9 +1091,13 @@ class Hy41LatentMoE(nn.Module):
             _, topk_weights, topk_indices = providers.router_fn(flat, self.gate)
         else:
             _, topk_weights, topk_indices = self.gate(flat)
-        latent_in = self.routed_expert_down_proj(flat)
+        latent_in = _det_linear(
+            self.routed_expert_down_proj, flat, deterministic=self.deterministic
+        )
         routed_latent = self.experts(latent_in, topk_indices, topk_weights)
-        routed_out = self.routed_expert_up_proj(routed_latent)
+        routed_out = _det_linear(
+            self.routed_expert_up_proj, routed_latent, deterministic=self.deterministic
+        )
         combined = routed_out + self.shared_experts(flat)
         return self.combine_output_norm(combined).reshape(*orig_shape)
 
@@ -1015,6 +1121,7 @@ class Hy41DecoderLayer(nn.Module):
             config.hc_mult,
             config.hc_magnitude,
             config.hc_eps,
+            rms_eps=config.rms_norm_eps,
             deterministic=deterministic,
         )
         self.hc_mlp_layer = Hy41HyperConnectionWrapper(
@@ -1022,17 +1129,22 @@ class Hy41DecoderLayer(nn.Module):
             config.hc_mult,
             config.hc_magnitude,
             config.hc_eps,
+            rms_eps=config.rms_norm_eps,
             deterministic=deterministic,
         )
         self.self_attn = Hy41GatedMLA(config, spec, deterministic=deterministic)
         if spec.is_dense_mlp:
             self.mlp: nn.Module = Hy41DenseMLP(
-                config.hidden_size, config.intermediate_size, with_post_norm=True
+                config.hidden_size,
+                config.intermediate_size,
+                with_post_norm=True,
+                rms_norm_eps=config.rms_norm_eps,
+                deterministic=deterministic,
             )
         else:
             self.mlp = Hy41LatentMoE(config, deterministic=deterministic)
         self.engram_layer = (
-            Hy41EngramLayer(config, spec.engram_layer_id_1based)
+            Hy41EngramLayer(config, spec.engram_layer_id_1based, deterministic=deterministic)
             if spec.has_engram and spec.engram_layer_id_1based is not None
             else None
         )
@@ -1051,7 +1163,11 @@ class Hy41DecoderLayer(nn.Module):
         dtype = hidden_streams.dtype
         if self.engram_layer is not None:
             hidden_streams = hidden_streams + self.engram_layer(
-                hidden_streams, input_ids, ple_mask=ple_mask, position_ids=position_ids
+                hidden_streams,
+                input_ids,
+                ple_mask=ple_mask,
+                position_ids=position_ids,
+                seq_lens=seq_lens,
             )
 
         residual = hidden_streams
@@ -1094,7 +1210,11 @@ class _Hy41TextBackbone(nn.Module):
             ]
         )
         self.hc_head = Hy41HyperHead(
-            config.hidden_size, config.hc_mult, config.hc_eps, deterministic=deterministic
+            config.hidden_size,
+            config.hc_mult,
+            config.hc_eps,
+            rms_eps=config.rms_norm_eps,
+            deterministic=deterministic,
         )
         self.norm = Hy41RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -1152,7 +1272,8 @@ class Hy41UnmergedLoraLinear(nn.Module):
         return self.base.weight
 
     def forward(self, x: Tensor) -> Tensor:
-        return self.adapter.add_to(x, self.base(x))
+        base_out = _det_linear(self.base, x, deterministic=self.adapter.deterministic)
+        return self.adapter.add_to(x, base_out)
 
 
 def _check_lora_target_allowed(target_name: str) -> None:
@@ -1190,6 +1311,8 @@ class Hy41FlashModel(nn.Module):
         self.recompute_layers = bool(recompute_layers)
         self.model = _Hy41TextBackbone(config, deterministic=self.deterministic)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        if config.tie_word_embeddings:
+            self.lm_head.weight = self.model.embed_tokens.weight
         self._lora_modules = nn.ModuleDict()
         self._attached_lora_targets: dict[str, Hy41LoraDelta] = {}
 
@@ -1206,20 +1329,28 @@ class Hy41FlashModel(nn.Module):
         dtype: torch.dtype = torch.float32,
         init_b_std: float = 0.0,
     ) -> dict[str, Hy41LoraDelta]:
-        """Attach unmerged LoRA adapters on canonical release target names (never merges base)."""
+        """Attach unmerged LoRA adapters atomically on canonical release target names."""
         if not target_names:
             raise Hy41ModelProtocolError("target_names must be non-empty")
-        attached: dict[str, Hy41LoraDelta] = {}
         expert_re = re.compile(
             r"^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)$"
         )
+        # Phase 1: validate and resolve every target BEFORE mutating any submodule.
+        seen_batch: set[str] = set()
+        planned: list[tuple[str, str, Any]] = []
         for name in target_names:
             _check_lora_target_allowed(name)
-            if name in self._attached_lora_targets:
+            if name in self._attached_lora_targets or name in seen_batch:
                 raise Hy41ModelProtocolError(f"Duplicate LoRA target {name!r}")
+            seen_batch.add(name)
             em = expert_re.match(name)
             if em is not None:
                 layer_idx, exp_idx, leaf = int(em.group(1)), int(em.group(2)), em.group(3)
+                if layer_idx < 0 or layer_idx >= len(self.model.layers):
+                    raise Hy41ModelProtocolError(
+                        f"Layer index {layer_idx} out of range [0, {len(self.model.layers)}) "
+                        f"in LoRA target {name!r}"
+                    )
                 layer = self.model.layers[layer_idx]
                 if not isinstance(layer.mlp, Hy41LatentMoE):
                     raise Hy41ModelProtocolError(f"Layer {layer_idx} is dense, not MoE: {name!r}")
@@ -1240,13 +1371,9 @@ class Hy41FlashModel(nn.Module):
                 )
                 if init_b_std > 0.0:
                     nn.init.normal_(delta.lora_b, std=init_b_std)
-                experts._lora_adapters[(exp_idx, leaf)] = delta
-                self._lora_modules[name.replace(".", "__")] = delta
-                self._attached_lora_targets[name] = delta
-                attached[name] = delta
+                planned.append(("expert", name, (experts, exp_idx, leaf, delta)))
                 continue
 
-            # Resolve standard nn.Linear under `self` (canonical name starts with `model.layers...`)
             parent_path, _, leaf_attr = name.rpartition(".")
             try:
                 parent = self.get_submodule(parent_path)
@@ -1269,10 +1396,22 @@ class Hy41FlashModel(nn.Module):
             )
             if init_b_std > 0.0:
                 nn.init.normal_(delta.lora_b, std=init_b_std)
-            wrapped = Hy41UnmergedLoraLinear(mod, delta)
-            setattr(parent, leaf_attr, wrapped)
-            self._attached_lora_targets[name] = delta
-            attached[name] = delta
+            planned.append(("linear", name, (parent, leaf_attr, mod, delta)))
+
+        # Phase 2: commit all attachments atomically.
+        attached: dict[str, Hy41LoraDelta] = {}
+        for kind, name, payload in planned:
+            if kind == "expert":
+                experts, exp_idx, leaf, delta = payload
+                experts._lora_adapters[(exp_idx, leaf)] = delta
+                self._lora_modules[name.replace(".", "__")] = delta
+                self._attached_lora_targets[name] = delta
+                attached[name] = delta
+            else:
+                parent, leaf_attr, mod, delta = payload
+                setattr(parent, leaf_attr, Hy41UnmergedLoraLinear(mod, delta))
+                self._attached_lora_targets[name] = delta
+                attached[name] = delta
         return attached
 
     def freeze_base_and_engram(self) -> list[nn.Parameter]:
@@ -1316,38 +1455,57 @@ class Hy41FlashModel(nn.Module):
         seq_lens: Sequence[int] | Tensor | None = None,
     ) -> dict[str, Any]:
         """Run Hy4.1-flash forward and compute FP32 shifted selected-token log-probs & loss."""
-        if input_ids.ndim == 1:
+        was_1d = input_ids.ndim == 1
+        if was_1d:
             input_ids = input_ids.unsqueeze(0)
-            if position_ids is not None:
-                if position_ids.ndim == 1:
-                    position_ids = position_ids.unsqueeze(0)
-                elif (
-                    position_ids.ndim == 2
-                    and position_ids.shape[0] == 3
-                    and position_ids.shape[1] == input_ids.shape[1]
-                ):
-                    position_ids = position_ids.unsqueeze(1)
+        if input_ids.ndim != 2:
+            raise Hy41ModelProtocolError(
+                f"input_ids must be 1D [T] or 2D [B, S], got {tuple(input_ids.shape)}"
+            )
         bsz, seq_len = input_ids.shape
         device = input_ids.device
 
+        if position_ids is not None and bsz == 1:
+            if position_ids.ndim == 1:
+                position_ids = position_ids.unsqueeze(0)
+            elif (
+                position_ids.ndim == 2
+                and position_ids.shape[0] == 3
+                and position_ids.shape[1] == seq_len
+            ):
+                position_ids = position_ids.unsqueeze(1)
+
+        if seq_lens is not None:
+            if bsz != 1:
+                raise Hy41ModelProtocolError(
+                    f"Packed seq_lens requires batch size 1, got batch size {bsz}"
+                )
+            lens = _normalize_seq_lens(seq_lens, seq_len)
+        else:
+            lens = None
+
         if position_ids is None:
-            if seq_lens is not None:
-                lens = [
-                    int(x)
-                    for x in (seq_lens.tolist() if isinstance(seq_lens, Tensor) else seq_lens)
-                ]
+            if lens is not None:
                 pos_parts = [
-                    torch.arange(length, device=device, dtype=torch.int64) for length in lens
+                    torch.arange(length, device=device, dtype=torch.int64)
+                    for length in lens
+                    if length > 0
                 ]
-                position_ids = torch.cat(pos_parts, dim=0).unsqueeze(0)
+                position_ids = (
+                    torch.cat(pos_parts, dim=0).unsqueeze(0)
+                    if pos_parts
+                    else torch.empty((1, 0), device=device, dtype=torch.int64)
+                )
             else:
                 position_ids = torch.arange(seq_len, device=device, dtype=torch.int64).unsqueeze(0)
                 position_ids = position_ids.expand(bsz, -1)
 
-        sample_mask = _build_packed_sample_mask(seq_lens, device) if seq_lens is not None else None
+        sample_mask = _build_packed_sample_mask(lens, device) if lens is not None else None
         if ple_mask is None:
             ple_mask = torch.ones((bsz, seq_len), device=device, dtype=torch.bool)
         else:
+            if was_1d and ple_mask.ndim == 1:
+                ple_mask = ple_mask.unsqueeze(0)
             if ple_mask.dtype != torch.bool:
                 raise Hy41ModelProtocolError(
                     f"ple_mask must have dtype torch.bool, got {ple_mask.dtype}"

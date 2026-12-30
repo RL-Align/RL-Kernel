@@ -44,8 +44,10 @@ def is_hy41_mlite_registered() -> bool:
     """Return True iff ``(hy41_flash, lite)`` is currently registered in ``megatron.lite``."""
     registry = _import_mlite_registry()
     return (
-        HY41_MLITE_MODEL_NAME in registry.MODEL_PACKAGES
-        and (HY41_MLITE_MODEL_NAME, HY41_MLITE_IMPL) in registry._IMPL_TO_RUNTIME_MODEL
+        registry.MODEL_PACKAGES.get(HY41_MLITE_MODEL_NAME) == PACKAGE_MODULE
+        and registry._HF_MODEL_TYPE_MAP.get(HY41_MODEL_TYPE) == HY41_MLITE_MODEL_NAME
+        and registry._IMPL_TO_RUNTIME_MODEL.get((HY41_MLITE_MODEL_NAME, HY41_MLITE_IMPL))
+        == HY41_MLITE_MODEL_NAME
         and registry.TRAIN_RUNTIME_MODULES.get(HY41_MLITE_MODEL_NAME) == PROTOCOL_MODULE
     )
 
@@ -53,10 +55,28 @@ def is_hy41_mlite_registered() -> bool:
 def register_hy41_mlite_model() -> str:
     """Opt-in register ``hy41_flash`` (``hf_model_types=['hy_v4_flash']``, ``impl='lite'``)."""
     registry = _import_mlite_registry()
-    existing = registry.MODEL_PACKAGES.get(HY41_MLITE_MODEL_NAME)
-    if existing is not None and existing != PACKAGE_MODULE:
+    existing_pkg = registry.MODEL_PACKAGES.get(HY41_MLITE_MODEL_NAME)
+    if existing_pkg is not None and existing_pkg != PACKAGE_MODULE:
         raise Hy41ModelProtocolError(
-            f"{HY41_MLITE_MODEL_NAME!r} is already registered to unexpected package {existing!r}"
+            f"{HY41_MLITE_MODEL_NAME!r} is already registered to unexpected package "
+            f"{existing_pkg!r}"
+        )
+    existing_hf = registry._HF_MODEL_TYPE_MAP.get(HY41_MODEL_TYPE)
+    if existing_hf is not None and existing_hf != HY41_MLITE_MODEL_NAME:
+        raise Hy41ModelProtocolError(
+            f"HF model_type {HY41_MODEL_TYPE!r} is already claimed by {existing_hf!r}"
+        )
+    existing_impl = registry._IMPL_TO_RUNTIME_MODEL.get((HY41_MLITE_MODEL_NAME, HY41_MLITE_IMPL))
+    if existing_impl is not None and existing_impl != HY41_MLITE_MODEL_NAME:
+        raise Hy41ModelProtocolError(
+            f"Runtime pair ({HY41_MLITE_MODEL_NAME!r}, {HY41_MLITE_IMPL!r}) is already claimed by "
+            f"{existing_impl!r}"
+        )
+    existing_mod = registry.TRAIN_RUNTIME_MODULES.get(HY41_MLITE_MODEL_NAME)
+    if existing_mod is not None and existing_mod != PROTOCOL_MODULE:
+        raise Hy41ModelProtocolError(
+            f"TRAIN_RUNTIME_MODULES[{HY41_MLITE_MODEL_NAME!r}] is already claimed by "
+            f"{existing_mod!r}"
         )
     registry.register_model(
         HY41_MLITE_MODEL_NAME,

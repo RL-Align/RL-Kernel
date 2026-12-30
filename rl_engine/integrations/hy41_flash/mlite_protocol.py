@@ -18,11 +18,14 @@ requires ``megatron.lite`` at call time).
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from rl_engine.integrations.hy41_flash.mlite_checkpoint import EXPERT_CLASSIFIER, PLACEMENT_FN
@@ -81,28 +84,59 @@ def build_model_config(source: str | Path | dict[str, Any], **overrides: Any) ->
     return cfg
 
 
-def _roll_labels_per_sequence(tokens: torch.Tensor, seq_lens: torch.Tensor) -> torch.Tensor:
+def _seq_lens_list(seq_lens: Sequence[int] | torch.Tensor) -> list[int]:
+    raw = seq_lens.tolist() if isinstance(seq_lens, torch.Tensor) else list(seq_lens)
+    return [int(x) for x in raw]
+
+
+def _roll_labels_per_sequence(
+    tokens: torch.Tensor, seq_lens: Sequence[int] | torch.Tensor
+) -> torch.Tensor:
     """Roll unrolled packed token IDs left by 1 per sequence (last position = -100)."""
     out = torch.full_like(tokens, -100)
     offset = 0
-    for length in seq_lens.tolist():
-        length = int(length)
+    for length in _seq_lens_list(seq_lens):
         if length > 1:
             out[offset : offset + length - 1] = tokens[offset + 1 : offset + length]
         offset += length
     return out
 
 
-def _roll_mask_per_sequence(mask: torch.Tensor, seq_lens: torch.Tensor) -> torch.Tensor:
+def _roll_mask_per_sequence(
+    mask: torch.Tensor, seq_lens: Sequence[int] | torch.Tensor
+) -> torch.Tensor:
     """Roll packed loss mask left by 1 per sequence (last position = 0)."""
     out = torch.zeros_like(mask)
     offset = 0
-    for length in seq_lens.tolist():
-        length = int(length)
+    for length in _seq_lens_list(seq_lens):
         if length > 1:
             out[offset : offset + length - 1] = mask[offset + 1 : offset + length]
         offset += length
     return out
+
+
+def _should_roll_labels(labels: torch.Tensor, input_ids: torch.Tensor, batch: Any) -> bool:
+    explicit = getattr(batch, "labels_shifted", None)
+    if explicit is not None:
+        return not bool(explicit)
+    if labels.shape != input_ids.shape:
+        return False
+    if torch.equal(labels, input_ids):
+        return True
+    valid = labels != -100
+    return bool(valid.any().item()) and torch.equal(labels[valid], input_ids[valid])
+
+
+def _normalize_packed_position_ids(
+    position_ids: torch.Tensor | None, seq_len: int
+) -> torch.Tensor | None:
+    if position_ids is None:
+        return None
+    if position_ids.ndim == 1:
+        return position_ids.unsqueeze(0)
+    if position_ids.ndim == 2 and position_ids.shape[0] == 3 and position_ids.shape[1] == seq_len:
+        return position_ids.unsqueeze(1)
+    return position_ids
 
 
 def _forward_step(model: nn.Module, batch: Any) -> dict[str, Any]:
@@ -121,34 +155,36 @@ def _forward_step(model: nn.Module, batch: Any) -> dict[str, Any]:
     loss_mask = getattr(batch, "loss_mask", None)
     position_ids = getattr(batch, "position_ids", None)
 
-    if input_ids.ndim == 1:
+    is_packed_1d = input_ids.ndim == 1
+    is_packed_2d = input_ids.ndim == 2 and input_ids.shape[0] == 1 and seq_lens is not None
+    if is_packed_1d or is_packed_2d:
+        flat_ids = input_ids if is_packed_1d else input_ids.squeeze(0)
+        seq_len = int(flat_ids.numel())
         if seq_lens is None:
-            seq_lens = torch.tensor([input_ids.numel()], device=input_ids.device, dtype=torch.int64)
-        if labels is not None and torch.equal(labels, input_ids):
-            labels = _roll_labels_per_sequence(labels, seq_lens)
-            if loss_mask is not None and loss_mask.numel() == input_ids.numel():
-                loss_mask = _roll_mask_per_sequence(loss_mask, seq_lens)
-        if position_ids is not None:
-            if position_ids.ndim == 1:
-                position_ids = position_ids.unsqueeze(0)
-            elif (
-                position_ids.ndim == 2
-                and position_ids.shape[0] == 3
-                and position_ids.shape[1] == input_ids.numel()
-            ):
-                position_ids = position_ids.unsqueeze(1)
+            seq_lens = torch.tensor([seq_len], device=flat_ids.device, dtype=torch.int64)
+        flat_labels = None
+        if labels is not None:
+            flat_labels = labels.reshape(-1) if labels.numel() == seq_len else labels
+        flat_mask = None
+        if loss_mask is not None:
+            flat_mask = loss_mask.reshape(-1) if loss_mask.numel() == seq_len else loss_mask
+        if flat_labels is not None and _should_roll_labels(flat_labels, flat_ids, batch):
+            flat_labels = _roll_labels_per_sequence(flat_labels, seq_lens)
+            if flat_mask is not None and flat_mask.ndim == 1 and flat_mask.numel() == seq_len:
+                flat_mask = _roll_mask_per_sequence(flat_mask, seq_lens)
+        position_ids = _normalize_packed_position_ids(position_ids, seq_len)
         return model(
-            input_ids.unsqueeze(0),
+            flat_ids.unsqueeze(0),
             position_ids=position_ids,
-            labels=None if labels is None else labels.unsqueeze(0),
-            loss_mask=None if loss_mask is None else loss_mask.unsqueeze(0),
+            labels=None if flat_labels is None else flat_labels.unsqueeze(0),
+            loss_mask=None if flat_mask is None else flat_mask.unsqueeze(0),
             temperature=temperature,
             calculate_entropy=calc_entropy,
             seq_lens=seq_lens,
         )
 
-    # Dense [B, S] batch: roll labels if equal to input_ids (verl convention).
-    if labels is not None and labels.shape == input_ids.shape and torch.equal(labels, input_ids):
+    # Dense [B, S] batch: roll unshifted labels (including prompt-masked SFT labels).
+    if labels is not None and _should_roll_labels(labels, input_ids, batch):
         rolled = torch.full_like(labels, -100)
         if labels.shape[1] > 1:
             rolled[:, :-1] = labels[:, 1:]
@@ -165,17 +201,22 @@ def _forward_step(model: nn.Module, batch: Any) -> dict[str, Any]:
         loss_mask=loss_mask,
         temperature=temperature,
         calculate_entropy=calc_entropy,
-        seq_lens=seq_lens if input_ids.shape[0] == 1 else None,
+        seq_lens=None,
     )
 
 
 def unpack_forward_output(model: nn.Module, batch: Any, output: torch.Tensor) -> torch.Tensor:
     """Reverse THD packing into a jagged nested tensor matching ``verl_mlite``."""
     del model
-    flat = output.squeeze(0) if output.ndim == 2 and output.shape[0] == 1 else output
+    flat = output.squeeze(0) if output.ndim >= 2 and output.shape[0] == 1 else output
     seq_lens = getattr(batch, "seq_lens", None)
-    if seq_lens is not None and flat.ndim == 1:
-        splits = list(torch.split(flat, [int(x) for x in seq_lens.tolist()], dim=0))
+    if seq_lens is not None and flat.ndim >= 1:
+        lens = _seq_lens_list(seq_lens)
+        if sum(lens) != int(flat.shape[0]):
+            raise Hy41ModelProtocolError(
+                f"unpack_forward_output sum(seq_lens)={sum(lens)} != output dim 0 ({flat.shape[0]})"
+            )
+        splits = list(torch.split(flat, lens, dim=0))
         return torch.nested.as_nested_tensor(splits, layout=torch.jagged)
     return output
 
@@ -188,11 +229,12 @@ def _validate_parallel(parallel: Any) -> None:
     pp = int(getattr(parallel, "pp", 1) or 1)
     ep = int(getattr(parallel, "ep", 1) or 1)
     cp = int(getattr(parallel, "cp", 1) or 1)
-    if tp > 1 or etp > 1 or pp > 1 or ep > 1 or cp > 1:
+    vpp = int(getattr(parallel, "vpp", 1) or 1)
+    if tp > 1 or etp > 1 or pp > 1 or ep > 1 or cp > 1 or vpp > 1:
         raise NotImplementedError(
             f"Hy4.1-flash I1 native protocol currently supports single-rank/DP parallel "
-            f"(tp=etp=pp=ep=cp=1); got tp={tp}, etp={etp}, pp={pp}, ep={ep}, cp={cp}. "
-            "WS2 EP/CP wiring follows in separate PRs."
+            f"(tp=etp=pp=ep=cp=vpp=1); got tp={tp}, etp={etp}, pp={pp}, ep={ep}, "
+            f"cp={cp}, vpp={vpp}. WS2 EP/CP wiring follows in separate PRs."
         )
 
 
@@ -240,27 +282,31 @@ class _MegatronLiteAdamW:
                     state[key] = val.to("cpu", non_blocking=False)
 
     def load_state_to_device(self) -> None:
-        target_device = self._params[0].device if self._params else torch.device("cpu")
-        for state in self._inner.state.values():
+        for param, state in self._inner.state.items():
             for key, val in list(state.items()):
+                if key == "step":
+                    continue
                 if isinstance(val, torch.Tensor):
-                    state[key] = val.to(target_device, non_blocking=False)
+                    state[key] = val.to(param.device, non_blocking=False)
 
     def step(self) -> tuple[bool, float, int]:
         grads = [p.grad for p in self._params if p.grad is not None]
         if not grads:
             return True, 0.0, 0
         nonfinite = 0
-        sq_sum = 0.0
+        norms_sq: list[float] = []
         for g in grads:
             finite_mask = torch.isfinite(g)
             if not bool(finite_mask.all().item()):
                 nonfinite += int((~finite_mask).sum().item())
             else:
-                sq_sum += float(g.detach().float().pow(2).sum().item())
+                g_norm = float(torch.linalg.vector_norm(g.detach().to(torch.float64)).item())
+                norms_sq.append(g_norm)
         if nonfinite > 0:
             return False, float("inf"), nonfinite
-        grad_norm = float(sq_sum**0.5)
+        grad_norm = float(math.hypot(*norms_sq)) if norms_sq else 0.0
+        if not math.isfinite(grad_norm):
+            return False, float("inf"), 1
         if self._clip_grad > 0.0:
             torch.nn.utils.clip_grad_norm_(self._params, self._clip_grad)
         self._inner.step()
@@ -304,22 +350,51 @@ def _build_optimizer(
     raise Hy41ModelProtocolError(f"Unsupported Hy4.1-flash lite optimizer: {opt_name!r}")
 
 
+def _parse_recompute_enabled(spec: Any) -> bool:
+    if spec is None:
+        return False
+    if isinstance(spec, str):
+        return spec.strip().lower() not in ("", "none", "false", "0")
+    if isinstance(spec, Sequence):
+        items = [str(x).strip().lower() for x in spec if str(x).strip()]
+        return bool(items) and any(x not in ("none", "false", "0") for x in items)
+    return bool(spec)
+
+
+def _make_dp_finalize_grads(chunks: list[nn.Module], dp_group: Any, dp_size: int):
+    def _finalize_grads() -> None:
+        if dp_size <= 1 or not (dist.is_available() and dist.is_initialized()):
+            return
+        for chunk in chunks:
+            for p in chunk.parameters():
+                if p.requires_grad and p.grad is not None:
+                    dist.all_reduce(p.grad, op=dist.ReduceOp.AVG, group=dp_group)
+
+    return _finalize_grads
+
+
 def build_model(model_cfg: Hy41FlashConfig, *, impl_cfg: ImplConfig) -> Any:
     """Construct a real Megatron-Lite :class:`ModelBundle` for Hy4.1-flash."""
     from megatron.lite.primitive.bundle import ModelBundle
     from megatron.lite.primitive.parallel import init_parallel
     from megatron.lite.runtime.contracts import ParallelConfig
 
+    if impl_cfg.dtype not in ("bfloat16", "float32"):
+        raise Hy41ModelProtocolError(
+            f"Unsupported ImplConfig.dtype={impl_cfg.dtype!r}; expected 'bfloat16' or 'float32'"
+        )
+
     parallel = impl_cfg.parallel if impl_cfg.parallel is not None else ParallelConfig()
     _validate_parallel(parallel)
     ps = init_parallel(parallel)
 
     providers = Hy41ProviderSlots(mode=impl_cfg.provider_mode)
+    recompute_enabled = _parse_recompute_enabled(impl_cfg.recompute)
     model = Hy41FlashModel(
         model_cfg,
         providers=providers,
         deterministic=bool(impl_cfg.deterministic),
-        recompute_layers=bool(impl_cfg.recompute),
+        recompute_layers=recompute_enabled,
     )
     target_dtype = torch.bfloat16 if impl_cfg.dtype == "bfloat16" else torch.float32
     model = model.to(dtype=target_dtype)
@@ -360,12 +435,17 @@ def build_model(model_cfg: Hy41FlashConfig, *, impl_cfg: ImplConfig) -> Any:
 
     chunks: list[nn.Module] = [model]
     optimizer, opt_backend = _build_optimizer(chunks, impl_cfg)
+    dp_group = getattr(ps, "dp_group", None)
+    dp_size = int(getattr(ps, "dp_size", 1) or 1)
+    if dp_size <= 1 and dp_group is not None and dist.is_available() and dist.is_initialized():
+        dp_size = dist.get_world_size(dp_group)
+    finalize_grads = _make_dp_finalize_grads(chunks, dp_group, dp_size) if dp_size > 1 else None
 
     return ModelBundle(
         chunks=chunks,
         parallel_state=ps,
         optimizer=optimizer,
-        finalize_grads=None,
+        finalize_grads=finalize_grads,
         forward_step=_forward_step,
         extras={
             "model_cfg": model_cfg,

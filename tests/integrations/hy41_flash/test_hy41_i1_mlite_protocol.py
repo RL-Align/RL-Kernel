@@ -270,15 +270,61 @@ def test_hy41_checkpoint_map_slice_transpose_and_negative_controls_cpu():
     for k, v in model.state_dict().items():
         assert torch.equal(model_reloaded.state_dict()[k], v)
 
-    # 3. Transposed expert tensor with explicit opt-in transposes back identically.
+    # 3. Transposed expert tensor with explicit opt-in transposes back identically;
+    #    canonical square down_proj is NOT corrupted when gate_up_proj is canonical!
+    dn_key = "model.layers.1.mlp.experts.down_proj"
+    assert exported[dn_key].shape[1] == exported[dn_key].shape[2]  # square [E, 64, 64]
+    mapped_canon, rep_canon = map_checkpoint_to_native(
+        exported, model.state_dict(), cfg, allow_transposed_experts=True
+    )
+    assert dn_key not in rep_canon.transposed_keys
+    assert torch.equal(mapped_canon[dn_key], exported[dn_key])
+
     transposed = dict(exported)
     gu_key = "model.layers.1.mlp.experts.gate_up_proj"
     transposed[gu_key] = exported[gu_key].transpose(1, 2).contiguous()
+    transposed[dn_key] = exported[dn_key].transpose(1, 2).contiguous()
     mapped_t, rep_t = map_checkpoint_to_native(
         transposed, model.state_dict(), cfg, allow_transposed_experts=True
     )
-    assert gu_key in rep_t.transposed_keys
+    assert gu_key in rep_t.transposed_keys and dn_key in rep_t.transposed_keys
     assert torch.equal(mapped_t[gu_key], exported[gu_key])
+    assert torch.equal(mapped_t[dn_key], exported[dn_key])
+
+    # Additional canonicalize_release_key parity checks: bare norm.weight, VL lm_head,
+    # 1-based engram.* -> 0-based engram_layer.*, mlp.router.gate, hc_* without .hc_pre.
+    assert canonicalize_release_key("norm.weight") == "model.norm.weight"
+    assert canonicalize_release_key("language_model.lm_head.weight") == "lm_head.weight"
+    assert (
+        canonicalize_release_key("language_model.model.layers.0.self_attn.o_proj.weight")
+        == "model.layers.0.self_attn.o_proj.weight"
+    )
+    assert (
+        canonicalize_release_key("model.layers.2.engram.value_proj.weight")
+        == "model.layers.1.engram_layer.value_proj.weight"
+    )
+    assert (
+        canonicalize_release_key("model.layers.1.mlp.router.gate.weight")
+        == "model.layers.1.mlp.gate.weight"
+    )
+    assert (
+        canonicalize_release_key("model.layers.0.hc_attn_layer.hc_fn")
+        == "model.layers.0.hc_attn_layer.hc_pre.hc_fn"
+    )
+
+    # Unpacked expert key targeting dense layer 0 raises Hy41ModelProtocolError (not KeyError).
+    bad_dense_exp = dict(exported)
+    for e in range(cfg.n_routed_experts):
+        bad_dense_exp[f"model.layers.0.mlp.experts.{e}.down_proj.weight"] = torch.zeros(64, 64)
+    with pytest.raises(Hy41ModelProtocolError, match="does not expect routed experts"):
+        map_checkpoint_to_native(bad_dense_exp, model.state_dict(), cfg)
+
+    # Compressed lookup_table (< vocab_size) pads cleanly with lookup_table[pad_id].
+    short_tbl_raw = dict(exported)
+    short_tbl_raw["model.layers.1.engram_layer.lookup_table"] = torch.arange(100, dtype=torch.int32)
+    mapped_short, _ = map_checkpoint_to_native(short_tbl_raw, model.state_dict(), cfg)
+    assert mapped_short["model.layers.1.engram_layer.lookup_table"].shape == (cfg.vocab_size,)
+    assert int(mapped_short["model.layers.1.engram_layer.lookup_table"][-1].item()) == 0
 
     # 4. Transformers #50903 alias remapping (VL prefix, indexer selector/key_compressor, hc_head).
     assert (
@@ -489,7 +535,7 @@ def test_hy41_engram_hash_multipliers_recomputed_for_compressed_lookup_table_cpu
     assert all(n.eps == expected_eps for n in engram.norm_key)
     assert all(n.eps == expected_eps for n in engram.norm_query)
 
-    # Verify 1-D [T] and 2-D [3, T] position_ids work on packed 1-D THD batches.
+    # Verify 1-D [T] and 2-D [3, T] position_ids work on packed 1-D and 2-D [1, T] THD batches.
     model_fp32 = Hy41FlashModel(cfg).float().eval()
     toks_1d = torch.tensor([3, 7, 11, 15, 19, 23, 27, 31], dtype=torch.int64)
     seq_lens = torch.tensor([5, 3], dtype=torch.int64)
@@ -499,8 +545,61 @@ def test_hy41_engram_hash_multipliers_recomputed_for_compressed_lookup_table_cpu
         out_default = model_fp32(toks_1d, seq_lens=seq_lens)["logits"]
         out_1d_pos = model_fp32(toks_1d, position_ids=pos_1d, seq_lens=seq_lens)["logits"]
         out_3d_pos = model_fp32(toks_1d, position_ids=pos_3d_unbatched, seq_lens=seq_lens)["logits"]
+        out_2d_1d_pos = model_fp32(toks_1d.unsqueeze(0), position_ids=pos_1d, seq_lens=seq_lens)[
+            "logits"
+        ]
+        out_2d_3d_pos = model_fp32(
+            toks_1d.unsqueeze(0), position_ids=pos_3d_unbatched, seq_lens=seq_lens
+        )["logits"]
     assert torch.equal(out_default, out_1d_pos)
     assert torch.equal(out_default, out_3d_pos)
+    assert torch.equal(out_default, out_2d_1d_pos)
+    assert torch.equal(out_default, out_2d_3d_pos)
+
+    # Engram zeroes out engram_pad_id tokens AND isolates packed n-grams strictly via seq_lens
+    # (never leaking across samples even with continuation position_ids or repeated VL MRoPE pos).
+    streams = torch.randn(1, 6, cfg.hc_mult, cfg.hidden_size)
+    ids_with_pad = torch.tensor([[10, 20, cfg.engram_pad_id, 30, 40, 50]], dtype=torch.int64)
+    out_eng_pad = engram(streams, ids_with_pad)
+    assert float(out_eng_pad[0, 2].abs().max().item()) == 0.0
+    ple_packed = engram.build_ple_input_ids(
+        torch.tensor([[10, 11, 12, 20, 21, 22]], dtype=torch.int64),
+        position_ids=torch.tensor([[0, 1, 2, 10, 11, 12]], dtype=torch.int64),
+        seq_lens=[3, 3],
+    )
+    assert ple_packed[0, 3].tolist() == [20, cfg.engram_pad_id, cfg.engram_pad_id]
+
+    # rms_norm_eps propagates to post_fc2_norm, hc_attn_layer.hc_pre, and hc_head.
+    raw_eps = _make_reduced_text_config(layout="F4")
+    raw_eps["rms_norm_eps"] = 2e-6
+    model_eps = Hy41FlashModel(Hy41FlashConfig.from_hf_dict(raw_eps))
+    assert model_eps.model.layers[0].mlp.post_fc2_norm.eps == pytest.approx(2e-6)
+    assert model_eps.model.layers[0].hc_attn_layer.hc_pre.rms_eps == pytest.approx(2e-6)
+    assert model_eps.model.hc_head.rms_eps == pytest.approx(2e-6)
+
+    # Atomic attach_unmerged_lora: partial failure must leave zero mutated submodules!
+    model_atomic = Hy41FlashModel(cfg)
+    with pytest.raises(Hy41ModelProtocolError):
+        model_atomic.attach_unmerged_lora(
+            ("model.layers.0.self_attn.q_a_proj", "model.layers.0.mlp.gate"), rank=4
+        )
+    assert isinstance(model_atomic.model.layers[0].self_attn.q_a_proj, torch.nn.Linear)
+    assert not model_atomic._attached_lora_targets
+
+    # _forward_step [1, T] packed rolling & prompt-masked SFT label rolling + recompute="none".
+    from rl_engine.integrations.hy41_flash.mlite_protocol import (
+        _parse_recompute_enabled,
+        _roll_labels_per_sequence,
+        _should_roll_labels,
+    )
+
+    assert _parse_recompute_enabled(["none"]) is False
+    assert _parse_recompute_enabled("none") is False
+    assert _parse_recompute_enabled(["layer"]) is True
+    sft_ids = torch.tensor([10, 11, 12, 20, 21, 22], dtype=torch.int64)
+    sft_lbl = torch.tensor([-100, -100, 12, -100, 21, 22], dtype=torch.int64)
+    assert _should_roll_labels(sft_lbl, sft_ids, object()) is True
+    assert _roll_labels_per_sequence(sft_lbl, [3, 3]).tolist() == [-100, 12, -100, 21, 22, -100]
 
 
 @pytest.mark.skipif(not _mlite_available(), reason="requires NVIDIA megatron.lite")
@@ -740,6 +839,20 @@ def test_hy41_fp32_tf32_guard_and_sparse_packed_gt2048_with_mrope_gpu():
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_matmul
         torch.backends.cudnn.allow_tf32 = prev_cudnn
+
+    # Also verify FP32 deterministic=True model is 0-bit invariant to global allow_tf32=True!
+    model_fp32_tf = Hy41FlashModel(cfg, deterministic=True).to(device=dev, dtype=torch.float32)
+    load_hf_weights(model_fp32_tf, _deterministic_state_dict(model_fp32_tf, seed=1619), cfg)
+    model_fp32_tf.eval()
+    try:
+        with torch.no_grad():
+            torch.backends.cuda.matmul.allow_tf32 = False
+            logits_fp32_off = model_fp32_tf(toks_small)["logits"]
+            torch.backends.cuda.matmul.allow_tf32 = True
+            logits_fp32_on = model_fp32_tf(toks_small)["logits"]
+        assert torch.equal(logits_fp32_off, logits_fp32_on)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_matmul
 
     # 2. Packed sequence > 2,048 tokens with non-multiple-of-4 sample lengths [2054, 19]:
     #    - Sample 0 (2054 > 2048, 2054 % 4 == 2) exercises actual Top-511 sparse eviction.

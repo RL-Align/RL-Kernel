@@ -130,11 +130,52 @@ def _parse_rope_params(
             "(expected sparse 1e7 > SWA 1e4)"
         )
     raw_section = sparse_cfg.get("mrope_section") or swa_cfg.get("mrope_section") or [12, 10, 10]
+    if (
+        sparse_cfg.get("mrope_section") is not None
+        and swa_cfg.get("mrope_section") is not None
+        and tuple(int(v) for v in sparse_cfg["mrope_section"])
+        != tuple(int(v) for v in swa_cfg["mrope_section"])
+    ):
+        raise Hy41ModelProtocolError(
+            "Conflicting mrope_section between sparse and SWA rope_parameters"
+        )
     section = tuple(int(v) for v in raw_section)
     if len(section) != 3 or any(v <= 0 for v in section):
         raise Hy41ModelProtocolError(f"Invalid mrope_section={section!r}; expected 3 positive ints")
+    if (
+        "mrope_interleaved" in sparse_cfg
+        and "mrope_interleaved" in swa_cfg
+        and bool(sparse_cfg["mrope_interleaved"]) != bool(swa_cfg["mrope_interleaved"])
+    ):
+        raise Hy41ModelProtocolError(
+            "Conflicting mrope_interleaved between sparse and SWA rope_parameters"
+        )
     interleaved = bool(sparse_cfg.get("mrope_interleaved", swa_cfg.get("mrope_interleaved", True)))
     return sparse_theta, swa_theta, (section[0], section[1], section[2]), interleaved
+
+
+def _opt_int(mapping: Mapping[str, Any], *keys: str, default: int) -> int:
+    for key in keys:
+        val = mapping.get(key)
+        if val is not None:
+            return int(val)
+    return int(default)
+
+
+def _opt_float(mapping: Mapping[str, Any], *keys: str, default: float) -> float:
+    for key in keys:
+        val = mapping.get(key)
+        if val is not None:
+            return float(val)
+    return float(default)
+
+
+def _opt_bool(mapping: Mapping[str, Any], *keys: str, default: bool) -> bool:
+    for key in keys:
+        val = mapping.get(key)
+        if val is not None:
+            return bool(val)
+    return bool(default)
 
 
 @dataclass
@@ -232,18 +273,86 @@ class Hy41FlashConfig:
             raise Hy41ModelProtocolError(
                 "Hy4.1-flash requires enable_lm_head_fp32=True for training/rollout parity"
             )
-        if self.qk_rope_head_dim != 2 * sum(self.mrope_section):
+        for flag_name in ("enable_ihc", "gated_mla", "learnable_sink", "sandwich_norm"):
+            if not getattr(self, flag_name):
+                raise Hy41ModelProtocolError(
+                    f"Hy4.1-flash native model requires {flag_name}=True; got False"
+                )
+        if self.n_group != 1 or self.topk_group != 1:
+            raise Hy41ModelProtocolError(
+                f"Hy4.1-flash native router requires n_group=1 and topk_group=1, "
+                f"got n_group={self.n_group}, topk_group={self.topk_group}"
+            )
+        if self.sliding_window < 1:
+            raise Hy41ModelProtocolError(f"sliding_window must be >= 1, got {self.sliding_window}")
+        if self.swiglu_limit <= 0.0:
+            raise Hy41ModelProtocolError(f"swiglu_limit must be > 0, got {self.swiglu_limit}")
+        if self.rms_norm_eps <= 0.0:
+            raise Hy41ModelProtocolError(f"rms_norm_eps must be > 0, got {self.rms_norm_eps}")
+        if self.compressed_indexer_compress_ratio < 1:
+            raise Hy41ModelProtocolError(
+                f"compressed_indexer_compress_ratio must be >= 1, "
+                f"got {self.compressed_indexer_compress_ratio}"
+            )
+        if self.index_topk < 1 or self.compressed_indexer_group_topk < 1:
+            raise Hy41ModelProtocolError(
+                f"index_topk ({self.index_topk}) and compressed_indexer_group_topk "
+                f"({self.compressed_indexer_group_topk}) must be >= 1"
+            )
+        if (
+            self.index_topk
+            != self.compressed_indexer_group_topk * self.compressed_indexer_compress_ratio
+        ):
+            raise Hy41ModelProtocolError(
+                f"index_topk ({self.index_topk}) must equal "
+                f"compressed_indexer_group_topk ({self.compressed_indexer_group_topk}) * "
+                f"compressed_indexer_compress_ratio ({self.compressed_indexer_compress_ratio})"
+            )
+        expected_rope = 2 * sum(self.mrope_section)
+        if self.qk_rope_head_dim != expected_rope:
             raise Hy41ModelProtocolError(
                 f"qk_rope_head_dim ({self.qk_rope_head_dim}) != "
-                f"2 * sum(mrope_section) ({2 * sum(self.mrope_section)})"
+                f"2 * sum(mrope_section) ({expected_rope})"
+            )
+        if self.swa_qk_rope_head_dim != expected_rope:
+            raise Hy41ModelProtocolError(
+                f"swa_qk_rope_head_dim ({self.swa_qk_rope_head_dim}) != "
+                f"2 * sum(mrope_section) ({expected_rope})"
             )
         if self.num_experts_per_tok < 1 or self.num_experts_per_tok > self.n_routed_experts:
             raise Hy41ModelProtocolError(
                 f"Invalid num_experts_per_tok={self.num_experts_per_tok} "
                 f"for n_routed_experts={self.n_routed_experts}"
             )
+        if self.engram_lookup_table_size is None:
+            self.engram_lookup_table_size = self.vocab_size
+        if self.engram_layer_ids:
+            if self.engram_max_ngram_size < 2:
+                raise Hy41ModelProtocolError(
+                    f"engram_max_ngram_size must be >= 2, got {self.engram_max_ngram_size}"
+                )
+            if self.engram_n_head_per_ngram < 1:
+                raise Hy41ModelProtocolError(
+                    f"engram_n_head_per_ngram must be >= 1, got {self.engram_n_head_per_ngram}"
+                )
+            if (
+                self.engram_n_embed_per_ngram < self.engram_n_head_per_ngram
+                or self.engram_n_embed_per_ngram % self.engram_n_head_per_ngram != 0
+            ):
+                raise Hy41ModelProtocolError(
+                    f"engram_n_embed_per_ngram ({self.engram_n_embed_per_ngram}) must be a "
+                    f"positive multiple of engram_n_head_per_ngram ({self.engram_n_head_per_ngram})"
+                )
+            if self.engram_lookup_table_size < 1 or not (
+                0 <= self.engram_pad_id < self.engram_lookup_table_size
+            ):
+                raise Hy41ModelProtocolError(
+                    f"engram_pad_id ({self.engram_pad_id}) must lie in "
+                    f"[0, engram_lookup_table_size={self.engram_lookup_table_size})"
+                )
         # Validate 1-based Engram layer IDs (reject 0 / double-decremented / out-of-range).
         seen_engram: set[int] = set()
+        expected_orders = self.engram_max_ngram_size - 1
         for lid in self.engram_layer_ids:
             if lid < 1 or lid > self.num_hidden_layers:
                 raise Hy41ModelProtocolError(
@@ -253,12 +362,19 @@ class Hy41FlashConfig:
             if lid in seen_engram:
                 raise Hy41ModelProtocolError(f"Duplicate engram_layer_id={lid}")
             seen_engram.add(lid)
-            if str(lid) not in self.engram_layer_head_vocab_sizes:
+            orders = self.engram_layer_head_vocab_sizes.get(str(lid))
+            if orders is None:
                 raise Hy41ModelProtocolError(
                     f"Missing engram_layer_head_vocab_sizes entry for 1-based layer {lid}"
                 )
-        if self.engram_lookup_table_size is None:
-            self.engram_lookup_table_size = self.vocab_size
+            if len(orders) != expected_orders or any(
+                len(order) != self.engram_n_head_per_ngram or any(p < 1 for p in order)
+                for order in orders
+            ):
+                raise Hy41ModelProtocolError(
+                    f"Invalid engram_layer_head_vocab_sizes[{lid!r}]: expected "
+                    f"{expected_orders} orders of {self.engram_n_head_per_ngram} positive primes"
+                )
 
     @property
     def engram_zero_based_indices(self) -> tuple[int, ...]:
@@ -360,13 +476,14 @@ class Hy41FlashConfig:
             for k, orders in raw_vocab_map.items()
         }
 
-        routed_latent = int(
-            text.get(
-                "routed_expert_hidden_size",
-                text.get("moe_hidden_size", text["hidden_size"]),
-            )
+        routed_latent = _opt_int(
+            text, "routed_expert_hidden_size", "moe_hidden_size", default=int(text["hidden_size"])
         )
-        n_routed = int(text.get("n_routed_experts", text.get("num_local_experts", 512)))
+        n_routed = _opt_int(text, "n_routed_experts", "num_local_experts", default=512)
+        num_attn_heads = int(text["num_attention_heads"])
+        qk_nope = int(text["qk_nope_head_dim"])
+        qk_rope = int(text["qk_rope_head_dim"])
+        v_dim = int(text["v_head_dim"])
 
         return cls(
             vocab_size=int(text["vocab_size"]),
@@ -375,65 +492,71 @@ class Hy41FlashConfig:
             moe_intermediate_size=int(text["moe_intermediate_size"]),
             routed_expert_hidden_size=routed_latent,
             num_hidden_layers=num_layers,
-            num_attention_heads=int(text["num_attention_heads"]),
-            num_key_value_heads=int(text.get("num_key_value_heads", text["num_attention_heads"])),
-            swa_num_attention_heads=int(
-                text.get("swa_num_attention_heads", text["num_attention_heads"])
+            num_attention_heads=num_attn_heads,
+            num_key_value_heads=_opt_int(text, "num_key_value_heads", default=num_attn_heads),
+            swa_num_attention_heads=_opt_int(
+                text, "swa_num_attention_heads", default=num_attn_heads
             ),
             q_lora_rank=int(text["q_lora_rank"]),
             kv_lora_rank=int(text["kv_lora_rank"]),
-            qk_nope_head_dim=int(text["qk_nope_head_dim"]),
-            qk_rope_head_dim=int(text["qk_rope_head_dim"]),
-            v_head_dim=int(text["v_head_dim"]),
-            swa_qk_nope_head_dim=int(text.get("swa_qk_nope_head_dim", text["qk_nope_head_dim"])),
-            swa_qk_rope_head_dim=int(text.get("swa_qk_rope_head_dim", text["qk_rope_head_dim"])),
-            swa_v_head_dim=int(text.get("swa_v_head_dim", text["v_head_dim"])),
+            qk_nope_head_dim=qk_nope,
+            qk_rope_head_dim=qk_rope,
+            v_head_dim=v_dim,
+            swa_qk_nope_head_dim=_opt_int(text, "swa_qk_nope_head_dim", default=qk_nope),
+            swa_qk_rope_head_dim=_opt_int(text, "swa_qk_rope_head_dim", default=qk_rope),
+            swa_v_head_dim=_opt_int(text, "swa_v_head_dim", default=v_dim),
             layer_types=layer_types,
             mlp_layer_types=mlp_types,
             n_routed_experts=n_routed,
-            n_shared_experts=int(text.get("n_shared_experts", 1)),
+            n_shared_experts=_opt_int(text, "n_shared_experts", default=1),
             num_experts_per_tok=int(text["num_experts_per_tok"]),
-            routed_scaling_factor=float(text.get("routed_scaling_factor", 3.998)),
-            norm_topk_prob=bool(text.get("norm_topk_prob", True)),
-            n_group=int(text.get("n_group", 1)),
-            topk_group=int(text.get("topk_group", 1)),
-            swiglu_limit=float(text.get("swiglu_limit", 10.0)),
-            sliding_window=int(text.get("sliding_window", 512)),
-            index_topk=int(text.get("index_topk", 2048)),
-            index_head_dim=int(text.get("index_head_dim", 128)),
-            index_n_heads=int(text.get("index_n_heads", 16)),
-            compressed_indexer_compress_ratio=int(
-                text.get("compressed_indexer_compress_ratio", text.get("index_kpool", 4))
+            routed_scaling_factor=_opt_float(text, "routed_scaling_factor", default=3.998),
+            norm_topk_prob=_opt_bool(text, "norm_topk_prob", default=True),
+            n_group=_opt_int(text, "n_group", default=1),
+            topk_group=_opt_int(text, "topk_group", default=1),
+            swiglu_limit=_opt_float(text, "swiglu_limit", default=10.0),
+            sliding_window=_opt_int(text, "sliding_window", default=512),
+            index_topk=_opt_int(text, "index_topk", default=2048),
+            index_head_dim=_opt_int(
+                text, "index_head_dim", "compressed_indexer_head_dim", default=128
             ),
-            compressed_indexer_group_topk=int(text.get("compressed_indexer_group_topk", 512)),
-            enable_ihc=bool(text.get("enable_ihc", True)),
-            hc_mult=int(text.get("hc_mult", 4)),
-            hc_magnitude=float(text.get("hc_magnitude", 2.0)),
-            hc_eps=float(text.get("hc_eps", 1e-6)),
-            gated_mla=bool(text.get("gated_mla", True)),
-            learnable_sink=bool(text.get("learnable_sink", True)),
-            sandwich_norm=bool(text.get("sandwich_norm", True)),
-            enable_lm_head_fp32=bool(text.get("enable_lm_head_fp32", True)),
+            index_n_heads=_opt_int(
+                text, "index_n_heads", "compressed_indexer_num_attention_heads", default=16
+            ),
+            compressed_indexer_compress_ratio=_opt_int(
+                text, "compressed_indexer_compress_ratio", "index_kpool", default=4
+            ),
+            compressed_indexer_group_topk=_opt_int(
+                text, "compressed_indexer_group_topk", default=512
+            ),
+            enable_ihc=_opt_bool(text, "enable_ihc", default=True),
+            hc_mult=_opt_int(text, "hc_mult", default=4),
+            hc_magnitude=_opt_float(text, "hc_magnitude", default=2.0),
+            hc_eps=_opt_float(text, "hc_eps", default=1e-6),
+            gated_mla=_opt_bool(text, "gated_mla", default=True),
+            learnable_sink=_opt_bool(text, "learnable_sink", default=True),
+            sandwich_norm=_opt_bool(text, "sandwich_norm", default=True),
+            enable_lm_head_fp32=_opt_bool(text, "enable_lm_head_fp32", default=True),
             engram_layer_ids=engram_ids,
-            engram_max_ngram_size=int(text.get("engram_max_ngram_size", text.get("ngram_size", 3))),
-            engram_n_embed_per_ngram=int(
-                text.get("engram_n_embed_per_ngram", text.get("ple_embed_dim_per_ngram", 128))
+            engram_max_ngram_size=_opt_int(text, "engram_max_ngram_size", "ngram_size", default=3),
+            engram_n_embed_per_ngram=_opt_int(
+                text, "engram_n_embed_per_ngram", "ple_embed_dim_per_ngram", default=128
             ),
-            engram_n_head_per_ngram=int(
-                text.get("engram_n_head_per_ngram", text.get("heads_per_ngram", 8))
+            engram_n_head_per_ngram=_opt_int(
+                text, "engram_n_head_per_ngram", "heads_per_ngram", default=8
             ),
             engram_layer_head_vocab_sizes=vocab_map,
-            engram_pad_id=int(text.get("engram_pad_id", text.get("ple_pad_id", 0))),
-            engram_seed=int(text.get("engram_seed", text.get("seed", 0))),
-            engram_lookup_table_size=int(
-                text.get(
-                    "engram_lookup_table_size",
-                    text.get("ple_lookup_table_size", text["vocab_size"]),
-                )
+            engram_pad_id=_opt_int(text, "engram_pad_id", "ple_pad_id", default=0),
+            engram_seed=_opt_int(text, "engram_seed", "seed", default=0),
+            engram_lookup_table_size=_opt_int(
+                text,
+                "engram_lookup_table_size",
+                "ple_lookup_table_size",
+                default=int(text["vocab_size"]),
             ),
-            max_position_embeddings=int(text.get("max_position_embeddings", 8192)),
-            rms_norm_eps=float(text.get("rms_norm_eps", 1e-5)),
-            tie_word_embeddings=bool(text.get("tie_word_embeddings", False)),
+            max_position_embeddings=_opt_int(text, "max_position_embeddings", default=8192),
+            rms_norm_eps=_opt_float(text, "rms_norm_eps", default=1e-5),
+            tie_word_embeddings=_opt_bool(text, "tie_word_embeddings", default=False),
             sparse_rope_theta=sparse_theta,
             swa_rope_theta=swa_theta,
             mrope_section=mrope_section,
