@@ -173,3 +173,22 @@ def test_capture_rejects_missing_or_repeated_model_calls(tmp_path, monkeypatch, 
     with pytest.raises(ValueError, match="Bad reference|Expected one Preview"):
         magi2_text.capture(args)
     assert not (tmp_path / "bf16.pt").exists()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA token tensors")
+def test_grade_cuda_tokens_against_cpu_capture():
+    candidate, *args = refs()
+    device_candidate = replace(
+        candidate,
+        input_ids=candidate.input_ids.cuda(),
+        attention_mask=candidate.attention_mask.cuda(),
+        embedding=candidate.embedding.cuda(),
+    )
+    assert grade(device_candidate, *args) == grade(candidate, *args)
+    with pytest.raises(ValueError, match="attention_mask"):
+        grade(
+            replace(
+                device_candidate, attention_mask=torch.zeros_like(device_candidate.attention_mask)
+            ),
+            *args,
+        )

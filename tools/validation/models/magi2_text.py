@@ -87,7 +87,7 @@ def grade(candidate, released, fp32, limit):
         if candidate.length != record["input_ids"].shape[1]:
             raise ValueError("Text length mismatch")
         for field in ("input_ids", "attention_mask"):
-            value = getattr(candidate, field)
+            value = getattr(candidate, field).cpu()
             if value.dtype != record[field].dtype or not torch.equal(value, record[field]):
                 raise ValueError(f"Text {field} mismatch")
     actual = candidate.embedding.cpu()
