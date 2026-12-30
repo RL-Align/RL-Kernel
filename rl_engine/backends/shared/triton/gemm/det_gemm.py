@@ -431,6 +431,14 @@ if _TRITON_AVAILABLE:
     # more descriptive implementation name used by the optimized tree path.
     _det_gemm_kernel = _det_gemm_tree_leaf_kernel
 
+    @triton.jit
+    def _mul_rn_f32(x, y):
+        # ptxas 12.9 and 13.0 fuse a packed FP32 multiply and add (mul.rn.f32x2, add.rn.f32x2)
+        # on SM100 even with fusion off. A scalar PTX multiply is never packed.
+        return tl.inline_asm_elementwise(
+            "mul.rn.f32 $0, $1, $2;", "=f,f,f", [x, y], dtype=tl.float32, is_pure=True, pack=1
+        )
+
     @triton.jit(do_not_specialize=["M"])
     def _det_gemm_tree_leaf_reduce_rocm_kernel(
         a_ptr,
@@ -454,6 +462,7 @@ if _TRITON_AVAILABLE:
         N_FASTEST: tl.constexpr,
         WRITE_OUTPUT: tl.constexpr,
         LEAF_LOOP_BOUND: tl.constexpr = _BLOCK_K,
+        SCALAR_PRODUCTS: tl.constexpr = False,  # NVIDIA only: inline PTX
     ):
         if N_FASTEST:
             pid_n = tl.program_id(0)
@@ -485,7 +494,10 @@ if _TRITON_AVAILABLE:
                 mask=(offs_n < N) & active,
                 other=0.0,
             ).to(tl.float32)
-            lower_acc += a[:, None] * b[None, :]
+            if SCALAR_PRODUCTS:
+                lower_acc += _mul_rn_f32(a[:, None], b[None, :])
+            else:
+                lower_acc += a[:, None] * b[None, :]
         # This conversion is the original lower-leaf workspace store boundary.
         lower = lower_acc.to(workspace_ptr.dtype.element_ty)
 
@@ -503,7 +515,10 @@ if _TRITON_AVAILABLE:
                 mask=(offs_n < N) & active,
                 other=0.0,
             ).to(tl.float32)
-            upper_acc += a[:, None] * b[None, :]
+            if SCALAR_PRODUCTS:
+                upper_acc += _mul_rn_f32(a[:, None], b[None, :])
+            else:
+                upper_acc += a[:, None] * b[None, :]
         # Match both leaf BF16 stores followed by the original first-level FP32
         # add and BF16 store. Only the intermediate global-memory trip is gone.
         result = lower.to(tl.float32) + upper_acc.to(workspace_ptr.dtype.element_ty).to(tl.float32)
@@ -1236,6 +1251,7 @@ def _triton_tree_gemm(
             BLOCK_K=_BLOCK_K,
             N_FASTEST=leaf_config.n_fastest,
             WRITE_OUTPUT=len(plan.host.reduction_levels) == 1,
+            SCALAR_PRODUCTS=fp32_tree,
             num_warps=leaf_config.num_warps,
             **leaf_options,
         )
