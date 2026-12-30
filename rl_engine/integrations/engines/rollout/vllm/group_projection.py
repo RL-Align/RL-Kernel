@@ -124,8 +124,8 @@ def bind_original_group_projection(attention, checkpoint, layer, observer=None):
     )
 
     def project(self, o, positions):
-        # forward_mqa performs inverse RoPE exactly once because the native
-        # gfx950-only fused-quantized path remains unset on this gfx942 instance.
+        # forward_mqa performs inverse RoPE exactly once: vLLM's fused quantized
+        # path is refused above.
         grouped = o.reshape(o.shape[0], self.n_local_groups, -1)
         z = self._rlk_wo_a(grouped)
         if observer:

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from threading import RLock
 from typing import Any
 
 from rl_engine.integrations.common.runtime import FrameworkOperatorIntegration
@@ -25,6 +26,24 @@ def _format_cleanup_errors(errors: Iterable[BaseException]) -> str:
     return "; ".join(_safe_format_exc(err) for err in errors)
 
 
+def _record_cleanup_error(errors: list[BaseException], exc: BaseException) -> None:
+    try:
+        raw_nested = getattr(exc, "_rlk_cleanup_errors", ())
+        nested = tuple(raw_nested) if raw_nested else ()
+    except BaseException:
+        nested = ()
+    try:
+        is_summary = bool(getattr(exc, "_rlk_cleanup_summary", False))
+    except BaseException:
+        is_summary = False
+    if is_summary and nested:
+        errors.extend(nested)
+    else:
+        errors.append(exc)
+        if nested:
+            errors.extend(nested)
+
+
 def _collect_cleanup_errors(
     callbacks: Iterable[Callable[[], None]],
 ) -> list[BaseException]:
@@ -33,21 +52,7 @@ def _collect_cleanup_errors(
         try:
             callback()
         except BaseException as exc:
-            try:
-                raw_nested = getattr(exc, "_rlk_cleanup_errors", ())
-                nested = tuple(raw_nested) if raw_nested else ()
-            except BaseException:
-                nested = ()
-            try:
-                is_summary = bool(getattr(exc, "_rlk_cleanup_summary", False))
-            except BaseException:
-                is_summary = False
-            if is_summary and nested:
-                errors.extend(nested)
-            else:
-                errors.append(exc)
-                if nested:
-                    errors.extend(nested)
+            _record_cleanup_error(errors, exc)
     return errors
 
 
@@ -82,6 +87,23 @@ def _attach_cleanup_errors(
         pass
 
 
+def _raise_cleanup_errors(errors: list[BaseException], *, label: str) -> None:
+    if not errors:
+        return
+    for idx, err in enumerate(errors):
+        if not isinstance(err, Exception):
+            remaining = (*errors[:idx], *errors[idx + 1 :])
+            _attach_cleanup_errors(err, remaining, label=label)
+            raise err
+    if len(errors) == 1:
+        raise errors[0]
+    details = _format_cleanup_errors(errors)
+    summary_exc = RuntimeError(f"{label} encountered {len(errors)} errors: {details}")
+    summary_exc._rlk_cleanup_summary = True  # type: ignore[attr-defined]
+    _attach_cleanup_errors(summary_exc, errors, label=label)
+    raise summary_exc from errors[0]
+
+
 def run_best_effort_cleanup(
     callbacks: Iterable[Callable[[], None]],
     *,
@@ -98,20 +120,7 @@ def run_best_effort_cleanup(
     """
 
     errors = _collect_cleanup_errors(callbacks)
-    if not errors:
-        return
-    for idx, err in enumerate(errors):
-        if not isinstance(err, Exception):
-            remaining = (*errors[:idx], *errors[idx + 1 :])
-            _attach_cleanup_errors(err, remaining, label=label)
-            raise err
-    if len(errors) == 1:
-        raise errors[0]
-    details = _format_cleanup_errors(errors)
-    summary_exc = RuntimeError(f"{label} encountered {len(errors)} errors: {details}")
-    summary_exc._rlk_cleanup_summary = True  # type: ignore[attr-defined]
-    _attach_cleanup_errors(summary_exc, errors, label=label)
-    raise summary_exc from errors[0]
+    _raise_cleanup_errors(errors, label=label)
 
 
 def restore_patched_class_attr(
@@ -207,6 +216,11 @@ class BestEffortUndoStack:
         self._callbacks = []
         return transferred
 
+    def pop_callbacks(self) -> list[Callable[[], None]]:
+        callbacks = list(self._callbacks)
+        self._callbacks.clear()
+        return callbacks
+
     def close(self) -> None:
         callbacks = list(self._callbacks)
         self._callbacks.clear()
@@ -237,6 +251,7 @@ class VllmIntegration(FrameworkOperatorIntegration):
         plan: IntegrationPlan,
         *,
         rl_kernel_operators: Mapping[str, Callable[..., Any]],
+        uninstall_lock: Any | None = None,
     ) -> None:
         super().__init__(
             framework="vllm",
@@ -244,12 +259,26 @@ class VllmIntegration(FrameworkOperatorIntegration):
             plan=plan,
             rl_kernel_operators=rl_kernel_operators,
         )
-        self._uninstall_callbacks: list[Callable[[], None]] = []
+        self._restore_callbacks: list[tuple[Callable[[], None], bool]] = []
+        self._uninstall_lock = uninstall_lock if uninstall_lock is not None else RLock()
+        self._uninstalling = False
+        self._uninstalled = False
+
+    def register_restore(self, callback: Callable[[], None]) -> None:
+        if not callable(callback):
+            raise TypeError("restore callback must be callable")
+        with self._uninstall_lock, self._lock:
+            if self._uninstalling or self._uninstalled:
+                raise RuntimeError("cannot register restore callback during or after uninstall")
+            self._restore_callbacks.append((callback, False))
 
     def register_uninstall(self, callback: Callable[[], None]) -> None:
         if not callable(callback):
             raise TypeError("uninstall callback must be callable")
-        self._uninstall_callbacks.append(callback)
+        with self._uninstall_lock, self._lock:
+            if self._uninstalling or self._uninstalled:
+                raise RuntimeError("cannot register uninstall callback during or after uninstall")
+            self._restore_callbacks.append((callback, True))
 
     def _matches_installed_operator(
         self,
@@ -264,9 +293,47 @@ class VllmIntegration(FrameworkOperatorIntegration):
         return bool(callable(matcher) and matcher(selected))
 
     def uninstall(self) -> None:
-        callbacks = self._uninstall_callbacks
-        self._uninstall_callbacks = []
-        run_best_effort_cleanup(callbacks, label="vLLM integration uninstall")
+        errors: list[BaseException] = []
+        with self._uninstall_lock:
+            with self._lock:
+                if self._uninstalled:
+                    return
+                if self._uninstalling:
+                    raise RuntimeError("vLLM integration uninstall is already in progress")
+                self._uninstalling = True
+            draining_best_effort = False
+            try:
+                while True:
+                    with self._lock:
+                        if not self._restore_callbacks:
+                            self._uninstalled = True
+                            break
+                        callback, best_effort = self._restore_callbacks[-1]
+                    try:
+                        callback()
+                    except BaseException as exc:
+                        if not best_effort and not draining_best_effort:
+                            raise
+                        draining_best_effort = True
+                        _record_cleanup_error(errors, exc)
+                        with self._lock:
+                            if self._restore_callbacks and self._restore_callbacks[-1] == (
+                                callback,
+                                best_effort,
+                            ):
+                                self._restore_callbacks.pop()
+                    else:
+                        with self._lock:
+                            if self._restore_callbacks and self._restore_callbacks[-1] == (
+                                callback,
+                                best_effort,
+                            ):
+                                self._restore_callbacks.pop()
+            finally:
+                with self._lock:
+                    self._uninstalling = False
+        if errors:
+            _raise_cleanup_errors(errors, label="vLLM integration uninstall")
 
     def attention(self, native: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return self.execute("attention", native, *args, **kwargs)

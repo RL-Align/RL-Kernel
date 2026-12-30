@@ -6,12 +6,16 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import pathlib
 import re
 import sys
+import threading
+from collections.abc import Callable, Mapping, MutableMapping
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import wraps
 from types import MethodType
 from typing import Any
 
@@ -41,6 +45,8 @@ from rl_engine.integrations.engines.rollout.vllm.adapter import (
 )
 from rl_engine.integrations.engines.rollout.vllm.moe import (
     STRICT_PROJECTION_MARKER as _STRICT_PROJECTION_MARKER,
+)
+from rl_engine.integrations.engines.rollout.vllm.moe import (
     install_qwen_moe_ascend_attention,
     install_qwen_moe_ascend_block_norm,
     install_qwen_moe_ascend_qk,
@@ -62,6 +68,7 @@ from rl_engine.runtime.plan import (
     configure_integration_environment,
     integration_plan_from_environment,
 )
+from rl_engine.utils.logger import logger
 
 _PATCH_MARKER = "__rl_kernel_original_forward__"
 _STRICT_MODEL_PATCH_MARKER = "__rl_kernel_original_strict_model_init__"
@@ -107,6 +114,55 @@ _ROCM_GRAPH_ROUTE_ENVIRONMENT = (
     "RL_KERNEL_ROCM_FIXED_PAGED_TILE",
     "RL_KERNEL_STRICT_CANONICAL_TP",
     "RL_KERNEL_STRICT_CANONICAL_VOCAB_SIZE",
+)
+_VLLM_COMPILE_CACHE_PROFILE_KEY = "RL_KERNEL_VLLM_PROFILE"
+_VLLM_COMPILE_CACHE_PROFILE_SCHEMA = "rl_kernel.vllm_compile_cache_profile.v1"
+_COMPILE_CACHE_ENV_PREFIX = "RL_KERNEL_"
+_COMPILE_CACHE_EXTRA_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "CUBLAS_WORKSPACE_CONFIG",
+        "CUBLASLT_WORKSPACE_SIZE",
+    }
+)
+_COMPILE_CACHE_EXCLUDED_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "RL_KERNEL_ABLATION_CASE",
+        "RL_KERNEL_ALIGNMENT_LAYERS",
+        "RL_KERNEL_ALIGNMENT_MAX_ROWS",
+        "RL_KERNEL_ALIGNMENT_ROWS",
+        "RL_KERNEL_COMMIT",
+        "RL_KERNEL_MISMATCH_METRICS_HOOK",
+        "RL_KERNEL_MISMATCH_SIDECAR_MARKER",
+        "RL_KERNEL_PLATFORM",
+        "RL_KERNEL_PLUGIN_ENTRY_POINT",
+        "RL_KERNEL_PROFILE_ROLLOUT",
+        "RL_KERNEL_REAL_PYTHON",
+        "RL_KERNEL_ROUTE_REPORT",
+        "RL_KERNEL_VLLM_PROFILE",
+        "RL_KERNEL_VLLM_TEMPERATURE",
+    }
+)
+_COMPILE_CACHE_EXCLUDED_ENV_SUFFIXES: tuple[str, ...] = (
+    "_DEBUG",
+    "_DIR",
+    "_DUMP",
+    "_FILE",
+    "_HOST",
+    "_LOG",
+    "_LOG_LEVEL",
+    "_LOG_STREAM",
+    "_PATH",
+    "_PID",
+    "_PORT",
+    "_RANK",
+    "_RANKS",
+    "_ROOT",
+    "_RUN_ID",
+    "_SEED",
+    "_TIMEOUT",
+    "_TIMESTAMP",
+    "_TRACE",
+    "_WORLD_SIZE",
 )
 
 
@@ -542,7 +598,11 @@ def _patch_qwen3_layer_alignment_diagnostics() -> None:
             "_gather_paged_row",
             staticmethod(gather_paged_row_wrapped),
         )
-        tx.pop_all()
+        outer = _install_undo.get()
+        if outer is not None:
+            tx.transfer_to(outer)
+        else:
+            tx.pop_all()
 
 
 def _o_proj_collective_backend() -> str | None:
@@ -620,6 +680,17 @@ def configure_vllm_environment(plan: IntegrationPlan, *, readback_dir: str | Non
             )
 
 
+_VLLM_INTEGRATION_LOCK = threading.RLock()
+_MISSING = object()
+
+
+class _InstallUndo(BestEffortUndoStack):
+    """LIFO undo stack that rolls back best-effort on install error or transfers on success."""
+
+    def __init__(self, *, label: str = "vLLM integration rollback") -> None:
+        super().__init__(label=label)
+
+
 _install_undo: ContextVar[Any | None] = ContextVar("vllm_install_undo", default=None)
 
 
@@ -644,6 +715,139 @@ def _patch_class_method(
         marker=marker,
         marker_value=original,
     )
+
+
+def _compile_cache_platform() -> str:
+    if _npu_available():
+        return "npu"
+    if getattr(torch.version, "hip", None) is not None:
+        return "rocm"
+    return "cuda"
+
+
+def _resolve_vllm_envs() -> Any | None:
+    try:
+        from vllm import envs as vllm_envs
+
+        return vllm_envs
+    except ImportError:
+        pass
+    try:
+        return importlib.import_module("vllm.envs")
+    except ImportError:
+        return None
+
+
+def _is_compile_cache_env_var(name: str) -> bool:
+    """Return True when ``name`` should participate in the vLLM compile cache key."""
+
+    if name in _COMPILE_CACHE_EXTRA_ENV_VARS:
+        return True
+    if not name.startswith(_COMPILE_CACHE_ENV_PREFIX):
+        return False
+    if name in _COMPILE_CACHE_EXCLUDED_ENV_VARS:
+        return False
+    return not name.endswith(_COMPILE_CACHE_EXCLUDED_ENV_SUFFIXES)
+
+
+def _vllm_compile_cache_profile(integration: VllmIntegration) -> dict[str, Any]:
+    """Build a deterministic rollout profile for vLLM's AOT/compile cache key."""
+
+    # Per-cell case_id isolation is intentional: it matches _ROCM_GRAPH_ROUTE_ENVIRONMENT
+    # and keeps paired ablation cells (e.g. R/R vs P/R) isolated in the disk cache.
+    plan_profile = {
+        module: {
+            "case_id": integration.plan.cases[module].case_id,
+            "rollout": integration.plan.implementation_for(module, "rollout").value,
+        }
+        for module in sorted(integration.plan.cases)
+    }
+    env_profile = {
+        name: os.environ[name].strip()
+        for name in sorted(os.environ)
+        if _is_compile_cache_env_var(name)
+    }
+    return {
+        "env": env_profile,
+        "plan": plan_profile,
+        "platform": _compile_cache_platform(),
+        "schema": _VLLM_COMPILE_CACHE_PROFILE_SCHEMA,
+    }
+
+
+def _encode_compile_cache_profile(profile: Mapping[str, Any]) -> str:
+    return json.dumps(profile, sort_keys=True, separators=(",", ":"))
+
+
+def _patch_vllm_compile_cache_factors(integration: VllmIntegration) -> Callable[[], None]:
+    """Mix active RL-Kernel rollout profile into vLLM's AOT/torch.compile cache key.
+
+    Upstream vLLM (v0.26-v0.36) hashes ``vllm.envs.compile_factors()``
+    alongside ``vllm_config.compile_factors()`` in
+    ``vllm/compilation/caching.py`` and ``vllm/compilation/backends.py``
+    without knowing that RL-Kernel patches rollout operators at runtime.
+    Without RL-Kernel's active rollout profile in ``envs.compile_factors()``,
+    a cached native (unpatched) or mismatched-plan AOT graph can be silently
+    reloaded over RL-Kernel hooks during graph replay.
+    """
+
+    vllm_envs = _resolve_vllm_envs()
+    if vllm_envs is None:
+        return lambda: None
+    original = getattr(vllm_envs, "compile_factors", None)
+    if not callable(original):
+        logger.warning(
+            "vllm.envs does not expose a callable compile_factors; "
+            "RL-Kernel vLLM compile cache isolation is inactive"
+        )
+        return lambda: None
+
+    active = True
+
+    @wraps(original)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        if not active:
+            return original(*args, **kwargs)
+        raw_factors = original(*args, **kwargs)
+        profile = _vllm_compile_cache_profile(integration)
+        encoded = _encode_compile_cache_profile(profile)
+        if isinstance(raw_factors, Mapping):
+            factors = dict(raw_factors)
+            factors[_VLLM_COMPILE_CACHE_PROFILE_KEY] = encoded
+            return factors
+        prefix = f"{_VLLM_COMPILE_CACHE_PROFILE_KEY}="
+        entry = f"{prefix}{encoded}"
+        if isinstance(raw_factors, list):
+            filtered = [
+                item
+                for item in raw_factors
+                if not (isinstance(item, str) and item.startswith(prefix))
+            ]
+            filtered.append(entry)
+            return filtered
+        if isinstance(raw_factors, tuple):
+            filtered_items = tuple(
+                item
+                for item in raw_factors
+                if not (isinstance(item, str) and item.startswith(prefix))
+            )
+            return (*filtered_items, entry)
+        return raw_factors
+
+    vllm_envs.compile_factors = wrapped
+
+    def restore() -> None:
+        nonlocal active
+        active = False
+        if getattr(vllm_envs, "compile_factors", None) is wrapped:
+            vllm_envs.compile_factors = original
+
+    return restore
+
+
+def _clear_active_vllm_integration(integration: VllmIntegration) -> None:
+    if get_active_integration("vllm") is integration:
+        clear_active_integration("vllm")
 
 
 def _resolve_lm_head_classes() -> tuple[type[Any], ...]:
@@ -1103,8 +1307,9 @@ def _patch_strict_rocm_rotary_embedding(
             marker=_STRICT_ROCM_ROPE_PATCH_MARKER,
             marker_value=original,
         )
-        if undo is not None:
-            tx.transfer_to(undo)
+        target_undo = undo if undo is not None else _install_undo.get()
+        if target_undo is not None:
+            tx.transfer_to(target_undo)
         else:
             tx.pop_all()
 
@@ -1180,7 +1385,11 @@ def _patch_rocm_weight_cache_refresh() -> None:
             marker=_STRICT_WEIGHT_CACHE_REFRESH_MARKER,
             marker_value=original_finish,
         )
-        tx.pop_all()
+        outer = _install_undo.get()
+        if outer is not None:
+            tx.transfer_to(outer)
+        else:
+            tx.pop_all()
 
 
 def _canonical_row_weight(weight, start, width):
@@ -1578,9 +1787,8 @@ def _patch_qwen3_strict_model(
         if rotary_cls is not None:
             _patch_strict_rocm_rotary_embedding(rotary_cls, undo=tx)
 
-        if (
-            row_parallel_cls is not None
-            and _STRICT_ROW_PARALLEL_PATCH_MARKER not in vars(row_parallel_cls)
+        if row_parallel_cls is not None and _STRICT_ROW_PARALLEL_PATCH_MARKER not in vars(
+            row_parallel_cls
         ):
             row_parallel_forward = row_parallel_cls.forward
 
@@ -1696,9 +1904,7 @@ def _patch_qwen3_strict_model(
                 ):
                     return attention_forward(instance, positions, hidden_states)
                 qkv, _ = instance.qkv_proj(hidden_states)
-                q, k, v = qkv.split(
-                    [instance.q_size, instance.kv_size, instance.kv_size], dim=-1
-                )
+                q, k, v = qkv.split([instance.q_size, instance.kv_size, instance.kv_size], dim=-1)
                 query, key = strict_qk_norm_rope(
                     q.view(-1, instance.num_heads, instance.head_dim),
                     k.view(-1, instance.num_kv_heads, instance.head_dim),
@@ -1741,7 +1947,11 @@ def _patch_qwen3_strict_model(
                 marker_value=attention_init,
             )
 
-        tx.pop_all()
+        outer = _install_undo.get()
+        if outer is not None:
+            tx.transfer_to(outer)
+        else:
+            tx.pop_all()
 
 
 def _patch_rocm_top_p_scan(integration: VllmIntegration) -> None:
@@ -1773,7 +1983,7 @@ def _patch_rocm_top_p_scan(integration: VllmIntegration) -> None:
         return apply_top_k_top_p(logits, k, p)
 
     setattr(wrapped, _PATCH_MARKER, original)
-    topk_topp_sampler.apply_top_k_top_p_pytorch = wrapped
+    _patch_class_attr(topk_topp_sampler, "apply_top_k_top_p_pytorch", wrapped)
     integration.record_installed_hook(
         "logp", "vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p_pytorch"
     )
@@ -1840,9 +2050,7 @@ def _patch_worker_sampler(integration: VllmIntegration, *, strict_linear_logp: b
     ):
         raise RuntimeError("vLLM GPU worker Sampler is already RL-Kernel patched")
     original = Sampler.__call__
-    if "__call__" not in vars(Sampler) and getattr(
-        original, "_rlk_worker_sampler_call", False
-    ):
+    if "__call__" not in vars(Sampler) and getattr(original, "_rlk_worker_sampler_call", False):
         raise RuntimeError("vLLM GPU worker Sampler is already RL-Kernel patched")
     operator = VllmLogpOperator(
         original,
@@ -1958,13 +2166,19 @@ def _patch_tokens_api_top_logprobs() -> None:
             marker=_STRICT_TOKENS_LOGPROBS_PATCH_MARKER,
             marker_value=original,
         )
-        tx.pop_all()
+        outer = _install_undo.get()
+        if outer is not None:
+            tx.transfer_to(outer)
+        else:
+            tx.pop_all()
 
 
 def _register_attention_backend(integration: VllmIntegration) -> None:
     global _RLK_ATTENTION_BACKEND, _RLK_ATTENTION_BUILDER, _RLK_ATTENTION_IMPL
 
     from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
+
+    attention_registry = sys.modules["vllm.v1.attention.backends.registry"]
 
     if torch.version.hip is not None:
         from vllm.v1.attention.backends.rocm_aiter_fa import (
@@ -2146,6 +2360,9 @@ def _register_attention_backend(integration: VllmIntegration) -> None:
     RlKernelAttentionMetadataBuilder.__qualname__ = "RlKernelAttentionMetadataBuilder"
     RlKernelAttentionBackend.__module__ = __name__
     RlKernelAttentionBackend.__qualname__ = "RlKernelAttentionBackend"
+    prev_impl = _RLK_ATTENTION_IMPL
+    prev_builder = _RLK_ATTENTION_BUILDER
+    prev_backend = _RLK_ATTENTION_BACKEND
     _RLK_ATTENTION_IMPL = RlKernelAttentionImpl
     _RLK_ATTENTION_BUILDER = RlKernelAttentionMetadataBuilder
     _RLK_ATTENTION_BACKEND = RlKernelAttentionBackend
@@ -2154,11 +2371,51 @@ def _register_attention_backend(integration: VllmIntegration) -> None:
     globals()["RlKernelAttentionBackend"] = RlKernelAttentionBackend
     # Override the platform-selected enum so vLLM keeps its native metadata and
     # cache update path while RL-Kernel owns the attention arithmetic call.
-    register_backend(
-        selected_backend,
-        f"{__name__}.RlKernelAttentionBackend",
+    backend_path = f"{__name__}.RlKernelAttentionBackend"
+    overrides = getattr(attention_registry, "_ATTN_OVERRIDES", None)
+    prior_override = (
+        overrides.get(selected_backend, _MISSING)
+        if isinstance(overrides, MutableMapping)
+        else _MISSING
     )
-    integration.record_installed_hook("attention", f"{__name__}.RlKernelAttentionBackend")
+    register_backend(selected_backend, backend_path)
+    installed_override = (
+        overrides.get(selected_backend, _MISSING)
+        if isinstance(overrides, MutableMapping)
+        else _MISSING
+    )
+    stack = _install_undo.get()
+    if stack is not None:
+
+        def _restore_attention_backend() -> None:
+            global _RLK_ATTENTION_BACKEND, _RLK_ATTENTION_BUILDER, _RLK_ATTENTION_IMPL
+            if isinstance(overrides, MutableMapping) and installed_override is not _MISSING:
+                if overrides.get(selected_backend, _MISSING) == installed_override:
+                    if prior_override is _MISSING:
+                        overrides.pop(selected_backend, None)
+                    else:
+                        overrides[selected_backend] = prior_override
+            if _RLK_ATTENTION_IMPL is RlKernelAttentionImpl:
+                _RLK_ATTENTION_IMPL = prev_impl
+                if prev_impl is None:
+                    globals().pop("RlKernelAttentionImpl", None)
+                else:
+                    globals()["RlKernelAttentionImpl"] = prev_impl
+            if _RLK_ATTENTION_BUILDER is RlKernelAttentionMetadataBuilder:
+                _RLK_ATTENTION_BUILDER = prev_builder
+                if prev_builder is None:
+                    globals().pop("RlKernelAttentionMetadataBuilder", None)
+                else:
+                    globals()["RlKernelAttentionMetadataBuilder"] = prev_builder
+            if _RLK_ATTENTION_BACKEND is RlKernelAttentionBackend:
+                _RLK_ATTENTION_BACKEND = prev_backend
+                if prev_backend is None:
+                    globals().pop("RlKernelAttentionBackend", None)
+                else:
+                    globals()["RlKernelAttentionBackend"] = prev_backend
+
+        stack.callback(_restore_attention_backend)
+    integration.record_installed_hook("attention", backend_path)
 
 
 def install_vllm_integration(
@@ -2168,141 +2425,162 @@ def install_vllm_integration(
 ) -> VllmIntegration:
     """Install vLLM paged Attention, Qwen dense/MoE FFN and sampler Logp routes."""
 
-    existing = get_active_integration("vllm")
-    if existing is not None:
-        if not isinstance(existing, VllmIntegration):
-            raise RuntimeError("active vLLM integration has an unexpected type")
-        if existing.plan != plan:
-            raise RuntimeError("vLLM integration is already installed with another plan")
-        if (
-            getattr(existing, "_allow_unbound_linear_attention", False)
-            != allow_unbound_linear_attention
-        ):
-            raise RuntimeError(
-                "vLLM integration is already installed with another "
-                "allow_unbound_linear_attention setting"
-            )
-        return existing
-    integration = VllmIntegration(plan, rl_kernel_operators={})
-    integration._allow_unbound_linear_attention = allow_unbound_linear_attention
-    if _npu_available():
-        attention_r = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
-        ffn_r = plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
-        with BestEffortUndoStack(label="vLLM integration rollback") as undo:
+    with _VLLM_INTEGRATION_LOCK:
+        existing = get_active_integration("vllm")
+        if existing is not None:
+            if not isinstance(existing, VllmIntegration):
+                raise RuntimeError("active vLLM integration has an unexpected type")
+            if existing.plan != plan:
+                raise RuntimeError("vLLM integration is already installed with another plan")
+            if (
+                getattr(existing, "_allow_unbound_linear_attention", False)
+                != allow_unbound_linear_attention
+            ):
+                raise RuntimeError(
+                    "vLLM integration is already installed with another "
+                    "allow_unbound_linear_attention setting"
+                )
+            return existing
+        integration = VllmIntegration(
+            plan,
+            rl_kernel_operators={},
+            uninstall_lock=_VLLM_INTEGRATION_LOCK,
+        )
+        integration._allow_unbound_linear_attention = allow_unbound_linear_attention
+        with _InstallUndo(label="vLLM integration rollback") as undo:
             token = _install_undo.set(undo)
             try:
+
                 def _register_restore(restore_fn: Any) -> None:
                     if callable(restore_fn):
                         undo.callback(restore_fn)
 
-                undo.callback(invalidate_qwen_moe_weight_cache)
-                _register_restore(
-                    install_qwen_moe_hybrid_gdn_guard(
-                        allow_unbound_linear_attention=allow_unbound_linear_attention
+                # Register active-state teardown FIRST so LIFO uninstall unpatches all
+                # hooks before clearing the active integration handle.
+                undo.callback(_clear_active_vllm_integration, integration)
+                _register_restore(_patch_vllm_compile_cache_factors(integration))
+                if _npu_available():
+                    attention_r = (
+                        plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
                     )
-                )
-                if attention_r:
-                    from .ascend_attention import install_ascend_attention
-                    from .ascend_qk import install_ascend_qk
-
-                    _register_restore(install_ascend_attention(integration))
-                    _register_restore(install_qwen_moe_ascend_attention(integration))
-                    _register_restore(install_ascend_qk(integration))
-                    _register_restore(install_qwen_moe_ascend_qk(integration))
-                    if ffn_r:
-                        from .ascend_block_norm import install_ascend_block_norm
-
-                        _register_restore(install_ascend_block_norm(integration))
-                        _register_restore(
-                            install_qwen_moe_ascend_block_norm(
-                                integration,
-                                allow_unbound_linear_attention=allow_unbound_linear_attention,
-                            )
+                    ffn_r = plan.implementation_for("ffn", "rollout") is Implementation.RL_KERNEL
+                    undo.callback(invalidate_qwen_moe_weight_cache)
+                    _register_restore(
+                        install_qwen_moe_hybrid_gdn_guard(
+                            allow_unbound_linear_attention=allow_unbound_linear_attention
                         )
-                if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
-                    from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+                    )
+                    if attention_r:
+                        from .ascend_attention import install_ascend_attention
+                        from .ascend_qk import install_ascend_qk
 
-                    gemm = DetGemmAscendOp()
-                    _patch_qwen_lm_head_padding()
-                    _patch_strict_lm_head_linear(det_gemm=gemm)
-                    _patch_qwen_compute_logits(integration)
-                    _patch_sampler(integration, strict_linear_logp=True)
-                    patch_qwen_moe_compute_logits(
-                        integration,
-                        allow_unbound_linear_attention=allow_unbound_linear_attention,
+                        _register_restore(install_ascend_attention(integration))
+                        _register_restore(install_qwen_moe_ascend_attention(integration))
+                        _register_restore(install_ascend_qk(integration))
+                        _register_restore(install_qwen_moe_ascend_qk(integration))
+                        if ffn_r:
+                            from .ascend_block_norm import install_ascend_block_norm
+
+                            _register_restore(install_ascend_block_norm(integration))
+                            _register_restore(
+                                install_qwen_moe_ascend_block_norm(
+                                    integration,
+                                    allow_unbound_linear_attention=allow_unbound_linear_attention,
+                                )
+                            )
+                    if plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL:
+                        from rl_engine.backends.ascend.gemm.det_gemm import DetGemmAscendOp
+
+                        gemm = DetGemmAscendOp()
+                        _patch_qwen_lm_head_padding()
+                        _patch_strict_lm_head_linear(det_gemm=gemm)
+                        _patch_qwen_compute_logits(integration)
+                        _patch_sampler(integration, strict_linear_logp=True)
+                        patch_qwen_moe_compute_logits(
+                            integration,
+                            allow_unbound_linear_attention=allow_unbound_linear_attention,
+                        )
+                    if ffn_r:
+                        _patch_qwen_ffn(integration)
+                        patch_qwen_moe_weight_loading()
+                        patch_qwen_moe_ffn(integration)
+                else:
+                    # vLLM imports this legacy rotary path even when every operator is routed
+                    # to production. FA4-only installations need the bundled compatibility
+                    # namespace before any attention backend is imported.
+                    if torch.version.hip is None:
+                        _install_flash_attn_ops_compatibility()
+                    strict_linear_logp = (
+                        plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL
                     )
-                if ffn_r:
+                    strict_attention = (
+                        plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
+                    )
+                    if torch.version.hip is None:
+                        from rl_engine.integrations.engines.rollout.vllm.memory import (
+                            patch_weight_pool,
+                            prepare_worker_ipc,
+                            unpatch_weight_pool,
+                        )
+
+                        strict_rollout = any(
+                            plan.implementation_for(module, "rollout") is Implementation.RL_KERNEL
+                            for module in ("attention", "ffn", "logp")
+                        )
+                        if patch_weight_pool(
+                            prepare=prepare_worker_ipc if strict_rollout else None
+                        ):
+                            from vllm.v1.worker.gpu_worker import Worker
+
+                            undo.callback(
+                                unpatch_weight_pool,
+                                Worker,
+                                expected=Worker.load_model,
+                            )
+                    if strict_attention:
+                        _patch_qwen3_strict_model()
+                        _patch_rocm_weight_cache_refresh()
+                    _patch_qwen3_layer_alignment_diagnostics()
+                    if strict_linear_logp:
+                        if torch.version.hip is not None:
+                            _patch_rocm_top_p_scan(integration)
+                        else:
+                            from .sampling_support import install_capture
+
+                            _register_restore(install_capture())
+                        _patch_tokens_api_top_logprobs()
+                        _patch_qwen_lm_head_padding()
+                        _patch_strict_lm_head_linear()
+                        _patch_qwen_compute_logits(integration)
+
+                    # Patch every boundary so P/R cases also produce production readback. The
+                    # integration object chooses native versus RL-Kernel per module.
+                    _register_attention_backend(integration)
                     _patch_qwen_ffn(integration)
-                    patch_qwen_moe_weight_loading()
-                    patch_qwen_moe_ffn(integration)
-                undo.callback(
-                    lambda: (
-                        clear_active_integration("vllm")
-                        if get_active_integration("vllm") is integration
-                        else None
-                    )
-                )
+                    if torch.version.hip is not None:
+                        # Current ROCm deployments use vLLM's V2 runner and its worker sampler.
+                        _patch_worker_sampler(integration, strict_linear_logp=strict_linear_logp)
+                    else:
+                        _patch_sampler(integration, strict_linear_logp=strict_linear_logp)
+                    if strict_linear_logp:
+                        sampler_hook = (
+                            "vllm.v1.worker.gpu.sample.sampler.Sampler.__call__"
+                            if torch.version.hip is not None
+                            else "vllm.v1.sample.sampler.Sampler.forward"
+                        )
+                        integration.record_installed_hook(
+                            "logp",
+                            (
+                                "vllm.model_executor.models.qwen3.Qwen3ForCausalLM.compute_logits,"
+                                f"{sampler_hook}"
+                            ),
+                        )
                 set_active_integration("vllm", integration)
-                undo.transfer_to_registrar(integration.register_uninstall)
+                for restore_cb in undo.pop_callbacks():
+                    integration.register_restore(restore_cb)
             finally:
                 _install_undo.reset(token)
         return integration
-
-    set_active_integration("vllm", integration)
-    # vLLM imports this legacy rotary path even when every operator is routed
-    # to production. FA4-only installations need the bundled compatibility
-    # namespace before any attention backend is imported.
-    if torch.version.hip is None:
-        _install_flash_attn_ops_compatibility()
-    strict_linear_logp = plan.implementation_for("logp", "rollout") is Implementation.RL_KERNEL
-    strict_attention = plan.implementation_for("attention", "rollout") is Implementation.RL_KERNEL
-    if torch.version.hip is None:
-        from rl_engine.integrations.engines.rollout.vllm.memory import (
-            patch_weight_pool,
-            prepare_worker_ipc,
-        )
-
-        strict_rollout = any(
-            plan.implementation_for(module, "rollout") is Implementation.RL_KERNEL
-            for module in ("attention", "ffn", "logp")
-        )
-        patch_weight_pool(prepare=prepare_worker_ipc if strict_rollout else None)
-    if strict_attention:
-        _patch_qwen3_strict_model()
-        _patch_rocm_weight_cache_refresh()
-    _patch_qwen3_layer_alignment_diagnostics()
-    if strict_linear_logp:
-        if torch.version.hip is not None:
-            _patch_rocm_top_p_scan(integration)
-        else:
-            from rl_engine.integrations.engines.rollout.vllm.sampling_support import install_capture
-
-            install_capture()
-        _patch_tokens_api_top_logprobs()
-        _patch_qwen_lm_head_padding()
-        _patch_strict_lm_head_linear()
-        _patch_qwen_compute_logits(integration)
-
-    # Patch every boundary so P/R cases also produce production readback. The
-    # integration object chooses native versus RL-Kernel per module.
-    _register_attention_backend(integration)
-    _patch_qwen_ffn(integration)
-    if torch.version.hip is not None:
-        # Current ROCm deployments use vLLM's V2 runner and its worker sampler.
-        _patch_worker_sampler(integration, strict_linear_logp=strict_linear_logp)
-    else:
-        _patch_sampler(integration, strict_linear_logp=strict_linear_logp)
-    if strict_linear_logp:
-        sampler_hook = (
-            "vllm.v1.worker.gpu.sample.sampler.Sampler.__call__"
-            if torch.version.hip is not None
-            else "vllm.v1.sample.sampler.Sampler.forward"
-        )
-        integration.record_installed_hook(
-            "logp",
-            f"vllm.model_executor.models.qwen3.Qwen3ForCausalLM.compute_logits,{sampler_hook}",
-        )
-    return integration
 
 
 def register_vllm_plugin() -> None:

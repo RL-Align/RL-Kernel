@@ -26,9 +26,13 @@ class DSV4ROCmWorker(Worker):
         return super().sleep(level=1)
 
     def load_model(self, **kwargs):
+        from vllm.v1.attention.backends.mla.indexer import dsa_indexer_uses_fp4
+
         from .hash_table import original_hash_table_loading
         from .mi35x_moe import native_w4a16_loading
 
+        if dsa_indexer_uses_fp4(self.vllm_config):
+            raise ValueError("DSV4 Plugin needs indexer_kv_dtype=fp8: the Actor scores FP8 keys")
         os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
         with native_w4a16_loading(), original_hash_table_loading():
             super().load_model(**kwargs)

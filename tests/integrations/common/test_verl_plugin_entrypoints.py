@@ -342,7 +342,7 @@ def test_recipe_profiles_preserve_geometry_and_gate_execution(name):
         train="/data/train.parquet",
         validation="/data/val.parquet",
     )
-    if name in ("M2F-1", "M2F-2", "M2F-3"):
+    if name in ("M1F-1", "M1F-2", "M2F-1", "M2F-2", "M2F-3"):
         assert plan["status"] == "REQUIRES_RUNTIME_PREFLIGHT" and not plan["blockers"]
     else:
         assert plan["status"] == "BLOCKED" and plan["blockers"]
@@ -628,6 +628,42 @@ def test_worker_extension_import_version_and_failed_update(monkeypatch):
                 pass
     finally:
         sys.modules.pop(name, None)
+
+
+def test_rollout_worker_refuses_mxfp4_indexer_keys(monkeypatch):
+    verl, vllm = "verl.workers.rollout.vllm_rollout.", "vllm.v1."
+    doubles = {
+        verl + "bucketed_weight_transfer": dict(BucketedWeightReceiver=object),
+        verl + "utils": dict(vLLMColocateWorkerExtension=object),
+        vllm + "worker.gpu_worker": dict(Worker=object),
+        vllm + "attention.backends.mla.indexer": dict(dsa_indexer_uses_fp4=lambda config: True),
+    }
+    for name, members in doubles.items():
+        monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(**members))
+    name = "rl_engine.integrations.engines.rollout.vllm.plugin_worker"
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    worker = importlib.import_module(name).DSV4ROCmWorker()
+    del sys.modules[name]
+    worker.vllm_config = None
+    with pytest.raises(ValueError, match="indexer_kv_dtype=fp8"):
+        worker.load_model()
+
+
+def test_q_up_binding_replaces_vllms_triton_gemm(monkeypatch):
+    from rl_engine.integrations.engines.rollout.vllm import q_up_projection
+
+    class Kernel:
+        use_triton, use_bpreshuffle = True, False
+        config = types.SimpleNamespace(out_dtype=torch.bfloat16)
+
+    aiter = types.SimpleNamespace(AiterFp8BlockScaledMMKernel=Kernel)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.kernels.linear.scaled_mm.aiter", aiter)
+    monkeypatch.setattr(q_up_projection, "fixed_q_up_fp8", lambda *operands: operands)
+    kernel = Kernel()
+    wq_b = types.SimpleNamespace(quant_method=types.SimpleNamespace(fp8_linear=kernel))
+    q_up_projection.bind_q_up_projection(types.SimpleNamespace(wq_b=wq_b, indexer=None))
+    A, B, As, Bs = torch.arange(4)
+    assert kernel.apply_block_scaled_mm(A=A, B=B, As=As, Bs=Bs) == (A, B, As, Bs)
 
 
 def test_without_recording_the_actor_writes_only_the_original_receipt(
