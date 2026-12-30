@@ -273,13 +273,23 @@ def test_guarded_uninstall_preserves_external_wrapper(monkeypatch):
         return factors
 
     vllm_envs.compile_factors = external_wrapper
+    before_uninstall = vllm_envs.compile_factors()
+    assert vllm_runtime._VLLM_COMPILE_CACHE_PROFILE_KEY in before_uninstall
+    assert before_uninstall["EXTERNAL"] == "keep-me"
+
     integration.uninstall()
 
     assert vllm_envs.compile_factors is external_wrapper
     assert get_active_integration("vllm") is None
-    # Idempotent second uninstall must still preserve external wrapper.
+    # Retained RL-Kernel closure must be deactivated and pass straight through to original().
+    after_uninstall = vllm_envs.compile_factors()
+    assert after_uninstall == {"VLLM_USE_V1": "1", "EXTERNAL": "keep-me"}
+    assert vllm_runtime._VLLM_COMPILE_CACHE_PROFILE_KEY not in after_uninstall
+    assert rlk_wrapper() == {"VLLM_USE_V1": "1"}
+    # Idempotent second uninstall must still preserve external wrapper and deactivated state.
     integration.uninstall()
     assert vllm_envs.compile_factors is external_wrapper
+    assert vllm_envs.compile_factors() == {"VLLM_USE_V1": "1", "EXTERNAL": "keep-me"}
 
 
 @pytest.mark.parametrize("platform", ["cuda", "rocm", "npu"])

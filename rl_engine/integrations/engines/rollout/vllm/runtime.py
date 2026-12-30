@@ -740,8 +740,12 @@ def _patch_vllm_compile_cache_factors(integration: VllmIntegration) -> Callable[
     if not callable(original):
         return lambda: None
 
+    active = True
+
     @wraps(original)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
+        if not active:
+            return original(*args, **kwargs)
         raw_factors = original(*args, **kwargs)
         profile = _vllm_compile_cache_profile(integration)
         if isinstance(raw_factors, Mapping):
@@ -770,6 +774,8 @@ def _patch_vllm_compile_cache_factors(integration: VllmIntegration) -> Callable[
     vllm_envs.compile_factors = wrapped
 
     def restore() -> None:
+        nonlocal active
+        active = False
         if getattr(vllm_envs, "compile_factors", None) is wrapped:
             vllm_envs.compile_factors = original
 
