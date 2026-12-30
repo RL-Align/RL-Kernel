@@ -116,16 +116,18 @@ def _fake_layers(n_layers=2, rank=2, alpha=4.0):
     return SimpleNamespace(layers=layers)
 
 
-def _write_adapter_dir(path, n_layers=2, rank=2, alpha=4.0, **cfg_overrides):
+def _write_adapter_dir(path, n_layers=2, rank=2, alpha=4.0, fill=1.0, **cfg_overrides):
     from safetensors.torch import save_file
 
     os.makedirs(path, exist_ok=True)
     sd = {}
     for i in range(n_layers):
-        sd[f"layers.{i}.attn.wq_a.lora_A.weight"] = torch.ones(rank, 3, dtype=torch.bfloat16) * (
-            i + 1
+        sd[f"layers.{i}.attn.wq_a.lora_A.weight"] = torch.full(
+            (rank, 3), (i + 1) * fill, dtype=torch.bfloat16
         )
-        sd[f"layers.{i}.attn.wq_a.lora_B.weight"] = torch.ones(4, rank, dtype=torch.bfloat16)
+        sd[f"layers.{i}.attn.wq_a.lora_B.weight"] = torch.full(
+            (4, rank), fill, dtype=torch.bfloat16
+        )
     save_file(sd, os.path.join(path, "adapter_model.safetensors"))
     cfg = {"peft_type": "LORA", "r": rank, "lora_alpha": alpha}
     cfg.update(cfg_overrides)
@@ -144,10 +146,11 @@ def test_load_adapter_checks_the_saved_rank_and_alpha(tmp_path):
         assert torch.equal(ad.b, torch.ones(4, 2, dtype=torch.bfloat16))
 
     # Only the config value differs (tensors stay rank 2), so the r check itself is exercised.
+    # The tensors use a distinct fill so a write before validation would be visible below.
     with pytest.raises(ValueError, match="checkpoint r=3"):
-        load_adapter(model, _write_adapter_dir(str(tmp_path / "r"), r=3))
+        load_adapter(model, _write_adapter_dir(str(tmp_path / "r"), r=3, fill=-7.0))
     with pytest.raises(ValueError, match="alpha=8.0"):
-        load_adapter(model, _write_adapter_dir(str(tmp_path / "a"), lora_alpha=8.0))
+        load_adapter(model, _write_adapter_dir(str(tmp_path / "a"), lora_alpha=8.0, fill=-7.0))
     # A rejected checkpoint must not have touched the weights restored above.
     for i, layer in enumerate(model.layers):
         ad = layer.attn.w.lora["wq_a"]
