@@ -36,6 +36,8 @@ def validate_pair(native: dict, strict: dict, *, platform: str, steps: int) -> d
         or native["gpu_count"] % native["ep"]
     ):
         raise ValueError("unexpected initial EP topology")
+    if platform == "rocm" and native["ep"] != native["gpu_count"]:
+        raise ValueError("the ROCm worker is qualified with one expert group over all GPUs")
     if platform == "cuda" and (native["hardware"] != "B200" or native["gpu_count"] != 8):
         raise ValueError("CUDA reference requires eight B200 GPUs")
     if platform == "rocm" and native["hardware"] not in ("MI350X", "MI355X"):
