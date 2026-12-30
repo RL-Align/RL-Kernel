@@ -132,6 +132,28 @@ def test_sm90_linear_ops_do_not_prioritize_cuda_on_non_hopper(monkeypatch):
     assert OpBackend.CUDA_SM90_LM_HEAD not in registry._priority_map["cuda"]["lm_head"]
 
 
+def test_sm90_linear_ops_prioritized_on_sm120(monkeypatch):
+    # Counterpart to the non-Hopper case: on an SM120 device with the extension
+    # symbols present, the SM90/SM120 embedding/lm-head backends must be
+    # registered/prioritized (exercises the registration path, not just get_op).
+    from rl_engine.backends import extension as base_module
+
+    class FakeExtension:
+        embedding_sm90_forward = object()
+        lm_head_sm90_forward = object()
+
+    monkeypatch.setattr(registry_module.device_ctx, "device_type", "cuda")
+    monkeypatch.setattr(registry_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", lambda: (12, 0))
+    monkeypatch.setattr(base_module, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(base_module, "_C", FakeExtension())
+
+    registry = KernelRegistry()
+
+    assert registry._priority_map["cuda"]["embedding"][0] is OpBackend.CUDA_SM90_EMBEDDING
+    assert registry._priority_map["cuda"]["lm_head"][0] is OpBackend.CUDA_SM90_LM_HEAD
+
+
 def test_arch_gated_backend_respects_requested_device(monkeypatch):
     # Mixed SM120 + SM86 process: the arch-gated embedding/lm-head kernels must
     # only be eligible on the requested device's capability, never on a global

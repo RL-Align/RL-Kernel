@@ -153,6 +153,32 @@ def test_det_gemm_sm90_does_not_emit_plain_sm90(monkeypatch) -> None:
     assert "-gencode=arch=compute_90,code=sm_90" not in nvcc
 
 
+def test_cuda_build_preserves_arch_native_suffix(monkeypatch) -> None:
+    # A plain build must keep the per-token arch-native ``a`` suffix: "9.0a"
+    # emits sm_90a instead of being silently downgraded to plain sm_90.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "9.0a"}, capability=(8, 0)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc
+    assert "-gencode=arch=compute_90,code=sm_90" not in nvcc
+
+
+def test_det_gemm_sm90_keeps_plain_images_for_other_arches(monkeypatch) -> None:
+    # det_gemm enabled on a multi-arch list must keep the non-native targets as
+    # plain images (so e.g. sm_86 sources are not dropped) while emitting sm_90a.
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_DET_GEMM_SM90": "1", "TORCH_CUDA_ARCH_LIST": "8.6;9.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
+    assert "-gencode=arch=compute_90,code=sm_90" not in nvcc
+
+
 SM90_MOE_SOURCE = "csrc/cuda/moe/sm90_fused_moe_mlp.cu"
 
 

@@ -161,50 +161,61 @@ _NAMED_CUDA_ARCH_TARGETS: dict[str, tuple[tuple[int, int], ...]] = {
 }
 
 
-def _parse_cuda_arch_token(raw: str) -> tuple[int, int, bool] | None:
-    """Parse one token -> (major, minor, want_ptx); e.g. "12.0", "9.0a", "86", "12.0+PTX"."""
+def _parse_cuda_arch_token(raw: str) -> tuple[int, int, bool, bool] | None:
+    """Parse a token -> (major, minor, want_ptx, want_native).
+
+    e.g. "12.0", "9.0a" (want_native), "86", "12.0+PTX" (want_ptx).
+    """
     parts = raw.split("+")
-    base = parts[0].strip().rstrip("aA")
+    raw_base = parts[0].strip()
+    want_native = raw_base.endswith(("a", "A"))
     want_ptx = any(p.strip().upper() == "PTX" for p in parts[1:])
+    base = raw_base.rstrip("aA")
     if "." in base:
         try:
             major, minor = base.split(".", 1)
-            return (int(major), int(minor), want_ptx)
+            return (int(major), int(minor), want_ptx, want_native)
         except ValueError:
             return None
     if base.isdigit():
         value = int(base)
-        return (value // 10, value % 10, want_ptx) if value >= 10 else (value, 0, want_ptx)
+        pair = (value // 10, value % 10) if value >= 10 else (value, 0)
+        return (pair[0], pair[1], want_ptx, want_native)
     return None
 
 
-def _cuda_arch_entries(cc_major: int, cc_minor: int) -> list[tuple[int, int, bool]]:
-    """(major, minor, want_ptx) targets from TORCH_CUDA_ARCH_LIST, else the host."""
+def _cuda_arch_entries(cc_major: int, cc_minor: int) -> list[tuple[int, int, bool, bool]]:
+    """(major, minor, want_ptx, want_native) targets from TORCH_CUDA_ARCH_LIST, else the host."""
     arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
     if not arch_list:
-        return [(cc_major, cc_minor, False)]
-    merged: dict[tuple[int, int], bool] = {}
+        return [(cc_major, cc_minor, False, False)]
+    merged: dict[tuple[int, int], list[bool]] = {}
     for token in arch_list.replace(";", " ").replace(",", " ").split():
         raw = token.strip()
         named = _NAMED_CUDA_ARCH_TARGETS.get(raw.split("+")[0].strip().lower())
         if named is not None:
+            native = raw.split("+")[0].strip().endswith(("a", "A"))
             ptx = any(p.strip().upper() == "PTX" for p in raw.split("+")[1:])
             for target in named:
-                merged[target] = merged.get(target, False) or ptx
+                cur = merged.setdefault(target, [False, False])
+                cur[0] = cur[0] or ptx
+                cur[1] = cur[1] or native
             continue
         entry = _parse_cuda_arch_token(raw)
         if entry is None:
             continue
-        major, minor, ptx = entry
-        merged[(major, minor)] = merged.get((major, minor), False) or ptx
+        major, minor, ptx, native = entry
+        cur = merged.setdefault((major, minor), [False, False])
+        cur[0] = cur[0] or ptx
+        cur[1] = cur[1] or native
     if not merged:
-        return [(cc_major, cc_minor, False)]
-    return [(major, minor, ptx) for (major, minor), ptx in merged.items()]
+        raise RuntimeError(f"TORCH_CUDA_ARCH_LIST={arch_list!r} contains no valid CUDA arch target")
+    return [(major, minor, flags[0], flags[1]) for (major, minor), flags in merged.items()]
 
 
 def _cuda_arch_targets(cc_major: int, cc_minor: int) -> list[tuple[int, int]]:
     """Concrete (major, minor) targets selected by TORCH_CUDA_ARCH_LIST."""
-    return [(major, minor) for major, minor, _ in _cuda_arch_entries(cc_major, cc_minor)]
+    return [(major, minor) for major, minor, _, _ in _cuda_arch_entries(cc_major, cc_minor)]
 
 
 def _target_cuda_arch_majors(cc_major: int) -> set[int]:
@@ -212,63 +223,74 @@ def _target_cuda_arch_majors(cc_major: int) -> set[int]:
     return {major for major, _ in _cuda_arch_targets(cc_major, 0)}
 
 
+def _add_gencode(flags: list[str], arch: str, want_ptx: bool) -> None:
+    for code in ("sm", "compute") if want_ptx else ("sm",):
+        flag = f"-gencode=arch=compute_{arch},code={code}_{arch}"
+        if flag not in flags:
+            flags.append(flag)
+
+
 def _cuda_gencode_flags(
     cc_major: int,
     cc_minor: int,
     *,
-    arch_native: bool = False,
     native_majors: set[int] | None = None,
+    also_plain: bool = False,
 ) -> list[str]:
     """-gencode flags for TORCH_CUDA_ARCH_LIST (incl. +PTX), else ``[]``.
 
-    ``arch_native`` emits the ``a`` (WGMMA/TMA) image; ``native_majors`` further
-    restricts it to the majors whose sources support the arch-native features
-    (e.g. Hopper-only WGMMA), so a multi-arch list never forces an sm_120a image
-    on Hopper-only sources. ``+PTX`` also emits a ``code=compute_XX`` image for
-    forward compatibility. Returns ``[]`` when the env var is unset so the caller
-    keeps the build-host default.
+    * ``native_majors is None`` — plain build; a per-token ``a`` suffix is honored.
+    * ``native_majors`` set — emit the arch-native ``a`` image for those majors.
+      With ``also_plain`` also emit a plain image for the *other* requested majors
+      (so a cross/multi-arch build keeps e.g. ``sm_86`` for the plain sources);
+      without it the other targets are dropped (arch-native-only build).
+
+    ``+PTX`` adds a ``code=compute_XX`` image. Returns ``[]`` when the env var is
+    unset so the caller keeps the build-host default.
     """
     if not os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip():
         return []
     flags: list[str] = []
-
-    def _add(flag: str) -> None:
-        if flag not in flags:
-            flags.append(flag)
-
-    for major, minor, want_ptx in _cuda_arch_entries(cc_major, cc_minor):
-        if arch_native:
-            if native_majors is not None:
-                if major not in native_majors:
-                    continue
-            elif major < 9:
-                continue
-            arch = f"{major}{minor}a"
-        else:
-            arch = f"{major}{minor}"
-        _add(f"-gencode=arch=compute_{arch},code=sm_{arch}")
-        if want_ptx:
-            _add(f"-gencode=arch=compute_{arch},code=compute_{arch}")
+    for major, minor, want_ptx, want_native in _cuda_arch_entries(cc_major, cc_minor):
+        if native_majors is None:
+            _add_gencode(flags, f"{major}{minor}" + ("a" if want_native else ""), want_ptx)
+        elif major in native_majors:
+            _add_gencode(flags, f"{major}{minor}a", want_ptx)
+        elif also_plain:
+            _add_gencode(flags, f"{major}{minor}", want_ptx)
     return flags
 
 
 def _native_gencode_flags(
-    cc_major: int, cc_minor: int, native_majors: set[int], label: str
+    cc_major: int,
+    cc_minor: int,
+    native_majors: set[int],
+    label: str,
+    *,
+    also_plain: bool = False,
 ) -> list[str]:
-    """Arch-native gencode, honoring TORCH_CUDA_ARCH_LIST or falling back to host.
+    """Arch-native gencode, honoring TORCH_CUDA_ARCH_LIST or the validated host.
 
-    When TORCH_CUDA_ARCH_LIST is set but selects no target in ``native_majors``,
-    raise instead of silently building for the host (which would not run there).
+    Raises (instead of silently building for an unsupported host) when the host
+    or the arch list selects no target in ``native_majors``.
     """
     if not os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip():
+        if cc_major not in native_majors:
+            raise RuntimeError(
+                f"{label} requires a build target in {sorted(native_majors)} but the host "
+                f"compute capability is {cc_major}.{cc_minor}"
+            )
         return [f"-gencode=arch=compute_{cc_major}{cc_minor}a,code=sm_{cc_major}{cc_minor}a"]
-    flags = _cuda_gencode_flags(cc_major, cc_minor, arch_native=True, native_majors=native_majors)
-    if not flags:
+    if not any(
+        major in native_majors for major, _m, _p, _n in _cuda_arch_entries(cc_major, cc_minor)
+    ):
         raise RuntimeError(
             f"{label} requires a build target in {sorted(native_majors)} but "
             f"TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST')!r} selects none"
         )
-    return flags
+    return _cuda_gencode_flags(
+        cc_major, cc_minor, native_majors=native_majors, also_plain=also_plain
+    )
 
 
 def _filter_rocm_incompatible_nvcc_flags(flags: list[str]) -> list[str]:
@@ -422,10 +444,13 @@ def get_extensions():
             cc_major, cc_minor = torch.cuda.get_device_capability()
             enable_sm90 = os.environ.get("KERNEL_ALIGN_FORCE_SM90") == "1"
             enable_moe_sm90 = os.environ.get("KERNEL_ALIGN_MOE_SM90") == "1"
-            if enable_moe_sm90 and cc_major != 9:
+            if enable_moe_sm90 and 9 not in {
+                major for major, _ in _cuda_arch_targets(cc_major, cc_minor)
+            }:
                 raise RuntimeError(
-                    "KERNEL_ALIGN_MOE_SM90=1 requires an SM90 (Hopper) build target, "
-                    f"got compute capability {cc_major}.{cc_minor}"
+                    "KERNEL_ALIGN_MOE_SM90=1 requires an SM90 (Hopper) build target "
+                    f"(TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST')!r} / "
+                    f"host {cc_major}.{cc_minor} selects none)"
                 )
             if (
                 not enable_sm90
@@ -550,8 +575,17 @@ def get_extensions():
             # the shared tma_utils.cuh). det_gemm uses its own gemm/det_gemm_tma.cuh.
             enable_det_gemm_sm90 = os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") == "1"
             if enable_det_gemm_sm90:
+                # det_gemm (mma.sync+TMA) supports SM90/100/120. When the wgmma
+                # SM90 bundle is also enabled, restrict to Hopper; otherwise keep
+                # the *other* requested arches as plain images (also_plain) so e.g.
+                # sm_86 is not dropped from the extension.
+                det_native = {9} if enable_sm90 else {9, 10, 12}
                 for flag in _native_gencode_flags(
-                    cc_major, cc_minor, {9, 10, 12}, "KERNEL_ALIGN_DET_GEMM_SM90"
+                    cc_major,
+                    cc_minor,
+                    det_native,
+                    "KERNEL_ALIGN_DET_GEMM_SM90",
+                    also_plain=not enable_sm90,
                 ):
                     if flag not in nvcc_flags:
                         nvcc_flags.append(flag)

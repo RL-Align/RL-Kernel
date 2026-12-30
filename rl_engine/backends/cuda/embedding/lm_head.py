@@ -122,8 +122,8 @@ class SM90LMHeadOp:
     operands to BF16 before the deterministic GEMM, which would overflow FP16
     values near the FP16 maximum and silently round an FP32 weight. Any non-BF16
     hidden or weight (FP16/FP32 inputs, or a mixed BF16/FP32 pair) therefore
-    delegates to the native LM-head reference on Blackwell, preserving the
-    pre-existing default behaviour there; a BF16/BF16 pair keeps the CUDA path.
+    delegates to the native LM-head reference on every supported arch (the
+    BF16-only backward is not arch-specific); a BF16/BF16 pair keeps the CUDA path.
     Rank-1 ``[H]`` inputs are supported by reshaping through a temporary batch of
     one on all supported devices.
     """
@@ -189,11 +189,7 @@ class SM90LMHeadOp:
         *,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if (
-            hidden.is_cuda
-            and _is_blackwell(hidden.device)
-            and (hidden.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16)
-        ):
+        if hidden.is_cuda and (hidden.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16):
             return self._native_non_hopper(hidden, weight, bias, False)
         return self._apply(hidden, weight, bias, False)
 
@@ -204,11 +200,7 @@ class SM90LMHeadOp:
         *,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if (
-            hidden.is_cuda
-            and _is_blackwell(hidden.device)
-            and (hidden.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16)
-        ):
+        if hidden.is_cuda and (hidden.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16):
             return self._native_non_hopper(hidden, weight, bias, True)
         return self._apply(hidden, weight, bias, True)
 

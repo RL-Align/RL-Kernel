@@ -1407,13 +1407,19 @@ class KernelRegistry:
                     "using generic linear-logp backend."
                 )
             sm90_embedding_compiled = _EXT_AVAILABLE and hasattr(_C, "embedding_sm90_forward")
-            if sm90_embedding_compiled and cc_major in (9, 12):
+            if (
+                sm90_embedding_compiled
+                and cc_major in _ARCH_GATED_CUDA_BACKENDS[OpBackend.CUDA_SM90_EMBEDDING]
+            ):
                 embedding_list = self._priority_map["cuda"]["embedding"]
                 if OpBackend.CUDA_SM90_EMBEDDING not in embedding_list:
                     embedding_list.insert(0, OpBackend.CUDA_SM90_EMBEDDING)
 
             sm90_lm_head_compiled = _EXT_AVAILABLE and hasattr(_C, "lm_head_sm90_forward")
-            if sm90_lm_head_compiled and cc_major in (9, 12):
+            if (
+                sm90_lm_head_compiled
+                and cc_major in _ARCH_GATED_CUDA_BACKENDS[OpBackend.CUDA_SM90_LM_HEAD]
+            ):
                 lm_head_list = self._priority_map["cuda"]["lm_head"]
                 if OpBackend.CUDA_SM90_LM_HEAD not in lm_head_list:
                     lm_head_list.insert(0, OpBackend.CUDA_SM90_LM_HEAD)
@@ -1444,8 +1450,15 @@ class KernelRegistry:
         this never changes existing dispatch.
         """
         required_majors = _ARCH_GATED_CUDA_BACKENDS.get(backend)
-        if required_majors is None or device is None:
+        if required_majors is None:
             return True
+        if device is None:
+            # Default dispatch uses the current platform/device; resolve its
+            # capability so an arch-gated kernel is never handed to an
+            # incompatible current device in a mixed-capability process.
+            if not torch.cuda.is_available():
+                return True
+            device = torch.device("cuda", torch.cuda.current_device())
         try:
             resolved = torch.device(device)
         except (TypeError, RuntimeError):
@@ -1455,7 +1468,9 @@ class KernelRegistry:
         try:
             major = torch.cuda.get_device_capability(resolved)[0]
         except Exception:
-            return True
+            # Treat an undeterminable capability as ineligible so the caller
+            # falls back to a safe backend rather than a kernel that may not run.
+            return False
         return major in required_majors
 
     def _platform_for_device(self, device: torch.device | str | None) -> str:
