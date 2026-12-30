@@ -92,16 +92,13 @@ def _case(tokens, warmup, samples):
             row["forward_backward" if training else "forward"] = _compare(steps, warmup, samples)
 
     if tokens:
+        from rl_engine.backends.cuda.moe.shared_expert import _mlp_forward
         from rl_engine.backends.cuda.moe.shared_expert_gate import gate_forward
-        from rl_engine.backends.extension import _C
-        from rl_engine.backends.shared.triton.gemm import TritonDetGemmOp
 
         x, gate, up, down, scalar = inputs
-        project = TritonDetGemmOp().forward_fp32
 
         def mlp():
-            gu = project(x, torch.cat((gate.T, up.T), dim=1))
-            return project(_C.swiglu_packed_forward(gu), down.T)
+            return _mlp_forward(x, gate, up, down)[2]
 
         with torch.no_grad():
             branch = mlp()

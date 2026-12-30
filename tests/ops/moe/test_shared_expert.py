@@ -196,6 +196,27 @@ def test_full_width_forward_and_all_gradients(n, scale, fp32_oracle):
         record = snapshot_backward_runtime()["shared_expert"]
         assert record["impl"] == BACKEND_ID
         assert "_shared_gate_bwd" in record["kernel_ids"]
+        assert "_shared_input_grad" in record["kernel_ids"]
+
+
+@hopper
+@pytest.mark.parametrize("n", [64, 65, 128, 129, 256, 257, 511, 512, 513])
+def test_projection_tiles_preserve_fixed_fp32_order(n):
+    from rl_engine.backends.cuda.moe.shared_expert import _mlp_forward, _project
+    from rl_engine.backends.extension import _C
+    from rl_engine.backends.shared.triton.gemm import TritonDetGemmOp
+
+    x, wg, wu, wd, _, dy = _inputs(n)
+    fixed = TritonDetGemmOp().forward_fp32
+    gu = fixed(x, torch.cat((wg.T, wu.T), dim=1))
+    a = _C.swiglu_packed_forward(gu)
+    _bits(_mlp_forward(x, wg, wu, wd), (gu, a, fixed(a, wd.T)))
+
+    # The weight VJPs read transposed FP32 views and only round at the store.
+    db = dy.float()
+    _bits((_project(db, wd),), (fixed(db, wd),))
+    for left, right in ((db.T, a), (gu.T, x), (gu[:, :1].contiguous().T, x)):
+        _bits((_project(left, right, BF),), (fixed(left, right).bfloat16(),))
 
 
 @hopper
@@ -305,6 +326,19 @@ def test_input_gradient_adds_scalar_branch_last_before_rounding():
 
 
 @hopper
+def test_input_gradient_rounds_scalar_product_before_addition():
+    from rl_engine.backends.cuda.moe.shared_expert_gate import input_gradient
+
+    # The FP32 product rounds away 2**-30. A fused multiply-add would
+    # preserve that term when the MLP contribution cancels the product.
+    dz = torch.full((1, 1), 1 + 2**-23, dtype=torch.float32, device="cuda")
+    wq = torch.full((1, H), 1 + 2**-7, dtype=BF, device="cuda")
+    dg = -(dz * wq)
+    dx = input_gradient(dg, torch.zeros_like(dg), dz, wq)
+    _bits((dx,), (torch.zeros_like(wq),))
+
+
+@hopper
 def test_channel_tree_and_gate_broadcast():
     from rl_engine.backends.cuda.moe.shared_expert_gate import gate_backward, gate_forward
 
@@ -373,9 +407,11 @@ def test_no_kernels_for_empty_rows(monkeypatch):
         pytest.fail("unexpected kernel for empty input")
 
     op = KernelRegistry().get_op("shared_expert", device="cuda")
-    monkeypatch.setattr(op, "_project", fail)
+    monkeypatch.setattr(backend, "_mlp_forward", fail)
+    monkeypatch.setattr(backend, "_project", fail)
     monkeypatch.setattr(backend, "gate_forward", fail)
     monkeypatch.setattr(backend, "gate_backward", fail)
+    monkeypatch.setattr(backend, "input_gradient", fail)
     *inputs, dy = _inputs(0)
     y = op(*(v.requires_grad_() for v in inputs))
     assert y.shape == (0, H)
@@ -397,7 +433,7 @@ def test_stream_amp_and_graph_replay_refresh_weights():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         captured = _run(args)
-    for index in (4, 1, 3, 0):
+    for index in (4, 1, 2, 3, 0):
         args[index].neg_()
         graph.replay()
         fresh = _run(args)

@@ -61,10 +61,13 @@ S = BF16(B * p)
 ```
 
 This profile keeps **all internal values in FP32**, including the down
-projection, logit, probability and cotangents. Each forward repacks the two
-input projections from the current weights. The wide projections and weight
-gradients use `TritonDetGemmOp.forward_fp32` with fixed K steps of 32,
-TF32 disabled and no split-K. Packed CUDA SwiGLU operates on FP32 rows.
+projection, logit, probability and cotangents. A single kernel transposes the
+three live MLP weights and packs gate and up side by side on every forward,
+including CUDA Graph replay. Above 256 rows it promotes the transposed down
+weight to FP32 during packing. The projections use the same Triton kernel as
+`TritonDetGemmOp.forward_fp32` with fixed K steps of 32, TF32 disabled and
+no split-K. Output tiles vary with shape to expose more parallelism for
+short inputs. Packed CUDA SwiGLU operates on FP32 rows.
 A Triton program owns a complete 2048-channel row, reduces the scalar
 projection in 11 adjacent-pair levels and applies the sigmoid and product.
 The BF16 output rounds to nearest with ties to even.
@@ -83,9 +86,11 @@ dX = (dG @ Wg + dU @ Wu) + dz * Wq
 
 The sigmoid derivative uses the same FP32 probability as the forward. At
 `z=6.25`, storing it in BF16 first would round it to one and erase the
-gate gradient. Each requested leaf gradient rounds to BF16 after the full
-reduction. For `dX`, add the gate and up projections in FP32 first, then
-add the scalar branch in FP32. For example, the three contributions
+gate gradient. Weight projections read transposed gradient views directly
+and round to BF16 at the final store. The input-gradient kernel adds the
+gate and up projections in FP32 first, then adds the scalar branch in FP32
+and stores BF16. The scalar multiply and final add round separately even
+inside this kernel. For example, the three contributions
 `(-2**25, 2**25, 1)` sum to one in this order. Adding the scalar contribution
 first loses it. Keep token order fixed for weight gradients. To compare
 chunked or permuted results, restore the complete ordered valid input rows and

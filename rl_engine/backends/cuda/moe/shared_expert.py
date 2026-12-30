@@ -3,12 +3,18 @@
 """Hopper shared SwiGLU with a scalar sigmoid on each original MoE input row."""
 
 import torch
+import triton
+import triton.language as tl
 from torch import Tensor
 from torch.autograd.function import once_differentiable
 
-from rl_engine.backends.cuda.moe.shared_expert_gate import gate_backward, gate_forward
+from rl_engine.backends.cuda.moe.shared_expert_gate import (
+    gate_backward,
+    gate_forward,
+    input_gradient,
+)
 from rl_engine.backends.extension import _C
-from rl_engine.backends.shared.triton.gemm import TritonDetGemmOp, det_gemm
+from rl_engine.backends.shared.triton.gemm import det_gemm
 from rl_engine.contracts.operators.shared_expert import (
     BACKEND_ID,
     HIDDEN_SIZE,
@@ -17,23 +23,93 @@ from rl_engine.contracts.operators.shared_expert import (
 )
 from rl_engine.ops.autograd.backward_runtime import record_backward
 
+# Above this row count the down projection reuses each weight across enough
+# tiles to amortize promoting it once during packing.
+_SMALL_BATCH_ROWS = 256
+
+
+@triton.jit
+def _pack_shared_weights(G, U, D, GU, DT, H: tl.constexpr, MID: tl.constexpr, BLOCK: tl.constexpr):
+    # Transpose all three projections in one pass over corresponding tiles.
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    h = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    src = i[:, None] * H + h[None, :]
+    dst = h[:, None] * (2 * MID) + i[None, :]
+    g = tl.load(G + src)
+    u = tl.load(U + src)
+    d = tl.load(D + h[:, None] * MID + i[None, :])
+    tl.store(GU + dst, tl.trans(g))
+    tl.store(GU + dst + MID, tl.trans(u))
+    tl.store(DT + src, tl.trans(d))
+
+
+def _project(a: Tensor, b: Tensor, dtype: torch.dtype = torch.float32) -> Tensor:
+    """Keep forward_fp32's K order and convert leaf gradients only at the store."""
+    m, k = a.shape
+    n = b.size(1)
+    # Only the independent output tiles vary. Small token batches and the
+    # single-row scalar weight gradient need more tiles to fill a Hopper.
+    if m <= 64 or (m <= 128 and n == INTERMEDIATE_SIZE):
+        bm, bn, warps = 16, 16, 1
+    elif m <= 512 and n == INTERMEDIATE_SIZE:
+        bm, bn, warps = 32, 32, 2
+    elif m <= _SMALL_BATCH_ROWS:
+        bm, bn, warps = 32, 64, 4
+    else:
+        # For larger mixed projections, promote the reused right operand
+        # once instead of converting it in every output row tile.
+        if k >= 512 and a.dtype == torch.float32:
+            b = b.float()
+        bm = bn = 64
+        warps = 4 if a.dtype == b.dtype else 8
+
+    out = a.new_empty((m, n), dtype=dtype)
+    grid = ((m + bm - 1) // bm, (n + bn - 1) // bn)
+    det_gemm._det_gemm_fp32_kernel[grid](
+        a,
+        b,
+        out,
+        m,
+        n,
+        k,
+        *a.stride(),
+        *b.stride(),
+        n,
+        1,
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=32,
+        PROMOTE_INPUTS=True,
+        num_warps=warps,
+    )
+    return out
+
+
+def _mlp_forward(x, gate, up, down):
+    # Read the live weights on every invocation, including graph replay.
+    h, i, block = HIDDEN_SIZE, INTERMEDIATE_SIZE, 32
+    packed = gate.new_empty((h, 2 * i))
+    dt_dtype = torch.float32 if x.size(0) > _SMALL_BATCH_ROWS else down.dtype
+    dt = down.new_empty((i, h), dtype=dt_dtype)
+    _pack_shared_weights[(i // block, h // block)](gate, up, down, packed, dt, h, i, block)
+    gu = _project(x, packed)
+    del packed
+    activation = _C.swiglu_packed_forward(gu)
+    return gu, activation, _project(activation, dt)
+
 
 class _SharedExpert(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, gate, up, down, scalar, project):
+    def forward(ctx, x, gate, up, down, scalar):
         if x.size(0) == 0:
             ctx.save_for_backward(x, gate, up, down, scalar)
             return torch.empty_like(x)
 
-        # Repack from current weights on every call, including graph replay.
-        gu = project(x, torch.cat((gate.T, up.T), dim=1))
-        activation = _C.swiglu_packed_forward(gu)
-        branch = project(activation, down.T)
+        gu, activation, branch = _mlp_forward(x, gate, up, down)
         output, probability = gate_forward(x, scalar, branch)
 
-        nx, ng, nu, nd, nq, _ = ctx.needs_input_grad
+        nx, ng, nu, nd, nq = ctx.needs_input_grad
         need_gu = nx or ng or nu
-        ctx.project = project
         ctx.save_for_backward(
             x if ng or nu or nq else None,
             gate if nx else None,
@@ -50,7 +126,7 @@ class _SharedExpert(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dy):
-        nx, ng, nu, nd, nq, _ = ctx.needs_input_grad
+        nx, ng, nu, nd, nq = ctx.needs_input_grad
         if dy.size(0) == 0:
             x, *weights = ctx.saved_tensors
             return (
@@ -59,11 +135,9 @@ class _SharedExpert(torch.autograd.Function):
                     torch.zeros_like(w) if need else None
                     for w, need in zip(weights, (ng, nu, nd, nq), strict=True)
                 ),
-                None,
             )
 
         x, gate, up, down, scalar, gu, activation, branch, probability = ctx.saved_tensors
-        project = ctx.project
         dx = dwg = dwu = dwd = dwq = None
         need_gu = nx or ng or nu
         kernels = "_shared_gate_bwd+_det_gemm_fp32_kernel"
@@ -78,33 +152,30 @@ class _SharedExpert(torch.autograd.Function):
                 need_logit=nx or nq,
             )
             if nq:
-                dwq = project(dz.T, x).bfloat16()
+                dwq = _project(dz.T, x, torch.bfloat16)
             if nd:
-                dwd = project(db.T, activation).bfloat16()
+                dwd = _project(db.T, activation, torch.bfloat16)
             if need_gu:
-                dg, du = _C.swiglu_packed_backward(project(db, down), gu)
+                dg, du = _C.swiglu_packed_backward(_project(db, down), gu)
+                del db
                 kernels += "+_C.swiglu_packed_backward"
                 if ng and nu:
-                    packed = project(torch.cat((dg, du), dim=1).T, x)
-                    dwg, dwu = packed.bfloat16().chunk(2)
+                    dwg, dwu = _project(torch.cat((dg, du), dim=1).T, x, torch.bfloat16).chunk(2)
                 elif ng:
-                    dwg = project(dg.T, x).bfloat16()
+                    dwg = _project(dg.T, x, torch.bfloat16)
                 elif nu:
-                    dwu = project(du.T, x).bfloat16()
+                    dwu = _project(du.T, x, torch.bfloat16)
                 if nx:
-                    dx_mlp = project(dg, gate) + project(du, up)
-                    dx = (dx_mlp + dz * scalar).bfloat16()
+                    dx = input_gradient(_project(dg, gate), _project(du, up), dz, scalar)
+                    kernels += "+_shared_input_grad"
         record_backward("shared_expert", kernel_id=kernels, impl=BACKEND_ID, family="cuda")
-        return dx, dwg, dwu, dwd, dwq, None
+        return dx, dwg, dwu, dwd, dwq
 
 
 class SharedExpertOp:
     """Single-device Qwen3.6 arithmetic with FP32 intermediates and BF16 boundaries."""
 
     op_class = "reduction"
-
-    def __init__(self):
-        self._project = TritonDetGemmOp().forward_fp32
 
     def __call__(
         self,
@@ -135,5 +206,4 @@ class SharedExpertOp:
             return _SharedExpert.apply(
                 x.resolve_neg().contiguous(),
                 *(w.resolve_neg().contiguous() for w in weights),
-                self._project,
             )

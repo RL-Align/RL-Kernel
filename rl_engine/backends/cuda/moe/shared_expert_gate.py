@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Scalar gate for Qwen3.6. Each program owns a complete token row."""
+"""Qwen3.6 scalar gate, row reductions and final input gradient."""
 
 import torch
 import triton
@@ -44,6 +44,26 @@ def _shared_gate_bwd(D, Branch, P, DB, DZ, LEVELS: tl.constexpr):
     if DZ is not None:
         da = _pair_sum(d * tl.load(Branch + offsets), LEVELS)
         tl.store(DZ + row, (da * p) * (1.0 - p))
+
+
+@triton.jit
+def _shared_input_grad(DG, DU, DZ, W, DX, H: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    columns = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    offsets = row * H + columns
+    mlp = tl.load(DG + offsets) + tl.load(DU + offsets)
+    gate = tl.load(DZ + row) * tl.load(W + columns).to(tl.float32)
+    tl.store(DX + offsets, (mlp + gate).to(tl.bfloat16, fp_downcast_rounding="rtne"))
+
+
+def input_gradient(dx_gate, dx_up, dz, weight):
+    """Add the scalar path last, preserving the separate FP32 multiply and add."""
+    dx = torch.empty_like(dx_gate, dtype=torch.bfloat16)
+    block = 512
+    _shared_input_grad[(dx.size(0), HIDDEN_SIZE // block)](
+        dx_gate, dx_up, dz, weight, dx, HIDDEN_SIZE, block, enable_fp_fusion=False
+    )
+    return dx
 
 
 def gate_forward(x: Tensor, weight: Tensor, branch: Tensor) -> tuple[Tensor, Tensor]:
