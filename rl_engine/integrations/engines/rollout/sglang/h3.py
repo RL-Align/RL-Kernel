@@ -89,11 +89,7 @@ from typing import Any
 
 import torch
 
-from rl_engine.integrations.engines.rollout.vllm.h3_omni import (
-    _ABSENT,
-    H3RolloutHandle,
-    install_h3_rollout,
-)
+from rl_engine.integrations.engines.rollout.vllm.h3_omni import H3RolloutHandle, install_h3_rollout
 
 ENGINE = "sglang"
 # The SGLang releases the bound forwards were validated on (the report tool, every bound output).
@@ -154,16 +150,6 @@ class H3SGLangRolloutHandle(H3RolloutHandle):
     forwards: int = 0
     implementations: dict[str, str] = field(default_factory=dict)
     overrides: list[str] = field(default_factory=list)
-    _attributes: list = field(default_factory=list)  # (object, attribute, its own value or _ABSENT)
-
-    def remove(self) -> None:
-        for obj, name, previous in reversed(self._attributes):
-            if previous is _ABSENT:
-                obj.__dict__.pop(name, None)
-            else:
-                setattr(obj, name, previous)
-        self._attributes.clear()
-        super().remove()
 
     def readback(self, forwards: int) -> list[str]:
         """Every bound module that did not run exactly ``forwards`` times (empty: all did)."""
@@ -484,17 +470,13 @@ def install_h3_sglang_rollout(
         patched=base.patched, skipped=variant + base.skipped + refused, _restore=base._restore
     )
     for name, module, bind in selected:
-        handle._restore.append((module, module.__dict__.get("forward", _ABSENT)))
-        module.forward = bind(module, ops)
+        handle.replace(module, "forward", bind(module, ops))
         handle.patched.append(name)
     if any(bind is _bind_block for _, _, bind in selected) and callable(
         getattr(model, "_can_batch_block_adaln", None)
     ):
         # The batched path hands the blocks precomputed tables, which a bound block refuses.
-        handle._attributes.append(
-            (model, "_can_batch_block_adaln", model.__dict__.get("_can_batch_block_adaln", _ABSENT))
-        )
-        setattr(model, "_can_batch_block_adaln", _never)
+        handle.replace(model, "_can_batch_block_adaln", _never)
         handle.overrides.append(
             "_can_batch_block_adaln: off (each block runs its bound AdaLN projection)"
         )

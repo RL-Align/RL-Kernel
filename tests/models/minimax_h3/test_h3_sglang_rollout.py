@@ -509,8 +509,7 @@ def _guarded(monkeypatch, tmp_path):
         handle = adapter.H3SGLangRolloutHandle()
         for name in ("first", "second"):
             module = model.get_submodule(name)
-            handle._restore.append((module, module.__dict__.get("forward", adapter._ABSENT)))
-            module.forward = adapter._counted(module.forward, handle.calls, name)
+            handle.replace(module, "forward", adapter._counted(module.forward, handle.calls, name))
             handle.patched.append(name)
         return handle
 

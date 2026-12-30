@@ -28,6 +28,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 
@@ -51,16 +52,22 @@ class H3RolloutHandle:
     patched: list[str] = field(default_factory=list)
     # Non-strict only: "<module path>: <reason>" for each projection left on the engine's forward.
     skipped: list[str] = field(default_factory=list)
-    _restore: list = field(default_factory=list)  # (module, its own forward or _ABSENT)
+    _restore: list = field(default_factory=list)  # (object, attribute, its own value or _ABSENT)
+
+    def replace(self, obj: Any, name: str, value: Any) -> None:
+        """Set an instance attribute and keep what ``remove`` puts back."""
+
+        self._restore.append((obj, name, obj.__dict__.get(name, _ABSENT)))
+        setattr(obj, name, value)
 
     def remove(self) -> None:
-        """Put back exactly what each module had: its own instance ``forward`` or none."""
+        """Put back exactly what each object had: its own instance attribute or none."""
 
-        for module, previous in reversed(self._restore):
+        for obj, name, previous in reversed(self._restore):
             if previous is _ABSENT:
-                module.__dict__.pop("forward", None)
+                obj.__dict__.pop(name, None)
             else:
-                module.forward = previous
+                setattr(obj, name, previous)
         self._restore.clear()
 
     def __enter__(self):
@@ -145,7 +152,6 @@ def install_h3_rollout(
         raise RuntimeError("no H3 projection modules found (qkv_proj/out_proj/fc1/fc2)")
     handle = H3RolloutHandle(skipped=skipped)
     for name, module, kind in selected:
-        handle._restore.append((module, module.__dict__.get("forward", _ABSENT)))
-        module.forward = _wrap(module, name.rsplit(".", 1)[-1], collective, tp)
+        handle.replace(module, "forward", _wrap(module, name.rsplit(".", 1)[-1], collective, tp))
         handle.patched.append(name)
     return handle
