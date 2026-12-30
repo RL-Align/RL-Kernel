@@ -63,12 +63,14 @@ if [[ "$nvcc_version" != *"release 12.4"* ]]; then
 fi
 nvidia-smi -q > "$result_dir/nvidia-smi.txt"
 python -m pip freeze > "$result_dir/pip-freeze.txt"
-python -m pytest -q tests/ops/gemm/test_h3_ffn_down.py -k 'not on_gpu' | tee "$result_dir/cpu-tests.txt"
+python -m pytest -q tests/ops/gemm/test_h3_projections.py \
+    -k 'not on_gpu and not h3_ffn_gate_up and not h3_attention_o' | tee "$result_dir/cpu-tests.txt"
 if [[ "${H3_BUILD_NATIVE:-0}" == 1 ]]; then
     python -m pip install --no-deps --no-build-isolation -v -e . 2>&1 | tee "$result_dir/build.log"
 fi
 set +e
-python -m pytest -q tests/ops/gemm/test_h3_ffn_down.py | tee "$result_dir/gpu-tests.txt"
+python -m pytest -q tests/ops/gemm/test_h3_projections.py \
+    -k 'not h3_ffn_gate_up and not h3_attention_o' | tee "$result_dir/gpu-tests.txt"
 gpu_pipeline_status=("${PIPESTATUS[@]}")
 gpu_test_status=${gpu_pipeline_status[0]}
 if [[ "$gpu_test_status" -eq 0 ]]; then gpu_test_status=${gpu_pipeline_status[1]}; fi

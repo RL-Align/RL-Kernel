@@ -150,7 +150,7 @@ accumulation described above.
 - Triton adapter: `rl_engine/backends/shared/triton/gemm/h3_down_fp32_backend.py`;
   actual device computation reuses `_det_gemm_fp32_kernel` in `det_gemm.py`.
 - Canonical gradients: `rl_engine/ops/autograd/canonical_backward.py`.
-- Tests: `tests/ops/gemm/test_h3_ffn_down.py`,
+- Tests: `tests/ops/gemm/test_h3_projections.py` (kind `h3_ffn_down_gemm`),
   `tests/backends/shared/triton/gemm/test_h3_down_backend.py`,
   `tests/benchmarks/test_h3_down_report.py` and
   `tests/validation/operators/test_h3_{projection_fixture,down_tooling}.py`.

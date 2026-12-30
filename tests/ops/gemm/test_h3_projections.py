@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""CPU contract/orchestration checks and separate full-width SM90 checks."""
+"""CPU contract/orchestration checks and separate full-width SM90 checks.
+
+One suite for the gate/up, attention-output and FFN down projections. A property that holds for
+one kind only is marked with ``projections_only`` or ``ffn_down_only``.
+"""
 
 from contextlib import nullcontext
 from dataclasses import replace
@@ -8,7 +12,8 @@ from dataclasses import replace
 import pytest
 import torch
 
-import rl_engine.ops.gemm.h3_projections as down
+import rl_engine.ops.gemm.h3_ffn_down as ffn_down
+import rl_engine.ops.gemm.h3_projections as projections
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 from rl_engine.reference.gemm.h3_projections import reference_projection
 from rl_engine.validation.operators.h3_projection_validation import (
@@ -18,18 +23,44 @@ from rl_engine.validation.operators.h3_projection_validation import (
     training_projection,
 )
 
+FFN_DOWN = "h3_ffn_down_gemm"
+# kind: (input dimension, output dimension, declared row limit)
+CONTRACT = {
+    "h3_ffn_gate_up_gemm": (5376, 28672, 131072),
+    "h3_attention_o_gemm": (7168, 5376, 131072),
+    FFN_DOWN: (14336, 5376, 32768),
+}
+projections_only = pytest.mark.parametrize("kind", tuple(projections.SPECS), indirect=True)
+ffn_down_only = pytest.mark.parametrize("kind", [FFN_DOWN], indirect=True)
 
-@pytest.fixture(params=tuple(down.SPECS))
+
+@pytest.fixture(params=tuple(CONTRACT))
 def kind(request):
     return request.param
 
 
+def _module(kind):
+    return ffn_down if kind == FFN_DOWN else projections
+
+
+def _op(kind):
+    return ffn_down.H3FFNDownGemmOp() if kind == FFN_DOWN else projections.H3ProjectionOp(kind)
+
+
+def test_dimensions_and_checkpoint_are_pinned(kind):
+    module = _module(kind)
+    dims = (
+        (module.H3_FFN_DIM, module.H3_HIDDEN_DIM) if kind == FFN_DOWN else projections.SPECS[kind]
+    )
+    assert (*dims, module.H3_MAX_ROWS) == CONTRACT[kind]
+    assert module.H3_CHECKPOINT_REVISION == "42ed227ee7df40d41602854ae760620d6eb651fe"
+
+
 def test_contract_and_rejections(kind):
-    k, n = down.SPECS[kind]
-    assert (k, n) == ((5376, 28672) if kind == "h3_ffn_gate_up_gemm" else (7168, 5376))
-    op = down.H3ProjectionOp(kind)
+    k, n, max_rows = CONTRACT[kind]
+    op = _op(kind)
     w = torch.empty((n, k), dtype=torch.bfloat16, device="meta")
-    for shape in [(k,), (2, 7), (1, 1, 1, k), (0, k), (down.H3_MAX_ROWS + 1, k)]:
+    for shape in [(k,), (2, 7), (1, 1, 1, k), (0, k), (max_rows + 1, k)]:
         with pytest.raises(ValueError):
             op(torch.empty(shape, dtype=torch.bfloat16, device="meta"), w)
     x = torch.empty((1, k), dtype=torch.bfloat16, device="meta")
@@ -37,27 +68,47 @@ def test_contract_and_rejections(kind):
         op(x, w.t())
     with pytest.raises(TypeError, match="bfloat16"):
         op(x.float(), w)
-    with pytest.raises(RuntimeError, match="NVIDIA CUDA"):
-        op(x, w)
+    for device in ("meta", "cpu"):
+        # Expanded storage avoids allocating the full weight for a rejection test.
+        x, w = (torch.zeros((), dtype=torch.bfloat16, device=device).expand(m, k) for m in (1, n))
+        with pytest.raises(RuntimeError, match="NVIDIA CUDA"):
+            op(x, w)
 
 
 def test_hardware_and_backend_fail_closed(monkeypatch, set_matmul_flag, kind):
     from rl_engine.backends.shared.triton.gemm import det_gemm
 
-    backend = down.H3ProjectionOp(kind).backend
+    module, backend = _module(kind), _op(kind).backend
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 0))
     with pytest.raises(RuntimeError, match="SM90"):
-        down._require_backend(torch.device("cuda"), backend)
+        module._require_backend(torch.device("cuda"), backend)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
     set_matmul_flag("allow_tf32", True)
     with pytest.raises(RuntimeError, match="TF32"):
-        down._require_backend(torch.device("cuda"), backend)
+        module._require_backend(torch.device("cuda"), backend)
     set_matmul_flag("allow_tf32", False)
     monkeypatch.setattr(det_gemm, "_TRITON_AVAILABLE", False)
     with pytest.raises(RuntimeError, match="fallback is forbidden"):
-        down._require_backend(torch.device("cuda"), backend)
+        module._require_backend(torch.device("cuda"), backend)
     with pytest.raises(ValueError, match="unsupported"):
-        down.H3ProjectionOp("unknown")
+        module._require_backend(torch.device("cuda"), "unknown")
+
+
+def test_unknown_kind_and_backend_are_rejected():
+    with pytest.raises(ValueError, match="unsupported"):
+        projections.H3ProjectionOp("unknown")
+    with pytest.raises(ValueError, match="unsupported"):
+        ffn_down.H3FFNDownGemmOp(backend="unknown")
+
+
+def test_h3_ffn_down_legacy_backend_fails_closed(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 0))
+    with pytest.raises(RuntimeError, match="supports SM90 only"):
+        ffn_down._require_native(torch.device("cuda"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    monkeypatch.setattr(ffn_down.base, "_EXT_AVAILABLE", False)
+    with pytest.raises(RuntimeError, match="fallback is forbidden"):
+        ffn_down._require_native(torch.device("cuda"))
 
 
 def test_raw_bytes_and_nonfinite_policy():
@@ -76,11 +127,15 @@ class _CPUOrchestrationOnlyExtension:
 
     def __init__(self):
         self.weight_reduction_inputs = []
+        self.forward_calls = 0
+        self.input_gradient_calls = 0
 
     def det_gemm_fwd_rhs_transposed(self, x, w):
+        self.forward_calls += 1
         return (x.float() @ w.float().t()).bfloat16()
 
     def det_gemm_fwd(self, x, w):
+        self.input_gradient_calls += 1
         return (x.float() @ w.float()).bfloat16()
 
     def det_gemm_db_transposed(self, x, dy):
@@ -91,9 +146,13 @@ class _CPUOrchestrationOnlyExtension:
 @pytest.fixture
 def cpu_orchestration(monkeypatch, kind):
     extension = _CPUOrchestrationOnlyExtension()
-    monkeypatch.setitem(down.SPECS, kind, (4, 3))
-    monkeypatch.setattr(down, "_validate_inputs", lambda x, w, kind: None)
-    monkeypatch.setattr(down, "_require_backend", lambda device, backend: extension)
+    if kind == FFN_DOWN:
+        monkeypatch.setattr(ffn_down, "H3_FFN_DIM", 4)
+        monkeypatch.setattr(ffn_down, "H3_HIDDEN_DIM", 3)
+    else:
+        monkeypatch.setitem(projections.SPECS, kind, (4, 3))
+    monkeypatch.setattr(_module(kind), "_validate_inputs", lambda *args: None)
+    monkeypatch.setattr(_module(kind), "_require_backend", lambda device, backend: extension)
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     return extension
 
@@ -104,11 +163,14 @@ def test_canonical_chunk_permutation_and_padding_orchestration(cpu_orchestration
     w = torch.randn(3, 4, generator=generator).bfloat16()
     dy = torch.randn(7, 3, generator=generator).bfloat16()
     keys = logical_keys(7, "cpu")
-    op = down.H3ProjectionOp(kind)
+    op = _op(kind)
     canonical, _ = training_projection(op, x, w, dy, keys)
     chunked, traces = training_projection(op, x, w, dy, keys, chunk_size=2)
     assert all(raw_equal(a, b) for a, b in zip(canonical, chunked, strict=True))
     assert sum(trace["weight_gradient_executed"] for trace in traces) == 1
+    if kind == FFN_DOWN:
+        assert sum(trace["weight_gradient_kernel"] is not None for trace in traces) == 1
+        assert all(trace["input_gradient_kernel"] is not None for trace in traces)
     order = torch.tensor([6, 1, 3, 0, 5, 2, 4])
     permuted, _ = training_projection(op, x[order], w, dy[order], keys[order])
     assert raw_equal(canonical[2], permuted[2])
@@ -127,7 +189,7 @@ def test_canonical_chunk_permutation_and_padding_orchestration(cpu_orchestration
 
 def test_training_requires_session_and_unique_stable_keys(cpu_orchestration, kind):
     x, w = torch.ones(2, 4).bfloat16(), torch.ones(3, 4).bfloat16().requires_grad_(True)
-    op = down.H3ProjectionOp(kind)
+    op = _op(kind)
     with pytest.raises(RuntimeError, match="active canonical"):
         op(x, w)
     with canonical_backward_session():
@@ -141,12 +203,15 @@ def test_training_requires_session_and_unique_stable_keys(cpu_orchestration, kin
             op(x, w, logical_keys=keys + 10, parameter_id="other")
 
 
+# The FFN down operator registers its rows before the forward runs and rejects a session of
+# padding rows only, so it does not have the properties marked projections_only.
+@projections_only
 @pytest.mark.parametrize("failure", ["gemm", "saved_tensor_hook"])
 def test_failed_forward_does_not_leave_pending_rows(cpu_orchestration, kind, failure, monkeypatch):
     x = torch.ones(2, 4, dtype=torch.bfloat16)
     w = torch.ones(3, 4, dtype=torch.bfloat16).requires_grad_(True)
     keys = logical_keys(2, "cpu")
-    op = down.H3ProjectionOp(kind)
+    op = _op(kind)
 
     def fail(*args):
         raise RuntimeError("injected forward failure")
@@ -171,12 +236,13 @@ def test_failed_forward_does_not_leave_pending_rows(cpu_orchestration, kind, fai
     assert len(cpu_orchestration.weight_reduction_inputs) == 1
 
 
+@projections_only
 @pytest.mark.parametrize("duplicate", [True, False], ids=["duplicate", "disjoint"])
 def test_forward_rechecks_keys_after_reentrant_registration(cpu_orchestration, kind, duplicate):
     x = torch.ones(1, 4, dtype=torch.bfloat16)
     w = torch.ones(3, 4, dtype=torch.bfloat16).requires_grad_(True)
     keys = logical_keys(1, "cpu")
-    op = down.H3ProjectionOp(kind)
+    op = _op(kind)
     inner_calls = []
     inner_keys = keys if duplicate else keys + 1
 
@@ -220,7 +286,7 @@ def test_keys_are_snapshotted_and_incomplete_backward_is_detected(cpu_orchestrat
     w = torch.ones(3, 4).bfloat16().requires_grad_(True)
     keys = logical_keys(2, "cpu")
     with canonical_backward_session() as session:
-        y = down.H3ProjectionOp(kind)(x, w, logical_keys=keys)
+        y = _op(kind)(x, w, logical_keys=keys)
         keys.fill_(-1)
         with pytest.raises(RuntimeError, match="incomplete"):
             session.validate_complete()
@@ -232,7 +298,7 @@ def test_keys_are_snapshotted_and_incomplete_backward_is_detected(cpu_orchestrat
 def test_padding_only_first_chunk_and_3d_gradient_shape(cpu_orchestration, kind):
     x = torch.ones(2, 4).bfloat16().requires_grad_(True)
     w = torch.ones(3, 4).bfloat16().requires_grad_(True)
-    op = down.H3ProjectionOp(kind)
+    op = _op(kind)
     with canonical_backward_session() as session:
         padding = op(x[:1], w, logical_keys=torch.full((1, 2), -1, dtype=torch.int64))
         active = op(x[1:].reshape(1, 1, 4), w, logical_keys=logical_keys(1, "cpu"))
@@ -245,6 +311,7 @@ def test_padding_only_first_chunk_and_3d_gradient_shape(cpu_orchestration, kind)
     assert raw_equal(w.grad, torch.ones_like(w))
 
 
+@projections_only
 @pytest.mark.parametrize("chunks", [1, 3])
 @pytest.mark.parametrize("train_x", [False, True])
 def test_all_padding_session_returns_zero_gradients(cpu_orchestration, kind, chunks, train_x):
@@ -254,7 +321,7 @@ def test_all_padding_session_returns_zero_gradients(cpu_orchestration, kind, chu
     outputs, traces = [], []
     with canonical_backward_session() as session:
         for rows, row_keys in zip(x.chunk(chunks), keys.chunk(chunks), strict=True):
-            op = down.H3ProjectionOp(kind)
+            op = _op(kind)
             outputs.append(op(rows, w, logical_keys=row_keys))
             traces.append(op.last_execution)
         torch.autograd.backward(outputs, [torch.zeros_like(y) for y in outputs])
@@ -289,7 +356,7 @@ def test_strided_inputs_keep_autograd_version_checks(cpu_orchestration, mutated,
     w = torch.ones(4, 3).bfloat16().t().requires_grad_(True)
     assert not x.is_contiguous() and not w.is_contiguous()
     with canonical_backward_session():
-        y = down.H3ProjectionOp(kind)(x, w, logical_keys=logical_keys(2, "cpu"))
+        y = _op(kind)(x, w, logical_keys=logical_keys(2, "cpu"))
         with torch.no_grad():
             (x if mutated == "x" else w).add_(1)
         with pytest.raises(RuntimeError, match="modified by an inplace"):
@@ -308,13 +375,14 @@ def test_candidate_registration_cannot_enter_default_strict_resolution(kind):
     catalog = SemanticOperatorCatalog(_default_semantic_descriptors())
     request = dict(
         semantic_op=kind,
-        requested_backend=down.H3ProjectionOp(kind).backend,
+        requested_backend=_op(kind).backend,
         target="training",
         requirements=OperatorRequirements(
             device="cuda",
             dtype="bfloat16",
             topology={"world_size": 1, "tensor_parallel_size": 1},
-            alignment_properties={"cuda_sm": 90, "tf32": False},
+            # The FFN down descriptor declares neither property.
+            alignment_properties={} if kind == FFN_DOWN else {"cuda_sm": 90, "tf32": False},
         ),
     )
     with pytest.raises(OperatorResolutionError):
@@ -322,7 +390,7 @@ def test_candidate_registration_cannot_enter_default_strict_resolution(kind):
     session = catalog.session(OperatorResolutionPolicy(allow_test_backends=True))
     resolved = session.resolve(**request)
     instance = session.instantiate(resolved)
-    assert isinstance(instance, down.H3ProjectionOp)
+    assert isinstance(instance, type(_op(kind)))
     assert instance.last_execution == {}
     assert not resolved.descriptor.determinism_or_alignment_properties["gpu_qualified"]
     for incompatible in ({"cuda_sm": 80}, {"tf32": True}):
@@ -331,13 +399,84 @@ def test_candidate_registration_cannot_enter_default_strict_resolution(kind):
             session.resolve(**(request | {"requirements": unsupported}))
 
 
-def test_nonzero_padding_gradient_is_rejected(cpu_orchestration, kind):
+@pytest.mark.parametrize("padding_gradient", [1.0, float("nan"), float("inf")])
+def test_padding_validation_uses_forward_snapshot(cpu_orchestration, kind, padding_gradient):
     x, w = torch.ones(2, 4).bfloat16(), torch.ones(3, 4).bfloat16().requires_grad_(True)
     keys = torch.tensor([[0, 0], [-1, -1]])
     with canonical_backward_session():
-        y = down.H3ProjectionOp(kind)(x, w, logical_keys=keys)
+        y = _op(kind)(x, w, logical_keys=keys)
+        keys[1] = torch.tensor([1, 1])
+        gradient = torch.ones_like(y)
+        gradient[1] = padding_gradient
         with pytest.raises(ValueError, match="zero upstream"):
+            y.backward(gradient)
+    assert not cpu_orchestration.weight_reduction_inputs
+
+
+@ffn_down_only
+def test_backend_is_resolved_once_per_forward_and_retained_for_backward(
+    cpu_orchestration, monkeypatch
+):
+    resolutions = []
+
+    def resolve(device, backend):
+        extension = _CPUOrchestrationOnlyExtension()
+        resolutions.append(extension)
+        return extension
+
+    monkeypatch.setattr(ffn_down, "_require_backend", resolve)
+    op = ffn_down.H3FFNDownGemmOp()
+    x = torch.ones(2, 4).bfloat16().requires_grad_(True)
+    w = torch.ones(3, 4).bfloat16().requires_grad_(True)
+    with canonical_backward_session() as session:
+        first = op(x[:1], w, logical_keys=logical_keys(1, "cpu"))
+        second = op(x[1:], w, logical_keys=logical_keys(1, "cpu") + 1)
+        assert len(resolutions) == 2
+        torch.autograd.backward((first, second), (torch.ones_like(first), torch.ones_like(second)))
+        session.validate_complete()
+    assert len(resolutions) == 2
+    assert sum(len(ext.weight_reduction_inputs) for ext in resolutions) == 1
+
+
+@ffn_down_only
+def test_unpadded_backward_needs_no_padding_scalar_readback(cpu_orchestration, monkeypatch):
+    x = torch.ones(2, 4).bfloat16().requires_grad_(True)
+    w = torch.ones(3, 4).bfloat16().requires_grad_(True)
+    with canonical_backward_session() as session:
+        y = ffn_down.h3_ffn_down_gemm(x, w, logical_keys=logical_keys(2, "cpu"))
+
+        def unexpected_item(self, *args, **kwargs):
+            raise AssertionError("unpadded backward must not read a validation scalar")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "item", unexpected_item)
             y.backward(torch.ones_like(y))
+            session.validate_complete()
+    assert x.grad is not None and w.grad is not None
+
+
+@ffn_down_only
+@pytest.mark.parametrize("input_grad,weight_grad", [(True, False), (False, True), (True, True)])
+def test_gradient_kernel_roles_and_runtime_ids(
+    cpu_orchestration, monkeypatch, input_grad, weight_grad
+):
+    kernel_id = "test.shared_gemm_kernel"
+    monkeypatch.setattr(cpu_orchestration, "h3_kernel_id", kernel_id, raising=False)
+    events = []
+    monkeypatch.setattr(ffn_down, "record_backward", lambda kind, **event: events.append(event))
+    x = torch.ones(2, 4).bfloat16().requires_grad_(input_grad)
+    w = torch.ones(3, 4).bfloat16().requires_grad_(weight_grad)
+    op = ffn_down.H3FFNDownGemmOp()
+    with canonical_backward_session() as session:
+        y = op(x, w, logical_keys=logical_keys(2, "cpu"))
+        y.backward(torch.ones_like(y))
+        session.validate_complete()
+    assert op.last_execution["input_gradient_kernel"] == (kernel_id if input_grad else None)
+    assert op.last_execution["weight_gradient_kernel"] == (kernel_id if weight_grad else None)
+    assert len(events) == 1 and events[0]["kernel_id"] == kernel_id
+    assert cpu_orchestration.forward_calls == 1
+    assert cpu_orchestration.input_gradient_calls == int(input_grad)
+    assert len(cpu_orchestration.weight_reduction_inputs) == int(weight_grad)
 
 
 requires_sm90 = pytest.mark.skipif(
@@ -350,29 +489,58 @@ requires_sm90 = pytest.mark.skipif(
 
 @pytest.mark.cuda_only
 @requires_sm90
-@pytest.mark.parametrize("rows", [1, 33, 129])
+@pytest.mark.parametrize(
+    "kind,rows",
+    [(kind, rows) for kind in CONTRACT for rows in (1, 33, 129)] + [(FFN_DOWN, 4097)],
+)
 def test_full_h3_accuracy_and_four_judgments_on_gpu(rows, kind, set_matmul_flag):
     set_matmul_flag("allow_tf32", False)
     generator = torch.Generator(device="cuda").manual_seed(420)
-    input_dim, output_dim = down.SPECS[kind]
+    input_dim, output_dim, _ = CONTRACT[kind]
     x = torch.randn(rows, input_dim, device="cuda", generator=generator).bfloat16()
     w = (
         torch.randn(output_dim, input_dim, device="cuda", generator=generator) / input_dim**0.5
     ).bfloat16()
     dy = (torch.randn(rows, output_dim, device="cuda", generator=generator) * 0.1).bfloat16()
     keys = logical_keys(rows, "cuda")
-    op = down.H3ProjectionOp(kind)
-    actual, _ = training_projection(op, x, w, dy, keys)
+    op = _op(kind)
+    actual, traces = training_projection(op, x, w, dy, keys)
+    if kind == FFN_DOWN:
+        (trace,) = traces
+        assert trace["actual_backend"] == ffn_down.H3_DOWN_BACKEND
+        assert trace["forward_executed"] and trace["weight_gradient_executed"]
+        assert (
+            trace["input_gradient_kernel"] == trace["weight_gradient_kernel"] == trace["kernel_id"]
+        )
+        assert trace["forward_launch"]["cubin_sha256"]
     expected = reference_projection(x, w, dy)
+    # The projection contract is exactly (forward, input gradient, weight gradient).
+    assert len(actual) == len(expected) == 3
     for index, (left, right) in enumerate(zip(actual, expected, strict=True)):
         judgment = "forward_accuracy" if index == 0 else "gradient_accuracy"
         result = comparison(left, right, judgment)
         assert result["passed"], result
-    chunked, _ = training_projection(op, x, w, dy, keys, chunk_size=31)
+    chunked, _ = training_projection(op, x, w, dy, keys, chunk_size=31 if rows < 4096 else 2048)
     for index, (left, right) in enumerate(zip(chunked, actual, strict=True)):
         judgment = "forward_invariance" if index == 0 else "gradient_invariance"
         result = comparison(left, right, judgment)
         assert result["passed"], result
+    if rows >= 4096:
+        # Exercise both the CUDA canonical-order reuse and the sorting/filtering
+        # paths after the shared reducer changed. Keep the logical row set fixed.
+        order = torch.randperm(rows, device="cuda", generator=generator)
+        permuted, _ = training_projection(op, x[order], w, dy[order], keys[order])
+        assert raw_equal(permuted[0], actual[0][order])
+        assert raw_equal(permuted[1], actual[1][order])
+        assert raw_equal(permuted[2], actual[2])
+        padded_x = torch.cat((x, torch.ones_like(x[:3])))
+        padded_dy = torch.cat((dy, torch.zeros_like(dy[:3])))
+        padded_keys = torch.cat((keys, torch.full_like(keys[:3], -1)))
+        padded, _ = training_projection(op, padded_x, w, padded_dy, padded_keys)
+        assert raw_equal(padded[0][:rows], actual[0])
+        assert raw_equal(padded[1][:rows], actual[1])
+        assert torch.count_nonzero(padded[1][rows:]) == 0
+        assert raw_equal(padded[2], actual[2])
 
 
 @pytest.mark.parametrize("train_x,train_w", [(True, False), (False, True), (True, True)])
@@ -382,7 +550,7 @@ def test_partial_gradients_and_native_output_order(cpu_orchestration, kind, trai
         [[1, 0, 0, 0], [0, 2, 0, 0], [0, 0, 3, 0]], dtype=torch.bfloat16
     ).requires_grad_(train_w)
     with canonical_backward_session() as session:
-        y = down.H3ProjectionOp(kind)(x, w, logical_keys=logical_keys(1, "cpu"))
+        y = _op(kind)(x, w, logical_keys=logical_keys(1, "cpu"))
         assert raw_equal(y, torch.tensor([[1, 4, 9]], dtype=torch.bfloat16))
         y.backward(torch.ones_like(y))
         session.validate_complete()
@@ -398,7 +566,7 @@ def test_partial_gradients_and_native_output_order(cpu_orchestration, kind, trai
 
 @pytest.mark.parametrize("operand", ["x", "weight"])
 def test_mixed_device_inputs_fail_before_launch(kind, operand):
-    k, n = down.SPECS[kind]
+    k, n, _ = CONTRACT[kind]
     x = torch.empty((1, k), dtype=torch.bfloat16, device="meta")
     w = torch.empty((n, k), dtype=torch.bfloat16, device="meta")
     # Expanded CPU storage avoids allocating the full weight for a rejection test.
@@ -407,7 +575,7 @@ def test_mixed_device_inputs_fail_before_launch(kind, operand):
     else:
         w = torch.zeros((), dtype=torch.bfloat16).expand(n, k)
     with pytest.raises(ValueError, match="share one device"):
-        down.H3ProjectionOp(kind)(x, w)
+        _op(kind)(x, w)
 
 
 @pytest.mark.parametrize("invalid", ["dtype", "rank", "count", "width", "device", "duplicate"])
@@ -425,7 +593,7 @@ def test_invalid_logical_keys(cpu_orchestration, kind, invalid):
     }
     with canonical_backward_session():
         with pytest.raises((TypeError, ValueError)):
-            down.H3ProjectionOp(kind)(x, w, logical_keys=variants[invalid])
+            _op(kind)(x, w, logical_keys=variants[invalid])
 
 
 @pytest.mark.parametrize(
@@ -451,27 +619,28 @@ def test_unsupported_topology_is_rejected_by_registry(kind, topology):
     with pytest.raises(OperatorResolutionError):
         session.resolve(
             semantic_op=kind,
-            requested_backend=down.H3ProjectionOp(kind).backend,
+            requested_backend=_op(kind).backend,
             target="training",
             requirements=OperatorRequirements(device="cuda", dtype="bfloat16", topology=topology),
         )
 
 
-def test_expanded_row_boundary_and_session_limit(monkeypatch, kind):
-    k, n = down.SPECS[kind]
+def test_expanded_row_boundary(kind):
+    k, n, max_rows = CONTRACT[kind]
     w = torch.empty((n, k), dtype=torch.bfloat16, device="meta")
-    for rows in (37296, 106238, down.H3_MAX_ROWS):
+    for rows in (rows for rows in (37296, 106238, max_rows) if rows <= max_rows):
         with pytest.raises(RuntimeError, match="NVIDIA CUDA"):
-            down._validate_inputs(
-                torch.empty((rows, k), dtype=torch.bfloat16, device="meta"), w, kind
-            )
-    monkeypatch.setattr(down, "H3_MAX_ROWS", 3)
-    with canonical_backward_session() as session:
-        weight = torch.ones(1)
-        _, keys = down._prepare_rows(session, weight, logical_keys(2, "cpu"), 2, "weight")
-        session.register("weight", keys)
+            _op(kind)(torch.empty((rows, k), dtype=torch.bfloat16, device="meta"), w)
+
+
+def test_session_row_limit(cpu_orchestration, monkeypatch, kind):
+    monkeypatch.setattr(_module(kind), "H3_MAX_ROWS", 3)
+    x, w = torch.ones(2, 4).bfloat16(), torch.ones(3, 4).bfloat16().requires_grad_(True)
+    keys = logical_keys(2, "cpu")
+    with canonical_backward_session():
+        _op(kind)(x, w, logical_keys=keys)
         with pytest.raises(ValueError, match="row limit"):
-            down._prepare_rows(session, weight, keys + 10, 2, "weight")
+            _op(kind)(x, w, logical_keys=keys + 10)
 
 
 def test_byte_mismatch_count_crosses_comparison_chunk_boundary():
@@ -484,17 +653,18 @@ def test_byte_mismatch_count_crosses_comparison_chunk_boundary():
 
 @pytest.mark.cuda_only
 @requires_sm90
+@projections_only
 @pytest.mark.parametrize("chunk_size", [1, 3])
 def test_full_width_all_padding_gradients_on_gpu(kind, chunk_size, set_matmul_flag):
     set_matmul_flag("allow_tf32", False)
-    k, n = down.SPECS[kind]
+    k, n, _ = CONTRACT[kind]
     x = torch.ones(3, k, device="cuda", dtype=torch.bfloat16).requires_grad_(True)
     w = torch.ones(n, k, device="cuda", dtype=torch.bfloat16).requires_grad_(True)
     keys = torch.full((3, 2), -1, device="cuda", dtype=torch.int64)
     outputs, traces = [], []
     with canonical_backward_session() as session:
         for rows, row_keys in zip(x.split(chunk_size), keys.split(chunk_size), strict=True):
-            op = down.H3ProjectionOp(kind)
+            op = _op(kind)
             outputs.append(op(rows, w, logical_keys=row_keys))
             traces.append(op.last_execution)
         torch.autograd.backward(outputs, [torch.zeros_like(y) for y in outputs])
