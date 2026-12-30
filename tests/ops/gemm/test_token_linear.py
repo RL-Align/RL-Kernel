@@ -266,3 +266,25 @@ def test_gqa_fusion_and_row_invariance(backend):
     expected = dy.double() @ weight.detach().double()
     _check(dx, expected, "gradient_accuracy")
     _check(dx_split, expected, "gradient_accuracy")
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None, reason="requires NVIDIA CUDA"
+)
+@pytest.mark.parametrize("block", [64, 128, 256, 3072])
+def test_row_start_crosses_int32_boundary(block):
+    import triton
+    import triton.language as tl
+
+    from rl_engine.backends.shared.triton.gemm.token_linear import _row_start
+
+    @triton.jit
+    def _probe_row_start(Out, first, block, row_start: tl.constexpr):
+        i = tl.program_id(0)
+        tl.store(Out + i, row_start(first + i, block))
+
+    # Probe GEMM rows and bias reduction offsets without allocating billions of rows.
+    first = (1 << 31) // block - 1
+    out = torch.empty(3, device="cuda", dtype=torch.int64)
+    _probe_row_start[(3,)](out, first, block, _row_start)
+    assert out.tolist() == [(first + i) * block for i in range(3)]
