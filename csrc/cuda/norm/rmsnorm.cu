@@ -76,7 +76,8 @@ constexpr int RMSNORM_DW_ROWS_PER_CHUNK = 256;
 constexpr int RMSNORM_DW_H_TILE = 128;
 
 #if !defined(USE_ROCM)
-constexpr int FP32_LEFT_FOLD_THREADS = 256;
+// One warp per block spreads narrow reductions across more SMs.
+constexpr int FP32_LEFT_FOLD_THREADS = 32;
 
 __global__ void reduce_rows_fp32_left_fold_kernel(
     const float* __restrict__ rows,
@@ -89,9 +90,22 @@ __global__ void reduce_rows_fp32_left_fold_kernel(
         return;
     }
 
+    // Load independent rows ahead, but keep a single ascending FP32 sum.
+    constexpr int kAhead = 16;
     float acc = 0.0f;
-#pragma unroll 1
-    for (int64_t row = 0; row < row_count; ++row) {
+    int64_t row = 0;
+    for (; row + kAhead <= row_count; row += kAhead) {
+        float values[kAhead];
+#pragma unroll
+        for (int i = 0; i < kAhead; ++i) {
+            values[i] = rows[(row + i) * columns + column];
+        }
+#pragma unroll
+        for (int i = 0; i < kAhead; ++i) {
+            acc = __fadd_rn(acc, values[i]);
+        }
+    }
+    for (; row < row_count; ++row) {
         acc = __fadd_rn(acc, rows[row * columns + column]);
     }
     output[column] = acc;
