@@ -4,7 +4,7 @@
 and reduce-scatter equal the fixed tree bitwise with 16-byte loads and their scalar tails, the
 all-gather is the rank-ordered copy (16-byte or byte loads), all-reduce equals reduce-scatter
 followed by all-gather, and a payload filled in place reduces like a staged one and is safe from
-every other call until then."""
+every other call until then, and a refused reservation leaves nothing pending."""
 
 from __future__ import annotations
 
@@ -104,6 +104,21 @@ def _check(collective, group_rank, tp, device) -> None:
         payload.copy_(rank_input(leaves))
         got = collective.reduce_scatter_reserved(payload)
         assert torch.equal(_bits(got), _bits(collective.reduce_scatter(rank_input(leaves))))
+
+    # a refused reservation leaves nothing pending: dimension 0 that cannot be scattered although
+    # the size is allowed, a negative shape, and ranks that disagree
+    leaves = _leaves((tp * 40_001, 3), torch.float32, device, 27)
+    expected = _tree(leaves).chunk(tp)[group_rank]
+    for shape, error, match in (
+        ((tp * 32_768 + 1,), ValueError, "divisible"),
+        ((), ValueError, "divisible"),
+        ((-tp, -65_537), RuntimeError, "shape"),
+        ((tp * (65_537 + group_rank),), ValueError, "matching shapes"),
+    ):
+        with pytest.raises(error, match=match):
+            collective.reserve_staging(shape, torch.float32)
+        got = collective.reduce_scatter(rank_input(leaves))
+        assert torch.equal(_bits(got), _bits(expected)), ("after a refused reservation", shape)
 
     # a pending reservation: every other call that writes the payload is refused, and so are a
     # tensor that is not the payload and an output inside it; the payload keeps its bytes

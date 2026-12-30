@@ -577,11 +577,18 @@ class DeterministicCollective:
             self._extension, "deterministic_collective_reduce_scatter_reserved"
         )
 
-    def reserve_staging(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    def reserve_staging(
+        self,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        *,
+        validate_signature: bool = True,
+    ) -> torch.Tensor:
         """This rank's staging payload as a ``shape`` / ``dtype`` tensor for the caller to fill,
         once every peer has read the previous payload (a stream-ordered wait): ``stage`` without
         its copy. ``reduce_scatter_reserved`` publishes and reduces it; no other call of this
-        collective may come between the two.
+        collective may come between the two. Everything about the payload is checked before it is
+        reserved, so a refused call leaves the collective usable.
 
         CUDA only, for payloads above the single-block size (256 KiB) and within
         ``max_size_bytes``."""
@@ -591,19 +598,24 @@ class DeterministicCollective:
             raise RuntimeError("reserved staging needs the CUDA IPC collective")
         if dtype not in _REDUCTION_DTYPES:
             raise TypeError(f"unsupported reserved-staging dtype {dtype}")
-        numel = math.prod(shape)
-        size = numel * _REDUCTION_DTYPE_BYTES[dtype]
-        with self._lock:
-            self._extension.deterministic_collective_reserve(self._handle, size, self._staging)
+        if not shape or shape[0] % self.world_size != 0:
+            raise ValueError(
+                f"reserve_staging needs dimension 0 divisible by {self.world_size}, got {shape}"
+            )
+        size = math.prod(shape) * _REDUCTION_DTYPE_BYTES[dtype]
         payload = self._staging.narrow(0, _COLLECTIVE_FRAME_METADATA_BYTES, size)
-        return payload.view(dtype).view(shape)
+        payload = payload.view(dtype).view(shape)
+        with self._lock:
+            if validate_signature:
+                self._validate_matching_signature("reserve_staging", payload)
+            self._extension.deterministic_collective_reserve(self._handle, size, self._staging)
+        return payload
 
     def reduce_scatter_reserved(
         self,
         staged: torch.Tensor,
         *,
         out: torch.Tensor | None = None,
-        validate_signature: bool = True,
     ) -> torch.Tensor:
         """``reduce_scatter`` of the payload ``staged`` (from ``reserve_staging``, filled since):
         the same fixed tree per element and the same rank-ordered dimension-0 scatter."""
@@ -624,8 +636,6 @@ class DeterministicCollective:
         if out.untyped_storage().data_ptr() == self._staging.untyped_storage().data_ptr():
             raise ValueError("out must not share the staging buffer, which the peers still read")
         with self._lock:
-            if validate_signature:
-                self._validate_matching_signature("reduce_scatter_reserved", staged)
             self._extension.deterministic_collective_reduce_scatter_reserved(self._handle, out)
         return out
 
