@@ -687,6 +687,49 @@ std::vector<torch::Tensor> swiglu_packed_backward(
   return swiglu_packed_backward_cuda(dy, gate_up);
 }
 
+void gdn_recurrence_token_serial_cuda(
+  torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g, torch::Tensor beta,
+  torch::Tensor state, torch::Tensor cu_seqlens, torch::Tensor slots, torch::Tensor out,
+  torch::Tensor new_state);
+
+// Gated DeltaNet FP32 token-serial canonical recurrence (RFC #954 row 20).
+// q, k [T, H, K] FP32 (normalized, q scaled); v [T, HV, V] (FP32 / BF16 / FP16); g, beta [T, HV] FP32;
+// state [slots, HV, V, K] (FP32 or BF16, V-major); cu_seqlens [N + 1] int32; slots [N] int64.
+// Returns {out [T, HV, V] (FP32 if out_fp32 else the dtype of v), new_state (out of place)}.
+std::vector<torch::Tensor> gdn_recurrence_token_serial(
+  torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor g, torch::Tensor beta,
+  torch::Tensor state, torch::Tensor cu_seqlens, torch::Tensor slots, bool out_fp32)
+{
+  for (const auto& t : {std::make_pair(q, "q"), std::make_pair(k, "k"), std::make_pair(v, "v"),
+                        std::make_pair(g, "g"), std::make_pair(beta, "beta"),
+                        std::make_pair(state, "state"), std::make_pair(cu_seqlens, "cu_seqlens"),
+                        std::make_pair(slots, "slots")}) {
+    rmsnorm_check_input(t.first, t.second);
+    TORCH_CHECK(t.first.is_contiguous(), t.second, " must be contiguous");
+    TORCH_CHECK(t.first.device() == q.device(), t.second, " must be on the device of q");
+  }
+  TORCH_CHECK(q.dim() == 3 && q.size(1) > 0 && q.sizes() == k.sizes() && q.scalar_type() == torch::kFloat32 &&
+              k.scalar_type() == torch::kFloat32, "q and k must be FP32 [T, H, K]");
+  TORCH_CHECK(v.dim() == 3 && v.size(0) == q.size(0) && v.size(1) > 0 && v.size(1) % q.size(1) == 0 &&
+              v.size(2) == q.size(2), "v must be [T, HV, V] with V == K and HV a multiple of H");
+  TORCH_CHECK(g.sizes() == beta.sizes() && g.dim() == 2 && g.size(0) == v.size(0) &&
+              g.size(1) == v.size(1) && g.scalar_type() == torch::kFloat32 &&
+              beta.scalar_type() == torch::kFloat32, "g and beta must be FP32 [T, HV]");
+  TORCH_CHECK(state.dim() == 4 && state.size(1) == v.size(1) && state.size(2) == v.size(2) &&
+              state.size(3) == q.size(2), "state must be [slots, HV, V, K]");
+  TORCH_CHECK(state.scalar_type() == torch::kFloat32 || state.scalar_type() == torch::kBFloat16,
+              "state must be FP32 or BF16");
+  TORCH_CHECK(cu_seqlens.scalar_type() == torch::kInt32 && cu_seqlens.dim() == 1 &&
+              slots.scalar_type() == torch::kInt64 && slots.dim() == 1 &&
+              slots.size(0) + 1 == cu_seqlens.size(0), "cu_seqlens int32 [N + 1], slots int64 [N]");
+  TORCH_CHECK(q.size(0) == 0 || slots.size(0) > 0, "tokens need at least one sequence");
+  gdn_check_packing(cu_seqlens, slots, q.size(0), state.size(0));
+  auto out = torch::empty(v.sizes(), v.options().dtype(out_fp32 ? torch::kFloat32 : v.scalar_type()));
+  auto new_state = state.clone();
+  gdn_recurrence_token_serial_cuda(q, k, v, g, beta, state, cu_seqlens, slots, out, new_state);
+  return {out, new_state};
+}
+
 // Deterministic standard-softmax attention (issue #147)
 std::vector<torch::Tensor> deterministic_attention_forward(
     torch::Tensor q,
@@ -1268,6 +1311,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Batch-invariant SwiGLU forward for [rows, 2 * intermediate]");
     m.def("swiglu_packed_backward", &swiglu_packed_backward,
           "Batch-invariant SwiGLU backward for [rows, 2 * intermediate]");
+    m.def("gdn_recurrence_token_serial", &gdn_recurrence_token_serial,
+          "Gated DeltaNet FP32 token-serial canonical recurrence CUDA");
 
     // SM90 fused routed-expert MLP (profile p5-sm90-fused-mlp-v1)
     m.def("fused_shared_expert_fc1_swiglu", &fused_shared_expert_fc1_swiglu,
