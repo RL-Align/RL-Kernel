@@ -122,10 +122,8 @@ Sizes that a kernel receives at run time (tensor shapes, row counts, the strides
 non-contiguous tensors) enter the key as a power-of-two bucket plus whether they are a
 multiple of 16. Triton compiles the same kernel for every size in such a class.
 Compile-time constants, such as the hidden size of most kernels, stay exact. A new
-token count in a known class reuses the selection without profiling. The weight
-gradient of the GEMM is an exception: the token count is its K, a compile-time
-constant, so each new token count is compiled there (with tuning off as well) and
-profiled.
+token count in a known class reuses the selection without profiling, also in the
+weight gradient of the GEMM, where the token count is K.
 
 One process keeps at most 64 signatures per kernel. After that, new signatures run
 the fixed launch, and a warning is logged once per kernel. Ready launches are kept

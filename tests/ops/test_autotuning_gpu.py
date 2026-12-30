@@ -421,8 +421,7 @@ def test_unsupported_core_dtype_preserves_fixed_error(tuning, name):
 def test_new_sizes_reuse_the_selection_of_their_size_class(tuning, monkeypatch, name):
     """A changed row count in the same power-of-two bucket is not profiled again.
 
-    The GEMM runs forward only: its weight gradient takes the row count as K, which is a
-    compile-time constant of the leaf kernel, so there every row count is a kernel of its own.
+    This includes the GEMM weight gradient, where the row count is K, a runtime argument.
     """
     from benchmarks.tuning.autotuning_cases import make_case
 
@@ -434,9 +433,8 @@ def test_new_sizes_reuse_the_selection_of_their_size_class(tuning, monkeypatch, 
         for enabled in ("0", "1"):
             monkeypatch.setenv("RL_KERNEL_AUTOTUNE", enabled)
             outputs = case.forward()
-            if name != "gemm":
-                ones = tuple(torch.ones_like(x) for x in outputs)
-                outputs += torch.autograd.grad(outputs, case.variables, ones)
+            ones = tuple(torch.ones_like(x) for x in outputs)
+            outputs += torch.autograd.grad(outputs, case.variables, ones)
             results.append(outputs)
         return results
 
