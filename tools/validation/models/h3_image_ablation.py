@@ -27,7 +27,10 @@
   An arm that fails for any reason other than a declared strict refusal is recorded as
   ``error`` and fails the process; the other arms still run.
 * ``merge``: every shard's rows into ``<DIR>/summary.json`` (no paths). Fails when a shard or a
-  ``--fixtures`` fixture is missing, or the shards ran different environments or registries.
+  ``--fixtures`` fixture is missing, when the shards ran different environments or registries,
+  when the shards of a fixture were cut from different ordered ``--arms`` lists or only some ran
+  ``--no-trace``, or when a selected arm has no row. Shard files that do not record their
+  selection are refused: rerun them.
 
 Fixtures are ``h3_image_full_chain.py``'s.
 """
@@ -265,9 +268,9 @@ def _parse_shard(shard: str) -> tuple[int, int]:
     return k, n
 
 
-def _shard(arms: list[ab.ImageAblation], shard: str) -> list[ab.ImageAblation]:
+def _shard(arms: list[Any], shard: str) -> list[Any]:
     k, n = _parse_shard(shard)
-    return [a for i, a in enumerate(arms) if i % n == k]
+    return arms[k::n]
 
 
 def _write_arm(fdir: Path, ablation: ab.ImageAblation, out: dict[str, Any]) -> None:
@@ -397,6 +400,11 @@ def run_phase(args: argparse.Namespace) -> int:
             "task": request.task,
             "size": [request.height, request.width],
             "strict": strict_row,
+            # what this shard was cut from, for merge: the whole ordered list, not its own slice
+            "selection": {
+                "arms": [f"{a.row}:{a.arm}" for a in arms],
+                "trace": not args.no_trace,
+            },
             "arms": fixture_rows,
         }
         del strict, base_traces
@@ -420,7 +428,7 @@ def run_phase(args: argparse.Namespace) -> int:
 
 
 def _merge_problems(shards: list[dict[str, Any]], fixtures: list[str]) -> list[str]:
-    """Why these shards are not one complete run: a missing shard or fixture, mixed setups."""
+    """Why these shards are not one complete run: a missing shard, fixture or arm, mixed setups."""
 
     problems = []
     for field in ("environment", "contract_id", "registry_sha256"):
@@ -429,10 +437,23 @@ def _merge_problems(shards: list[dict[str, Any]], fixtures: list[str]) -> list[s
     if shards[0]["registry_sha256"] != ab.registry()["sha256"]:
         problems.append("the shards ran another registry than this checkout's")
     ran: dict[str, dict[int, set[int]]] = {name: {} for name in fixtures}
+    selections: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for s in shards:
-        k, n = (int(x) for x in s["shard"].split("/"))
-        for name in s["fixtures"]:
+        k, n = _parse_shard(s["shard"])
+        for name, row in s["fixtures"].items():
             ran.setdefault(name, {}).setdefault(n, set()).add(k)
+            selection = row.get("selection")
+            if selection is None:
+                problems.append(f"{name}: shard {k}/{n} does not record its --arms selection")
+                continue
+            selections.setdefault((name, n), []).append(selection)
+            lost = sorted(set(_shard(selection["arms"], s["shard"])) - set(row["arms"]))
+            if lost:
+                problems.append(f"{name}: shard {k}/{n} has no row for {lost}")
+    for (name, n), cut in selections.items():
+        for field, flag in (("arms", "--arms"), ("trace", "--no-trace")):
+            if any(c[field] != cut[0][field] for c in cut):
+                problems.append(f"{name}: the shards of {n} differ in {flag}")
     for name, parts in ran.items():
         if not parts:
             problems.append(f"{name}: no shard")

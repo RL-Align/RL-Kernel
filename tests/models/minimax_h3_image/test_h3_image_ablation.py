@@ -454,14 +454,16 @@ def test_runner_refuses_a_bad_shard(tool, monkeypatch, tmp_path, shard) -> None:
 
 def _shard(tool, k: int, n: int, name: str, **change) -> dict:
     digest = {"final_latent_sha256": "a", "decoded_sha256": "b"}
+    arms = [f"arm-{name}-{i}" for i in range(n)]
     fixture = {"source": "s", "task": "t2i", "size": [1, 1], "strict": digest}
+    fixture["selection"] = {"arms": arms, "trace": True}
     return {
         "contract_id": ab.CONTRACT_ID,
         "registry_sha256": ab.registry()["sha256"],
         "environment": {"gpu": "test"},
         "heads_released": True,
         "shard": f"{k}/{n}",
-        "fixtures": {name: {**fixture, "arms": {f"arm-{name}-{k}": {}}}},
+        "fixtures": {name: {**fixture, "arms": {arms[k]: {}}}},
         "ok": True,
         **change,
     }
@@ -485,7 +487,12 @@ def test_merge_needs_every_shard_of_one_setup(tool, monkeypatch, tmp_path) -> No
     assert code == 0 and summary["ok"] and "problems" not in summary
     assert len(summary["fixtures"][edit]["arms"]) == 2
 
+    no_selection, no_row = _shard(tool, 1, 2, edit), _shard(tool, 1, 2, edit)
+    del no_selection["fixtures"][edit]["selection"]  # a shard file of an older runner
+    no_row["fixtures"][edit]["arms"].clear()
     cases = {
+        f"{edit}: shard 1/2 does not record its --arms selection": [*full[:2], no_selection],
+        f"{edit}: shard 1/2 has no row for ['arm-{edit}-1']": [*full[:2], no_row],
         f"{edit}: missing shards [1] of 2": full[:2],
         f"{t2i}: no shard": full[1:],
         "shards differ in environment": [
@@ -508,3 +515,32 @@ def test_merge_needs_every_shard_of_one_setup(tool, monkeypatch, tmp_path) -> No
     first_unreleased = [_shard(tool, 0, 1, t2i, heads_released=False), *full[1:]]
     code, summary = _merge(tool, monkeypatch, tmp_path, first_unreleased)
     assert code == 1 and not summary["heads_released"]
+
+
+@pytest.mark.parametrize(
+    "second, problem",
+    [
+        # the same arms in another order: both shards run I8:unscaled, no shard runs I4:x0_blend
+        (("--arms", "I4:x0_blend,I8:unscaled"), "--arms"),
+        (("--arms", "I8:unscaled,I4:x0_blend", "--no-trace"), "--no-trace"),
+    ],
+)
+def test_merge_refuses_shards_of_different_selections(
+    tool, monkeypatch, tmp_path, second, problem
+) -> None:
+    _texts(tool, tmp_path)
+    monkeypatch.setattr(tool, "_trace_step", lambda report: None)  # no transformer to trace
+    fixtures = ("--fixtures", "t2i_upscaled")
+    run = ("run", "--root", tmp_path, "--out", tmp_path, *fixtures)
+    first = ("--arms", "I8:unscaled,I4:x0_blend")
+    assert _tool_main(tool, monkeypatch, *run, "--shard", "0/2", *first) == 0
+    assert _tool_main(tool, monkeypatch, *run, "--shard", "1/2", *first) == 0
+    assert _tool_main(tool, monkeypatch, "merge", "--out", tmp_path, *fixtures) == 0
+    arms = json.loads((tmp_path / "summary.json").read_text())["fixtures"]["t2i_upscaled"]["arms"]
+    assert set(arms) == {"I8:unscaled", "I4:x0_blend"}
+
+    assert _tool_main(tool, monkeypatch, *run, "--shard", "1/2", *second) == 0
+    assert _tool_main(tool, monkeypatch, "merge", "--out", tmp_path, *fixtures) == 1
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    assert not summary["ok"]
+    assert summary["problems"] == [f"t2i_upscaled: the shards of 2 differ in {problem}"]
