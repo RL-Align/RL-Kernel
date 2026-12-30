@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compatibility for vLLM releases that accidentally skip the weight pool."""
+
 import ast
 import inspect
 import textwrap
@@ -109,5 +110,24 @@ def patch_weight_pool(worker_class=None, prepare=None):
             return original(self, *args, **kwargs)
 
     load_model._rlk_weight_pool_fix = True
+    load_model._rlk_weight_pool_original = original
     worker_class.load_model = load_model
+    return True
+
+
+def unpatch_weight_pool(worker_class=None, *, expected=None) -> bool:
+    """Restore the original ``load_model`` if it is still our wrapper."""
+    if worker_class is None:
+        from vllm.v1.worker.gpu_worker import Worker
+
+        worker_class = Worker
+    current = getattr(worker_class, "load_model", None)
+    if not getattr(current, "_rlk_weight_pool_fix", False):
+        return False
+    if expected is not None and current is not expected:
+        return False
+    original = getattr(current, "_rlk_weight_pool_original", None)
+    if original is None:
+        return False
+    worker_class.load_model = original
     return True
