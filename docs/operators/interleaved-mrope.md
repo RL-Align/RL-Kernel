@@ -8,8 +8,10 @@ The position encoding that the prefix model and the action expert of LingBot-VLA
 - `interleaved_mrope_table`: FP32 cosine and sine, from frequencies rounded to BF16.
 - `rotate_interleaved_mrope`: rotation of queries or keys in FP32.
 
-On one device, the results and the input gradient of the rotation have the bits of Qwen3-VL in
-Transformers 4.57.3 after a cast of the whole model to BF16.
+On one device, for FP32 queries and keys as the LingBot fork passes them, the rotation gives the
+values and input gradient of `apply_rotary_pos_emb` in Transformers 4.57.3 with its rotary embedding
+cast to BF16; the sign of a zero gradient can differ. A Qwen3-VL cast to BF16 as a whole rotates in
+BF16 and gives other bits.
 
 ## Entry Point
 

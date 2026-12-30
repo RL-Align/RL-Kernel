@@ -160,9 +160,11 @@ def test_positions(device):
             assert suffix.dtype == torch.int64 and suffix.device == following.device
             counted = expected[1][:, None] + torch.arange(tokens)
             assert torch.equal(suffix.cpu(), counted.expand(3, -1, -1))
-    following = ops.mrope_prefix_positions(prefix.to(device), _IMAGES)[1]
     # Neither 286, which counts padding, nor the number of valid tokens.
-    assert following[:3].tolist() == [118, 96, 21]
+    once = (zip((1, 67, 133), (8, 8, 8), (8, 8, 8)), (image for image in _IMAGES))
+    for images in (_IMAGES, *once):
+        following = ops.mrope_prefix_positions(prefix.to(device), images)[1]
+        assert following[:3].tolist() == [118, 96, 21]
 
 
 def _run(valid, x, cotangent):
@@ -271,7 +273,6 @@ def test_compiled(device, name):
     def stacked(output):
         return list(output) if isinstance(output, (tuple, list)) else [output]
 
-    # By default the breaks inside the operator hide a missing guard on its last step.
     nested = {"nested_graph_breaks": True}
     if not hasattr(torch._dynamo.config, *nested):
         nested = {}
@@ -314,7 +315,7 @@ def _table_case(error, message, positions=_POSITIONS, **kwargs):
         (_PREFIX, (_VALID, ((1, 2, 0),)), {}, ValueError, "images must hold"),
         (_PREFIX, (_VALID, ((9, 2, 2),)), {}, ValueError, "inside the prefix"),
         (_PREFIX, (_VALID, ((4, 2, 2), (1, 2, 2))), {}, ValueError, "overlap"),
-        (_PREFIX, (_PARTLY, ((2, 2, 2),)), {}, ValueError, "valid as a whole"),
+        (_PREFIX, (_PARTLY, ((2, 2, 2), (6, 2, 2))), {}, ValueError, "valid as a whole"),
         (_PREFIX, (_EMPTY_SAMPLE, ()), {}, ValueError, "needs a valid token"),
         (_NEXT, (torch.zeros(2), 5), {}, TypeError, "next_position must be int64"),
         (_NEXT, (_POSITIONS[0], 5), {}, ValueError, "next_position must have"),

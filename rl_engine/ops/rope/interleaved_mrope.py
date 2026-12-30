@@ -23,6 +23,7 @@ def mrope_prefix_positions(
     ``images`` holds ``(start, height, width)`` after the merge. Invalid tokens get position 1.
     """
     name = "mrope_prefix_positions"
+    images = tuple(images)
     if valid.dtype != torch.bool:
         raise TypeError(f"{name}: valid must be bool, got {valid.dtype}")
     if valid.ndim != 2 or not valid.numel():

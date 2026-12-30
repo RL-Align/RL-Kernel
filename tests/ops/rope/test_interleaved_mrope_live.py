@@ -117,7 +117,7 @@ def test_live_positions_table_and_rotation(modeling, device, images, total):
     assert torch.equal(suffix, _upstream_suffix(expected_prefix, valid, 51))
     positions = torch.cat([prefix, suffix], -1)
 
-    rotary = _rotary(modeling, device).to(BF16)  # the cast of the whole model
+    rotary = _rotary(modeling, device).to(BF16)
     probe = torch.empty(0, device=device, dtype=torch.float32)
     previous = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("high")  # as the policy of the fork sets it
