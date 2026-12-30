@@ -132,6 +132,29 @@ def test_sm90_linear_ops_do_not_prioritize_cuda_on_non_hopper(monkeypatch):
     assert OpBackend.CUDA_SM90_LM_HEAD not in registry._priority_map["cuda"]["lm_head"]
 
 
+def test_arch_gated_backend_respects_requested_device(monkeypatch):
+    # Mixed SM120 + SM86 process: the arch-gated embedding/lm-head kernels must
+    # only be eligible on the requested device's capability, never on a global
+    # (current-device) basis.
+    caps = {0: (12, 0), 1: (8, 6)}
+
+    def fake_cap(device=None):
+        idx = getattr(device, "index", None)
+        return caps[idx if idx is not None else 0]
+
+    monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", fake_cap)
+    registry = KernelRegistry()
+    dev = registry_module.torch.device
+
+    assert registry._backend_runs_on_device(OpBackend.CUDA_SM90_EMBEDDING, dev("cuda", 0))
+    assert not registry._backend_runs_on_device(OpBackend.CUDA_SM90_EMBEDDING, dev("cuda", 1))
+    assert registry._backend_runs_on_device(OpBackend.CUDA_SM90_LM_HEAD, dev("cuda", 0))
+    assert not registry._backend_runs_on_device(OpBackend.CUDA_SM90_LM_HEAD, dev("cuda", 1))
+    # Non-arch-gated backends and unknown devices stay eligible.
+    assert registry._backend_runs_on_device(OpBackend.PYTORCH_NATIVE_EMBEDDING, dev("cuda", 1))
+    assert registry._backend_runs_on_device(OpBackend.CUDA_SM90_EMBEDDING, None)
+
+
 def test_hardware_priority_skips_unavailable_cuda(monkeypatch):
     calls = []
     monkeypatch.setattr(registry_module.device_ctx, "device_type", "cuda")

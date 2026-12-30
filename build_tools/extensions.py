@@ -146,23 +146,79 @@ _ROCM_NVCC_FLAGS_WITH_SEPARATE_VALUE = {
 }
 
 
-def _target_cuda_arch_majors(cc_major: int) -> set[int]:
-    """Architecture majors selected by TORCH_CUDA_ARCH_LIST, else the build host."""
+# PyTorch accepts numeric ("12.0", "9.0a", "8.6") and named aliases in
+# TORCH_CUDA_ARCH_LIST. This table maps each named alias to the concrete
+# (major, minor) targets torch expands it to (mirrors torch's named_arches).
+_NAMED_CUDA_ARCH_TARGETS: dict[str, tuple[tuple[int, int], ...]] = {
+    "maxwell": ((5, 0), (5, 2)),
+    "pascal": ((6, 0), (6, 1)),
+    "volta": ((7, 0),),
+    "turing": ((7, 5),),
+    "ampere": ((8, 0), (8, 6)),
+    "ada": ((8, 9),),
+    "hopper": ((9, 0),),
+    "blackwell": ((10, 0), (12, 0)),
+}
+
+
+def _parse_cuda_arch_token(raw: str) -> tuple[int, int] | None:
+    """Parse one TORCH_CUDA_ARCH_LIST token ("12.0", "9.0a", "86") -> (major, minor)."""
+    base = raw.rstrip("aA")
+    if "." in base:
+        try:
+            major, minor = base.split(".", 1)
+            return (int(major), int(minor))
+        except ValueError:
+            return None
+    if base.isdigit():
+        value = int(base)
+        return (value // 10, value % 10) if value >= 10 else (value, 0)
+    return None
+
+
+def _cuda_arch_targets(cc_major: int, cc_minor: int) -> list[tuple[int, int]]:
+    """Concrete (major, minor) targets from TORCH_CUDA_ARCH_LIST, else the host."""
     arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
     if not arch_list:
-        return {cc_major}
-    majors: set[int] = set()
-    for entry in arch_list.replace(";", " ").split():
-        base = entry.split("+")[0].strip().rstrip("aA")
-        if "." in base:
-            try:
-                majors.add(int(base.split(".")[0]))
-            except ValueError:
+        return [(cc_major, cc_minor)]
+    targets: list[tuple[int, int]] = []
+    for token in arch_list.replace(";", " ").replace(",", " ").split():
+        raw = token.split("+")[0].strip()
+        named = _NAMED_CUDA_ARCH_TARGETS.get(raw.lower())
+        candidates = list(named) if named is not None else [_parse_cuda_arch_token(raw)]
+        for target in candidates:
+            if target is not None and target not in targets:
+                targets.append(target)
+    return targets or [(cc_major, cc_minor)]
+
+
+def _target_cuda_arch_majors(cc_major: int) -> set[int]:
+    """Architecture majors selected by TORCH_CUDA_ARCH_LIST, else the build host."""
+    return {major for major, _ in _cuda_arch_targets(cc_major, 0)}
+
+
+def _cuda_gencode_flags(cc_major: int, cc_minor: int, *, arch_native: bool = False) -> list[str]:
+    """One ``-gencode`` per requested target, honoring TORCH_CUDA_ARCH_LIST.
+
+    ``arch_native`` emits the ``a`` (WGMMA/TMA) variant for SM90+ targets. Returns
+    ``[]`` when the env var is unset so the caller keeps the build-host default;
+    a pre-existing ``-gencode`` suppresses PyTorch's own TORCH_CUDA_ARCH_LIST
+    handling, so cross-builds must emit the flags here.
+    """
+    if not os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip():
+        return []
+    flags: list[str] = []
+    for major, minor in _cuda_arch_targets(cc_major, cc_minor):
+        if arch_native:
+            if major < 9:
                 continue
-        elif base.isdigit():
-            value = int(base)
-            majors.add(value // 10 if value >= 10 else value)
-    return majors or {cc_major}
+            arch = f"{major}{minor}a"
+        else:
+            arch = f"{major}{minor}"
+        flag = f"-gencode=arch=compute_{arch},code=sm_{arch}"
+        if flag not in flags:
+            flags.append(flag)
+    return flags
 
 
 def _filter_rocm_incompatible_nvcc_flags(flags: list[str]) -> list[str]:
@@ -323,9 +379,15 @@ def get_extensions():
                 )
             if not enable_sm90 and not enable_moe_sm90:
                 # SM90 build emits 90a below; mixing plain compute_90 breaks TMA ptxas.
-                nvcc_flags.append(
-                    f"-gencode=arch=compute_{cc_major}{cc_minor},code=sm_{cc_major}{cc_minor}"
-                )
+                # Prefer TORCH_CUDA_ARCH_LIST (cross-compile targets 12.0 on an SM80
+                # host); fall back to the build host only when it is unset.
+                arch_gencodes = _cuda_gencode_flags(cc_major, cc_minor)
+                if arch_gencodes:
+                    nvcc_flags.extend(arch_gencodes)
+                else:
+                    nvcc_flags.append(
+                        f"-gencode=arch=compute_{cc_major}{cc_minor},code=sm_{cc_major}{cc_minor}"
+                    )
             nvcc_flags.append("--expt-relaxed-constexpr")
             nvcc_flags.append("--expt-extended-lambda")
         nvcc_flags.extend(
@@ -416,9 +478,14 @@ def get_extensions():
             enable_sm90 = envs.env_flag(envs.KERNEL_ALIGN_FORCE_SM90)
             present_sm90 = [s for s in sm90_srcs if os.path.exists(s)]
             if enable_sm90 and present_sm90:
-                tma_arch = f"{cc_major}{cc_minor}a"  # WGMMA/TMA require the arch-native 'a' variant
+                # WGMMA/TMA require the arch-native 'a' variant; honor
+                # TORCH_CUDA_ARCH_LIST when cross-building.
                 cuda_sources.extend(present_sm90)
-                nvcc_flags.append(f"-gencode=arch=compute_{tma_arch},code=sm_{tma_arch}")
+                for flag in _cuda_gencode_flags(cc_major, cc_minor, arch_native=True) or [
+                    f"-gencode=arch=compute_{cc_major}{cc_minor}a,code=sm_{cc_major}{cc_minor}a"
+                ]:
+                    if flag not in nvcc_flags:
+                        nvcc_flags.append(flag)
                 cxx_flags.append("-DKERNEL_ALIGN_WITH_SM90")
                 if "-lcuda" not in extra_link_args:
                     extra_link_args.append("-lcuda")
@@ -428,10 +495,11 @@ def get_extensions():
             # the shared tma_utils.cuh). det_gemm uses its own gemm/det_gemm_tma.cuh.
             enable_det_gemm_sm90 = os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") == "1"
             if enable_det_gemm_sm90:
-                tma_arch = f"{cc_major}{cc_minor}a"
-                arch_flag = f"-gencode=arch=compute_{tma_arch},code=sm_{tma_arch}"
-                if arch_flag not in nvcc_flags:
-                    nvcc_flags.append(arch_flag)
+                for flag in _cuda_gencode_flags(cc_major, cc_minor, arch_native=True) or [
+                    f"-gencode=arch=compute_{cc_major}{cc_minor}a,code=sm_{cc_major}{cc_minor}a"
+                ]:
+                    if flag not in nvcc_flags:
+                        nvcc_flags.append(flag)
                 if "-lcuda" not in extra_link_args:
                     extra_link_args.append("-lcuda")
                 nvcc_flags.append("-DRL_KERNEL_ENABLE_SM90")
@@ -445,10 +513,11 @@ def get_extensions():
                 cuda_sources.append("csrc/cuda/moe/sm90_moe_mlp_backward.cu")
                 nvcc_flags.append("-DRL_KERNEL_ENABLE_MOE_SM90")
                 cxx_flags.append("-DRL_KERNEL_ENABLE_MOE_SM90")
-                tma_arch = f"{cc_major}{cc_minor}a"
-                arch_flag = f"-gencode=arch=compute_{tma_arch},code=sm_{tma_arch}"
-                if arch_flag not in nvcc_flags:
-                    nvcc_flags.append(arch_flag)
+                for flag in _cuda_gencode_flags(cc_major, cc_minor, arch_native=True) or [
+                    f"-gencode=arch=compute_{cc_major}{cc_minor}a,code=sm_{cc_major}{cc_minor}a"
+                ]:
+                    if flag not in nvcc_flags:
+                        nvcc_flags.append(flag)
                 if "-lcuda" not in extra_link_args:
                     extra_link_args.append("-lcuda")
                 if "-DRL_KERNEL_ENABLE_SM90" not in nvcc_flags:

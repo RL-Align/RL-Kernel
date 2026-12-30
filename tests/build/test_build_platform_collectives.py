@@ -43,6 +43,9 @@ def _load_extension_config(
     monkeypatch.delenv("KERNEL_ALIGN_DET_GEMM_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_MOE_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_USE_FAST_MATH", raising=False)
+    # Keep the default host-based gencode deterministic; tests opt into an arch
+    # list explicitly via ``env``.
+    monkeypatch.delenv("TORCH_CUDA_ARCH_LIST", raising=False)
     for name, value in (env or {}).items():
         monkeypatch.setenv(name, value)
     if hip is None:
@@ -73,6 +76,36 @@ def test_cuda_build_keeps_existing_ipc_collective(monkeypatch) -> None:
     assert "-DKERNEL_ALIGN_WITH_CUDA" in extension["extra_compile_args"]["cxx"]
     assert "-DKERNEL_ALIGN_WITH_ROCM" not in extension["extra_compile_args"]["cxx"]
     assert "-lcuda" in extension["extra_link_args"]
+
+
+EMBEDDING_LM_HEAD_SOURCE = "csrc/cuda/embedding/embedding_lm_head_sm90.cu"
+
+
+def test_torch_cuda_arch_list_drives_gencode_targets(monkeypatch) -> None:
+    # Targeting 12.0 on an SM80 host must emit sm_120 (not the host's sm_80/86),
+    # and the arch-list gate must still pull in the embedding/lm-head source.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "12.0"}, capability=(8, 0)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+
+    assert "-gencode=arch=compute_120,code=sm_120" in nvcc
+    assert "-gencode=arch=compute_80,code=sm_80" not in nvcc
+    assert "-gencode=arch=compute_86,code=sm_86" not in nvcc
+    assert EMBEDDING_LM_HEAD_SOURCE in extension["sources"]
+
+
+def test_torch_cuda_arch_list_named_alias_drives_gencode_and_inclusion(monkeypatch) -> None:
+    # A named alias mixed with a numeric target must expand for both -gencode and
+    # the embedding source-inclusion gate, overriding the SM86 build host.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "8.6;Hopper"}, capability=(8, 6)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
+    assert "-gencode=arch=compute_90,code=sm_90" in nvcc
+    assert EMBEDDING_LM_HEAD_SOURCE in extension["sources"]
 
 
 SM90_MOE_SOURCE = "csrc/cuda/moe/sm90_fused_moe_mlp.cu"

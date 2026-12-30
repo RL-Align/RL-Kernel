@@ -253,3 +253,33 @@ def test_sm90_lm_head_forward_is_slice_batch_invariant_on_h200_hopper():
 
     assert torch.equal(op.forward(hidden[2:3], weight, bias=bias), full[2:3])
     assert torch.equal(op.forward_fp32(hidden[2:3], weight, bias=bias), full_fp32[2:3])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_sm90_lm_head_blackwell_mixed_dtype_matches_native():
+    # BF16 hidden + FP32 weight must delegate to native on Blackwell (SM120).
+    # The deterministic CUDA backward is BF16-only, so taking the CUDA path here
+    # would round the FP32 weight to BF16 and silently drift dHidden (issue
+    # #1084: native 2**-8 vs CUDA 0.0). Reproduces that repro.
+    from rl_engine.backends.cuda.embedding.lm_head import SM90LMHeadOp
+    from rl_engine.reference.embedding.lm_head import NativeLMHeadOp
+
+    device = torch.device("cuda")
+    if torch.cuda.get_device_capability(device)[0] != 12:
+        pytest.skip("mixed-precision delegation is the Blackwell (SM120) behaviour")
+
+    def _run(op):
+        hidden = torch.tensor([[1.0]], dtype=torch.bfloat16, device=device, requires_grad=True)
+        weight = torch.tensor(
+            [[1.0 + 2**-8], [-1.0]], dtype=torch.float32, device=device, requires_grad=True
+        )
+        out = op.forward_fp32(hidden, weight)
+        out.backward(torch.ones_like(out))
+        return out.detach(), hidden.grad.detach()
+
+    cuda_out, cuda_dhidden = _run(SM90LMHeadOp())
+    native_out, native_dhidden = _run(NativeLMHeadOp())
+
+    assert torch.equal(cuda_out, native_out)
+    assert torch.equal(cuda_dhidden, native_dhidden)
+    assert cuda_dhidden.item() == 2**-8

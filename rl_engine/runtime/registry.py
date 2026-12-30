@@ -218,6 +218,17 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     CUDA_SM90_EMBEDDING = "rl_engine.kernels.ops.cuda.linear.embedding.SM90EmbeddingOp"
 
 
+# Backends whose compiled kernel exists only for specific CUDA architecture
+# majors. ``get_op`` resolves the *requested* device's capability (not the
+# process's current device) for these, so a mixed SM120+SM86 process never hands
+# an SM86 tensor to an SM120-only kernel (which would raise in the op's forward
+# instead of falling through to the native backend).
+_ARCH_GATED_CUDA_BACKENDS: dict[OpBackend, frozenset[int]] = {
+    OpBackend.CUDA_SM90_EMBEDDING: frozenset({9, 12}),
+    OpBackend.CUDA_SM90_LM_HEAD: frozenset({9, 12}),
+}
+
+
 # The topology of the batch-invariant linear and the mHC descriptors: they are tested
 # on one GPU without tensor parallelism only.
 _SINGLE_GPU_TP1 = {
@@ -1416,11 +1427,36 @@ class KernelRegistry:
         candidates = self._priority_map.get(platform, {}).get(op_type, [OpBackend.PYTORCH_NATIVE])
 
         for backend in candidates:
+            if not self._backend_runs_on_device(backend, device):
+                continue
             op_instance = self._get_or_create_backend(backend)
             if op_instance is not None:
                 return op_instance
 
         raise RuntimeError(f"No functional backend found for {op_type} on {platform}")
+
+    @staticmethod
+    def _backend_runs_on_device(backend: OpBackend, device: torch.device | str | None) -> bool:
+        """Whether an arch-gated backend can run on ``device``'s capability.
+
+        Only the CUDA SM90/SM120 embedding/lm-head backends are gated; every
+        other backend (and any non-CUDA / undeterminable device) is eligible, so
+        this never changes existing dispatch.
+        """
+        required_majors = _ARCH_GATED_CUDA_BACKENDS.get(backend)
+        if required_majors is None or device is None:
+            return True
+        try:
+            resolved = torch.device(device)
+        except (TypeError, RuntimeError):
+            return True
+        if resolved.type != "cuda":
+            return True
+        try:
+            major = torch.cuda.get_device_capability(resolved)[0]
+        except Exception:
+            return True
+        return major in required_majors
 
     def _platform_for_device(self, device: torch.device | str | None) -> str:
         if device is None:
