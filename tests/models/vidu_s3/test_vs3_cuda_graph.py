@@ -53,6 +53,8 @@ def test_replay_rejects_a_changed_shape_or_structure():
         call.replay((_rand(5, 8, seed=2),))
     with pytest.raises(ValueError, match="structure"):
         call.replay((_rand(4, 8, seed=2), None))
+    with pytest.raises(ValueError, match="dtype"):
+        call.replay((_rand(4, 8, seed=2).float(),))
 
 
 def test_probe_reports_a_host_readback_as_not_capturable():
@@ -138,6 +140,17 @@ def test_graph_rollout_equals_eager_strict_fa4(variant, layers):
         report = gate_report(eager.ledger, g.ledger)
         assert report["pass"], report["first_drift"]
         assert torch.equal(eager.latents[-1], g.latents[-1])
+
+
+def test_a_graph_session_refuses_blocks_on_another_device():
+    cfg = S.tiny_config("avatar-pro", 2)
+    fx = S.random_fixture(cfg, seed=2, device="cuda")
+    inputs = S.random_inputs(cfg, chunks=2, grid=(2, 2), seed=2, device="cuda")
+    there = replace(fx, layer_devices=(fx.device, torch.device("cpu")))
+    with pytest.raises(ValueError, match="one device"):
+        S._Session(there, inputs, GOLDEN, S.Ledger("graph"), graphs=GraphCache())
+    here = replace(fx, layer_devices=(fx.device, fx.device))
+    S._Session(here, inputs, GOLDEN, S.Ledger("graph"), graphs=GraphCache())
 
 
 def test_golden_moe_cannot_be_captured():
