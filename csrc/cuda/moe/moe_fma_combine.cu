@@ -142,6 +142,13 @@ void check_rows(const torch::Tensor& t, const char* name) {
               "moe_fma_combine: ", name, " rows must be 16-byte aligned");
 }
 
+void check_device(const torch::Device& want, std::initializer_list<const torch::Tensor*> tensors) {
+  for (const auto* t : tensors) {
+    TORCH_CHECK(t->device() == want, "moe_fma_combine: all tensors must be on ", want, ", got ",
+                t->device());
+  }
+}
+
 void check_routes(const torch::Tensor& inv, const torch::Tensor& weights) {
   TORCH_CHECK(inv.is_cuda() && inv.scalar_type() == torch::kInt64 && inv.is_contiguous() &&
                   inv.dim() == 2 && inv.size(1) >= 1 && inv.size(1) <= kMaxTopK,
@@ -159,6 +166,7 @@ void moe_fma_combine(torch::Tensor values, torch::Tensor inv, torch::Tensor weig
   check_rows(values, "values");
   check_rows(out, "out");
   check_routes(inv, weights);
+  check_device(out.device(), {&values, &inv, &weights});
   TORCH_CHECK(values.scalar_type() == torch::kBFloat16, "moe_fma_combine: values must be BF16");
   const int64_t tokens = inv.size(0);
   TORCH_CHECK(out.size(0) == tokens && out.size(1) == values.size(1) && out.size(1) % kVec == 0,
@@ -191,6 +199,7 @@ void moe_fma_combine_backward(torch::Tensor dout, torch::Tensor values, torch::T
   check_rows(values, "values");
   check_rows(d_values, "d_values");
   check_routes(inv, weights);
+  check_device(dout.device(), {&values, &inv, &weights, &d_values, &d_weights});
   TORCH_CHECK(values.scalar_type() == torch::kBFloat16, "moe_fma_combine: values must be BF16");
   TORCH_CHECK(d_weights.is_cuda() && d_weights.scalar_type() == torch::kFloat32 &&
                   d_weights.is_contiguous() && d_weights.sizes() == inv.sizes(),
