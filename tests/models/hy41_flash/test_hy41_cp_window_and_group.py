@@ -125,6 +125,44 @@ def test_hy41_cp_indexpool_sample_relative_no_leak_cu_0_5_10_cpu():
     assert torch.equal(sel[5:], sel_mut[5:])
 
 
+def test_hy41_cp_indexpool_validation_and_autocast_off_cpu():
+    """Verify shape validation and BF16 autocast-off FP32 preservation on CPU fallback."""
+    torch.manual_seed(3109)
+    plan = Hy41CPShardPlan.even(8, cp_rank=0, cp_world_size=1)
+    h_idx, d_idx = 4, 16
+    k_idx = torch.randn(8, d_idx, dtype=torch.float32)
+    q_idx = torch.randn(8, h_idx, d_idx, dtype=torch.float32)
+    qw = torch.rand(8, h_idx, dtype=torch.float32) + 0.1
+    vp_w = torch.randn(d_idx, d_idx, dtype=torch.float32) * 0.2
+    gp_w = torch.randn(d_idx, d_idx, dtype=torch.float32) * 0.2
+    pb = torch.randn(4, d_idx, dtype=torch.float32) * 0.1
+    nw = torch.linspace(0.8, 1.2, d_idx, dtype=torch.float32)
+
+    # Shape validation on compress weights (fails closed before launch).
+    with pytest.raises(ValueError, match="value_proj_w"):
+        cp_indexpool_compress_fp32(k_idx, vp_w[:-1], gp_w, pb, nw, plan=plan)
+    with pytest.raises(ValueError, match="gate_proj_w"):
+        cp_indexpool_compress_fp32(k_idx, vp_w, gp_w[:, :-1], pb, nw, plan=plan)
+    with pytest.raises(ValueError, match="position_bias"):
+        cp_indexpool_compress_fp32(k_idx, vp_w, gp_w, pb[:3], nw, plan=plan)
+    with pytest.raises(ValueError, match="norm_weight"):
+        cp_indexpool_compress_fp32(k_idx, vp_w, gp_w, pb, nw[:-1], plan=plan)
+
+    gk_ref = cp_indexpool_compress_fp32(k_idx, vp_w, gp_w, pb, nw, plan=plan)
+    # Mismatched group_keys_global feature dimension fails closed.
+    with pytest.raises(ValueError, match="group_keys_global"):
+        cp_indexpool_select_global(q_idx, qw, gk_ref[:, :-2], plan=plan, prior_group_budget=4)
+
+    # CPU BF16 autocast must not downcast IndexPool compression or selection!
+    sel_ref = cp_indexpool_select_global(q_idx, qw, gk_ref, plan=plan, prior_group_budget=4)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        gk_ac = cp_indexpool_compress_fp32(k_idx, vp_w, gp_w, pb, nw, plan=plan)
+        sel_ac = cp_indexpool_select_global(q_idx, qw, gk_ac, plan=plan, prior_group_budget=4)
+    assert gk_ac.dtype == torch.float32
+    assert torch.equal(_bits(gk_ac), _bits(gk_ref))
+    assert torch.equal(sel_ac, sel_ref)
+
+
 def _cp_swa_worker(rank: int, world_size: int, init_method: str, total_len: int, cu_seqlens, q_out):
     try:
         os.environ["MASTER_ADDR"] = "127.0.0.1"
@@ -697,3 +735,39 @@ def test_hy41_cp_validation_empty_telemetry_and_grid_y_guard():
         cp_sparse_fwd_triton(q_ov, q_ov, q_ov, s_ov, idx_e, scale=0.1)
     with pytest.raises(ValueError, match="gridDim.y"):
         cp_bwd_prep_triton(q_ov, q_ov, lse_ov, s_ov)
+
+    # IndexPool Triton compress & score shape/device guards fail closed before kernel launch.
+    from rl_engine.backends.shared.triton.hy41_flash.cp_attn import (
+        cp_indexpool_compress_triton,
+        cp_indexpool_score_triton,
+    )
+
+    plan_ip = Hy41CPShardPlan.even(8, 0, 1)
+    k_ip = torch.randn(8, 32, device=dev, dtype=torch.bfloat16)
+    q_ip = torch.randn(8, 4, 32, device=dev, dtype=torch.bfloat16)
+    qw_ip = torch.ones(8, 4, device=dev, dtype=torch.float32)
+    vp_ip = torch.randn(32, 32, device=dev, dtype=torch.float32)
+    gp_ip = torch.randn(32, 32, device=dev, dtype=torch.float32)
+    pb_ip = torch.randn(4, 32, device=dev, dtype=torch.float32)
+    nw_ip = torch.ones(32, device=dev, dtype=torch.float32)
+    gs_ip = torch.tensor([0, 4], device=dev, dtype=torch.int64)
+    gk_ip = cp_indexpool_compress_triton(k_ip, gs_ip, vp_ip, gp_ip, pb_ip, nw_ip)
+
+    with pytest.raises(ValueError, match="group_keys_global"):
+        cp_indexpool_score_triton(q_ip, qw_ip, gk_ip[:, :-4])
+    with pytest.raises(ValueError, match="group_keys_global"):
+        cp_indexpool_select_global(q_ip, qw_ip, gk_ip[:, :-4], plan=plan_ip)
+    with pytest.raises(ValueError, match="device"):
+        cp_indexpool_score_triton(q_ip, qw_ip.cpu(), gk_ip)
+    with pytest.raises(ValueError, match="device"):
+        cp_indexpool_score_triton(q_ip, qw_ip, gk_ip.cpu())
+    with pytest.raises(ValueError, match="device"):
+        cp_indexpool_select_global(q_ip, qw_ip, gk_ip.cpu(), plan=plan_ip)
+    with pytest.raises(ValueError, match="value_proj_w"):
+        cp_indexpool_compress_triton(k_ip, gs_ip, vp_ip[:-1], gp_ip, pb_ip, nw_ip)
+    with pytest.raises(ValueError, match="position_bias"):
+        cp_indexpool_compress_triton(k_ip, gs_ip, vp_ip, gp_ip, pb_ip[:3], nw_ip)
+    with pytest.raises(ValueError, match="device"):
+        cp_indexpool_compress_triton(k_ip, gs_ip, vp_ip.cpu(), gp_ip, pb_ip, nw_ip)
+    with pytest.raises(ValueError, match="device"):
+        cp_indexpool_compress_fp32(k_ip, vp_ip, gp_ip, pb_ip, nw_ip.cpu(), plan=plan_ip)

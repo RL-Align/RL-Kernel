@@ -1411,9 +1411,40 @@ def cp_indexpool_compress_triton(
 ) -> Tensor:
     """Pinned-tile deterministic FP32 4-token gated IndexPool key compression."""
     _require_triton()
+    if k_all.ndim != 2:
+        raise ValueError(f"k_all must be 2D (S, D_idx), got {tuple(k_all.shape)}")
+    if group_token_starts.ndim != 1:
+        raise ValueError(
+            f"group_token_starts must be 1D (G,), got {tuple(group_token_starts.shape)}"
+        )
+    _require_index_dtype(group_token_starts, "group_token_starts")
     g_count = int(group_token_starts.shape[0])
     d_idx = int(k_all.shape[-1])
-    out = torch.empty((g_count, d_idx), device=k_all.device, dtype=torch.float32)
+    dev = k_all.device
+    if value_proj_w.shape != (d_idx, d_idx):
+        raise ValueError(
+            f"value_proj_w must have shape ({d_idx}, {d_idx}), got {tuple(value_proj_w.shape)}"
+        )
+    if gate_proj_w.shape != (d_idx, d_idx):
+        raise ValueError(
+            f"gate_proj_w must have shape ({d_idx}, {d_idx}), got {tuple(gate_proj_w.shape)}"
+        )
+    if position_bias.shape != (4, d_idx):
+        raise ValueError(
+            f"position_bias must have shape (4, {d_idx}), got {tuple(position_bias.shape)}"
+        )
+    if norm_weight.shape != (d_idx,):
+        raise ValueError(f"norm_weight must have shape ({d_idx},), got {tuple(norm_weight.shape)}")
+    for name, tensor in (
+        ("group_token_starts", group_token_starts),
+        ("value_proj_w", value_proj_w),
+        ("gate_proj_w", gate_proj_w),
+        ("position_bias", position_bias),
+        ("norm_weight", norm_weight),
+    ):
+        if tensor.device != dev:
+            raise ValueError(f"{name} must be on device {dev}, got {tensor.device}")
+    out = torch.empty((g_count, d_idx), device=dev, dtype=torch.float32)
     if g_count == 0 or d_idx == 0:
         return out
     kc = k_all.contiguous()
@@ -1422,7 +1453,7 @@ def cp_indexpool_compress_triton(
     gpw = gate_proj_w.to(torch.float32).contiguous()
     pb = position_bias.to(torch.float32).contiguous()
     nw = norm_weight.to(torch.float32).contiguous()
-    with torch.cuda.device(k_all.device):
+    with torch.cuda.device(dev):
         _hy41_cp_indexpool_compress_kernel[(g_count,)](
             kc,
             gs,
@@ -1459,9 +1490,28 @@ def cp_indexpool_score_triton(
 ) -> Tensor:
     """Pinned-tile deterministic FP32 multi-head ReLU-weighted indexer scoring."""
     _require_triton()
+    if q_idx_local.ndim != 3:
+        raise ValueError(
+            f"q_idx_local must be 3D (S_q, H_idx, D_idx), got {tuple(q_idx_local.shape)}"
+        )
     s_q, h_idx, d_idx = q_idx_local.shape
+    dev = q_idx_local.device
+    if q_weights_local.shape != (s_q, h_idx):
+        raise ValueError(
+            f"q_weights_local must have shape ({s_q}, {h_idx}), got {tuple(q_weights_local.shape)}"
+        )
+    if group_keys_global.ndim != 2 or group_keys_global.shape[1] != d_idx:
+        raise ValueError(
+            f"group_keys_global must have shape (G, {d_idx}), got {tuple(group_keys_global.shape)}"
+        )
+    for name, tensor in (
+        ("q_weights_local", q_weights_local),
+        ("group_keys_global", group_keys_global),
+    ):
+        if tensor.device != dev:
+            raise ValueError(f"{name} must be on device {dev}, got {tensor.device}")
     g_count = int(group_keys_global.shape[0])
-    scores = torch.empty((s_q, g_count), device=q_idx_local.device, dtype=torch.float32)
+    scores = torch.empty((s_q, g_count), device=dev, dtype=torch.float32)
     if s_q == 0 or g_count == 0:
         return scores
     qc = q_idx_local.contiguous()
@@ -1469,7 +1519,7 @@ def cp_indexpool_score_triton(
     gkc = group_keys_global.to(torch.float32).contiguous()
     block_g = 32
     num_g_tiles = triton.cdiv(g_count, block_g)
-    with torch.cuda.device(q_idx_local.device):
+    with torch.cuda.device(dev):
         _hy41_cp_indexpool_score_kernel[(s_q * num_g_tiles,)](
             qc,
             qwc,

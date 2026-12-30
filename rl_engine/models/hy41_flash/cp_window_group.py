@@ -462,15 +462,39 @@ def cp_indexpool_compress_fp32(
         raise ValueError(
             f"k_idx_local must have shape ({plan.local_len}, D_idx), got {tuple(k_idx_local.shape)}"
         )
+    d_idx = int(k_idx_local.shape[-1])
+    dev = k_idx_local.device
+    if value_proj_w.shape != (d_idx, d_idx):
+        raise ValueError(
+            f"value_proj_w must have shape ({d_idx}, {d_idx}), got {tuple(value_proj_w.shape)}"
+        )
+    if gate_proj_w.shape != (d_idx, d_idx):
+        raise ValueError(
+            f"gate_proj_w must have shape ({d_idx}, {d_idx}), got {tuple(gate_proj_w.shape)}"
+        )
+    if position_bias.shape != (group_size, d_idx):
+        raise ValueError(
+            f"position_bias must have shape ({group_size}, {d_idx}), "
+            f"got {tuple(position_bias.shape)}"
+        )
+    if norm_weight.shape != (d_idx,):
+        raise ValueError(f"norm_weight must have shape ({d_idx},), got {tuple(norm_weight.shape)}")
+    for name, tensor in (
+        ("value_proj_w", value_proj_w),
+        ("gate_proj_w", gate_proj_w),
+        ("position_bias", position_bias),
+        ("norm_weight", norm_weight),
+    ):
+        if tensor.device != dev:
+            raise ValueError(f"{name} must be on device {dev}, got {tensor.device}")
 
     # Gather global sequence keys in canonical rank order so cross-rank 0-3 tail
     # tokens within a sample form exact 4-token groups identical to CP1.
     k_all = _all_gather_varlen_dim0(k_idx_local.detach(), plan.rank_lengths, cp_group)
-    group_starts, _ = plan.sample_indexpool_groups(k_idx_local.device, group_size=group_size)
+    group_starts, _ = plan.sample_indexpool_groups(dev, group_size=group_size)
     num_groups = int(group_starts.shape[0])
-    d_idx = int(k_idx_local.shape[-1])
     if num_groups == 0:
-        return torch.empty((0, d_idx), device=k_idx_local.device, dtype=torch.float32)
+        return torch.empty((0, d_idx), device=dev, dtype=torch.float32)
 
     # Partition complete within-sample groups cleanly across CP ranks so each rank
     # pools its own groups in identical per-group FP32 arithmetic, then all_gather
@@ -493,17 +517,18 @@ def cp_indexpool_compress_fp32(
                 eps=eps,
             )
         else:
-            offs = torch.arange(group_size, device=k_idx_local.device, dtype=torch.int64)[None, :]
-            tok_idx = local_starts[:, None] + offs
-            grouped = k_all[tok_idx].float()
-            values = F.linear(grouped, value_proj_w.float())
-            gates = F.linear(grouped, gate_proj_w.float()) + position_bias.float()[None, :, :]
-            weights = torch.softmax(gates, dim=1)
-            pooled = (values * weights).sum(dim=1)
-            rstd = torch.rsqrt(pooled.pow(2).mean(dim=-1, keepdim=True) + float(eps))
-            local_groups = pooled * rstd * norm_weight.float()
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                offs = torch.arange(group_size, device=dev, dtype=torch.int64)[None, :]
+                tok_idx = local_starts[:, None] + offs
+                grouped = k_all[tok_idx].float()
+                values = F.linear(grouped, value_proj_w.float())
+                gates = F.linear(grouped, gate_proj_w.float()) + position_bias.float()[None, :, :]
+                weights = torch.softmax(gates, dim=1)
+                pooled = (values * weights).sum(dim=1)
+                rstd = torch.rsqrt(pooled.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+                local_groups = pooled * rstd * norm_weight.float()
     else:
-        local_groups = torch.empty((0, d_idx), device=k_idx_local.device, dtype=torch.float32)
+        local_groups = torch.empty((0, d_idx), device=dev, dtype=torch.float32)
 
     return _all_gather_varlen_dim0(local_groups, g_lens, cp_group)
 
@@ -547,15 +572,22 @@ def cp_indexpool_select_global(
 
     dev = q_idx_local.device
     s_q = int(q_idx_local.shape[0])
+    d_idx = int(q_idx_local.shape[-1])
     total_budget = (prior_group_budget + 1) * group_size
     g_pos_all, s_start_all, _ = plan.global_sample_bounds(dev)
     group_starts, tok_g_offset_all = plan.sample_indexpool_groups(dev, group_size=group_size)
     num_groups = int(group_starts.shape[0])
-    if group_keys_global.ndim != 2 or group_keys_global.shape[0] != num_groups:
+    if group_keys_global.ndim != 2 or group_keys_global.shape != (num_groups, d_idx):
         raise ValueError(
-            f"group_keys_global must have shape ({num_groups}, {q_idx_local.shape[-1]}), "
+            f"group_keys_global must have shape ({num_groups}, {d_idx}), "
             f"got {tuple(group_keys_global.shape)}"
         )
+    for name, tensor in (
+        ("q_weights_local", q_weights_local),
+        ("group_keys_global", group_keys_global),
+    ):
+        if tensor.device != dev:
+            raise ValueError(f"{name} must be on device {dev}, got {tensor.device}")
 
     g_pos = g_pos_all[plan.local_start : plan.local_end].to(torch.int64)
     s_start = s_start_all[plan.local_start : plan.local_end].to(torch.int64)
@@ -570,10 +602,13 @@ def cp_indexpool_select_global(
                 q_idx_local.detach(), q_weights_local.detach(), group_keys_global.detach()
             )
         else:
-            q_f = q_idx_local.float()
-            gk_f = group_keys_global.float()
-            head_scores = torch.einsum("qhd,gd->qhg", q_f, gk_f)
-            scores = (torch.relu(head_scores) * q_weights_local.float().unsqueeze(-1)).sum(dim=1)
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
+                q_f = q_idx_local.float()
+                gk_f = group_keys_global.float()
+                head_scores = torch.einsum("qhd,gd->qhg", q_f, gk_f)
+                scores = (torch.relu(head_scores) * q_weights_local.float().unsqueeze(-1)).sum(
+                    dim=1
+                )
     else:
         scores = torch.empty((s_q, num_groups), device=dev, dtype=torch.float32)
 
