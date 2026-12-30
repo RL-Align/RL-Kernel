@@ -6,89 +6,6 @@
     "name": "FLUX Kommunity License",
     "url": "https://huggingface.co/black-forest-labs/flux-3-image-klein-base/blob/617a460237d514f6affc64684ca4e7fb2edecd5c/LICENSE.md"
   },
-  "config": {
-    "root": {
-      "format_version": 1,
-      "model": "flux-3-image-klein",
-      "quantization": null,
-      "torch_dtype": "bfloat16",
-      "dit": {
-        "hidden": 3072,
-        "heads": 24,
-        "depth": 5,
-        "depth_single": 28,
-        "mlp_ratio": 3.0,
-        "axes_dim": [
-          32,
-          32,
-          32,
-          32
-        ],
-        "theta": 10000,
-        "in_channels": {
-          "image": 128,
-          "image_cond": 128,
-          "text": 20480
-        },
-        "out_modes": [
-          "image"
-        ],
-        "vec_in_dim": null,
-        "image_rope_scale": 0.5
-      },
-      "text_encoder": {
-        "path": "text_encoder",
-        "tokenizer": "text_encoder",
-        "layers": [
-          4,
-          8,
-          12,
-          16,
-          20,
-          24,
-          28,
-          32
-        ],
-        "pad_multiple": 80,
-        "max_tokens": 8192,
-        "dtype": "bfloat16"
-      },
-      "vae": {
-        "path": "ae.safetensors",
-        "dtype": "float32"
-      },
-      "sampler": {
-        "steps": 50,
-        "guidance": 3.5,
-        "alpha": 6.93,
-        "size": [
-          1024,
-          1024
-        ]
-      }
-    },
-    "transformer": {
-      "_class_name": "Flux3Transformer2DModel",
-      "_diffusers_version": "0.41.0.dev0",
-      "attention_head_dim": 128,
-      "axes_dims_rope": [
-        32,
-        32,
-        32,
-        32
-      ],
-      "cond_in_channels": 128,
-      "eps": 1e-06,
-      "in_channels": 128,
-      "joint_attention_dim": 20480,
-      "mlp_ratio": 3.0,
-      "num_attention_heads": 24,
-      "num_layers": 5,
-      "num_single_layers": 28,
-      "rope_theta": 10000,
-      "timestep_channels": 256
-    }
-  },
   "files": {
     ".gitattributes": {
       "size": 1732,
@@ -2318,5 +2235,9 @@
       "git_blob_sha1": "7abcd59b2383356f14f66f0b74a220d29f07e6e5"
     }
   },
-  "gated_file_note": "README.md and modular_model_index.json are gated-only text files; they are recorded by official file size and git blob SHA-1, not SHA-256, because their bytes are not published without accepting the FLUX Kommunity License. All other published files have SHA-256 pins in files."
+  "gated_file_note": "README.md and modular_model_index.json are gated repository text files; their bytes are not published without accepting the FLUX Kommunity License. They are recorded by official size and git blob SHA-1 only. All published files, including the gated config and weight files, are pinned by SHA-256 in files.",
+  "rejected_step_distilled": {
+    "repository": "black-forest-labs/flux-3-image-klein",
+    "reason": "root config.json has dit.flow_map=true and sampler.guidance=null; the base checkpoint has dit.flow_map absent and guidance=3.5"
+  }
 }

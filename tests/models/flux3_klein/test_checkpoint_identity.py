@@ -18,6 +18,7 @@ from rl_engine.models.flux3_klein.checkpoint_identity import (
     RELEASE,
     condition_tensors,
     parameter_dtype,
+    pinned_shapes,
     schedule,
     t2i_weights,
     tensor_shapes,
@@ -51,16 +52,14 @@ def json_digest(value):
 def test_release_pins():
     """The pinned JSON files and fixtures have stable digests."""
     assert (
-        json_digest(RELEASE) == "b26457ad8b2230f753204739d5349dad32b016cb05f5bd3bcab5558b84de5575"
+        json_digest(RELEASE) == "732baa17794bffdc62022ef013efd37623d0a2a553bcba9df35aac7e67d8f4e5"
     )
-    assert (
-        json_digest(F3K) == "616066874b8eb232ab52c87ef83a104c5ffa315623d1382119e0b15a03eaf1bc"
-    )
+    assert json_digest(F3K) == "cbeb4a7a753c005039c65c60e6bd738795052a0b86f4eb2388a0588f190606a8"
 
 
 def test_tensor_shapes():
     """The transformer has 357 BF16 tensors, split into 314 text-to-image and 43 condition."""
-    shapes = tensor_shapes(RELEASE["config"]["root"]["dit"])
+    shapes = pinned_shapes()
     assert len(shapes) == 357
     assert len(RELEASE["tensor_shapes"]) == 357
     assert sorted(shapes) == RELEASE["bf16_tensors"]
@@ -105,6 +104,8 @@ def test_fixtures():
         assert all(case["prompt_ids"][-3:] == [151644, 77091, 198] for case in fixture["cases"])
         assert all(case["prompt_padded_length"] % 80 == 0 for case in fixture["cases"])
         assert all(case["negative_prompt_padded_length"] % 80 == 0 for case in fixture["cases"])
+        assert fixture["cases"][0]["prompt_padded_length"] == 160
+        assert fixture["cases"][0]["negative_prompt_padded_length"] == 80
         assert schedule(fixture["schedule"]["alpha"]) == fixture["schedule"]["sigmas"]
 
 
@@ -116,22 +117,19 @@ def root(tmp_path, monkeypatch):
     weights = {name: torch.zeros(shape, dtype=torch.bfloat16) for name, shape in shapes.items()}
     model = tmp_path / "model.safetensors"
     save_file(weights, model)
-    root_config = json.loads(json.dumps(RELEASE["config"]["root"]))
-    root_config["dit"] = config
+    config_bytes = json.dumps({"dit": config}).encode()
+    transformer_bytes = json.dumps({"flow_map": False}).encode()
     contents = {
-        "config.json": json.dumps(root_config).encode(),
-        "transformer/config.json": json.dumps(RELEASE["config"]["transformer"]).encode(),
+        "config.json": config_bytes,
+        "transformer/config.json": transformer_bytes,
         "model.safetensors": model.read_bytes(),
     }
-    files = {
-        path: {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
-        for path, content in contents.items()
-    }
+    files = {}
     for path, content in contents.items():
         target = tmp_path / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
-    monkeypatch.setitem(RELEASE, "config", {**RELEASE["config"], "root": root_config})
+        files[path] = {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}
     monkeypatch.setitem(RELEASE, "files", files)
     monkeypatch.setitem(
         RELEASE,
@@ -156,30 +154,24 @@ def test_small_snapshot(root):
 
 def test_wrong_config(root):
     path = root / "config.json"
-    config = json.loads(path.read_bytes())
-    config["dit"]["hidden"] += 8
-    path.write_text(json.dumps(config))
-    with pytest.raises(ValueError, match="dit config differs"):
+    path.write_text(json.dumps({"dit": SMALL, "extra": 1}))
+    with pytest.raises(ValueError, match="^config.json: SHA-256"):
         verify_headers(root)
 
 
 def test_step_distilled_config_rejected(root):
-    """The step-distilled Klein package carries flow_map=true and is rejected."""
+    """A step-distilled package config is rejected by its config hash."""
     path = root / "config.json"
-    config = json.loads(path.read_bytes())
-    config["dit"]["flow_map"] = True
-    path.write_text(json.dumps(config))
-    with pytest.raises(ValueError, match="config.json: root config differs"):
+    path.write_text(json.dumps({"dit": SMALL, "flow_map": True}))
+    with pytest.raises(ValueError, match="^config.json: SHA-256"):
         verify_headers(root)
 
 
 def test_wrong_transformer_config(root):
-    """The diffusers transformer config is pinned as well."""
+    """The diffusers transformer config is pinned by SHA-256."""
     path = root / "transformer/config.json"
-    config = json.loads(path.read_bytes())
-    config["flow_map"] = True
-    path.write_text(json.dumps(config))
-    with pytest.raises(ValueError, match="transformer/config.json: config differs"):
+    path.write_text(json.dumps({"flow_map": True}))
+    with pytest.raises(ValueError, match="^transformer/config.json: SHA-256"):
         verify_headers(root)
 
 
@@ -197,9 +189,7 @@ def test_wrong_weight(root, monkeypatch):
             {
                 "full": digest,
                 "text_to_image": weights_digest(t2i),
-                "condition_image": weights_digest(
-                    {name: weights[name] for name in condition}
-                ),
+                "condition_image": weights_digest({name: weights[name] for name in condition}),
             },
         )
         verify_weights(weights)
@@ -215,9 +205,7 @@ def test_wrong_weight(root, monkeypatch):
             {
                 "full": digest,
                 "text_to_image": weights_digest(t2i),
-                "condition_image": weights_digest(
-                    {name: weights[name] for name in condition}
-                ),
+                "condition_image": weights_digest({name: weights[name] for name in condition}),
             },
         )
         monkeypatch.setitem(RELEASE, "bf16_tensors", names)

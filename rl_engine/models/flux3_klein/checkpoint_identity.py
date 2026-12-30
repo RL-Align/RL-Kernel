@@ -4,7 +4,7 @@
 """FLUX.3 Image Klein Base, RFC #1477 row 01.
 
 The repository is gated: this module publishes digests, tensor shapes and
-small configs only and never downloads or stores gated weight files.
+numeric fields only and never embeds gated file contents or weight files.
 """
 
 import hashlib
@@ -76,17 +76,16 @@ def condition_tensors(shapes: Mapping[str, Any]) -> list[str]:
 
 
 def verify_headers(root: Path) -> None:
-    """Compare the root config and the published shape list of ``model.safetensors``."""
-    root_config = json.loads((root / "config.json").read_bytes())
-    config = root_config["dit"]
-    expected = tensor_shapes(config)
-    if expected != {name: tuple(shape) for name, shape in RELEASE["tensor_shapes"].items()}:
-        raise ValueError("config.json: dit config differs from the pinned tensor shapes")
-    if root_config != RELEASE["config"]["root"]:
-        raise ValueError("config.json: root config differs from the pinned config")
-    transformer_config = json.loads((root / "transformer/config.json").read_bytes())
-    if transformer_config != RELEASE["config"]["transformer"]:
-        raise ValueError("transformer/config.json: config differs from the pinned config")
+    """Check config digests and the published shape list of ``model.safetensors``."""
+    for path, files_key in (
+        ("config.json", "config.json"),
+        ("transformer/config.json", "transformer/config.json"),
+    ):
+        actual = _sha256(root / path)
+        pinned = RELEASE["files"][files_key]["sha256"]
+        if actual != pinned:
+            raise ValueError(f"{path}: SHA-256 {actual}, pinned {pinned}")
+    expected = pinned_shapes()
     found = {}
     with safe_open(root / "model.safetensors", "pt") as file:
         for name in file.keys():
@@ -99,17 +98,21 @@ def verify_headers(root: Path) -> None:
         raise ValueError(f"model.safetensors: missing {missing}, unexpected {unexpected}")
 
 
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def verify_snapshot(root: Path) -> None:
     """Check the headers and every published file digest; gated files stay on the Hub."""
     verify_headers(root)
     for path, pin in RELEASE["files"].items():
         if (size := (root / path).stat().st_size) != pin["size"]:
             raise ValueError(f"{path}: {size} bytes, pinned {pin['size']}")
-        digest = hashlib.sha256()
-        with (root / path).open("rb") as stream:
-            while chunk := stream.read(1 << 20):
-                digest.update(chunk)
-        if (sha256 := digest.hexdigest()) != pin["sha256"]:
+        if (sha256 := _sha256(root / path)) != pin["sha256"]:
             raise ValueError(f"{path}: SHA-256 {sha256}, pinned {pin['sha256']}")
 
 
@@ -150,3 +153,8 @@ def t2i_weights(weights: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """The tensors that text-to-image uses: the root set without condition-image weights."""
     condition = set(RELEASE["condition_image_tensors"])
     return {name: value for name, value in weights.items() if name not in condition}
+
+
+def pinned_shapes() -> dict[str, tuple[int, ...]]:
+    """The pinned 357 tensor shapes keyed by tensor name."""
+    return {name: tuple(shape) for name, shape in RELEASE["tensor_shapes"].items()}
