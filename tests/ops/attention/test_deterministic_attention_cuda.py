@@ -1347,3 +1347,44 @@ def test_query_mask_has_no_second_order_gradient(attention_op):
     assert dq.any()
     with pytest.raises(RuntimeError, match="no second-order gradient"):
         torch.autograd.grad(out.sum(), q, create_graph=True)
+
+
+@pytest.mark.skipif(IS_ROCM, reason="width 256 is CUDA BF16 only")
+@pytest.mark.parametrize("sq,skv", [(10, 978), (37, 37)])
+def test_bf16_width_256_masked_gqa(attention_op, sq, skv):
+    """Cover both self-attention and queries over cached keys with interior padding."""
+    rng = torch.Generator(device=DEVICE).manual_seed(1538)
+
+    def sample(h, s):
+        return torch.randn(2, h, s, 256, device=DEVICE, dtype=torch.bfloat16, generator=rng)
+
+    q, k, v, dy = sample(8, sq), sample(1, skv), sample(1, skv), sample(8, sq)
+    mask = torch.ones(2, skv, device=DEVICE, dtype=torch.bool)
+    mask[0, 2:7] = False
+    mask[1, 8:15] = False
+
+    def run(rows):
+        args = [x[rows].detach().requires_grad_() for x in (q, k, v)]
+        out = attention_op.forward(*args, causal=False, key_padding_mask=mask[rows])
+        return (out, *torch.autograd.grad(out, args, dy[rows]))
+
+    result = run(slice(None))
+    for rows in (slice(None), slice(0, 1), slice(1, 2)):
+        for actual, batch in zip(run(rows), result, strict=True):
+            assert torch.equal(actual.view(torch.int16), batch[rows].view(torch.int16))
+
+    query, key, value = [x.double().requires_grad_() for x in (q, k, v)]
+    scores = (query @ key.transpose(-2, -1)) / 16
+    ref = scores.masked_fill(~mask[:, None, None, :], -torch.inf).softmax(-1) @ value
+    grads = torch.autograd.grad(ref, (query, key, value), dy.double())
+    for actual, expected in zip(result, (ref, *grads), strict=True):
+        torch.testing.assert_close(actual.float(), expected.float(), atol=5e-2, rtol=2e-2)
+    for grad in result[2:]:
+        assert not grad.masked_select(~mask[:, None, :, None]).any()
+
+
+@pytest.mark.parametrize("dtype,width", [(torch.float16, 256), (torch.bfloat16, 192)])
+def test_unsupported_attention_width(attention_op, dtype, width):
+    x = torch.zeros(1, 1, 2, width, device=DEVICE, dtype=dtype)
+    with pytest.raises(ValueError, match="head dim"):
+        attention_op.forward(x, x, x, causal=False)
