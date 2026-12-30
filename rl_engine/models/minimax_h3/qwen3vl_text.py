@@ -46,6 +46,7 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import torch
 
+from rl_engine.models.minimax_h3.runtime import backend_flags
 from rl_engine.models.minimax_h3.trajectory import _file_sha256, tensor_digest
 
 CONTRACT_ID = "h3-qwen3vl-layer50-v1"
@@ -138,9 +139,7 @@ def verify_release_files(
 _LAYER_KEY = re.compile(r"language_model\.layers\.(\d+)\.")
 
 
-def required_weight_keys(
-    keys: Iterable[str], num_layers: int = TEXT_ENCODER_LAYER
-) -> list[str]:
+def required_weight_keys(keys: Iterable[str], num_layers: int = TEXT_ENCODER_LAYER) -> list[str]:
     """Checkpoint keys a ``num_layers``-deep stack loads: every key but decoder layers >= n.
 
     This is the complement of what :func:`load_release_text_encoder` skips, so it includes the
@@ -347,44 +346,13 @@ def runtime_readback() -> dict[str, Any]:
 def pinned_runtime(policy: RuntimePolicy = RELEASE_POLICY) -> Iterator[dict[str, Any]]:
     """Set the policy flags for the duration of the block, restore them after, yield a readback."""
 
-    matmul = torch.backends.cuda.matmul
-    cudnn = torch.backends.cudnn
-    saved = (
-        matmul.allow_tf32,
-        matmul.allow_bf16_reduced_precision_reduction,
-        matmul.allow_fp16_reduced_precision_reduction,
-        cudnn.allow_tf32,
-        cudnn.deterministic,
-        cudnn.benchmark,
-    )
-    matmul.allow_tf32 = policy.matmul_allow_tf32
-    matmul.allow_bf16_reduced_precision_reduction = (
-        policy.matmul_allow_bf16_reduced_precision_reduction
-    )
-    matmul.allow_fp16_reduced_precision_reduction = (
-        policy.matmul_allow_fp16_reduced_precision_reduction
-    )
-    cudnn.allow_tf32 = policy.cudnn_allow_tf32
-    cudnn.deterministic = policy.cudnn_deterministic
-    cudnn.benchmark = policy.cudnn_benchmark
-    try:
-        with contextlib.ExitStack() as stack:
-            if policy.sdpa_backends is not None:
-                from torch.nn.attention import SDPBackend, sdpa_kernel
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(backend_flags(policy))
+        if policy.sdpa_backends is not None:
+            from torch.nn.attention import SDPBackend, sdpa_kernel
 
-                stack.enter_context(
-                    sdpa_kernel([getattr(SDPBackend, b) for b in policy.sdpa_backends])
-                )
-            yield runtime_readback()
-    finally:
-        (
-            matmul.allow_tf32,
-            matmul.allow_bf16_reduced_precision_reduction,
-            matmul.allow_fp16_reduced_precision_reduction,
-            cudnn.allow_tf32,
-            cudnn.deterministic,
-            cudnn.benchmark,
-        ) = saved
+            stack.enter_context(sdpa_kernel([getattr(SDPBackend, b) for b in policy.sdpa_backends]))
+        yield runtime_readback()
 
 
 # --- layer-50 extraction ----------------------------------------------------------------------

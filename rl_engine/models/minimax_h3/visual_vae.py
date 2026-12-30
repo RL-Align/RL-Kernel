@@ -51,6 +51,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 import torch
 
+from rl_engine.models.minimax_h3.runtime import backend_flags
 from rl_engine.models.minimax_h3.trajectory import _file_sha256, _sha, tensor_digest
 
 CONTRACT_ID = "h3-visual-vae-f16t4d24-v1"
@@ -601,18 +602,8 @@ def pinned_runtime(
     thread waits until the scope in another thread has restored its flags.
     """
 
-    cudnn = torch.backends.cudnn
-    matmul = torch.backends.cuda.matmul
-    with _RUNTIME_LOCK:
-        saved = (cudnn.deterministic, cudnn.benchmark, cudnn.allow_tf32, matmul.allow_tf32)
-        try:
-            cudnn.deterministic = policy.cudnn_deterministic
-            cudnn.benchmark = policy.cudnn_benchmark
-            cudnn.allow_tf32 = policy.cudnn_allow_tf32
-            matmul.allow_tf32 = policy.matmul_allow_tf32
-            yield runtime_readback(device)
-        finally:
-            cudnn.deterministic, cudnn.benchmark, cudnn.allow_tf32, matmul.allow_tf32 = saved
+    with _RUNTIME_LOCK, backend_flags(policy):
+        yield runtime_readback(device)
 
 
 # --- contract driver ----------------------------------------------------------------------
