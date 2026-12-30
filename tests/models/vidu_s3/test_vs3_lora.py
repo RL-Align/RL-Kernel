@@ -129,3 +129,45 @@ def test_merged_weight_differs_from_unmerged_in_bf16():
     assert not torch.equal(
         wm.float(), exact
     )  # the merge re-rounds to bf16: that is the cost measured
+
+
+@pytest.mark.parametrize("variant", ["editing-mini", "editing-pro"])
+def test_editing_backbones_have_no_audio_targets(variant):
+    cfg = preset(variant)
+    names = {k.split(".", 2)[2] for k in L.lora_targets(cfg)}
+    assert "self_attention.x_qkv.weight" in names and "self_attention.c_qkv.weight" in names
+    assert not [n for n in names if n.startswith(("self_attention.a_", "a_mlp."))]
+
+
+@pytest.mark.parametrize("layer", [-1, 999])
+def test_a_layer_outside_the_backbone_is_refused(layer):
+    with pytest.raises(L.AdapterError, match="outside"):
+        L.lora_targets(preset("avatar-mini"), [0, layer])
+
+
+def test_an_adapter_without_targets_is_refused():
+    with pytest.raises(L.AdapterError, match="no target"):
+        L.validate_adapter(preset("avatar-mini"), L.Adapter(SPEC, {}))
+
+
+@pytest.mark.parametrize("gemm", ["torch", "fast"])
+def test_an_unknown_gemm_is_refused(gemm):
+    x, w = torch.zeros(2, 8, dtype=torch.bfloat16), torch.zeros(4, 8, dtype=torch.bfloat16)
+    a, b = w.new_zeros(2, 8), w.new_zeros(4, 2)
+    with pytest.raises(L.AdapterError, match="gemm must be one of"):
+        L.lora_linear(x, w, a, b, 1.0, gemm)
+    with pytest.raises(L.AdapterError, match="gemm must be one of"):
+        L.base_linear(x, w, gemm)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("gemm", ["tma", "tc", "ieee"])
+def test_base_linear_is_the_zero_b_adapter_on_every_gemm(gemm):
+    if gemm == "tma" and torch.cuda.get_device_capability() < (9, 0):
+        pytest.skip("tma needs SM90")
+    x, w, a = (
+        torch.randn(s, device="cuda").to(torch.bfloat16) for s in ((5, 256), (64, 256), (4, 256))
+    )
+    base = L.base_linear(x, w, gemm)
+    assert base.dtype == torch.bfloat16
+    assert torch.equal(base, L.lora_linear(x, w, a, w.new_zeros(64, 4), 2.0, gemm))
