@@ -1041,11 +1041,6 @@ def first_difference(a: Mapping[str, Any], b: Mapping[str, Any]) -> str | None:
     return walk(a, b, "")
 
 
-def save_artifact(artifact: Mapping[str, Any], path: str | Path) -> None:
-    verify_artifact(artifact)
-    Path(path).write_text(json.dumps(artifact, indent=1, sort_keys=True) + "\n")
-
-
 def load_artifact(path: str | Path) -> dict[str, Any]:
     artifact = json.loads(Path(path).read_text())
     verify_artifact(artifact)

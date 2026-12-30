@@ -39,10 +39,10 @@ from __future__ import annotations
 import contextlib
 import json
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import torch
 
@@ -139,7 +139,7 @@ _LAYER_KEY = re.compile(r"language_model\.layers\.(\d+)\.")
 
 
 def required_weight_keys(
-    weight_map: Mapping[str, str], num_layers: int = TEXT_ENCODER_LAYER
+    keys: Iterable[str], num_layers: int = TEXT_ENCODER_LAYER
 ) -> list[str]:
     """Checkpoint keys a ``num_layers``-deep stack loads: every key but decoder layers >= n.
 
@@ -148,24 +148,8 @@ def required_weight_keys(
     parameters and fails on a missing key, although the feature never uses them.
     """
 
-    keys = []
-    for key in weight_map:
-        match = _LAYER_KEY.search(key)
-        if match is None or int(match.group(1)) < num_layers:
-            keys.append(key)
-    return sorted(keys)
-
-
-def required_shards(
-    weight_map: Mapping[str, str], num_layers: int = TEXT_ENCODER_LAYER
-) -> list[str]:
-    """Shard files that hold :func:`required_weight_keys`.
-
-    ``from_pretrained`` opens every shard the index lists, so :func:`load_release_text_encoder`
-    still needs the full ``text_encoder/`` download; the other shards are opened, not read.
-    """
-
-    return sorted({weight_map[key] for key in required_weight_keys(weight_map, num_layers)})
+    matches = ((key, _LAYER_KEY.search(key)) for key in keys)
+    return sorted(key for key, m in matches if m is None or int(m.group(1)) < num_layers)
 
 
 # --- tokenizer and presentation -------------------------------------------------------------
@@ -211,12 +195,6 @@ def tokenize_prompt(tokenizer: Any, prompt: str) -> list[int]:
     if found:
         raise PresentationError(f"prompt text contains special tokens {found}")
     return ids
-
-
-def attention_mask(token_ids: Sequence[int]) -> list[int]:
-    """The release attention mask: one unpadded sequence, so every position is 1."""
-
-    return [1] * len(token_ids)
 
 
 def mm_token_type_ids(token_ids: Sequence[int]) -> list[int]:
@@ -677,11 +655,7 @@ def load_release_text_encoder(
     missing = sorted(info.get("missing_keys", []))
     unexpected = sorted(info.get("unexpected_keys", []))
     mismatched = sorted(str(k) for k in info.get("mismatched_keys", []))
-    stray = []
-    for key in unexpected:
-        match = _LAYER_KEY.search(key)
-        if match is None or int(match.group(1)) < num_layers:
-            stray.append(key)
+    stray = required_weight_keys(unexpected, num_layers)
     if missing or mismatched or stray:
         raise ValueError(
             f"load mismatch: missing={missing[:5]} mismatched={mismatched[:5]} "
@@ -696,20 +670,3 @@ def load_release_text_encoder(
         "device": str(device),
     }
     return model, report
-
-
-def contract_manifest() -> dict[str, Any]:
-    """Machine-readable description of what this contract pins (for evidence files)."""
-
-    pinned = release_fingerprint()
-    return {
-        "contract_id": CONTRACT_ID,
-        "model_id": pinned["model_id"],
-        "revision": pinned["revision"],
-        "reference": pinned["reference"],
-        "text_encoder_layer": TEXT_ENCODER_LAYER,
-        "feature_width": FEATURE_WIDTH,
-        "tags": {"video": VIDEO_TAG, "text": TEXT_TAG, "audio": AUDIO_TAG},
-        "special_tokens": special_token_ids(),
-        "runtime_policy": asdict(RELEASE_POLICY),
-    }

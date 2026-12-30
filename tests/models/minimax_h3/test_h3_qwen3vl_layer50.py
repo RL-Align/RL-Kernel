@@ -302,7 +302,6 @@ def test_mm_token_type_ids_and_vision_block() -> None:
     assert block == [IDS[q.VISION_START]] + [IDS[q.IMAGE_PAD]] * 3 + [IDS[q.VISION_END]]
     ids = [5] + block + q.vision_block("video", 2) + [6]
     assert q.mm_token_type_ids(ids) == [0, 0, 1, 1, 1, 0, 0, 2, 2, 0, 0]
-    assert q.attention_mask(ids) == [1] * len(ids)
 
 
 @pytest.mark.parametrize(
@@ -335,23 +334,19 @@ def test_check_presentation_accepts_release_layouts() -> None:
     q.check_presentation([9] + q.vision_block("video", 4) + [8] + q.vision_block("video", 4), video)
 
 
-def test_required_shards_skip_late_layers() -> None:
-    weight_map = {
-        "model.language_model.embed_tokens.weight": "a",
-        "model.visual.patch_embed.proj.weight": "a",
-        "model.language_model.layers.0.mlp.up_proj.weight": "a",
-        "model.language_model.layers.49.mlp.up_proj.weight": "b",
-        "model.language_model.layers.50.mlp.up_proj.weight": "c",
-        "model.language_model.layers.63.mlp.up_proj.weight": "d",
-        "model.language_model.norm.weight": "d",
-        "lm_head.weight": "e",
-    }
+def test_required_weight_keys_skip_late_layers() -> None:
+    required = [
+        "lm_head.weight",
+        "model.language_model.embed_tokens.weight",
+        "model.language_model.layers.0.mlp.up_proj.weight",
+        "model.language_model.layers.49.mlp.up_proj.weight",
+        "model.language_model.norm.weight",
+        "model.visual.patch_embed.proj.weight",
+    ]
+    late = [f"model.language_model.layers.{i}.mlp.up_proj.weight" for i in (50, 63)]
     # The truncated model still has the final norm and lm_head, and the loader fails on a
-    # missing key, so their shards are required even when they hold no early layer.
-    assert q.required_shards(weight_map) == ["a", "b", "d", "e"]
-    keys = q.required_weight_keys(weight_map)
-    assert "model.language_model.norm.weight" in keys and "lm_head.weight" in keys
-    assert not any(".layers.50." in k or ".layers.63." in k for k in keys)
+    # missing key, so they are required.
+    assert q.required_weight_keys(late + required[::-1]) == required
 
 
 def test_release_policy_is_torch_default_and_restored() -> None:
@@ -484,7 +479,7 @@ def test_release_tokenizer_matches_pin(release_tokenizer: Any, release_processor
     q.verify_release_processor(release_processor)
 
 
-def test_token_ids_and_masks_identical_across_runs(release_tokenizer: Any) -> None:
+def test_token_ids_identical_across_runs(release_tokenizer: Any) -> None:
     root = _release_dir()
     first = {p: q.tokenize_prompt(release_tokenizer, p) for p in PROMPTS}
     fresh = transformers.AutoTokenizer.from_pretrained(str(root / "processor"))
@@ -494,7 +489,7 @@ def test_token_ids_and_masks_identical_across_runs(release_tokenizer: Any) -> No
         "from rl_engine.models.minimax_h3 import qwen3vl_text as q\n"
         "t = transformers.AutoTokenizer.from_pretrained(sys.argv[1])\n"
         "rows = [q.tokenize_prompt(t, p) for p in json.loads(sys.argv[2])]\n"
-        "print(json.dumps([[q.token_ids_digest(r), q.attention_mask(r)] for r in rows]))"
+        "print(json.dumps([q.token_ids_digest(r) for r in rows]))"
     )
     runs = []
     for _ in range(2):
@@ -505,7 +500,7 @@ def test_token_ids_and_masks_identical_across_runs(release_tokenizer: Any) -> No
             check=True,
         )
         runs.append(json.loads(out.stdout.strip().splitlines()[-1]))
-    expected = [[q.token_ids_digest(first[p]), [1] * len(first[p])] for p in PROMPTS]
+    expected = [q.token_ids_digest(first[p]) for p in PROMPTS]
     assert runs[0] == runs[1] == expected
 
 
@@ -582,11 +577,11 @@ def test_video_presentation_from_the_release_processor(release_processor: Any) -
         q.check_presentation(one_block, vision)
 
 
-def test_release_required_shards() -> None:
+def test_release_stack_reads_12_of_14_shards() -> None:
     weight_map = json.loads(
         (_release_dir() / "text_encoder" / "model.safetensors.index.json").read_text()
     )["weight_map"]
-    shards = q.required_shards(weight_map)
+    shards = {weight_map[key] for key in q.required_weight_keys(weight_map)}
     assert len(shards) == 12
     assert "model-00012-of-00014.safetensors" not in shards
     assert "model-00013-of-00014.safetensors" not in shards

@@ -358,7 +358,7 @@ def test_artifact_is_sealed_and_names_the_first_difference(tmp_path):
     artifact = pl.layout_artifact(layout, inputs={"condition_rows": "ab" * 32})
     assert artifact == pl.layout_artifact(layout, inputs={"condition_rows": "ab" * 32})
     path = tmp_path / "layout.json"
-    pl.save_artifact(artifact, path)
+    path.write_text(json.dumps(artifact))
     assert pl.load_artifact(path) == artifact
     tampered = json.loads(path.read_text())
     tampered["num_condition_video_rows"] = 0
