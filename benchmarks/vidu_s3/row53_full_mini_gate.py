@@ -17,9 +17,9 @@ What is real and what is not: the weights are the released ones. The conditionin
 states, reference latents, speech features, noise) are seeded random tensors of the right shapes, so
 this gate says nothing about the text, audio and VAE front ends (rows 30-32) or about image quality.
 
-The training view of the fixture clones only the gradient-probe weights of each block
-(``GRAD_NAMES``); the other tensors are shared, so the Avatar-Mini weights (38 GB) fit once on one
-80 GB card.
+The training view of the fixture clones only the gradient-probe weights (``GRAD_NAMES`` per block,
+patch embed and velocity head); the other tensors are shared, so the Avatar-Mini weights (38 GB)
+fit once on one 80 GB card.
 
 Usage::
 
@@ -57,7 +57,12 @@ VARIANTS: tuple[Variant, ...] = ("avatar-mini", "editing-mini")
 
 
 def session_for(
-    cfg: ViduS3Config, chunks: int | None, device: str, grid: tuple[int, int] = (3, 4)
+    cfg: ViduS3Config,
+    chunks: int | None,
+    device: str,
+    grid: tuple[int, int] = (3, 4),
+    *,
+    audio_features: bool = False,
 ) -> tuple[str, S.AvatarInputs | S.EditingInputs, list[tuple[int, int]]]:
     """The row 53 / 54 session of one variant: name, inputs and replay windows.
 
@@ -76,6 +81,7 @@ def session_for(
         seed=11,
         prompt_changes=(4,),
         reference_changes=(7,),
+        audio_features=audio_features,
         device=device,
     )
     return "evict+prompt4+refs7", avatar, [(1, 2), (3, 5), (6, 9)]
@@ -85,7 +91,7 @@ def session_for(
 class LeanFixture(S.AvatarFixture):
     """Fixture whose training view clones only the gradient-probe weights (the rest is shared)."""
 
-    def trainable(self) -> S.AvatarFixture:
+    def trainable(self, *, embed_head: bool = False) -> S.AvatarFixture:
         blocks = tuple(
             {
                 k: (
@@ -101,7 +107,7 @@ class LeanFixture(S.AvatarFixture):
             self.cfg,
             self.layer_ids,
             blocks,
-            self.globals,
+            S.trainable_globals(self.globals) if embed_head else self.globals,
             self.tables,
             self.final_scale,
             self.device,
@@ -121,7 +127,7 @@ def mini_fixture(
     globals_ = {
         k: v
         for k, v in load_globals(ckpt, device=device).items()
-        if k.split(".")[0] in ("patch_embed", "final_layer", "timestep_embed")
+        if k.split(".")[0] in ("patch_embed", "a_embed", "final_layer", "timestep_embed")
     }
     fx = S.build_fixture(cfg, blocks, globals_, layer_ids=ids, device=device)
     return LeanFixture(
@@ -137,7 +143,10 @@ def main() -> None:
     ap.add_argument("--arms", default="golden,strict")
     ap.add_argument("--layers", type=int, default=None, help="smoke: first N blocks only")
     ap.add_argument("--chunks", type=int, default=None, help="default: 9 Avatar, 10 Editing")
+    ap.add_argument("--audio-features", action="store_true", help="run the audio embed (row 24)")
     args = ap.parse_args()
+    if args.audio_features and args.variant != "avatar-mini":
+        ap.error("--audio-features needs an Avatar backbone")
     floor = 10 if args.variant == "editing-mini" else 9
     if args.chunks is not None and args.chunks < floor:
         ap.error(f"--chunks must be at least {floor}, got {args.chunks}")
@@ -156,18 +165,21 @@ def main() -> None:
         "torch": torch.__version__,
         "python": platform.python_version(),
         "deterministic_algorithms": True,
-        "strict": readback() if "strict" in arms else None,
+        "strict": readback() if arms != ["golden"] else None,
         "variant": args.variant,
         "layers_loaded": len(fx.layer_ids),
         "layers_total": fx.cfg.num_layers,
         "full_model": full,
         "weights": f"released {args.variant} bf16; conditioning inputs are seeded random tensors",
+        "audio_features": args.audio_features,
         "load_seconds": load_seconds,
         "runs": [],
     }
     t1 = time.time()
     with S.deterministic_algorithms():
-        session, inputs, windows = session_for(fx.cfg, args.chunks, dev)
+        session, inputs, windows = session_for(
+            fx.cfg, args.chunks, dev, audio_features=args.audio_features
+        )
         report["runs"] += run_fixture(
             f"{args.variant}-real-{len(fx.layer_ids)}L",
             fx,

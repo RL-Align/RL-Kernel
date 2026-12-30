@@ -158,3 +158,16 @@ def test_an_unknown_gemm_is_refused(gemm):
         L.lora_linear(x, w, a, b, 1.0, gemm)
     with pytest.raises(L.AdapterError, match="gemm must be one of"):
         L.base_linear(x, w, gemm)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("gemm", ["tma", "tc", "ieee"])
+def test_base_linear_is_the_zero_b_adapter_on_every_gemm(gemm):
+    if gemm == "tma" and torch.cuda.get_device_capability() < (9, 0):
+        pytest.skip("tma needs SM90")
+    x, w, a = (
+        torch.randn(s, device="cuda").to(torch.bfloat16) for s in ((5, 256), (64, 256), (4, 256))
+    )
+    base = L.base_linear(x, w, gemm)
+    assert base.dtype == torch.bfloat16
+    assert torch.equal(base, L.lora_linear(x, w, a, w.new_zeros(64, 4), 2.0, gemm))

@@ -45,7 +45,7 @@ from rl_engine.models.vidu_s3.config import ViduS3Config
 from rl_engine.reference.vidu_s3.block import block_weight_shapes
 
 # no "torch": cuBLAS is the released MLP path of ``dense_mlp`` and takes no LoRA
-Gemm = Literal["tc", "ieee"]
+Gemm = Literal["tma", "tc", "ieee"]
 KINDS = ("qkv", "proj", "mlp_fc1", "mlp_fc2", "expert_fc1", "expert_fc2")
 CONTRACT = "y = bf16(x W^T + s * ((x A^T) B^T)); z fp32; fp32 add; one rounding; B=0 at init"
 
@@ -251,14 +251,14 @@ class _LoRALinearFn(torch.autograd.Function):
         x, w, a, b, z = ctx.saved_tensors
         need_x, _, need_a, need_b = ctx.needs_input_grad[:4]
         dy = dy.contiguous()
-        if ctx.gemm == "tc" and dy.dtype != torch.bfloat16:
+        if ctx.gemm in ("tc", "tma") and dy.dtype != torch.bfloat16:
             dy = dy.to(torch.bfloat16)
         low, d_a, d_b = dm._lora_backward(
             dy, x, z, dm.LoRA(a, b, ctx.scale), ctx.gemm, need_a, need_b, need_x
         )
         dx = None
         if need_x:
-            dx = (dm.mm(dy, w, ctx.gemm) + low).to(x.dtype)
+            dx = (dm._dx(dy, w, ctx.gemm, lora=True) + low).to(x.dtype)
         return dx, None, d_a, d_b, None, None
 
 
@@ -277,7 +277,8 @@ def base_linear(x: Tensor, w: Tensor, gemm: Gemm = "tc") -> Tensor:
     """The base ``bf16(x W^T)`` on the same fixed-order GEMM (what ``B = 0`` must reproduce)."""
     _check_gemm(gemm)
     x2 = x.contiguous().view(-1, x.shape[-1])
-    return _dm().mm(x2, w.t(), gemm).to(x.dtype).view(*x.shape[:-1], w.shape[0])
+    y, _ = _dm()._linear32(x2, w, None, gemm)
+    return y.to(x.dtype).view(*x.shape[:-1], w.shape[0])
 
 
 def merged_weight(w: Tensor, a: Tensor, b: Tensor, scale: float) -> Tensor:

@@ -74,7 +74,7 @@ def split_layers(layers: int, gpus: int) -> list[int]:
 class ProFixture(S.AvatarFixture):
     """Placed Pro fixture whose training view clones only the gradient-probe weights."""
 
-    def trainable(self) -> S.AvatarFixture:
+    def trainable(self, *, embed_head: bool = False) -> S.AvatarFixture:
         blocks = tuple(
             {
                 k: (
@@ -90,7 +90,7 @@ class ProFixture(S.AvatarFixture):
             self.cfg,
             self.layer_ids,
             blocks,
-            self.globals,
+            S.trainable_globals(self.globals) if embed_head else self.globals,
             self.tables,
             self.final_scale,
             self.device,

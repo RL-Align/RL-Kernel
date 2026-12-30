@@ -50,7 +50,7 @@ class TPFixture(AvatarFixture):
     def session_type(self) -> type[_Session]:
         return TPSession
 
-    def trainable(self) -> AvatarFixture:
+    def trainable(self, *, embed_head: bool = False) -> AvatarFixture:
         raise NotImplementedError("the TP / EP session is forward only")
 
 
@@ -115,7 +115,8 @@ class TPSession(_Session):
     def __init__(self, fx: TPFixture, inputs: Any, kernels: Any, ledger: Any, **kwargs: Any):
         if kernels is not GOLDEN:
             raise ValueError("the TP session brings its own strict kernels")
-        super().__init__(fx, inputs, kernels, ledger, **kwargs)
+        # the TP block reads the raw per-chunk history of its own heads
+        super().__init__(fx, inputs, kernels, ledger, **{**kwargs, "cache_history": False})
 
     def _record(self, t: Tensor, *, chunk: int, step: int, layer: int, stream: str, name: str):
         if stream == "kv":

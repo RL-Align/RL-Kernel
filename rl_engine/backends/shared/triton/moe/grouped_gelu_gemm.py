@@ -60,7 +60,7 @@ except ImportError:  # pragma: no cover - CPU-only installs
 
 BLOCK_M = 128
 BLOCK_N = 256
-SPLIT_BLOCK_N = 128  # FP32 output or the hi/mid/lo split (tensor memory / shared memory)
+SPLIT_BLOCK_N = 128  # hi/mid/lo split: three MMAs per step (tensor memory / shared memory)
 MIN_BLOCK_N = 32
 BLOCK_K = 64
 GROUP_M = 8
@@ -88,7 +88,7 @@ ARITHMETIC_CONTRACT = (
     "lora-on-sm100=no-warp-specialize;"
     f"wgrad=fixed-row-order-br{WGRAD_BLOCK_R},"
     f"dense-chunks>={DENSE_CHUNK_ROWS}rows-to-{DENSE_TARGET_PROGRAMS}programs-in-order;"
-    "fp32-out-or-split=bn128;narrow-n=bn-next-pow2>=32;split=presplit-hi-mid-lo,lo-mid-hi-order;"
+    "split=bn128;narrow-n=bn-next-pow2>=32;split=presplit-hi-mid-lo,lo-mid-hi-order;"
     "sm90=warps8,gather-via-index_select"
 )
 
@@ -391,9 +391,14 @@ def block_schedule(expert_offsets: torch.Tensor, num_rows: int) -> torch.Tensor:
     return sched
 
 
-def _block_n(n_size: int, narrow_dtype: bool) -> int:
-    """Output tile width: a property of N and dtype, never of the rows."""
-    block_n = SPLIT_BLOCK_N if narrow_dtype else BLOCK_N
+def _block_n(n_size: int, split: bool, fp32_out: bool = False) -> int:
+    """Output tile width: a property of N, the dtype and the split, never of the rows.
+
+    An FP32 store of a width that is not a multiple of 16 goes through shared memory,
+    which a 256-wide tile does not leave free. The width does not change the bytes.
+    """
+    narrow = split or (fp32_out and n_size % 16 != 0)
+    block_n = SPLIT_BLOCK_N if narrow else BLOCK_N
     return max(MIN_BLOCK_N, min(block_n, triton.next_power_of_2(n_size)))
 
 
@@ -546,7 +551,7 @@ def grouped_gemm(
         raise ValueError("the hi/mid/lo split path takes plain rows (no gather, LoRA or GELU)")
     if gelu and out_dtype != torch.bfloat16:
         raise ValueError("the GELU epilogue is defined on BF16 outputs")
-    block_n = _block_n(n_size, split or out_dtype == torch.float32)
+    block_n = _block_n(n_size, split, out_dtype == torch.float32)
     w_block = [1, block_n, BLOCK_K] if weight_layout == "nk" else [1, BLOCK_K, block_n]
     device = x.device
     out = torch.empty((num_rows, n_size), device=device, dtype=out_dtype)
