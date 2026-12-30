@@ -13,7 +13,12 @@ base weights are never touched. With ``A`` BF16 ``[r, in]``, ``B`` BF16 ``[out, 
 The rank is padded with zeros to a multiple of 64 for DeepGEMM: the zero rows of ``A`` and
 columns of ``B`` add exact zeros, so the padding changes no byte. Each row depends only
 on its own input, so the forward is batch-invariant
-(``tests/models/test_dsv4_lora.py``).
+(``tests/models/test_dsv4_lora.py``). Off SM90 the same two FP32-accumulate projections use
+the batch-invariant deterministic Triton GEMM instead of DeepGEMM (same math, different
+low-bit rounding order). With ``RLK_LORA_FUSED_EPILOGUE=1`` on SM12x the dense forward uses the
+opt-in ``dsv4-lora-v2`` profile: the same formula computed by the fused epilogue with separately
+rounded FP32 multiply/add (deterministic and row/batch-invariant, but not byte-identical to
+``dsv4-lora-v1``).
 
 Backward (``g = dL/dy``; the base weight is frozen), in FP32::
 
@@ -42,12 +47,16 @@ shared-expert adapter is an ordinary data-parallel parameter.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
 from torch import Tensor
 
+from rl_engine.utils.logger import logger
+
 PROFILE = "dsv4-lora-v1"
+FUSED_PROFILE = "dsv4-lora-v2"
 TARGETS = ("wq_a", "wkv", "wq_b", "wo_b")
 _RANK_ALIGN = 64
 
@@ -120,7 +129,7 @@ def _gemm_nt(x: Tensor, w: Tensor) -> Tensor:
 def lora_hidden(x: Tensor, ad: LoraAdapter) -> Tensor:
     """``h = BF16(x @ A^T)`` ``[T, r]`` (the unpadded rank)."""
     a, _ = _padded(ad)
-    return _gemm_nt(x, a)[:, : ad.rank].to(torch.bfloat16)
+    return _a_projection(x, a)[:, : ad.rank]
 
 
 def lora_delta(x: Tensor, ad: LoraAdapter) -> Tensor:
@@ -128,8 +137,8 @@ def lora_delta(x: Tensor, ad: LoraAdapter) -> Tensor:
     if x.dtype != torch.bfloat16 or x.shape[-1] != ad.in_features:
         raise ValueError(f"x must be BF16 [T, {ad.in_features}]")
     a, b = _padded(ad)
-    h = _gemm_nt(x, a).to(torch.bfloat16)
-    return _gemm_nt(h, b) * ad.scale
+    h = _a_projection(x, a)
+    return _delta_fp32(h, b) * ad.scale
 
 
 def lora_up(h: Tensor, ad: LoraAdapter) -> Tensor:
@@ -141,12 +150,123 @@ def lora_up(h: Tensor, ad: LoraAdapter) -> Tensor:
         hp = torch.zeros(h.shape[0], rp, dtype=torch.bfloat16, device=h.device)
         hp[:, : h.shape[1]] = h
         h = hp
-    return _gemm_nt(h, b) * ad.scale
+    return _delta_fp32(h, b) * ad.scale
+
+
+def _fused_epilogue_enabled() -> bool:
+    """Opt-in fused dense-LoRA forward epilogue (`lora-v2`). Off by default so the shipped
+    output stays byte-identical to `dsv4-lora-v1`; enable with ``RLK_LORA_FUSED_EPILOGUE=1`` on
+    SM12x, and enable it consistently across every byte-exact consumer (rollout / gate /
+    reference), since the fused accumulation order is not bit-identical to the materialized path."""
+    return os.environ.get("RLK_LORA_FUSED_EPILOGUE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+_DET_GEMM_OP = None
+# CUDA grid-y is capped at 65535 blocks of 64 rows each; larger outputs are chunked.
+_MAX_GRID_ELEMS = 65535 * 64
+
+
+def _det_gemm_fp32(a: Tensor, b: Tensor) -> Tensor:
+    """Fixed-order FP32-output Triton GEMM (no split-K, so row/batch-invariant).
+
+    Runs without autograd, matching the DeepGEMM path: ``lora_apply`` is the inference forward and
+    adapter gradients are computed explicitly by :func:`lora_backward`.
+    """
+    global _DET_GEMM_OP
+    m, n = a.shape[0], b.shape[1]
+    with torch.no_grad():
+        if m > _MAX_GRID_ELEMS:
+            return torch.cat(
+                [
+                    _det_gemm_fp32(a[s : s + _MAX_GRID_ELEMS], b)
+                    for s in range(0, m, _MAX_GRID_ELEMS)
+                ],
+                dim=0,
+            )
+        if n > _MAX_GRID_ELEMS:
+            return torch.cat(
+                [
+                    _det_gemm_fp32(a, b[:, s : s + _MAX_GRID_ELEMS])
+                    for s in range(0, n, _MAX_GRID_ELEMS)
+                ],
+                dim=1,
+            )
+        if m == 0 or n == 0:
+            return torch.empty((m, n), dtype=torch.float32, device=a.device)
+        from rl_engine.backends.shared.triton.gemm.det_gemm import TritonDetGemmOp
+
+        if _DET_GEMM_OP is None:
+            _DET_GEMM_OP = TritonDetGemmOp()
+        # Triton launches on the current device's stream; match the operand device.
+        with torch.cuda.device(a.device):
+            return _DET_GEMM_OP.forward_fp32(a, b)
+
+
+def _mm_strict_fp32(a: Tensor, b: Tensor) -> Tensor:
+    """CPU fallback: disable autocast and pin the complete FP32 precision policy."""
+    prev = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        with torch.autocast(device_type=a.device.type, enabled=False):
+            return a @ b
+    finally:
+        torch.set_float32_matmul_precision(prev)
+
+
+def _a_projection(x: Tensor, a: Tensor) -> Tensor:
+    """``BF16(x A^T)``: DeepGEMM on SM90, batch-invariant deterministic Triton GEMM elsewhere."""
+    if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 9:
+        return _gemm_nt(x, a).to(torch.bfloat16)
+    if x.is_cuda:
+        return _det_gemm_fp32(x, a.t()).to(torch.bfloat16)
+    return _mm_strict_fp32(x.float(), a.float().t()).to(torch.bfloat16)
+
+
+def _delta_fp32(h: Tensor, b: Tensor) -> Tensor:
+    """FP32 delta ``h @ B^T``: DeepGEMM on SM90, batch-invariant deterministic Triton GEMM
+    elsewhere."""
+    if h.is_cuda and torch.cuda.get_device_capability(h.device)[0] == 9:
+        return _gemm_nt(h, b)
+    if h.is_cuda:
+        return _det_gemm_fp32(h, b.t())
+    return _mm_strict_fp32(h.float(), b.float().t())
 
 
 def lora_apply(y_base: Tensor, x: Tensor, ad: LoraAdapter) -> Tensor:
-    """``BF16(FP32(y_base) + scale * (BF16(x A^T) B^T))``; ``x`` BF16 ``[T, in]``."""
-    return (y_base.float() + lora_delta(x, ad)).to(torch.bfloat16)
+    """``BF16(FP32(y_base) + scale * (BF16(x A^T) B^T))``; ``x`` BF16 ``[T, in]``.
+
+    When ``RLK_LORA_FUSED_EPILOGUE`` is set and the run is eligible (SM12x, bf16 h/B,
+    contiguous, rank <= 256, no gradient through the inputs), the B-projection and the additive
+    base are fused into one deterministic FP32-accumulate epilogue (``lora-v2``), avoiding the
+    full ``[T, out]`` FP32 delta materialization and add. Otherwise the materialized path is used.
+    """
+    a, b = _padded(ad)
+    if x.dtype != torch.bfloat16 or x.shape[-1] != ad.in_features:
+        raise ValueError(f"x must be BF16 [T, {ad.in_features}]")
+    # The raw Triton kernel is not autograd-differentiable; only use it when no gradient
+    # must flow through the inputs (the models run this forward inside a Function.forward).
+    needs_grad = torch.is_grad_enabled() and (x.requires_grad or y_base.requires_grad)
+    h = None
+    if _fused_epilogue_enabled() and not needs_grad:
+        from rl_engine.backends.shared.triton.gemm.lora_epilogue import fused_lora_apply
+
+        # Fused is SM12x-only, where DeepGEMM (SM90-only) cannot compute the A-projection, so
+        # use the portable GEMM there; on SM90 this is still DeepGEMM (paths with fused
+        # ineligible fall back with the same h).
+        h = _a_projection(x, a)
+        fused = fused_lora_apply(y_base, h, b, ad.scale)
+        if fused is not None:
+            logger.info_once("DSv4 LoRA numeric profile: %s", FUSED_PROFILE)
+            return fused
+    if h is None:
+        h = _a_projection(x, a)
+    logger.info_once("DSv4 LoRA numeric profile: %s", PROFILE)
+    return (y_base.float() + _delta_fp32(h, b) * ad.scale).to(torch.bfloat16)
 
 
 def lora_backward(dy: Tensor, x: Tensor, ad: LoraAdapter) -> tuple[Tensor, Tensor, Tensor]:
