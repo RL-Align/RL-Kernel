@@ -20,7 +20,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +110,7 @@ class AdapterManifest:
     global_step: int
     adapter_dtype: str = "bf16"
     producer: str = "hy41_i2_verl_mlite"
+    pair_checksums: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -140,11 +141,11 @@ class AdapterManifest:
                 raise Hy41TrainingIntegrationError(
                     f"Invalid LoRA shapes for {target!r}: A={shape_a}, B={shape_b}"
                 )
-            pair_digest = hashlib.sha256(
-                f"{self.tensor_digests.get(key_a, '')}:{self.tensor_digests.get(key_b, '')}".encode(
-                    "utf-8"
+            pair_digest = self.pair_checksums.get(target)
+            if not pair_digest or len(pair_digest) != 64:
+                raise Hy41TrainingIntegrationError(
+                    f"Missing canonical #1504 adapter_pair_checksum for target {target!r}"
                 )
-            ).hexdigest()
             entries.append(
                 {
                     "frozen_base_digest": self.base_model_digest,
@@ -197,6 +198,9 @@ class AdapterManifest:
             global_step=int(payload["global_step"]),
             adapter_dtype=str(payload.get("adapter_dtype", "bf16")),
             producer=str(payload.get("producer", "hy41_i2_verl_mlite")),
+            pair_checksums={
+                str(k): str(v) for k, v in (payload.get("pair_checksums") or {}).items()
+            },
         )
 
     def save(self, path: str | Path) -> Path:
@@ -209,6 +213,26 @@ class AdapterManifest:
     @classmethod
     def load(cls, path: str | Path) -> AdapterManifest:
         return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def compute_adapter_pair_checksum(lora_a: torch.Tensor, lora_b: torch.Tensor) -> str:
+    """Compute #1504's canonical SHA-256 hex checksum of an unmerged ``(A, B)`` LoRA pair.
+
+    Delegates directly to ``rl_engine.models.hy41_flash.lora.adapter_pair_checksum`` when
+    co-installed, and falls back to the byte-identical definition otherwise.
+    """
+    try:
+        from rl_engine.models.hy41_flash.lora import adapter_pair_checksum
+    except ImportError:
+        h = hashlib.sha256()
+        for tag, t in ((b"A:", lora_a), (b"B:", lora_b)):
+            t_cpu = t.detach().contiguous().cpu()
+            h.update(tag)
+            h.update(str(tuple(t_cpu.shape)).encode("ascii"))
+            h.update(str(t_cpu.dtype).encode("ascii"))
+            h.update(t_cpu.view(torch.uint8).numpy().tobytes())
+        return h.hexdigest()
+    return str(adapter_pair_checksum(lora_a, lora_b))
 
 
 def _tensor_sha256(tensor: torch.Tensor) -> str:
@@ -476,23 +500,51 @@ def verify_effective_lora_update(
     *,
     min_max_abs_delta: float = 1e-12,
 ) -> dict[str, float]:
-    """Verify LoRA weights actually moved; fail closed on zero effective update."""
+    """Verify the effective LoRA delta ``B @ A`` actually changed after an optimizer step.
+
+    Checks both per-tensor movement and the effective weight update ``(B_after @ A_after) -
+    (B_before @ A_before)`` (scaled by ``adapter.scale`` when attached) so a silent no-op
+    where only ``A`` moves while ``B == 0`` fails closed.
+    """
     after_lora = _extract_lora_tensors(model)
     if set(after_lora.keys()) != set(before_lora.keys()):
         raise Hy41TrainingIntegrationError("LoRA tensor key set changed during optimizer step.")
 
     per_tensor_deltas: dict[str, float] = {}
-    max_overall = 0.0
+    targets: set[str] = set()
+    max_raw_delta = 0.0
     for key in sorted(after_lora):
+        m = _PEFT_LORA_KEY_RE.fullmatch(key)
+        if m is not None:
+            targets.add(m.group(1))
         delta = float((after_lora[key].float() - before_lora[key].float()).abs().max().item())
         per_tensor_deltas[key] = delta
-        if delta > max_overall:
-            max_overall = delta
+        if delta > max_raw_delta:
+            max_raw_delta = delta
 
-    if max_overall <= float(min_max_abs_delta):
+    attached_targets = getattr(model, "_attached_lora_targets", None)
+    max_effective_delta = 0.0
+    for target in sorted(targets):
+        key_a = f"base_model.model.{target}.lora_A.weight"
+        key_b = f"base_model.model.{target}.lora_B.weight"
+        if key_a not in after_lora or key_b not in after_lora:
+            raise Hy41TrainingIntegrationError(
+                f"Incomplete LoRA pair for target {target!r} during effective-update check."
+            )
+        scale = 1.0
+        if isinstance(attached_targets, Mapping) and target in attached_targets:
+            scale = float(getattr(attached_targets[target], "scale", 1.0))
+        eff_before = before_lora[key_b].float() @ before_lora[key_a].float()
+        eff_after = after_lora[key_b].float() @ after_lora[key_a].float()
+        eff_delta = float(((eff_after - eff_before).abs().max().item()) * abs(scale))
+        if eff_delta > max_effective_delta:
+            max_effective_delta = eff_delta
+
+    if max_effective_delta <= float(min_max_abs_delta):
         raise Hy41TrainingIntegrationError(
-            f"Zero effective LoRA update detected (max_abs_delta={max_overall:.3e} <= "
-            f"{min_max_abs_delta:.3e}); refusing silent no-op training step."
+            f"Zero effective LoRA update detected (effective B@A max_abs_delta="
+            f"{max_effective_delta:.3e} <= {min_max_abs_delta:.3e}, "
+            f"raw_param_max_delta={max_raw_delta:.3e}); refusing silent no-op training step."
         )
     return per_tensor_deltas
 
@@ -563,6 +615,24 @@ def export_unmerged_lora_adapter(
     validated_targets = validate_lora_target_names(
         sorted(target_set), n_routed_experts=n_routed_experts
     )
+    if len(exported_dtypes) != 1:
+        dtype_names = sorted(_dtype_label(dt) for dt in exported_dtypes)
+        raise Hy41TrainingIntegrationError(
+            f"Mixed LoRA tensor dtypes are forbidden in a single adapter export: {dtype_names}"
+        )
+    resolved_dtype = next(iter(exported_dtypes))
+
+    pair_checksums: dict[str, str] = {}
+    for target in validated_targets:
+        key_a = f"base_model.model.{target}.lora_A.weight"
+        key_b = f"base_model.model.{target}.lora_B.weight"
+        if key_a not in tensors_to_save or key_b not in tensors_to_save:
+            raise Hy41TrainingIntegrationError(
+                f"Incomplete LoRA pair for target {target!r}: expected both lora_A and lora_B"
+            )
+        pair_checksums[target] = compute_adapter_pair_checksum(
+            tensors_to_save[key_a], tensors_to_save[key_b]
+        )
 
     peft_config = {
         "peft_type": "LORA",
@@ -622,7 +692,6 @@ def export_unmerged_lora_adapter(
         },
     )
 
-    resolved_dtype = next(iter(exported_dtypes)) if len(exported_dtypes) == 1 else torch.bfloat16
     digest = compute_peft_adapter_digest(out_root)
     manifest = AdapterManifest(
         schema_version=MANIFEST_SCHEMA_VERSION,
@@ -638,6 +707,7 @@ def export_unmerged_lora_adapter(
         tensor_digests=tensor_digests,
         global_step=int(global_step),
         adapter_dtype=_dtype_label(resolved_dtype),
+        pair_checksums=pair_checksums,
     )
     manifest.save(out_root / "adapter_manifest.json")
     return manifest
@@ -654,6 +724,7 @@ __all__ = [
     "Hy41TrainingIntegrationError",
     "audit_frozen_base_and_engram",
     "build_expert_layer_lora_targets",
+    "compute_adapter_pair_checksum",
     "compute_base_model_digest",
     "compute_peft_adapter_digest",
     "export_unmerged_lora_adapter",

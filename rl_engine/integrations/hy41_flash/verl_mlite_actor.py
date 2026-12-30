@@ -51,6 +51,7 @@ class Hy41VerlMliteActorConfig:
     freeze_base_and_engram: bool = True
     dtype: str = "bfloat16"
     seed: int = 42
+    deterministic_fp32_boundaries: bool = True
     full_determinism: bool = False
     param_offload: bool = False
     optimizer_offload: bool = False
@@ -110,28 +111,29 @@ class Hy41VerlMliteActorConfig:
             "lora_alpha": float(self.lora_alpha),
             "freeze_base_and_engram": True,
             "dtype": self.dtype,
-            "deterministic": bool(self.full_determinism),
+            "deterministic": bool(self.deterministic_fp32_boundaries or self.full_determinism),
         }
 
 
-def register_hy41_hf_autoconfig() -> None:
-    """Opt-in register ``hy_v4_flash`` with Transformers ``AutoConfig`` for ``verl``.
+try:
+    from transformers import PretrainedConfig as _PretrainedConfigBase
+except ImportError:  # pragma: no cover - CPU-only hosts without transformers
+    _PretrainedConfigBase = None
 
-    ``verl.workers.config.HFModelConfig`` calls ``AutoConfig.from_pretrained()`` and
-    ``GenerationConfig.from_model_config()`` on the checkpoint directory. Registering a
-    lightweight VL-aware ``PretrainedConfig`` subclass under ``hy_v4_flash`` wraps nested
-    ``text_config`` dicts as ``PretrainedConfig`` while keeping upstream ``verl`` and
-    ``transformers`` completely untouched.
-    """
-    from transformers import AutoConfig, PretrainedConfig
 
-    class _Hy41FlashTextHFConfig(PretrainedConfig):
+if _PretrainedConfigBase is not None:
+
+    class _Hy41FlashTextHFConfig(_PretrainedConfigBase):
+        """Module-scoped text sub-config for pickle/Ray-safe ``AutoConfig`` registration."""
+
         model_type = HY41_HF_MODEL_TYPE
 
         def __init__(self, **kwargs: Any) -> None:
             super().__init__(**kwargs)
 
-    class _Hy41FlashHFConfig(PretrainedConfig):
+    class _Hy41FlashHFConfig(_PretrainedConfigBase):
+        """Module-scoped VL-aware config for pickle/Ray-safe ``AutoConfig`` registration."""
+
         model_type = HY41_HF_MODEL_TYPE
         sub_configs = {"text_config": _Hy41FlashTextHFConfig}
 
@@ -140,6 +142,18 @@ def register_hy41_hf_autoconfig() -> None:
                 text_config = _Hy41FlashTextHFConfig(**text_config)
             self.text_config = text_config
             super().__init__(**kwargs)
+
+
+def register_hy41_hf_autoconfig() -> None:
+    """Opt-in register ``hy_v4_flash`` with Transformers ``AutoConfig`` for ``verl``.
+
+    ``verl.workers.config.HFModelConfig`` calls ``AutoConfig.from_pretrained()`` and
+    ``GenerationConfig.from_model_config()`` on the checkpoint directory. Registering
+    module-scoped VL-aware ``PretrainedConfig`` subclasses under ``hy_v4_flash`` wraps
+    nested ``text_config`` dicts as ``PretrainedConfig`` while keeping configs pickleable
+    and ``deepcopy``-safe for Ray worker dispatch.
+    """
+    from transformers import AutoConfig
 
     AutoConfig.register(HY41_HF_MODEL_TYPE, _Hy41FlashHFConfig, exist_ok=True)
 

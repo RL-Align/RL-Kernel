@@ -31,6 +31,7 @@ from rl_engine.integrations.hy41_flash.lora_freeze_and_export import (
     Hy41TrainingIntegrationError,
     audit_frozen_base_and_engram,
     build_expert_layer_lora_targets,
+    compute_adapter_pair_checksum,
     compute_base_model_digest,
     compute_peft_adapter_digest,
     export_unmerged_lora_adapter,
@@ -129,6 +130,24 @@ def test_hy41_i2_config_and_target_validation_negative_controls_cpu():
         lora_alpha=8.0,
     )
     assert cfg.to_verl_mlite_impl_cfg()["freeze_base_and_engram"] is True
+    # Default actor preserves #1619's deterministic=True TF32-off FP32 boundary guard.
+    assert cfg.full_determinism is False
+    assert cfg.deterministic_fp32_boundaries is True
+    assert cfg.to_verl_mlite_impl_cfg()["deterministic"] is True
+    cfg_nondet = Hy41VerlMliteActorConfig(
+        hf_model_path="/tmp/fake_ckpt",
+        lora_targets=good_targets,
+        deterministic_fp32_boundaries=False,
+        full_determinism=False,
+    )
+    assert cfg_nondet.to_verl_mlite_impl_cfg()["deterministic"] is False
+    cfg_full_det = Hy41VerlMliteActorConfig(
+        hf_model_path="/tmp/fake_ckpt",
+        lora_targets=good_targets,
+        deterministic_fp32_boundaries=False,
+        full_determinism=True,
+    )
+    assert cfg_full_det.to_verl_mlite_impl_cfg()["deterministic"] is True
 
     # Negative control 1: wrong strategy / DSv4 fallback / rlkernel backend refused.
     with pytest.raises(Hy41TrainingIntegrationError, match="strategy='mlite'"):
@@ -206,11 +225,25 @@ def test_hy41_i2_freeze_audit_effective_update_and_grpo_math_cpu():
     with pytest.raises(Hy41TrainingIntegrationError, match="Zero effective LoRA update"):
         verify_effective_lora_update(model, lora_before)
 
-    # Positive control: moving LoRA B passes while frozen weights remain unchanged.
+    # Negative control: moving ONLY A while B == 0 leaves effective delta (B @ A) == 0 -> rejected!
+    with torch.no_grad():
+        model.q_a_adapter.lora_a.add_(0.25)
+    with pytest.raises(Hy41TrainingIntegrationError, match="Zero effective LoRA update"):
+        verify_effective_lora_update(model, lora_before)
+
+    # Positive control: moving LoRA B changes effective delta B @ A -> passes!
     with torch.no_grad():
         model.q_a_adapter.lora_b.add_(0.01)
     deltas = verify_effective_lora_update(model, lora_before)
     assert deltas["base_model.model.model.layers.0.self_attn.q_a_proj.lora_B.weight"] > 0.005
+
+    # Negative control: cancelling scale (A *= 2, B *= 0.5) leaves B @ A unchanged -> rejected!
+    lora_mid = snapshot_lora_weights(model)
+    with torch.no_grad():
+        model.q_a_adapter.lora_a.mul_(2.0)
+        model.q_a_adapter.lora_b.mul_(0.5)
+    with pytest.raises(Hy41TrainingIntegrationError, match="Zero effective LoRA update"):
+        verify_effective_lora_update(model, lora_mid)
 
     # Negative control: mutating frozen base weight caught by digest check.
     with torch.no_grad():
@@ -299,7 +332,10 @@ def test_hy41_i2_peft_adapter_export_manifest_and_digest_cpu(tmp_path: Path):
     loaded = AdapterManifest.load(out_dir / "adapter_manifest.json")
     assert loaded == manifest
 
-    # Converter emits #1504's RFC #1408 entries schema while preserving adapter_digest for #1470.
+    # Converter emits #1504's RFC #1408 entries schema using canonical #1504 adapter_pair_checksum.
+    from safetensors.torch import load_file
+
+    saved_tensors = load_file(str(out_dir / "adapter_model.safetensors"))
     rfc_dict = manifest.to_rfc1408_manifest_dict(shard="tp0")
     assert rfc_dict["schema_version"] == RFC1408_MANIFEST_SCHEMA_VERSION
     assert rfc_dict["frozen_base_digest"] == base_digest
@@ -313,7 +349,43 @@ def test_hy41_i2_peft_adapter_export_manifest_and_digest_cpu(tmp_path: Path):
         assert entry["shard"] == "tp0"
         assert entry["layer"] == 0
         assert entry["shape"] == [6, 8]
-        assert len(entry["checksum"]) == 64
+        target = entry["target"]
+        a_t = saved_tensors[f"base_model.model.{target}.lora_A.weight"]
+        b_t = saved_tensors[f"base_model.model.{target}.lora_B.weight"]
+        # Verify exact #1504 adapter_pair_checksum byte format!
+        h = hashlib.sha256()
+        for tag, t in ((b"A:", a_t), (b"B:", b_t)):
+            t_cpu = t.detach().contiguous().cpu()
+            h.update(tag)
+            h.update(str(tuple(t_cpu.shape)).encode("ascii"))
+            h.update(str(t_cpu.dtype).encode("ascii"))
+            h.update(t_cpu.view(torch.uint8).numpy().tobytes())
+        expected_1504_sum = h.hexdigest()
+        assert entry["checksum"] == expected_1504_sum
+        assert compute_adapter_pair_checksum(a_t, b_t) == expected_1504_sum
+
+    # Negative control: mixed-dtype export with dtype=None fails closed before writing files!
+    class _MixedDtypeToyModel(_ToyHy41FrozenModel):
+        def export_unmerged_lora_tensors(self, *, cpu: bool = True) -> dict[str, torch.Tensor]:
+            tensors = super().export_unmerged_lora_tensors(cpu=cpu)
+            k_a = "base_model.model.model.layers.0.self_attn.q_a_proj.lora_A.weight"
+            tensors[k_a] = tensors[k_a].to(torch.bfloat16)
+            return tensors
+
+    mixed_dir = tmp_path / "mixed_dtype_bad"
+    with pytest.raises(Hy41TrainingIntegrationError, match="Mixed LoRA tensor dtypes"):
+        export_unmerged_lora_adapter(
+            _MixedDtypeToyModel(),
+            mixed_dir,
+            adapter_version=2,
+            lora_rank=4,
+            lora_alpha=8.0,
+            base_model_digest=base_digest,
+            config_fingerprint="cfg-fp-test",
+            global_step=2,
+            dtype=None,
+        )
+    assert not (mixed_dir / "adapter_model.safetensors").exists()
 
     # PEFT export manifest loader rejects #1504's distinct schema_version fail-closed.
     with pytest.raises(Hy41TrainingIntegrationError, match="Unsupported adapter manifest schema"):
@@ -648,6 +720,18 @@ def test_hy41_i2_real_verl_mlite_grpo_step_and_negative_controls_gpu(tmp_path: P
         )
         engine = build_verl_mlite_actor_engine(actor_cfg, initialize=True)
         assert_dsv4_verl_engine_isolated()
+
+        # Verify registered HF AutoConfig class is module-scoped (pickle + deepcopy safe for Ray).
+        import copy
+        import pickle
+
+        from transformers import AutoConfig
+
+        hf_cfg = AutoConfig.from_pretrained(str(ckpt_dir))
+        assert pickle.loads(pickle.dumps(hf_cfg)).to_dict() == hf_cfg.to_dict()
+        assert copy.deepcopy(hf_cfg).to_dict() == hf_cfg.to_dict()
+        # Verify #1619 deterministic TF32-off guard remained ON by default on the built model!
+        assert engine.module.deterministic is True
 
         # Multi-prompt GRPO batch (2 prompts x 2 responses = 4 trajectories) split across
         # micro_batch_size=2 (2 real microbatches) to test BOTH per-prompt group normalization
