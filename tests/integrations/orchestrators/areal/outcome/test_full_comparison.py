@@ -336,7 +336,7 @@ def _fake_run(
     gate="PASS",
     matched=True,
     check=None,
-    evals=0,
+    evals=None,
 ) -> None:
     (run_dir / "launch").mkdir(parents=True, exist_ok=True)
     (run_dir / "launch" / "stats.jsonl").write_text("{}\n" * steps)
@@ -368,10 +368,10 @@ def _fake_run(
         (run_dir / "STOP.txt").write_text(stop + "\n")
     if check:
         (run_dir / "check.json").write_text(json.dumps({"verdict": check, "problems": ["x"]}))
-    for k in range(evals):
-        p = run_dir / "eval" / f"b{k % 3}" / f"step_{k:05d}.json"
+    for bench, update in evals or ():
+        p = run_dir / "eval" / bench / f"step_{update:05d}.json"
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({"updates": k, "score": 0.5}))
+        p.write_text(json.dumps({"updates": update, "score": 0.5}))
 
 
 def _run(queue, view, **kwargs):
@@ -410,7 +410,7 @@ def test_start_keeps_the_queue_order_when_called_directly(tmp_path, view):
     queue = fc.Queue(tmp_path)
     fc.init(queue, _plan(view))
     # An arm before its seed's B0: refused, and nothing is recorded.
-    with pytest.raises(SystemExit, match="native cell full_async-B0-s1 has not ended"):
+    with pytest.raises(SystemExit, match="native cell full_async-B0-s1 is pending"):
         fc.start(queue, "full_async-B1-s1")
     assert queue.state()["cells"] == {}
     # A second cell while one is running: refused, also a B0 cell of another seed.
@@ -425,6 +425,75 @@ def test_start_keeps_the_queue_order_when_called_directly(tmp_path, view):
         fc.start(queue, "full_async-B1-s1")
     fc.owner_decision(queue, "full_async-B0-s1", "retain", "test")
     assert fc.start(queue, "full_async-B1-s1")["attempt"] == 1
+
+
+def test_start_out_of_order_needs_force_and_a_reason(tmp_path, view, capsys):
+    queue = fc.Queue(tmp_path)
+    fc.init(queue, _plan(view))
+    base = ["start", "--root", str(tmp_path), "--cell", "full_async-B1-s1"]
+    for extra in ([], ["--force"], ["--reason", "second allocation"]):
+        with pytest.raises(SystemExit):
+            fc.main([*base, *extra])
+    assert queue.state()["cells"] == {}
+    assert fc.main([*base, "--force", "--reason", "second allocation"]) == 0
+    forced = json.loads(capsys.readouterr().out)["forced"]
+    assert forced["reason"] == "second allocation" and "B0-s1 is pending" in forced["over"]
+    assert queue.state()["history"][-1]["forced"] == forced
+    arms = fc.comparison(queue, view, checks=False)["phases"]["full_async"]["seeds"]["1"]["arms"]
+    assert arms["B1"]["attempts"][0]["forced"] == forced
+    # Force never starts a second attempt of a running cell, and an in-order start records nothing.
+    with pytest.raises(SystemExit, match="is running, not pending"):
+        fc.main([*base, "--force", "--reason", "again"])
+    _fake_run(queue.run_dir("full_async-B1-s1"))
+    fc.finish(queue, "full_async-B1-s1", view)
+    assert "forced" not in fc.start(queue, "full_async-B0-s1", "not needed")
+
+
+@pytest.mark.parametrize(
+    "outcome, run",
+    [
+        ("gate_failed", {"gate": "FAIL"}),
+        ("not_matched", {"matched": False}),
+        ("not_trusted", {"check": "NOT_TRUSTED"}),
+        ("timeout", {"status": "timeout", "stop": "stopped: longer than 397 min"}),
+    ],
+)
+def test_a_cell_reports_a_rejected_run_only_after_the_owner_retained_it(
+    tmp_path, view, outcome, run
+):
+    queue = fc.Queue(tmp_path)
+    fc.init(queue, _plan(view))
+    item, attempt = _run(queue, view, **run)
+    assert attempt["outcome"] == outcome
+
+    def cell():
+        report = fc.comparison(queue, view, checks=False)
+        return report["phases"]["full_async"]["seeds"]["1"]["arms"]["B0"]
+
+    assert cell()["state"] == "needs_owner" and cell()["primary"] is None
+    assert cell()["decisions"] == []
+    fc.owner_decision(queue, item["cell"], "retain", "reported")
+    assert cell()["primary"] == item["run_id"] and cell()["decisions"][0]["reason"] == "reported"
+    # Its arms are matched against that run, not against B0's plan, once it has its settings.
+    assert fc.next_item(queue, view)["reference"] is None
+    (queue.run_dir(item["run_id"]) / "run_spec.json").write_text("{}")
+    assert fc.next_item(queue, view)["reference"] == str(queue.run_dir(item["run_id"]))
+
+
+def test_a_seed_whose_native_failed_twice_waits_for_the_owner(tmp_path, view):
+    queue = fc.Queue(tmp_path)
+    fc.init(queue, _plan(view))
+    for _ in range(2):
+        _run(queue, view, status="failed", steps=40)
+    blocked = fc.next_item(queue, view)
+    assert blocked["kind"] == "blocked" and blocked["cell"] == "full_async-B0-s1"
+    assert "failed 2 times" in blocked["note"] and "seed 1" in blocked["note"]
+    with pytest.raises(SystemExit, match="native cell full_async-B0-s1 is exhausted"):
+        fc.start(queue, "full_async-B1-s1")
+    fc.owner_decision(queue, "full_async-B0-s1", "requeue", "node replaced")
+    item, _ = _run(queue, view)
+    assert item["run_id"] == "full_async-B0-s1-a3"
+    assert fc.next_item(queue, view)["reference"] == str(queue.run_dir(item["run_id"]))
 
 
 def test_rerun_policy_one_rerun_cancel_does_not_count(tmp_path, view):
@@ -452,7 +521,9 @@ def test_rerun_policy_one_rerun_cancel_does_not_count(tmp_path, view):
     report = fc.comparison(queue, view, checks=False)
     arms = report["phases"]["full_async"]["seeds"]["1"]["arms"]
     entry = next(v for v in arms.values() if v["cell"] == cell)
-    assert entry["state"] == "exhausted" and entry["primary"] == item["run_id"]
+    assert entry["state"] == "exhausted" and entry["primary"] is None
+    fc.owner_decision(queue, cell, "retain", "failed twice")
+    assert fc.primary_run(queue.state(), cell) == item["run_id"]
     assert [a["outcome"] for a in entry["attempts"]] == [
         "failed",
         "cancelled",
@@ -537,13 +608,24 @@ def test_evaluation_items_follow_their_seed_and_count_files(tmp_path, view):
     assert item["expected_files"] == 3 * 31
     run = queue.run_dir(item["run_id"])
     before = json.loads((run / "run_record.json").read_text())
-    _fake_run(run, evals=93)
-    assert fc.finish_eval(queue, item["run_id"], view)["done"]
+    points = fc.eval_expected(view, 300)
+    # As many files as expected, but two of them of another run: not done.
+    wrong = {("math500", 310), ("aime2024", 320)}
+    _fake_run(run, evals=(points - {("math500", 300), ("gsm8k", 0)}) | wrong)
+    ev = fc.finish_eval(queue, item["run_id"], view)
+    assert not ev["done"] and (ev["files"], ev["expected"]) == (91, 93)
+    assert ev["missing"] == ["gsm8k/step_0", "math500/step_300"]
+    assert ev["unexpected"] == ["aime2024/step_320", "math500/step_310"]
+    assert ev["problem"] == "missing gsm8k/step_0, math500/step_300"
+    shutil.rmtree(run / "eval")
+    _fake_run(run, evals=points)
+    ev = fc.finish_eval(queue, item["run_id"], view)
+    assert ev["done"] and ev["problem"] is None and ev["unexpected"] == []
     # The record written at the end of training now has the scores, and nothing else changed.
     after = json.loads((run / "run_record.json").read_text())
     evals = after.pop("evals")
-    assert {name: len(points) for name, points in evals.items()} == {"b0": 31, "b1": 31, "b2": 31}
-    assert evals["b1"][0] == {"updates": 1, "score": 0.5} and after == before
+    assert {name: len(p) for name, p in evals.items()} == dict.fromkeys(view.benchmark_ids, 31)
+    assert evals["math500"][1] == {"updates": 10, "score": 0.5} and after == before
     nxt = fc.next_item(queue, view)
     assert nxt["kind"] == "eval" and nxt["run_id"] != item["run_id"]
     for _ in range(fc.MAX_EVAL_TRIES):
@@ -554,8 +636,8 @@ def test_evaluation_items_follow_their_seed_and_count_files(tmp_path, view):
 def test_an_unreadable_evaluation_file_is_not_done(tmp_path, view):
     queue = fc.Queue(tmp_path)
     fc.init(queue, _plan(view))
-    item, _ = _run(queue, view, evals=93)
-    broken = queue.run_dir(item["run_id"]) / "eval" / "b0" / "step_00000.json"
+    item, _ = _run(queue, view, evals=fc.eval_expected(view, 300))
+    broken = queue.run_dir(item["run_id"]) / "eval" / "math500" / "step_00000.json"
     broken.write_text('{"updates": 0')
     for tries in range(1, fc.MAX_EVAL_TRIES + 1):
         ev = fc.finish_eval(queue, item["run_id"], view)

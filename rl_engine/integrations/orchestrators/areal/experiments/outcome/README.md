@@ -236,13 +236,18 @@ python -m $FC finish-eval --root "$CMP" --run-id full_async-B0-s1  # after eval_
   B0 with seed 1's B0, where only `*.seed` keys may differ. Differences an arm has by
   construction (B2's `RL_KERNEL_*` preset export) are named in the plan and listed apart.
 - **Order**: `start` follows `next` also when it is called by hand. It refuses a cell while
-  another one is running or waits for its owner, and an arm before its seed's B0 has ended.
+  another one is running or waits for its owner, and an arm before its seed's B0 is done or
+  retained. `--force --reason "..."` overrides this and is recorded with the attempt.
 - **Rerun policy** (protocol `controls.rerun_policy`): a failed run gets one rerun with the same
   seed; a run stopped by hand or by scheduling is replaced without using the rerun; a timeout,
   a strict-gate failure, a mismatch or an untrusted run stops the queue until the owner
-  requeues (optionally with a new limit) or retains it. Every attempt is kept and listed.
+  requeues (optionally with a new limit) or retains it. A B0 that failed twice stops the queue
+  too, because the arms of its seed would have no pair. Every attempt is kept and listed.
+- **Primary run**: `comparison.json` names a cell's `done` attempt, or the last attempt of a cell
+  that the owner retained. Until then `primary` is null, and task 21 does not analyse the cell.
 - **Evaluation**: `run_record.json` is written when the training ends. `finish-eval` adds the
-  scores to it and counts those, so a finished evaluation is one the report can read.
+  scores to it and compares them with the expected (benchmark, update) pairs, so a finished
+  evaluation is one the report can read. Missing and unexpected ones are named.
 - **Records**: `runs/<run id>/manifest.json` per attempt and `comparison.json` (task 21's input)
   with the selection, frozen targets, pairs, attempts and the matched checks. Run ids: `<phase>-<arm>-s<seed>`
   (`B0plus` for B0+), `-a<n>` for attempt n > 1.

@@ -22,9 +22,13 @@ failed run with the same seed; both runs reported):
   ``not_matched``, ``not_trusted``: ``needs_owner``, the queue stops until ``requeue`` or
   ``retain`` (with a reason).
 
+A cell reports its ``done`` attempt, or its last one if the owner retained the cell; until then its
+``primary`` is null. A seed whose B0 failed twice waits for the owner too: its arms have no pair.
+
 ``start`` keeps the order of ``next`` when it is called directly: it refuses while another cell is
-running or waits for its owner, and refuses an arm before its seed's B0 has ended. ``finish-eval``
-adds the evaluation scores to ``run_record.json``, which was captured when the training ended.
+running or waits for its owner, and refuses an arm before its seed's B0 is done or retained.
+``--force --reason`` overrides that and is recorded. ``finish-eval`` adds the evaluation scores to
+``run_record.json``, which was captured when the training ended.
 
 Nothing is deleted: every attempt keeps its run directory and is listed in ``comparison.json``,
 the file task 21 reads. Run directories: ``<root>/runs/<run id>/`` (``run_arm``'s layout plus
@@ -93,6 +97,7 @@ GATE_STOP = re.compile(r"zero-mismatch gate|gate failed", re.I)
 OWNER_OUTCOMES = ("timeout", "gate_failed", "not_matched", "not_trusted")
 MAX_RERUNS = 1
 MAX_EVAL_TRIES = 2
+SETTLED = ("done", "retained")  # cells that report an attempt
 
 
 def _now() -> str:
@@ -389,8 +394,11 @@ def transition(cell: dict[str, Any], outcome: str) -> None:
 # --------------------------------------------------------------------------- work items
 
 
-def _eval_expected_files(view: ProtocolView, steps_completed: int) -> int:
-    return len(view.benchmark_ids) * (steps_completed // view.cadence + 1)
+def eval_expected(view: ProtocolView, steps_completed: int) -> set[tuple[str, int]]:
+    """The (benchmark, update) pairs a run of ``steps_completed`` updates is evaluated at."""
+
+    updates = range(0, steps_completed + 1, view.cadence)
+    return {(bench, update) for bench in view.benchmark_ids for update in updates}
 
 
 def evaluable(attempt: Mapping[str, Any]) -> bool:
@@ -428,6 +436,15 @@ def next_item(queue: Queue, view: ProtocolView) -> dict[str, Any] | None:
         for cell in group:
             info = cell_state(state, cell.cell_id)
             if info["state"] == "pending":
+                native = cell_state(state, cell.native_cell_id)
+                if cell.arm != NATIVE and native["state"] == "exhausted":
+                    return {
+                        "kind": "blocked",
+                        "cell": cell.native_cell_id,
+                        "run_id": native["attempts"][-1]["run_id"],
+                        "note": f"native failed {failures(native['attempts'])} times, so the "
+                        f"arms of seed {cell.seed} have no pair; owner: requeue or retain",
+                    }
                 attempt = len(info["attempts"]) + 1
                 limit = info.get("time_limit_min") or cell.time_limit_min
                 return {
@@ -465,31 +482,46 @@ def next_item(queue: Queue, view: ProtocolView) -> dict[str, Any] | None:
                     "cell": cell.cell_id,
                     "run_id": ended["run_id"],
                     "native_run_id": primary_run(state, cell.native_cell_id),
-                    "expected_files": _eval_expected_files(view, int(ended["steps"])),
+                    "expected_files": len(eval_expected(view, int(ended["steps"]))),
                     "expected_min": cell.eval_expected_min,
                 }
     return None
 
 
 def primary_run(state: Mapping[str, Any], cell_id: str) -> str | None:
-    """The attempt a cell reports: its last attempt that ended (not cancelled)."""
+    """The attempt a cell reports: the done one, or the last one of a cell the owner retained.
 
-    for attempt in reversed(cell_state(state, cell_id)["attempts"]):
+    ``None`` otherwise: a failed gate, a mismatch, a timeout or a second failure is no result
+    until the owner has decided.
+    """
+
+    info = cell_state(state, cell_id)
+    if info["state"] not in SETTLED:
+        return None
+    for attempt in reversed(info["attempts"]):
         if attempt.get("outcome") not in (None, "cancelled"):
             return str(attempt["run_id"])
     return None
 
 
 def reference_dir(queue: Queue, state: Mapping[str, Any], cell: Cell) -> str | None:
-    """The completed B0 run of the cell's phase and seed, else ``None`` (B0's plan)."""
+    """The B0 run of the cell's phase and seed (done or retained), else ``None`` (B0's plan)."""
 
     if cell.arm == NATIVE:
         return None
-    info = cell_state(state, cell.native_cell_id)
-    if info["state"] != "done":
+    native = native_run_dir(queue, state, cell.native_cell_id)
+    return None if native is None else str(native)
+
+
+def native_run_dir(queue: Queue, state: Mapping[str, Any], cell_id: str) -> Path | None:
+    run = primary_run(state, cell_id)
+    if run is None:
         return None
-    run = primary_run(state, cell.native_cell_id)
-    return None if run is None else str(queue.run_dir(run))
+    path = queue.run_dir(run)
+    # A retained run may have stopped before it wrote the settings the matched check reads.
+    if cell_state(state, cell_id)["state"] != "done" and not (path / "run_spec.json").is_file():
+        return None
+    return path
 
 
 def start_problem(queue: Queue, state: Mapping[str, Any], cell: Cell) -> str | None:
@@ -501,17 +533,22 @@ def start_problem(queue: Queue, state: Mapping[str, Any], cell: Cell) -> str | N
     for other in queue.cells():
         if (busy := cell_state(state, other.cell_id)["state"]) in ("running", "needs_owner"):
             return f"{cell.cell_id} cannot start: {other.cell_id} is {busy}"
-    if cell.arm != NATIVE and cell_state(state, cell.native_cell_id)["state"] == "pending":
-        return f"{cell.cell_id} cannot start: its native cell {cell.native_cell_id} has not ended"
+    native = cell_state(state, cell.native_cell_id)["state"]
+    if cell.arm != NATIVE and native not in SETTLED:
+        return f"{cell.cell_id} cannot start: its native cell {cell.native_cell_id} is {native}"
     return None
 
 
-def start(queue: Queue, cell_id: str) -> dict[str, Any]:
+def start(queue: Queue, cell_id: str, force_reason: str | None = None) -> dict[str, Any]:
+    """Start the next attempt; ``force_reason`` overrides the order, not the cell's own state."""
+
     cell = queue.cell(cell_id)
     with queue.locked() as state:
-        if problem := start_problem(queue, state, cell):
-            raise SystemExit(f"[full] {problem}")
         info = cell_state(state, cell_id)
+        problem = start_problem(queue, state, cell)
+        if problem and not (force_reason and info["state"] == "pending"):
+            raise SystemExit(f"[full] {problem}")
+        forced = {"forced": {"reason": force_reason, "over": problem}} if problem else {}
         attempt = len(info["attempts"]) + 1
         rid = full_plan.run_id(cell.phase, cell.arm, cell.seed, attempt)
         if queue.run_dir(rid).exists():
@@ -523,11 +560,12 @@ def start(queue: Queue, cell_id: str) -> dict[str, Any]:
                 "started": _now(),
                 "counts_as": next_counts_as(info["attempts"]),
                 "time_limit_min": info.get("time_limit_min") or cell.time_limit_min,
+                **forced,
             }
         )
         info["state"] = "running"
         state.setdefault("cells", {})[cell_id] = info
-        _history(state, "start", cell=cell_id, run_id=rid)
+        _history(state, "start", cell=cell_id, run_id=rid, **forced)
     write_manifest(queue, rid)
     return info["attempts"][-1]
 
@@ -565,41 +603,50 @@ def finish(queue: Queue, run_id: str, view: ProtocolView) -> dict[str, Any]:
     return attempt
 
 
-def refresh_evals(run_dir: Path) -> tuple[int, str | None]:
-    """Put the evaluation scores into ``run_record.json``: (scores, why a file is unreadable).
+def refresh_evals(run_dir: Path) -> tuple[set[tuple[str, int]], str | None]:
+    """Put the evaluation scores into ``run_record.json``: (benchmark, update) pairs, problem.
 
-    Only ``evals`` changes. The number is that of the record, so the queue never calls an
+    Only ``evals`` changes. The pairs are those of the record, so the queue never calls an
     evaluation done that the report cannot see.
     """
 
     try:
         evals = capture.read_evals(run_dir / "eval")
     except (KeyError, TypeError, ValueError) as exc:
-        return 0, f"unreadable evaluation file: {type(exc).__name__}: {exc}"
+        return set(), f"unreadable evaluation file: {type(exc).__name__}: {exc}"
     record = _read(run_dir / "run_record.json")
     if record is None:
-        return 0, "no run_record.json"
+        return set(), "no run_record.json"
     _write(run_dir / "run_record.json", {**record, "evals": evals})
-    return sum(len(points) for points in evals.values()), None
+    return {(bench, point["updates"]) for bench, points in evals.items() for point in points}, None
+
+
+def _eval_names(pairs: set[tuple[str, int]]) -> list[str]:
+    return [f"{bench}/step_{update}" for bench, update in sorted(pairs)]
 
 
 def finish_eval(queue: Queue, run_id: str, view: ProtocolView) -> dict[str, Any]:
     with queue.locked() as state:
         cell, index = _cell_of_run(queue, state, run_id)
         attempt = cell_state(state, cell.cell_id)["attempts"][index]
-        expected = _eval_expected_files(view, int(attempt.get("steps") or 0))
-        files, problem = refresh_evals(queue.run_dir(run_id))
+        expected = eval_expected(view, int(attempt.get("steps") or 0))
+        found, problem = refresh_evals(queue.run_dir(run_id))
+        missing = _eval_names(expected - found)
+        if problem is None and missing:
+            problem = f"missing {', '.join(missing[:3])}" + (", ..." if missing[3:] else "")
         ev = dict(state.setdefault("evals", {}).get(run_id) or {})
         ev.update(
-            files=files,
+            files=len(expected & found),
             problem=problem,
-            expected=expected,
+            missing=missing,
+            unexpected=_eval_names(found - expected),
+            expected=len(expected),
             tries=int(ev.get("tries") or 0) + 1,
-            done=files >= expected,
+            done=not missing,
             at=_now(),
         )
         state["evals"][run_id] = ev
-        _history(state, "eval", run_id=run_id, files=files, expected=expected)
+        _history(state, "eval", run_id=run_id, files=ev["files"], expected=ev["expected"])
     write_manifest(queue, run_id)
     write_comparison(queue, view)
     return ev
@@ -800,12 +847,11 @@ def matched_checks(queue: Queue, view: ProtocolView) -> dict[str, Any]:
         per_seed: dict[str, Any] = {}
         natives: dict[int, Path] = {}
         for seed in seeds:
-            native_cell = full_plan.run_id(phase, NATIVE, seed)
-            native = primary_run(state, native_cell)
-            if native is None or cell_state(state, native_cell)["state"] != "done":
+            native = native_run_dir(queue, state, full_plan.run_id(phase, NATIVE, seed))
+            if native is None:
                 per_seed[str(seed)] = {"native": None, "arms": {}}
                 continue
-            natives[seed] = queue.run_dir(native)
+            natives[seed] = native
             arms: dict[str, Any] = {}
             for cell in cells:
                 if cell.seed != seed or cell.arm == NATIVE:
@@ -818,7 +864,7 @@ def matched_checks(queue: Queue, view: ProtocolView) -> dict[str, Any]:
                     plan["expected_differences"].get(cell.arm, []),
                 )
                 arms[cell.arm] = _brief(result)
-            per_seed[str(seed)] = {"native": native, "arms": arms}
+            per_seed[str(seed)] = {"native": native.name, "arms": arms}
         cross: dict[str, Any] = {}
         if seeds and seeds[0] in natives:
             first = seeds[0]
@@ -846,6 +892,7 @@ def comparison(queue: Queue, view: ProtocolView, *, checks: bool = True) -> dict
             "cell": cell.cell_id,
             "state": info["state"],
             "primary": primary_run(state, cell.cell_id),
+            "decisions": info.get("decisions") or [],
             "attempts": [
                 {
                     k: a.get(k)
@@ -857,7 +904,9 @@ def comparison(queue: Queue, view: ProtocolView, *, checks: bool = True) -> dict
                         "reason",
                         "status",
                         "steps",
+                        "forced",
                     )
+                    if k != "forced" or k in a
                 }
                 | {
                     "evaluated": bool(
@@ -1004,6 +1053,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--shell", action="store_true", help="T20_*=... lines for eval in bash")
     p = add("start", "start the next attempt of a cell")
     p.add_argument("--cell", required=True)
+    p.add_argument("--force", action="store_true", help="start out of order; needs --reason")
+    p.add_argument("--reason", help="why the order does not apply (recorded)")
     p = add("launch", "run one attempt (inside the job)")
     p.add_argument("--run-id", required=True)
     p.add_argument("--reference-tree", type=Path)
@@ -1049,7 +1100,9 @@ def main(argv: list[str] | None = None) -> int:
         print(_shell(item) if args.shell else json.dumps(item, indent=2, sort_keys=True))
         return EXIT_BLOCKED if item["kind"] in ("blocked", "running") else 0
     if args.command == "start":
-        print(json.dumps(start(queue, args.cell), sort_keys=True))
+        if args.force != bool(args.reason):
+            raise SystemExit("[full] --force and --reason go together")
+        print(json.dumps(start(queue, args.cell, args.reason), sort_keys=True))
         return 0
     if args.command == "launch":
         rest = list(args.passthrough)
@@ -1095,6 +1148,7 @@ __all__ = [
     "apply_expected",
     "classify",
     "comparison",
+    "eval_expected",
     "finish",
     "finish_eval",
     "gate",
