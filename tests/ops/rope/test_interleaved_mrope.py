@@ -143,21 +143,21 @@ def test_positions(device):
             *cameras_missing,
         ]
     )
-    wide = torch.ones(3, 45, dtype=torch.bool)  # images that are not square, at 2 and 30
+    wide = torch.ones(3, 45, dtype=torch.bool)  # images that are not square, one of one row
     wide[1, 2:26] = False
     wide[2, 30:42], wide[2, :2] = False, False
-    cases = [(prefix, _IMAGES), (wide, ((30, 6, 2), (2, 4, 6)))]
+    cases = [(prefix, _IMAGES), (wide, ((30, 6, 2), (2, 4, 6), (42, 1, 3)))]
     for valid, images in cases:
         positions, following = ops.mrope_prefix_positions(valid.to(device), images)
         expected = _reference_positions(valid, images)
         assert positions.dtype == following.dtype == torch.int64
         assert torch.equal(positions.cpu(), expected[0])
         assert torch.equal(following.cpu(), expected[1])
-        suffix = ops.mrope_next_positions(following, 51)
-        assert suffix.dtype == torch.int64 and suffix.device == following.device
-        assert torch.equal(
-            suffix.cpu(), (expected[1][:, None] + torch.arange(51)).expand(3, -1, -1)
-        )
+        for tokens in (1, 51):
+            suffix = ops.mrope_next_positions(following, tokens)
+            assert suffix.dtype == torch.int64 and suffix.device == following.device
+            counted = expected[1][:, None] + torch.arange(tokens)
+            assert torch.equal(suffix.cpu(), counted.expand(3, -1, -1))
     following = ops.mrope_prefix_positions(prefix.to(device), _IMAGES)[1]
     # Neither 286, which counts padding, nor the number of valid tokens.
     assert following[:3].tolist() == [118, 96, 21]
@@ -338,6 +338,7 @@ def _table_case(error, message, positions=_POSITIONS, **kwargs):
         _table_case(ValueError, "sections", sections=(0, 0, 0)),
         _table_case(ValueError, "sections", sections=(0, 32, 32)),
         _table_case(ValueError, "sections", sections=(24, 4, 36)),
+        _table_case(ValueError, "sections", sections=(24, 36, 4)),
         _table_case(ValueError, "sections", sections=None),
         _table_case(TypeError, "frequency_dtype", frequency_dtype=torch.float64),
         _table_case(TypeError, "frequency_dtype", frequency_dtype=None),
