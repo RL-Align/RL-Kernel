@@ -21,10 +21,12 @@ from rl_engine.models.wan import load_checkpoint_profile, require_fixture
 from rl_engine.models.wan.condition_record import VaceTrajectory, sample_digest, tensor_digest
 from rl_engine.validation.common.native_limits import grade, limits_from_errors, pair_errors
 from rl_engine.validation.models import vace_native_inputs as native
+from rl_engine.validation.models.vace_native_kernels import KERNEL_ERRORS
 
 FIXTURES = ("vace-recipe", "vace-noref", "vace-long")
 VAE_SHA256 = "d6e524b3fffede1787a74e81b30976dce5400c4439ba64222168e607ed19e793"
 WIDTH, TOKENS = 12, 24
+JOINED = json.loads(KERNEL_ERRORS.read_bytes())
 COMMITTED_LIMITS = Path(__file__).parents[3] / "docs/validation/vace-native-limits.json"
 
 
@@ -967,7 +969,9 @@ def check_limits_file(path):
     limits = native.load_limits(path)
     assert path.read_bytes() == native._json(limits), "not the output of build_limits"
     fields = {"schema", "checkpoint_id", "identity", "weights_sha256", "adapter_sha256", "kernels"}
-    assert limits.keys() == fields | {"cases", "base", "adapter"}
+    joined = "cards" in limits
+    cards = {"cards", "kernel_errors_sha256"} if joined else set()
+    assert limits.keys() == fields | {"cases", "base", "adapter"} | cards
     assert limits["checkpoint_id"] == "wan2.1-vace-1.3b"
     backends = {"bf16": "flash", "fp32": "efficient"}
     calls = {f"{x}/{way}": b for x, b in backends.items() for way in ("forward", "backward")}
@@ -988,7 +992,8 @@ def check_limits_file(path):
                     places.setdefault(name, set()).add(f"{case_id}/{position.split('/pass-')[0]}")
         assert limits[kind].keys() == places.keys(), f"{kind}: other tensors"
         for name, entry in limits[kind].items():
-            assert entry.keys() == {"largest", "at", "spread", "inputs", "limit"}
+            maximum = {"maximum"} if joined else set()
+            assert entry.keys() == {"largest", "at", "spread", "inputs", "limit"} | maximum
             assert entry["inputs"] == len(places[name]) and {*entry["at"]} <= places[name], name
             for i, largest in enumerate(entry["largest"]):
                 assert 0 <= entry["spread"][i] <= largest, name
@@ -1042,7 +1047,7 @@ def test_other_edits_of_the_limits_file_are_found(limits_file, path, value):
 
 # Largest BF16-FP32 errors (relative L2, max/RMS) of the recorded set and their inputs. A script
 # without rl_engine computed them from the stored tensors. Only for names whose errors are the same
-# in all processes and whose tensors the files hold for all inputs.
+# in all processes and whose tensors the files hold for all inputs. The recorded kernel is flash.
 STORED_ERRORS = {
     ("base", "velocity"): (
         (0.0476812, "long-seed135301/step-00/negative"),
@@ -1082,10 +1087,13 @@ STORED_ERRORS = {
 def check_stored_errors(limits):
     for (kind, name), expected in STORED_ERRORS.items():
         entry = limits[kind][name]
-        for i, (error, place) in enumerate(expected):
-            assert entry["at"][i] == place, f"{kind} {name}"
-            assert entry["largest"][i] == pytest.approx(error, rel=1e-5), f"{kind} {name}"
-            assert entry["limit"][i] == pytest.approx(2 * error, rel=1e-5), f"{kind} {name}"
+        flash = JOINED["cards"][limits["identity"]["gpu"]][kind][name]["flash"]
+        found = [entry["largest"][0], entry["at"][0]], flash
+        for (error, place), (value, at) in zip(expected, found, strict=True):
+            assert at == place, f"{kind} {name}"
+            assert value == pytest.approx(error, rel=1e-5), f"{kind} {name}"
+        assert entry["largest"][1] >= flash[0], f"{kind} {name}"
+        assert entry["limit"] == [2 * x for x in entry["largest"]], f"{kind} {name}"
 
 
 def test_the_committed_limits_are_twice_the_errors_of_the_stored_tensors():
@@ -1095,13 +1103,14 @@ def test_the_committed_limits_are_twice_the_errors_of_the_stored_tensors():
 @pytest.mark.parametrize("kind, name", STORED_ERRORS)
 @pytest.mark.parametrize("measure", [0, 1])
 def test_a_limit_and_its_error_edited_together_are_found(tmp_path, kind, name, measure):
-    """``load_limits`` accepts such a file, because the limit still is twice the error."""
+    """``load_limits`` accepts such a relative L2, because the limit still is twice the error."""
     limits = json.loads(COMMITTED_LIMITS.read_bytes())
     for field in ("largest", "limit"):
         limits[kind][name][field][measure] *= 1.01
     path = tmp_path / "limits.json"
     path.write_bytes(native._json(limits))
-    with pytest.raises(AssertionError, match=f"{kind} {name}"):
+    error = (AssertionError, ValueError)[measure]
+    with pytest.raises(error, match=f"{kind} {name}"):
         check_stored_errors(native.load_limits(path))
 
 

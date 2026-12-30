@@ -60,6 +60,7 @@ from rl_engine.validation.common.native_limits import (
     measure_errors,
     pair_errors,
 )
+from rl_engine.validation.models.vace_native_kernels import NATIVE_KERNELS, join_limits
 
 SCHEMA = "wan-vace-native-inputs.v1"
 METRICS_SCHEMA, LIMITS_SCHEMA = "wan-vace-native-metrics.v1", "wan-vace-native-limits.v1"
@@ -79,7 +80,6 @@ MANIFEST = "manifest.json"
 _LORA_MODULES = tuple(f"attn{i}.{m}" for i in (1, 2) for m in ("to_q", "to_k", "to_v", "to_out.0"))
 _ENCODING = ("run_id", "prompt_sha256", "negative_prompt_sha256", "reference_image_sha256")
 _NOTES = ".cache/huggingface/download"
-NATIVE_KERNELS = ("flash", "efficient", "cudnn")
 _QUERY = {torch.bfloat16: "c10::BFloat16", torch.float32: "float"}
 _TF32 = ("matmul_allow_tf32", "cudnn_allow_tf32")
 _RUN_FIELDS = {
@@ -991,7 +991,8 @@ def build_limits(cases: Sequence[NativeInputs]) -> dict[str, Any]:
     One limit for each tensor name, over all steps, branches, passes, processes and fixtures:
     twice the largest error of ``diffusers_bf16`` against ``diffusers_fp32``. ``None`` if twice the
     relative L2 error is 1 or more. ``spread`` is the largest change of an error between processes
-    or passes on one input.
+    or passes on one input. For the published cases :func:`join_limits` adds the other kernels and
+    cards to the largest error over RMS.
     """
     ids = sorted(case.layout.fixture_id for case in cases)
     checkpoint_id = CHECKPOINTS[ids[0]] if ids else None
@@ -1038,7 +1039,7 @@ def build_limits(cases: Sequence[NativeInputs]) -> dict[str, Any]:
                     for name, pair in names.items():
                         errors.setdefault(name, {}).setdefault(place, []).append(pair)
         result[kind] = {name: _limit(name, places) for name, places in sorted(errors.items())}
-    return result
+    return join_limits(result)
 
 
 def _limit(name: str, places: Mapping[str, list[Sequence[float]]]) -> dict[str, Any]:
@@ -1069,8 +1070,9 @@ def _kernels(runs: Sequence[tuple[str, Mapping[str, Any]]]) -> dict[str, str]:
 def load_limits(path: str | Path) -> dict[str, Any]:
     """Read a limits file, and refuse a limit that is not twice its largest error.
 
-    That is a check of the file alone: it accepts ``largest`` and ``limit`` edited together. The
-    full check is :func:`check_limits`, which needs the recorded cases.
+    The limits of the published cases must also have the largest errors over RMS of
+    ``vace_native_kernels.json``. A relative L2 that is edited together with its limit is accepted.
+    The full check is :func:`check_limits`, which needs the recorded cases.
     """
     limits = json.loads(Path(path).read_bytes())
     _require(limits.get("schema") == LIMITS_SCHEMA, "another limits schema")
@@ -1082,6 +1084,11 @@ def load_limits(path: str | Path) -> dict[str, Any]:
                 limit is None or tuple(limit) == expected[name]
             )
             _require(same, f"{kind} {name}: {limit} is not twice the largest error")
+    joined = join_limits(limits)
+    wrong = sorted(k for k in joined.keys() | limits.keys() if joined.get(k) != limits.get(k))
+    for kind in ("base", "adapter"):
+        wrong += [f"{kind} {k}" for k, v in joined[kind].items() if v != limits[kind][k]]
+    _require(not wrong, f"the kernel errors give other limits: {wrong}")
     return limits
 
 
@@ -1115,6 +1122,10 @@ def compare_velocity(
     pipeline made, a run that is used twice, an unknown kernel, a reference of another program or
     with TF32, or limits of another card. The result must come from BF16 weights and BF16
     attention, because the limits belong to BF16.
+
+    Limits with ``cards`` accept each of these cards and each of ``NATIVE_KERNELS`` for ``native``.
+    All three results must come from the same card, and a tensor without data of that card is
+    refused. Of the references, only what ``cards`` states of a card is checked.
 
     Not checked for ``actual``: driver, CUDA and package versions, ``flags`` such as TF32, which
     attention backend it used, and whether it ran in the process of a reference. Its ``run`` is
@@ -1157,6 +1168,8 @@ def _compare(
     adapter = native.inputs.get("adapter", "none")
     base = "none" if adapter == "none" else limits["adapter_sha256"]
     conditions = {case["condition_sha256"] for case in limits["cases"].values()}
+    cards, gpu = limits.get("cards", {}), native.run["identity"].get("gpu")
+    identity = cards.get(gpu, limits["identity"])
     for name, result in results.items():
         _require(result.kind == kind, f"{name} has {result.kind}, not {kind}")
         other = sorted(
@@ -1189,16 +1202,23 @@ def _compare(
                 _require(same, f"{name}: the {direction} query is {kernel['query_dtype']}")
                 if name != "actual":
                     place = f"{'fp32' if name == 'fp32' else 'bf16'}/{direction}"
-                    same = kernel["backend"] == limits["kernels"][place]
+                    joined = cards and name == "native"
+                    same = kernel["backend"] in (
+                        NATIVE_KERNELS if joined else (limits["kernels"][place],)
+                    )
                     _require(same, f"{name}: the limits belong to another {direction} kernel")
-        for key in ("gpu", "sm") if name == "actual" else limits["identity"]:
-            same = run["identity"].get(key) == limits["identity"].get(key)
-            _require(same, f"{name}: the limits belong to another {key}")
+        for key in ("gpu", "sm") if name == "actual" else identity:
+            found, expected = run["identity"].get(key), identity[key]
+            if key == "versions" and gpu != limits["identity"]["gpu"]:
+                found = {package: found.get(package) for package in expected}
+            _require(found == expected, f"{name}: the limits belong to another {key}")
         for key, value in result.tensors.items():
             allowed = (torch.bfloat16, torch.float32) if name == "actual" else (weights,)
             _require(value.dtype in allowed, f"{name}: {key} is {value.dtype}")
         same = result.tensors.keys() == native.tensors.keys()
         _require(same and bool(result.tensors), f"{name} has other tensors")
+    backends = {kernel["backend"] for kernel in native.run["kernels"].values() if kernel}
+    _require(len(backends) == 1, "native: forward and backward have different kernels")
     _require(adapter == base, "the limits belong to another adapter")
     condition = native.run["condition_sha256"]
     _require(condition in conditions, "the limits do not cover this condition")
@@ -1210,6 +1230,9 @@ def _compare(
     entries = limits["base" if adapter == "none" else "adapter"]
     missing = sorted(native.tensors.keys() - entries.keys())
     _require(not missing, f"the limits do not have {missing}")
+    if cards:
+        missing = sorted(k for k in native.tensors if gpu in entries[k]["maximum"]["no_data"])
+        _require(not missing, f"the limits have no data of {gpu} for {missing}")
     return Comparison(
         {
             name: grade(actual.tensors[name], value, fp32.tensors[name], entries[name]["limit"])

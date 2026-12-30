@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Errors of native BF16 with each attention kernel of torch, on the recorded inputs of Wan VACE."""
+"""Errors of native BF16 with each attention kernel of torch, on the recorded inputs of Wan VACE.
+
+``measure`` runs the kernels, ``merge`` collects its processes in one file, and ``join`` writes
+``rl_engine/validation/models/vace_native_kernels.json`` from that file, the published cases and the
+errors that Andzy324 measured on the B200.
+"""
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
+import json
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -15,8 +21,23 @@ import torch
 
 from rl_engine.validation.common.native_limits import Errors, pair_errors
 from rl_engine.validation.models import vace_native_inputs as contract
+from rl_engine.validation.models import vace_native_kernels as joined
 from rl_engine.validation.models.native_reference import environment
 from tools.validation.models import vace_native_inputs as recorder
+
+B200_SOURCE = {
+    "repository": "Andzy324/RL-Kernel",
+    "revision": "f29f55d2df6e7583adb6175ca84c1633c90326f9",
+    "file": "evidence/vace/native-errors.json",
+    "sha256": "dd650dd615d5e622219f4b3a6805fe0756fda6c82fc5313a65e6ee894c32db6a",
+}
+# The file withholds the card. Issue #1353 names it, with torch 2.14.0+cu130 and Diffusers 0.43.0.
+B200_IDENTITY = {
+    "gpu": "NVIDIA B200",
+    "sm": [10, 0],
+    "cuda": "13.0",
+    "versions": {"torch": "2.14.0", "diffusers": "0.43.0"},
+}
 
 
 def measure_calls(
@@ -145,15 +166,133 @@ def measure(args: argparse.Namespace) -> None:
         )
 
 
+def check_kernel_runs(metrics: Mapping[str, Any], case: contract.NativeInputs, kernel: str) -> None:
+    """The runs are repeats with ``kernel``, on the card and with the weights of the case."""
+    contract.check_metrics(metrics, case.layout, case.manifest["condition_sha256"])
+    published = next(iter(case.metrics()["processes"].values()))["runs"]
+    for process in metrics["processes"].values():
+        for key, run in process["runs"].items():
+            for name in ("identity", "weights_sha256", "adapter_sha256"):
+                if run[name] != published[key][name]:
+                    raise ValueError(f"{case.layout.case_id} {kernel} {key}: another {name}")
+            expected = kernel if key.startswith("diffusers_bf16") else "efficient"
+            found = {call["backend"] for call in run["kernels"].values() if call}
+            if found != {expected}:
+                raise ValueError(f"{case.layout.case_id} {kernel} {key}: ran with {found}")
+
+
+def merge(args: argparse.Namespace) -> None:
+    """Collect all processes of ``measure``, for each case and kernel as in ``metrics.json``."""
+    result: dict[str, dict[str, Any]] = {}
+    for fixture in contract.CHECKPOINTS:
+        case = contract.load_native_inputs(args.set, fixture)
+        name = case.layout.case_id
+        parts = [
+            json.loads(x.read_bytes()) for x in sorted(args.runs.glob(f"*/{name}.kernels.json"))
+        ]
+        result[name] = {}
+        for kernel in contract.NATIVE_KERNELS:
+            result[name][kernel] = metrics = {
+                "schema": contract.METRICS_SCHEMA,
+                "condition_sha256": case.manifest["condition_sha256"],
+                "processes": {part["process_id"]: part["kernels"][kernel] for part in parts},
+                "report": {},
+            }
+            if len(metrics["processes"]) != len(parts):
+                raise ValueError(f"{name}: a process is there twice")
+            check_kernel_runs(metrics, case, kernel)
+    with args.out.open("x") as file:
+        file.write(json.dumps({"cases": result}, indent=1, sort_keys=True) + "\n")
+
+
+def largest_errors(
+    runs: Iterable[tuple[str, str, Mapping[str, Mapping[str, Mapping[str, Any]]]]],
+) -> dict[str, dict[str, Any]]:
+    """The largest error over RMS of each tensor and kernel, and its input.
+
+    ``runs`` has the case, the kernel and the ``errors`` of each process.
+    """
+    result: dict[str, dict[str, Any]] = {"base": {}, "adapter": {}}
+    for case_id, kernel, errors in runs:
+        for kind, positions in errors.items():
+            for position, pairs in positions.items():
+                place = f"{case_id}/{position.split('/pass-')[0]}"
+                for name, (_, value) in pairs.items():
+                    row = result[kind].setdefault(name, {})
+                    if kernel not in row or value > row[kernel][0]:
+                        row[kernel] = [value, place]
+    return result
+
+
+def b200_errors(path: Path, recipe: contract.NativeInputs) -> dict[str, dict[str, Any]]:
+    """The errors of the B200, with ``None`` for each tensor that it has no data for."""
+    if contract.file_sha256(path) != B200_SOURCE["sha256"]:
+        raise ValueError(f"{path} is not the pinned file of the B200")
+    source = json.loads(path.read_bytes())
+    if source["manifest_sha256"] != contract.file_sha256(recipe.case / contract.MANIFEST):
+        raise ValueError("the errors of the B200 belong to another case")
+    found = largest_errors(
+        (
+            recipe.layout.case_id,
+            kernel,
+            {kind: {f"step-{step}": x for step, x in kinds[kind].items()} for kind in kinds},
+        )
+        for kernel, kinds in source["errors"].items()
+    )
+    expected = {k: set().union(*v.values()) for k, v in recipe.layout.errors.items()}
+    return {
+        kind: {name: found[kind].get(name) for name in names | found[kind].keys()}
+        for kind, names in expected.items()
+    }
+
+
+def join(args: argparse.Namespace) -> None:
+    """Write the largest errors of both cards; ``build_limits`` takes the limits from them."""
+    cases = {name: contract.load_native_inputs(args.set, name) for name in contract.CHECKPOINTS}
+    source = json.loads(args.errors.read_bytes())["cases"]
+    published, runs = {}, []
+    for case in cases.values():
+        name, metrics = case.layout.case_id, case.metrics()
+        published[name] = case.manifest["files"][contract.METRICS]["sha256"]
+        runs += [(name, "flash", process["errors"]) for process in metrics["processes"].values()]
+        identity = next(iter(metrics["processes"].values()))["runs"]["diffusers_bf16"]["identity"]
+        for kernel in contract.NATIVE_KERNELS:
+            check_kernel_runs(source[name][kernel], case, kernel)
+            processes = source[name][kernel]["processes"].values()
+            runs += [(name, kernel, process["errors"]) for process in processes]
+    sources = [{"file": f"{name}/metrics.json", "sha256": x} for name, x in published.items()]
+    sources += [{"file": args.errors.name, "sha256": contract.file_sha256(args.errors)}]
+    errors = {
+        "schema": joined.SCHEMA,
+        "cases": published,
+        "cards": {
+            identity["gpu"]: {"identity": identity, "sources": sources, **largest_errors(runs)},
+            B200_IDENTITY["gpu"]: {
+                "identity": B200_IDENTITY,
+                "sources": [B200_SOURCE],
+                **b200_errors(args.b200, cases["vace-recipe"]),
+            },
+        },
+    }
+    joined.check_kernel_errors(errors)
+    args.out.write_bytes(joined.kernel_errors_json(errors))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
-    command = commands.add_parser("measure", help=measure.__doc__)
-    command.set_defaults(function=measure)
-    for name in ("--model", "--set", "--out"):
-        command.add_argument(name, type=Path, required=True)
-    fixtures = recorder.FIXTURES
-    command.add_argument("--fixtures", nargs="+", choices=fixtures, default=fixtures)
+    for function, names in (
+        (measure, ("--model", "--set", "--out")),
+        (merge, ("--set", "--runs", "--out")),
+        (join, ("--set", "--errors", "--b200", "--out")),
+    ):
+        command = commands.add_parser(function.__name__, help=function.__doc__)
+        command.set_defaults(function=function)
+        for name in names:
+            command.add_argument(name, type=Path, required=True)
+        if function is measure:
+            fixtures = recorder.FIXTURES
+            command.add_argument("--fixtures", nargs="+", choices=fixtures, default=fixtures)
     args = parser.parse_args()
     with torch.no_grad():
         args.function(args)
