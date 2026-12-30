@@ -330,6 +330,29 @@ def test_zero_value_heads_and_tokens_without_a_sequence_are_rejected(family):
             )
 
 
+BAD_PACKING = [
+    ([0, 2], [0], "span"),  # one token: the kernel would read a second one
+    ([1, 1], [0], "span"),
+    ([0, 2, 1], [0, 1], "nondecreasing"),
+    ([0, 1], [2], "inside the state bank"),
+    ([0, 1], [-1], "inside the state bank"),
+    ([0, 1, 1], [0, 0], "unique"),
+]
+
+
+@pytest.mark.parametrize("interval", [0, 16])  # 16: the checkpoints are sized from the bounds
+@pytest.mark.parametrize(("bounds", "slots", "message"), BAD_PACKING)
+def test_binding_checks_bounds_and_slots_before_the_launch(bounds, slots, message, interval):
+    reason = _family_skip("cuda")
+    if reason:
+        pytest.skip(reason)
+    q, k, v, g, beta, state, _, _ = _make([1], bank=2)
+    cu = torch.tensor(bounds, dtype=torch.int32, device=DEV)
+    slot = torch.tensor(slots, dtype=torch.int64, device=DEV)
+    with pytest.raises(RuntimeError, match=message):
+        _C.gdn_recurrence_token_serial(q, k, v, g, beta, state, cu, slot, False, interval)
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
 def test_triton_runs_on_the_device_of_its_inputs():
     reason = _family_skip("triton")

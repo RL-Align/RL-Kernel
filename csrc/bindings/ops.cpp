@@ -4,6 +4,8 @@
 #include <torch/extension.h>
 #include <cuda_bf16.h>
 
+#include "gdn_packing.h"
+
 // Fused LogP Declarations
 torch::Tensor fused_logp_forward(torch::Tensor logits, torch::Tensor token_ids);
 #if !defined(USE_ROCM) && !defined(KERNEL_ALIGN_WITH_ROCM)
@@ -495,31 +497,6 @@ static void gdn_check_on(const torch::Tensor& x, const torch::Device& device, co
   TORCH_CHECK(x.device() == device, name, " must be on the device of the first input");
 }
 
-// cu_seqlens int32 [N + 1] spanning [0, T], slots int64 [N] inside a bank of `bank` slots. Returns
-// the longest sequence.
-static int64_t gdn_check_packing(const torch::Tensor& cu_seqlens, const torch::Tensor& slots,
-                                 int64_t tokens, int64_t bank) {
-  TORCH_CHECK(cu_seqlens.scalar_type() == torch::kInt32 && cu_seqlens.dim() == 1 &&
-              slots.scalar_type() == torch::kInt64 && slots.dim() == 1 &&
-              slots.size(0) + 1 == cu_seqlens.size(0), "cu_seqlens int32 [N + 1], slots int64 [N]");
-  const auto bounds = cu_seqlens.cpu();
-  const int* b = bounds.data_ptr<int>();
-  TORCH_CHECK(b[0] == 0 && b[slots.size(0)] == tokens, "cu_seqlens must span [0, T]");
-  int64_t max_len = 0;
-  for (int64_t i = 0; i < slots.size(0); ++i) {
-    TORCH_CHECK(b[i + 1] >= b[i], "cu_seqlens must be nondecreasing");
-    max_len = std::max<int64_t>(max_len, b[i + 1] - b[i]);
-  }
-  if (slots.size(0) > 0) {
-    TORCH_CHECK(slots.min().item<int64_t>() >= 0 && slots.max().item<int64_t>() < bank,
-                "slots must be inside the state bank");
-    // two sequences on one slot would race on its new state
-    const auto unique = std::get<0>(at::_unique(slots, /*sorted=*/false));
-    TORCH_CHECK(unique.size(0) == slots.size(0), "slots must be unique");
-  }
-  return max_len;
-}
-
 // Deterministic backward of the token-serial recurrence (RFC #954 row 21). Needs the checkpoints of
 // gdn_recurrence_token_serial(..., ckpt_interval). v and dout are widened to FP32 by the caller.
 // Returns {dq_hv, dk_hv [T, HV, K] (per value head), dv [T, HV, V], dg, dbeta [T, HV], dstate
@@ -712,15 +689,12 @@ std::vector<torch::Tensor> gdn_recurrence_token_serial(
               slots.scalar_type() == torch::kInt64 && slots.dim() == 1 &&
               slots.size(0) + 1 == cu_seqlens.size(0), "cu_seqlens int32 [N + 1], slots int64 [N]");
   TORCH_CHECK(q.size(0) == 0 || slots.size(0) > 0, "tokens need at least one sequence");
+  const int64_t max_len = gdn_check_packing(cu_seqlens, slots, q.size(0), state.size(0));
   auto out = torch::empty(v.sizes(), v.options().dtype(out_fp32 ? torch::kFloat32 : v.scalar_type()));
   auto new_state = state.clone();
   torch::Tensor ckpt = torch::empty({0}, state.options());
   int64_t nchunks = 0;
   if (ckpt_interval > 0) {
-    auto bounds = cu_seqlens.cpu();
-    const int* b = bounds.data_ptr<int>();
-    int64_t max_len = 0;
-    for (int64_t i = 0; i + 1 < bounds.size(0); ++i) max_len = std::max<int64_t>(max_len, b[i + 1] - b[i]);
     nchunks = (max_len + ckpt_interval - 1) / ckpt_interval;
     ckpt = torch::zeros({slots.size(0), nchunks, v.size(1), v.size(2), q.size(2)}, state.options());
   }
@@ -817,6 +791,7 @@ std::vector<torch::Tensor> causal_conv1d_packed_forward(
               slots.size(0) + 1 == cu_seqlens.size(0),
               "slots must be a 1D int64 CUDA tensor with one entry per sequence");
   TORCH_CHECK(x.size(0) == 0 || slots.size(0) > 0, "tokens need at least one sequence");
+  gdn_check_packing(cu_seqlens, slots, x.size(0), state.size(0));
   TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && state.is_contiguous(),
               "x, weight and state must be contiguous");
   if (bias.has_value()) {
