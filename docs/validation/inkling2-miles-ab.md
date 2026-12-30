@@ -95,6 +95,51 @@ module tree, parameter names and FSDP2/EP layout and routes the forwards through
 strict operators. `inkling2_recipe.py --mode strict` sets these variables and records
 them, with the recipe's SHA-256, in `run.json`.
 
+## Expert parallel 4 and 2, 8×B200
+
+The recipe trains with one expert group over all GPUs (EP8). `inkling2_recipe.py --ep 4` or
+`--ep 2` passes `--expert-model-parallel-size` to the same recipe; the routed rows of every
+expert are then split over 2 or 4 GPUs. Strict trainer, `v3`,
+`RL_KERNEL_INKLING2_DETERMINISTIC=1`, same Miles, SGLang and torch as arm A.
+
+End to end, 3 steps per arm, strict rollout with `round_robin`:
+
+| Measure | EP4 | EP2 |
+| --- | --- | --- |
+| Selected tokens, 3 steps | 2,287,555 | 2,287,862 |
+| Bit mismatches, trainer vs rollout | 0 | 0 |
+| Forwards, trainer / SGLang | 1,536 / 99,168 | 1,536 / 99,168 |
+| Forwards with a missing visit or a fallback | 0 | 0 |
+| Step time, steps 1 and 2 | 212.1 s, 171.8 s | 186.0 s, 173.0 s |
+| Peak GPU memory | 119.4 GiB | 125.9 GiB |
+
+Same data at every EP degree (trainer only, two saved rollouts), compared with EP8:
+
+| Measure | EP8 | EP4 | EP2 |
+| --- | --- | --- | --- |
+| Trainer logprobs before the first update, 713,439 tokens | reference | 0 differ | 0 differ |
+| Dense gradient shards, first update (4,976) | reference | all equal | all equal |
+| Dense parameter shards after it (4,976) | reference | all equal | all equal |
+| Expert gradient shards, first update (384) | reference | all differ, relative L2 1.9e-3 | all differ, relative L2 2.0e-3 |
+| Expert parameter shards after it (384) | reference | all differ, relative L2 1.1e-7 | all differ, relative L2 1.1e-7 |
+| Trainer logprobs after the first update, 775,280 tokens | reference | 589,223 differ, mean 0.0158 | 589,198 differ, mean 0.0158 |
+| Training time, second step | 53.7 s | 62.9 s | 56.1 s |
+| Peak GPU memory, trainer alone | 88.2 GiB | 99.5 GiB | 124.3 GiB |
+
+Shards are compared by digest over all their bytes; the relative L2 is over the first 4,096
+elements of each shard. Times are single steps, not a performance comparison.
+
+Trainer and rollout stay bitwise equal at each EP degree, but two EP degrees do not give the
+same training run. Below EP8 each GPU rounds its part of an expert's weight gradient to BF16
+before the FP32 reduce-scatter, where EP8 rounds the whole sum once. The size of the
+difference matches BF16 rounding and there is no scale error (fitted slope 1.0000); this cause
+is read from the code, not isolated by a separate run. After one update the logprobs of two EP
+degrees differ by as much as those of two EP8 runs, one with and one without the deterministic
+gradient reduction (mean 0.0160). Keep the EP degree fixed when comparing runs.
+
+Not run: the recipe's default gradient reduction below EP8 (`inkling2_recipe.py` does not set
+`RL_KERNEL_INKLING2_DETERMINISTIC`), a repeat of the same arm, more than 3 steps, H100.
+
 ## Known gaps
 
 - `inkling2_recipe.MILES_REVISION` (and `fingerprint.MILES_REVISION`) pin the Miles
