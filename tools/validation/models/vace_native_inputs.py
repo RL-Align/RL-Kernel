@@ -36,6 +36,7 @@ import numpy as np
 import torch
 from safetensors.torch import load_file, save_file
 from torch import Tensor
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from rl_engine.models.wan.checkpoint_identity import verify_snapshot
 from rl_engine.models.wan.condition_record import VaceTrajectory, sample_digest, tensor_digest
@@ -538,10 +539,34 @@ def checked_autocast(model: torch.nn.Module, expected: str) -> Iterator[list[str
         raise RuntimeError(f"autocast was {found} in the layers, expected {expected}")
 
 
-class Arm:
-    """One program and precision, called directly with the recorded tensors."""
+KERNELS = {torch.bfloat16: ("flash", "c10::BFloat16"), torch.float32: ("efficient", "float")}
+BACKENDS = {
+    "flash": SDPBackend.FLASH_ATTENTION,
+    "efficient": SDPBackend.EFFICIENT_ATTENTION,
+    "cudnn": SDPBackend.CUDNN_ATTENTION,
+}
 
-    def __init__(self, name: str, transformer: Any, adapter: Any, device: str = "cuda"):
+
+class Arm:
+    """One program and precision, called directly with the recorded tensors.
+
+    ``kernel`` makes torch use one attention kernel, only for ``diffusers_bf16``. Otherwise torch
+    chooses, and it must choose that of ``KERNELS``.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        transformer: Any,
+        adapter: Any,
+        device: str = "cuda",
+        *,
+        kernel: str | None = None,
+    ):
+        native = name.removesuffix("_adapter") == "diffusers_bf16"
+        if kernel and not (native and kernel in BACKENDS):
+            raise ValueError(f"{name} cannot run with the kernel {kernel}")
+        self.kernel = kernel
         self.name, self.transformer, self.adapter = name, transformer, adapter
         self.device, self.adapted = device, name.endswith("_adapter")
         self.flags: dict[str, Any] = {}
@@ -562,6 +587,7 @@ class Arm:
         with (
             nullcontext() if self.adapted else self.adapter.disable_adapter(),
             torch.autocast(self.device, torch.bfloat16) if autocast else nullcontext(),
+            sdpa_kernel(BACKENDS[self.kernel]) if self.kernel else nullcontext(),
             self.check_adapter(),
             checked_autocast(self.transformer, "none" if limits else "bfloat16") as self.autocast,
         ):
@@ -586,10 +612,7 @@ class Arm:
         with profiled_call(self.transformer) as events:
             self(trajectory, 0, "positive")
         backend, dtype = KERNELS[contract.arm_dtype(self.name) or torch.bfloat16]
-        return common.check_attention(events, CALLS, backend=backend, dtype=dtype)
-
-
-KERNELS = {torch.bfloat16: ("flash", "c10::BFloat16"), torch.float32: ("efficient", "float")}
+        return common.check_attention(events, CALLS, backend=self.kernel or backend, dtype=dtype)
 
 
 def _outputs(block: str, output: Any) -> dict[str, Tensor]:
@@ -1146,10 +1169,17 @@ def measure_steps(
 
 
 def measure_blocks(
-    root: Path, layout: contract.CaseLayout, condition: str, arms: Sequence[Arm], store: bool
+    root: Path,
+    layout: contract.CaseLayout,
+    condition: str,
+    arms: Sequence[Arm],
+    store: bool,
+    *,
+    kernel: str | None = None,
 ) -> dict[str, Any]:
     """Outputs and gradients of the captured blocks in both arms, each pass twice.
 
+    ``kernel`` is that of the first arm. Only flash must repeat the captured outputs.
     The control ``other_step`` is the result of each other step in the place of the right one.
     """
     case, recorded = root / layout.case_id, json.loads(_capture_file(root, layout).read_text())
@@ -1172,13 +1202,14 @@ def measure_blocks(
                 if block_inputs[arm.name].setdefault(f"step-{step:02d}", digests) != digests:
                     raise RuntimeError(f"{arm.name} got other inputs in pass {number}")
                 # Refuses every other kernel, so all replays of an arm have this one.
-                kernels[arm.name] = replay_kernels(profiler.events(), dtype)
+                own = (kernel,) if kernel and arm is arms[0] else ()
+                kernels[arm.name] = replay_kernels(profiler.events(), dtype, *own)
             native, fp32 = (results[arm.name] for arm in arms)
             errors[f"step-{step:02d}/pass-{number}"] = pair_errors(native, fp32)
             passes.append(results)
         first, second = passes
         native = first[arms[0].name]
-        if not adapter:
+        if not adapter and kernel in (None, "flash"):
             check_digests(recorded["outputs"][str(step)], native)
         repeats[f"step-{step:02d}"] = {
             name: pair_errors(second[name], first[name]) for name in first
@@ -1202,9 +1233,12 @@ def _capture_file(root: Path, layout: contract.CaseLayout) -> Path:
     return root / f"{layout.case_id}.capture.json"
 
 
-def replay_kernels(events: Iterable[Any], dtype: torch.dtype) -> dict[str, Any]:
+def replay_kernels(
+    events: Iterable[Any], dtype: torch.dtype, kernel: str | None = None
+) -> dict[str, Any]:
     """Kernels of one replay of two blocks, with self and cross attention in each."""
     events, (backend, query) = list(events), KERNELS[dtype]
+    backend = kernel or backend
     forward = [event for event in events if not event.name.endswith("_backward")]
     return {
         "forward": common.check_attention(forward, 4, backend=backend, dtype=query),

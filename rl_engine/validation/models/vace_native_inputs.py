@@ -79,6 +79,7 @@ MANIFEST = "manifest.json"
 _LORA_MODULES = tuple(f"attn{i}.{m}" for i in (1, 2) for m in ("to_q", "to_k", "to_v", "to_out.0"))
 _ENCODING = ("run_id", "prompt_sha256", "negative_prompt_sha256", "reference_image_sha256")
 _NOTES = ".cache/huggingface/download"
+NATIVE_KERNELS = ("flash", "efficient", "cudnn")
 _QUERY = {torch.bfloat16: "c10::BFloat16", torch.float32: "float"}
 _TF32 = ("matmul_allow_tf32", "cudnn_allow_tf32")
 _RUN_FIELDS = {

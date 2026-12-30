@@ -389,6 +389,39 @@ def test_arm_sets_and_reads_tf32(arm, backends):
         ]
 
 
+def enabled_backends():
+    cuda = torch.backends.cuda
+    names = {"flash": "flash", "efficient": "mem_efficient", "cudnn": "cudnn", "math": "math"}
+    return {name for name, flag in names.items() if getattr(cuda, f"{flag}_sdp_enabled")()}
+
+
+@pytest.mark.parametrize("arm", ["diffusers_bf16", "diffusers_bf16_adapter"])
+@pytest.mark.parametrize("kernel", [None, "flash", "efficient", "cudnn"])
+def test_an_arm_runs_with_its_kernel(arm, kernel):
+    before = enabled_backends()
+    adapter = SimpleNamespace(disable_adapter=nullcontext)
+    own = recorder.Arm(arm, torch.nn.Module(), adapter, kernel=kernel)
+    own.check_adapter = nullcontext
+    with own.settings():
+        assert enabled_backends() == ({kernel} if kernel else before)
+    assert enabled_backends() == before
+
+
+@pytest.mark.parametrize(
+    "arm, kernel",
+    [
+        ("diffusers_fp32", "flash"),
+        ("diffusers_fp32_adapter", "efficient"),
+        ("diffusers_autocast", "cudnn"),
+        ("recipe_adapter", "flash"),
+        ("diffusers_bf16", "math"),
+    ],
+)
+def test_no_other_arm_and_no_other_kernel_can_be_chosen(arm, kernel):
+    with pytest.raises(ValueError, match="kernel"):
+        recorder.Arm(arm, torch.nn.Module(), None, kernel=kernel)
+
+
 @pytest.mark.parametrize("fault", ["output", "gradient"])
 def test_wrong_fp32_attention(monkeypatch, fault):
     right = torch.nn.functional.scaled_dot_product_attention
@@ -888,6 +921,22 @@ def test_replay_of_other_outputs_is_refused(monkeypatch, tmp_path):
         recorder.measure_blocks(tmp_path, layout, "c", arms, False)
 
 
+@pytest.mark.parametrize("kernel", [None, "flash", "efficient", "cudnn"])
+def test_only_flash_must_repeat_the_captured_outputs(kernel, monkeypatch, tmp_path):
+    layout, arms, _ = fake_blocks(monkeypatch, tmp_path, {0: 1, 5: 2, 9: 4})
+    (tmp_path / "case.capture.json").write_text(
+        json.dumps({"outputs": {str(step): {"b.output.x": "other"} for step in (0, 5, 9)}})
+    )
+    used = []
+    monkeypatch.setattr(recorder, "replay_kernels", lambda _, dtype, *own: used.append((dtype, own)))
+    exact = kernel in (None, "flash")
+    with pytest.raises(RuntimeError, match="captured outputs") if exact else nullcontext():
+        recorder.measure_blocks(tmp_path, layout, "c", arms, False, kernel=kernel)
+    # The kernel of the reference stays.
+    own = (kernel,) if kernel else ()
+    assert set(used) == {(torch.bfloat16, own), (torch.float32, ())}
+
+
 def test_collected_order():
     collector, arm = recorder.Collector(), FakeArm("x", 0)
     calls = {(s, b): arm(None, s, b) for s in (0, 1) for b in ("positive", "negative")}
@@ -925,6 +974,23 @@ def test_replay_kernels(fault, monkeypatch):
     recorder.replay_kernels(events, torch.bfloat16)
     # The calls of the backward do not count as calls of the forward.
     assert found == [(4, 4, {"backend": "flash", "dtype": "c10::BFloat16"})]
+
+
+@pytest.mark.parametrize("backend", ["efficient", "cudnn"])
+def test_replay_of_a_chosen_kernel(backend):
+    def forward(name):
+        op = f"aten::_scaled_dot_product_{name}_attention"
+        return [SimpleNamespace(name=op, input_dtypes=["c10::BFloat16"], device_type=None)] * 4
+
+    events = forward(backend) + backward_events(backend)
+    found = recorder.replay_kernels(events, torch.bfloat16, backend)
+    assert [found[x]["backend"] for x in ("forward", "backward")] == [backend] * 2
+    for wrong, message in (
+        (forward("flash") + backward_events(backend), f"expected 4 {backend} calls"),
+        (forward(backend) + backward_events("flash"), f"expected 4 {backend} backward calls"),
+    ):
+        with pytest.raises(RuntimeError, match=message):
+            recorder.replay_kernels(wrong, torch.bfloat16, backend)
 
 
 class Reached(Exception):
