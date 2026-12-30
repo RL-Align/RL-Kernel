@@ -2,13 +2,21 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 from __future__ import annotations
 
-from typing import Optional, Sequence, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import torch
 import triton
 import triton.language as tl
 
 from rl_engine.backends.shared.triton.loss.ratio_kl import TritonRatioKLOp
+from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum
+from rl_engine.reference.definitions import (
+    _propagate_sp_error,
+    _sp_loss_signature,
+    _sp_reward_signature,
+    sp_masked_mean,
+)
+from rl_engine.reference.loss.group_advantages import variance_floor
 
 
 def _next_pow2(x: int) -> int:
@@ -32,7 +40,7 @@ def _group_norm_kernel(
     rewards_ptr,
     bounds_ptr,  # int32[num_groups + 1], CSR-style group offsets
     adv_ptr,  # float32[N], per-sequence advantages (output)
-    eps,
+    var_floor,  # variance_floor(eps)
     GROUP_BLOCK: tl.constexpr,
 ):
     g = tl.program_id(0)
@@ -44,15 +52,19 @@ def _group_norm_kernel(
     keep = offs < size
     rewards = tl.load(rewards_ptr + start + offs, mask=keep, other=0.0).to(tl.float32)
 
-    count = (end - start).to(tl.float32)
-    mean = tl.sum(rewards, axis=0) / count
-    # Population variance (unbiased=False): E[x^2] - E[x]^2. Masked lanes are 0.
-    sq_mean = tl.sum(rewards * rewards, axis=0) / count
-    std = tl.sqrt(tl.maximum(sq_mean - mean * mean, 0.0))
-    std = tl.maximum(std, eps)
+    # The same IEEE operations, in the same order, as group_advantages_fixed_order in
+    # rl_engine/reference/loss/group_advantages.py, so this kernel agrees with the native and the
+    # distributed reference to the bit: shift by the group's first reward, adjacent-pair tree sums
+    # (pair_tree), correctly rounded division and square root, and no FMA contraction (the launch
+    # sets enable_fp_fusion=False). Masked lanes are re-zeroed after every step that moves them.
+    count = size.to(tl.float32)
+    shifted = tl.where(keep, rewards - tl.load(rewards_ptr + start).to(tl.float32), 0.0)
+    mean = tl.div_rn(pair_tree_sum(shifted), count)
+    centered = tl.where(keep, shifted - mean, 0.0)  # two-pass: centre before squaring
+    variance = tl.div_rn(pair_tree_sum(centered * centered), count)
+    std = tl.sqrt_rn(tl.maximum(variance, var_floor))
 
-    adv = (rewards - mean) / std
-    tl.store(adv_ptr + start + offs, adv, mask=keep)
+    tl.store(adv_ptr + start + offs, tl.div_rn(centered, std), mask=keep)
 
 
 class TritonGRPOLossOp:
@@ -83,6 +95,8 @@ class TritonGRPOLossOp:
         samples_per_prompt: Optional[int] = None,
         group_boundaries: Optional[Sequence[int] | torch.Tensor] = None,
         eps: float = 1e-6,
+        sp_group: Any = None,
+        token_shard_bounds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.forward(
             policy_logits,
@@ -96,6 +110,8 @@ class TritonGRPOLossOp:
             samples_per_prompt=samples_per_prompt,
             group_boundaries=group_boundaries,
             eps=eps,
+            sp_group=sp_group,
+            token_shard_bounds=token_shard_bounds,
         )
 
     @staticmethod
@@ -157,12 +173,15 @@ class TritonGRPOLossOp:
 
         # TODO: for larger groups, implement a tiled reduction version of the
         # kernel that can handle >1024 sequences per group.
+        # enable_fp_fusion=False: ptxas could otherwise fold a square into the first addition of a
+        # tree as an FMA, and whether it does follows the block's register layout (GROUP_BLOCK).
         _group_norm_kernel[(num_groups,)](
             flat,
             bounds,
             adv,
-            float(eps),
+            variance_floor(float(eps)),
             GROUP_BLOCK=_next_pow2(max_group),
+            enable_fp_fusion=False,
         )
         return adv
 
@@ -195,26 +214,85 @@ class TritonGRPOLossOp:
         *,
         clip_eps: float = 0.2,
         beta: float = 0.0,
+        sp_group: Any = None,
+        token_shard_bounds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Evaluate the loss from logits + per-sequence advantages."""
-        if policy_logits.device.type not in ("cuda", "hip", "xpu", "musa"):
-            raise RuntimeError(
-                "TritonGRPOLossOp requires accelerator tensors " "(CUDA / ROCm / XPU / MUSA)."
+        """Evaluate the loss from logits + per-sequence advantages.
+
+        When ``sp_group`` is provided, ``loss`` is globally normalized over
+        active tokens across ``sp_group`` while keeping only the local shard live
+        in autograd; ``backward()`` produces exact local per-token gradients, so
+        shared parameter gradients across ``sp_group`` must be SUM-reduced (or
+        ``loss`` scaled by ``sp_world_size`` before ``backward()`` if an engine
+        averages across SP ranks).
+        """
+        if sp_group is None:
+            if token_shard_bounds is not None:
+                raise ValueError("token_shard_bounds requires a non-None sp_group")
+            if policy_logits.device.type not in ("cuda", "hip", "xpu", "musa"):
+                raise RuntimeError(
+                    "TritonGRPOLossOp requires accelerator tensors " "(CUDA / ROCm / XPU / MUSA)."
+                )
+            if completion_mask.ndim != 2:
+                raise ValueError("completion_mask must be 2D [num_sequences, completion_len].")
+
+            ratio, kl_terms = self._ratio_kl(
+                policy_logits, ref_logits, action_ids, completion_mask, old_logps
             )
-        if completion_mask.ndim != 2:
-            raise ValueError("completion_mask must be 2D [num_sequences, completion_len].")
+            bool_mask = completion_mask.bool()
+            adv = self.expand_advantages(sample_advantages, completion_mask).float()
+            unclipped = ratio * adv
+            clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
+            policy_loss_terms = -torch.minimum(unclipped, clipped)
 
-        ratio, kl_terms = self._ratio_kl(
-            policy_logits, ref_logits, action_ids, completion_mask, old_logps
+            policy_loss = self._masked_mean(policy_loss_terms, bool_mask)
+            kl = self._masked_mean(kl_terms, bool_mask)
+            return policy_loss + beta * kl, policy_loss, kl
+
+        prep_error: Exception | None = None
+        signature: tuple[Any, ...] | None = None
+        sp_bool_mask: torch.Tensor | None = None
+        sp_policy_loss_terms: torch.Tensor | None = None
+        sp_kl_terms: torch.Tensor | None = None
+        try:
+            if policy_logits.device.type not in ("cuda", "hip", "xpu", "musa"):
+                raise RuntimeError(
+                    "TritonGRPOLossOp requires accelerator tensors (CUDA / ROCm / XPU / MUSA)."
+                )
+            if completion_mask.ndim != 2:
+                raise ValueError("completion_mask must be 2D [num_sequences, completion_len].")
+            ratio, sp_kl_terms = self._ratio_kl(
+                policy_logits, ref_logits, action_ids, completion_mask, old_logps
+            )
+            sp_bool_mask = completion_mask.bool()
+            adv = self.expand_advantages(sample_advantages, completion_mask).float()
+            unclipped = ratio * adv
+            clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
+            sp_policy_loss_terms = -torch.minimum(unclipped, clipped)
+            signature = _sp_loss_signature(sample_advantages, clip_eps, beta)
+        except Exception as exc:
+            prep_error = exc
+        _propagate_sp_error(sp_group, prep_error, signature)
+        assert (
+            sp_policy_loss_terms is not None
+            and sp_kl_terms is not None
+            and sp_bool_mask is not None
         )
-        bool_mask = completion_mask.bool()
-        adv = self.expand_advantages(sample_advantages, completion_mask).float()
-        unclipped = ratio * adv
-        clipped = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
-        policy_loss_terms = -torch.minimum(unclipped, clipped)
 
-        policy_loss = self._masked_mean(policy_loss_terms, bool_mask)
-        kl = self._masked_mean(kl_terms, bool_mask)
+        policy_loss = sp_masked_mean(
+            sp_policy_loss_terms,
+            sp_bool_mask,
+            sp_group=sp_group,
+            token_shard_bounds=token_shard_bounds,
+            seq_dim=1,
+        )
+        kl = sp_masked_mean(
+            sp_kl_terms,
+            sp_bool_mask,
+            sp_group=sp_group,
+            token_shard_bounds=token_shard_bounds,
+            seq_dim=1,
+        )
         return policy_loss + beta * kl, policy_loss, kl
 
     def forward(
@@ -231,13 +309,33 @@ class TritonGRPOLossOp:
         samples_per_prompt: Optional[int] = None,
         group_boundaries: Optional[Sequence[int] | torch.Tensor] = None,
         eps: float = 1e-6,
+        sp_group: Any = None,
+        token_shard_bounds: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        sample_advantages = self.group_advantages(
-            rewards,
-            samples_per_prompt=samples_per_prompt,
-            group_boundaries=group_boundaries,
-            eps=eps,
-        )
+        if sp_group is None:
+            sample_advantages = self.group_advantages(
+                rewards,
+                samples_per_prompt=samples_per_prompt,
+                group_boundaries=group_boundaries,
+                eps=eps,
+            )
+        else:
+            adv_error: Exception | None = None
+            signature: tuple[Any, ...] | None = None
+            sp_advantages: torch.Tensor | None = None
+            try:
+                sp_advantages = self.group_advantages(
+                    rewards,
+                    samples_per_prompt=samples_per_prompt,
+                    group_boundaries=group_boundaries,
+                    eps=eps,
+                )
+                signature = _sp_reward_signature(rewards, group_boundaries, samples_per_prompt, eps)
+            except Exception as exc:
+                adv_error = exc
+            _propagate_sp_error(sp_group, adv_error, signature)
+            assert sp_advantages is not None
+            sample_advantages = sp_advantages
         return self.apply(
             policy_logits,
             ref_logits,
@@ -247,4 +345,6 @@ class TritonGRPOLossOp:
             completion_mask,
             clip_eps=clip_eps,
             beta=beta,
+            sp_group=sp_group,
+            token_shard_bounds=token_shard_bounds,
         )
