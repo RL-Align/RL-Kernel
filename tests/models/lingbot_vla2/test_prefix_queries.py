@@ -184,7 +184,9 @@ def test_sequence(device, length):
     assert not torch.equal(changed.states, out.states)
 
     text_first = 198 + length
-    queries_first = torch.cat([states[:, :198], states[:, text_first:], states[:, 198:text_first]], 1)
+    queries_first = torch.cat(
+        [states[:, :198], states[:, text_first:], states[:, 198:text_first]], 1
+    )
     swapped_ends = table.clone()
     swapped_ends[[151652, 151653]] = table[[151653, 151652]]
     boundary_of_missing = out.valid.clone()
@@ -338,7 +340,9 @@ REJECTED = {
         "camera device": _set("camera_valid", _to(device="meta")),
         "ID dtype": _set("text_ids", _to(dtype=torch.int32)),
         "ID shape": _set("text_ids", lambda x: x[0]),
-        "no text": lambda a: a.update(text_ids=a["text_ids"][:, :0], text_valid=a["text_valid"][:, :0]),
+        "no text": lambda a: a.update(
+            text_ids=a["text_ids"][:, :0], text_valid=a["text_valid"][:, :0]
+        ),
         "text mask dtype": _set("text_valid", _to(dtype=torch.long)),
         "text mask length": _set("text_valid", lambda x: x[:, :4]),
         "table dtype": _set("embed_weight", _to(dtype=torch.float32)),
