@@ -111,7 +111,7 @@ class Strict(nn.Linear):
 
 
 def make_layers(device, names=SUFFIX):
-    """BF16 layers, strict on CUDA and native on the CPU, with the FP32 values they are cast from."""
+    """BF16 layers, strict on CUDA and native on CPU, with the FP32 values they are cast from."""
     gen = torch.Generator(device).manual_seed(6)
     layers, masters = {}, {}
     for name in names:
@@ -200,7 +200,9 @@ def test_layers(name):
             with pytest.raises(AssertionError):
                 check_reduction_tier(actual * wrong, gold, judgment)
     with pytest.raises(AssertionError):
-        check_reduction_tier(token_linear(x, weight, fixed_tile=True), reference, "forward_accuracy")
+        check_reduction_tier(
+            token_linear(x, weight, fixed_tile=True), reference, "forward_accuracy"
+        )
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -382,9 +384,7 @@ FP32 = torch.Tensor.float
             id="FP32 bias",
         ),
         pytest.param(partial(suffix, state=FP32), TypeError, "state_proj", id="FP32 state"),
-        pytest.param(
-            partial(suffix, actions=FP32), TypeError, "action_in_proj", id="FP32 actions"
-        ),
+        pytest.param(partial(suffix, actions=FP32), TypeError, "action_in_proj", id="FP32 actions"),
         pytest.param(
             partial(project, "action_out_proj", x=FP32),
             TypeError,

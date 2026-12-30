@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""LingBot-VLA 2.0 time features and the BF16 layers around the action expert.
+"""LingBot-VLA 2.0 time features and BF16 layers around the action expert, no ``action_fp32``.
 
 Same operations in the same order as ``embed_suffix`` in RLinf's lingbot-vla-v2 fork c1a56c59
-(Apache-2.0, ``lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla.py``, lines 1126-1169).
-The fork's ``action_fp32`` is not offered (RFC #1539 row 33).
+(Apache-2.0, ``lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla.py``).
 """
 
 from __future__ import annotations
@@ -30,10 +29,7 @@ LAYERS = {
 
 
 def action_projection(name: str, x: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
-    """The layer ``name`` of :data:`LAYERS` on BF16 ``x[..., K]``, ``weight[N, K]`` and ``bias[N]``.
-
-    CUDA only.
-    """
+    """Layer ``name`` of :data:`LAYERS` on BF16 ``x[..., K]``; CUDA only, no second derivatives."""
     if name not in LAYERS:
         raise ValueError(f"action_projection: unknown layer {name!r}")
     width, out = LAYERS[name]
@@ -53,10 +49,7 @@ def action_projection(name: str, x: Tensor, weight: Tensor, bias: Tensor) -> Ten
 
 
 def time_embedding(time: Tensor) -> Tensor:
-    """BF16 ``[B, 768]`` features of the FP32 flow times ``[B]``.
-
-    The values of ``time`` are not checked. Under ``torch.compile`` this is a graph break.
-    """
+    """BF16 ``[B, 768]`` features of FP32 ``time[B]``, values unchecked; a compile graph break."""
     return _time_embedding(time)
 
 
@@ -71,11 +64,9 @@ def suffix_embeddings(
     time_emb: Tensor,
     layers: Mapping[str, Callable[[Tensor], Tensor]],
 ) -> Tensor:
-    """BF16 ``[B, 1 + N, 768]``: the state token, then one token for each of the ``N`` actions.
+    """BF16 ``[B, 1 + N, 768]``: the state token, then ``N`` action tokens; a compile graph break.
 
-    ``state[B, 55]``, ``actions[B, N, 55]`` and ``time_emb[B, 768]`` are BF16. ``layers`` maps the
-    names of :data:`LAYERS`, without ``action_out_proj`` if wished, to callables; their weights are
-    checked only by :func:`action_projection`. Under ``torch.compile`` this is a graph break.
+    ``layers`` maps the names of :data:`LAYERS` to callables, whose weights are not checked here.
     """
     return _suffix_embeddings(state, actions, time_emb, layers)
 
