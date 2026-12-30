@@ -38,6 +38,18 @@ _SAFETENSORS_DTYPE_TO_TORCH: dict[str, str] = {
     "F16": "torch.float16",
     "F64": "torch.float64",
 }
+_SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
+    "BF16": 2,
+    "F32": 4,
+    "F16": 2,
+    "F64": 8,
+}
+
+
+def _require_non_bool_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise PublishBarrierError(f"{name} must be an int, got {value!r}.")
+    return value
 
 
 class PublishBarrierError(RuntimeError):
@@ -68,7 +80,12 @@ def compute_adapter_digest(adapter_dir: str | Path) -> str:
 
 def compute_safetensors_pair_checksums(weights_path: str | Path) -> dict[str, str]:
     """Compute #1504's canonical ``adapter_pair_checksum`` per target directly from safetensors."""
-    raw = Path(weights_path).read_bytes()
+    try:
+        raw = Path(weights_path).read_bytes()
+    except OSError as exc:
+        raise PublishBarrierError(
+            f"Failed reading adapter_model.safetensors at {weights_path}: {exc}"
+        ) from exc
     if len(raw) < 8:
         raise PublishBarrierError(
             f"Malformed adapter_model.safetensors at {weights_path}: file shorter than 8 bytes."
@@ -88,38 +105,76 @@ def compute_safetensors_pair_checksums(weights_path: str | Path) -> dict[str, st
         raise PublishBarrierError(f"Malformed safetensors header at {weights_path}.")
 
     data_offset = 8 + hdr_len
-    pairs: dict[str, dict[str, tuple[tuple[int, ...], str, bytes]]] = {}
+    pairs: dict[str, dict[str, tuple[tuple[int, int], str, bytes]]] = {}
     for key, meta in header.items():
         if key == "__metadata__":
             continue
         m = re.fullmatch(r"(?:base_model\.model\.)?(.+)\.lora_([AB])\.weight", str(key))
         if m is None:
-            continue
+            raise PublishBarrierError(
+                f"Adapter safetensors at {weights_path} contains forbidden non-LoRA key {key!r}."
+            )
         if not isinstance(meta, dict):
             raise PublishBarrierError(f"Malformed tensor metadata for {key!r} in {weights_path}.")
-        dt_str = _SAFETENSORS_DTYPE_TO_TORCH.get(str(meta.get("dtype", "")))
+        raw_dt = meta.get("dtype")
+        dt_str = _SAFETENSORS_DTYPE_TO_TORCH.get(str(raw_dt))
         if dt_str is None:
+            raise PublishBarrierError(f"Unsupported safetensors dtype {raw_dt!r} for {key!r}.")
+        itemsize = _SAFETENSORS_DTYPE_BYTES[str(raw_dt)]
+        raw_shape = meta.get("shape")
+        if (
+            not isinstance(raw_shape, list)
+            or len(raw_shape) != 2
+            or any(type(d) is not int or d <= 0 for d in raw_shape)
+        ):
             raise PublishBarrierError(
-                f"Unsupported safetensors dtype {meta.get('dtype')!r} for {key!r}."
+                f"LoRA tensor {key!r} must have positive 2D int shape, got {raw_shape!r}."
             )
+        shape = (raw_shape[0], raw_shape[1])
         offsets = meta.get("data_offsets")
-        shape = tuple(int(d) for d in meta.get("shape", ()))
         if (
             not isinstance(offsets, list)
             or len(offsets) != 2
+            or type(offsets[0]) is not int
+            or type(offsets[1]) is not int
             or offsets[0] < 0
             or offsets[1] < offsets[0]
             or data_offset + offsets[1] > len(raw)
         ):
             raise PublishBarrierError(f"Invalid data_offsets for {key!r} in {weights_path}.")
+        expected_nbytes = shape[0] * shape[1] * itemsize
+        if offsets[1] - offsets[0] != expected_nbytes:
+            raise PublishBarrierError(
+                f"Tensor byte-size mismatch for {key!r}: offsets span "
+                f"{offsets[1] - offsets[0]} bytes, expected {expected_nbytes} for "
+                f"shape={shape} dtype={raw_dt}."
+            )
+        target, slot = m.group(1), m.group(2)
+        target_slots = pairs.setdefault(target, {})
+        if slot in target_slots:
+            raise PublishBarrierError(
+                f"Duplicate LoRA {slot} tensor for target {target!r} in {weights_path}."
+            )
         tensor_bytes = raw[data_offset + offsets[0] : data_offset + offsets[1]]
-        pairs.setdefault(m.group(1), {})[m.group(2)] = (shape, dt_str, tensor_bytes)
+        target_slots[slot] = (shape, dt_str, tensor_bytes)
+
+    if not pairs:
+        raise PublishBarrierError(
+            f"Adapter safetensors at {weights_path} contains zero LoRA pairs."
+        )
 
     checksums: dict[str, str] = {}
     for target, ab in pairs.items():
         if "A" not in ab or "B" not in ab:
             raise PublishBarrierError(
                 f"Incomplete LoRA pair for {target!r} in {weights_path} (missing lora_A or lora_B)."
+            )
+        shape_a = ab["A"][0]
+        shape_b = ab["B"][0]
+        if shape_a[0] != shape_b[1]:
+            raise PublishBarrierError(
+                f"LoRA rank mismatch for {target!r} in {weights_path}: "
+                f"A={shape_a}, B={shape_b}."
             )
         h = hashlib.sha256()
         for tag, slot in ((b"A:", "A"), (b"B:", "B")):
@@ -277,7 +332,14 @@ class AdapterPublishCoordinator:
                 f"Adapter directory {str(root)!r} must contain adapter_config.json "
                 "and adapter_model.safetensors."
             )
-        peft_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        try:
+            peft_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise PublishBarrierError(
+                f"Failed to parse adapter_config.json in {str(root)!r}: {exc}"
+            ) from exc
+        if not isinstance(peft_cfg, dict):
+            raise PublishBarrierError("adapter_config.json must contain a JSON object.")
         if peft_cfg.get("peft_type") != "LORA":
             raise PublishBarrierError(
                 f"Expected PEFT LORA adapter, got peft_type={peft_cfg.get('peft_type')!r}."
@@ -288,11 +350,38 @@ class AdapterPublishCoordinator:
             )
         if peft_cfg.get("hy41_unmerged") is False:
             raise PublishBarrierError("Adapter-only publish requires unmerged LoRA weights.")
+        raw_peft_targets = peft_cfg.get("target_modules")
+        if (
+            not isinstance(raw_peft_targets, list)
+            or not raw_peft_targets
+            or not all(isinstance(t, str) and t for t in raw_peft_targets)
+        ):
+            raise PublishBarrierError("Refusing publish of adapter with empty target_modules.")
+        if len(set(raw_peft_targets)) != len(raw_peft_targets):
+            raise PublishBarrierError("Duplicate target_modules in adapter_config.json.")
+        peft_target_set = set(raw_peft_targets)
+
+        # Validate safetensors structure, reject non-LoRA keys, and verify 1-to-1 target coverage.
+        pair_checksums = compute_safetensors_pair_checksums(weights_path)
+        if set(pair_checksums.keys()) != peft_target_set:
+            extra_st = sorted(set(pair_checksums.keys()) - peft_target_set)
+            missing_st = sorted(peft_target_set - set(pair_checksums.keys()))
+            raise PublishBarrierError(
+                f"Safetensors targets mismatch adapter_config.json target_modules: "
+                f"extra={extra_st[:5]}, missing={missing_st[:5]}."
+            )
 
         digest = compute_adapter_digest(root)
         manifest_path = root / "adapter_manifest.json"
         if manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise PublishBarrierError(
+                    f"Failed to parse adapter_manifest.json in {str(root)!r}: {exc}"
+                ) from exc
+            if not isinstance(manifest, dict):
+                raise PublishBarrierError("adapter_manifest.json must contain a JSON object.")
             schema_ver = manifest.get("schema_version")
             if schema_ver not in SUPPORTED_MANIFEST_SCHEMAS:
                 raise PublishBarrierError(
@@ -311,9 +400,10 @@ class AdapterPublishCoordinator:
                         f"RFC #1408 adapter manifest missing or mismatched adapter_digest: "
                         f"manifest={m_digest!r} vs computed={digest!r}."
                     )
-                if int(manifest.get("version", -1)) != int(adapter_version):
+                m_ver = _require_non_bool_int("manifest.version", manifest.get("version"))
+                if m_ver != int(adapter_version):
                     raise PublishBarrierError(
-                        f"Adapter manifest version {manifest.get('version')} != "
+                        f"Adapter manifest version {m_ver} != "
                         f"requested publish version {adapter_version}."
                     )
                 m_base = str(manifest.get("frozen_base_digest") or "")
@@ -322,7 +412,6 @@ class AdapterPublishCoordinator:
                         f"Base model digest mismatch: adapter built on {m_base[:12]!r} "
                         f"vs rollout base {self.base_model_digest[:12]!r}."
                     )
-                pair_checksums = compute_safetensors_pair_checksums(weights_path)
                 seen_targets: set[str] = set()
                 for idx, entry in enumerate(entries):
                     if not isinstance(entry, dict):
@@ -338,11 +427,19 @@ class AdapterPublishCoordinator:
                         raise PublishBarrierError(
                             f"RFC #1408 adapter manifest entry[{idx}] is missing target."
                         )
-                    if "version" in entry and int(entry["version"]) != int(adapter_version):
+                    if target in seen_targets:
                         raise PublishBarrierError(
-                            f"RFC #1408 entry {target!r} version {entry['version']} != "
-                            f"requested publish version {adapter_version}."
+                            f"Duplicate target {target!r} in RFC #1408 adapter manifest entries."
                         )
+                    if "version" in entry:
+                        e_ver = _require_non_bool_int(
+                            f"entry[{target!r}].version", entry["version"]
+                        )
+                        if e_ver != int(adapter_version):
+                            raise PublishBarrierError(
+                                f"RFC #1408 entry {target!r} version {e_ver} != "
+                                f"requested publish version {adapter_version}."
+                            )
                     e_base = entry.get("frozen_base_digest")
                     if e_base is not None and str(e_base) != self.base_model_digest:
                         raise PublishBarrierError(
@@ -365,34 +462,72 @@ class AdapterPublishCoordinator:
                             f"manifest={checksum[:12]} vs safetensors={expected_checksum[:12]}."
                         )
                     seen_targets.add(target)
+                if seen_targets != set(pair_checksums.keys()):
+                    unmanifested = sorted(set(pair_checksums.keys()) - seen_targets)
+                    raise PublishBarrierError(
+                        f"RFC #1408 adapter manifest omits safetensors target(s): "
+                        f"{unmanifested[:5]}."
+                    )
                 targets = tuple(sorted(seen_targets))
             else:
-                if not bool(manifest.get("unmerged", False)):
+                if manifest.get("unmerged") is not True:
                     raise PublishBarrierError(
-                        "Adapter manifest has unmerged=False; refusing publish."
+                        "Adapter manifest must have unmerged=True (boolean); refusing publish."
                     )
                 if manifest.get("adapter_digest") != digest:
                     raise PublishBarrierError(
                         f"Adapter manifest digest mismatch: "
                         f"manifest={manifest.get('adapter_digest')} vs computed={digest}."
                     )
-                if int(manifest.get("adapter_version", -1)) != int(adapter_version):
+                m_ver = _require_non_bool_int(
+                    "manifest.adapter_version", manifest.get("adapter_version")
+                )
+                if m_ver != int(adapter_version):
                     raise PublishBarrierError(
-                        f"Adapter manifest version {manifest.get('adapter_version')} != "
+                        f"Adapter manifest version {m_ver} != "
                         f"requested publish version {adapter_version}."
                     )
-                m_base = str(manifest.get("base_model_digest", ""))
-                if m_base and m_base != self.base_model_digest:
+                m_base = str(manifest.get("base_model_digest") or "")
+                if not m_base or m_base != self.base_model_digest:
                     raise PublishBarrierError(
-                        f"Base model digest mismatch: adapter built on {m_base[:12]} "
-                        f"vs rollout base {self.base_model_digest[:12]}."
+                        f"Base model digest mismatch: adapter built on {m_base[:12]!r} "
+                        f"vs rollout base {self.base_model_digest[:12]!r}."
                     )
-                targets = tuple(str(t) for t in manifest.get("targets", ()))
+                raw_m_targets = manifest.get("targets")
+                if (
+                    not isinstance(raw_m_targets, list)
+                    or not raw_m_targets
+                    or not all(isinstance(t, str) and t for t in raw_m_targets)
+                ):
+                    raise PublishBarrierError(
+                        "Adapter manifest must carry a non-empty list of target names."
+                    )
+                if len(set(raw_m_targets)) != len(raw_m_targets):
+                    raise PublishBarrierError("Duplicate targets in adapter_manifest.json.")
+                if set(raw_m_targets) != peft_target_set:
+                    raise PublishBarrierError(
+                        "Adapter manifest targets do not match adapter_config.json target_modules."
+                    )
+                m_pairs = manifest.get("pair_checksums")
+                if m_pairs is not None:
+                    if not isinstance(m_pairs, dict):
+                        raise PublishBarrierError("Adapter manifest pair_checksums must be a dict.")
+                    if m_pairs:
+                        if set(m_pairs.keys()) != peft_target_set:
+                            raise PublishBarrierError(
+                                "Adapter manifest pair_checksums keys mismatch targets."
+                            )
+                        for t, exp_c in pair_checksums.items():
+                            got_c = str(m_pairs.get(t) or "")
+                            if got_c != exp_c:
+                                raise PublishBarrierError(
+                                    f"Adapter manifest pair_checksum mismatch on {t!r}: "
+                                    f"manifest={got_c[:12]!r} vs safetensors={exp_c[:12]!r}."
+                                )
+                targets = tuple(raw_m_targets)
         else:
-            targets = tuple(str(t) for t in peft_cfg.get("target_modules", ()))
+            targets = tuple(raw_peft_targets)
 
-        if not targets:
-            raise PublishBarrierError("Refusing publish of adapter with empty target_modules.")
         return digest, targets
 
     def publish_version(
@@ -411,7 +546,7 @@ class AdapterPublishCoordinator:
                 f"v{self._pending.adapter_version} is still awaiting ACKs from ranks "
                 f"{self.missing_ack_ranks()}."
             )
-        ver = int(adapter_version)
+        ver = _require_non_bool_int("adapter_version", adapter_version)
         if ver < 0:
             raise PublishBarrierError(f"adapter_version must be >= 0, got {ver}.")
         if self._committed is not None and ver <= self._committed.artifact.adapter_version:
@@ -489,11 +624,12 @@ class AdapterPublishCoordinator:
                 f"prefix cache from v{self._committed.artifact.adapter_version}."
             )
 
-        self._pending_acks[ack.rank] = ack
-        if len(self._pending_acks) < len(self.expected_ranks):
+        if len(self._pending_acks) + 1 < len(self.expected_ranks):
+            self._pending_acks[ack.rank] = ack
             return None
 
-        # All ranks ACKed: commit barrier and invalidate driver-side prefix-cache guard.
+        # All ranks ACKed: invalidate driver-side prefix-cache guard BEFORE committing so a
+        # callback failure does not leave _pending_acks mutated/wedged.
         invalidated_digests: tuple[str, ...] = ()
         if self._committed is not None:
             prev_ver = self._committed.artifact.adapter_version
@@ -501,6 +637,7 @@ class AdapterPublishCoordinator:
                 f"adapter_publish:v{prev_ver}->v{art.adapter_version}"
             )
 
+        self._pending_acks[ack.rank] = ack
         receipt = PublishReceipt(
             artifact=art,
             acks=tuple(self._pending_acks[r] for r in self.expected_ranks),
@@ -542,6 +679,10 @@ class AdapterPublishCoordinator:
             raise PublishBarrierError(
                 f"Sampling blocked: caller requested v{expected_version}, "
                 f"but committed version is v{art.adapter_version}."
+            )
+        if cache_salt is not None and cache_salt != art.cache_salt:
+            raise PublishBarrierError(
+                f"Sampling blocked: stale cache_salt {cache_salt!r} != active {art.cache_salt!r}."
             )
         effective_path = adapter_path_override or art.adapter_dir
         try:

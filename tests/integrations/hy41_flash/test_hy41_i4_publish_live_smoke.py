@@ -126,22 +126,32 @@ def _write_fake_peft_adapter(
     root: Path,
     *,
     version: int,
-    payload_bytes: bytes,
+    payload_bytes: bytes | None = None,
+    seed_byte: int | None = None,
     base_digest: str = "base-digest-abc",
     modules_to_save: list[str] | None = None,
+    target: str = "model.layers.0.self_attn.q_a_proj",
 ) -> str:
     root.mkdir(parents=True, exist_ok=True)
+    if payload_bytes is None:
+        raw_bytes, pair_sum = _make_minimal_lora_safetensors(
+            target, seed_byte=int(version + 1 if seed_byte is None else seed_byte)
+        )
+        pair_checksums = {target: pair_sum}
+    else:
+        raw_bytes = payload_bytes
+        pair_checksums = {}
     cfg = {
         "peft_type": "LORA",
         "r": 4,
         "lora_alpha": 8.0,
         "modules_to_save": modules_to_save,
-        "target_modules": ["model.layers.0.self_attn.q_a_proj"],
+        "target_modules": [target],
         "hy41_unmerged": True,
         "hy41_adapter_version": version,
     }
     (root / "adapter_config.json").write_text(json.dumps(cfg, sort_keys=True), encoding="utf-8")
-    (root / "adapter_model.safetensors").write_bytes(payload_bytes)
+    (root / "adapter_model.safetensors").write_bytes(raw_bytes)
     digest = compute_adapter_digest(root)
     manifest = {
         "schema_version": PEFT_EXPORT_MANIFEST_SCHEMA,
@@ -153,9 +163,10 @@ def _write_fake_peft_adapter(
         "lora_alpha": 8.0,
         "adapter_dtype": "bf16",
         "unmerged": True,
-        "targets": ["model.layers.0.self_attn.q_a_proj"],
+        "targets": [target],
         "tensor_shapes": {},
         "tensor_digests": {},
+        "pair_checksums": pair_checksums,
         "global_step": version,
     }
     (root / "adapter_manifest.json").write_text(
@@ -169,12 +180,8 @@ def test_hy41_i4_publish_ack_barrier_replay_and_stale_cache_negative_controls_cp
     base_digest = "base-sha256-0001"
     v0_dir = tmp_path / "v0"
     v1_dir = tmp_path / "v1"
-    v0_digest = _write_fake_peft_adapter(
-        v0_dir, version=0, payload_bytes=b"weights-v0", base_digest=base_digest
-    )
-    v1_digest = _write_fake_peft_adapter(
-        v1_dir, version=1, payload_bytes=b"weights-v1", base_digest=base_digest
-    )
+    v0_digest = _write_fake_peft_adapter(v0_dir, version=0, seed_byte=1, base_digest=base_digest)
+    v1_digest = _write_fake_peft_adapter(v1_dir, version=1, seed_byte=2, base_digest=base_digest)
 
     coord = AdapterPublishCoordinator(expected_ranks=[0, 1], base_model_digest=base_digest)
 
@@ -209,20 +216,20 @@ def test_hy41_i4_publish_ack_barrier_replay_and_stale_cache_negative_controls_cp
             )
         )
 
-    # Valid rank 1 ACK commits v0 barrier -> sampling allowed!
+    # Valid rank 1 ACK commits v0 barrier -> sampling allowed (and stale cache_salt rejected!).
     receipt0 = coord.acknowledge_rank(
         RankAck(1, 0, v0_digest, base_digest, cache_invalidated=True, cache_salt=art0.cache_salt)
     )
     assert receipt0 is not None and receipt0.barrier_complete
     coord.assert_ready_for_sampling(expected_version=0, cache_salt=art0.cache_salt)
+    with pytest.raises(PublishBarrierError, match="stale cache_salt"):
+        coord.assert_ready_for_sampling(expected_version=0, cache_salt="rlk-hy41:stale")
 
     # Negative control: replaying v0 version or v0 digest as v1 is rejected.
     with pytest.raises(PublishBarrierError, match="Version replay refused"):
         coord.publish_version(v0_dir, adapter_version=0, step=1)
     v1_replay_dir = tmp_path / "v1_replay"
-    _write_fake_peft_adapter(
-        v1_replay_dir, version=1, payload_bytes=b"weights-v0", base_digest=base_digest
-    )
+    _write_fake_peft_adapter(v1_replay_dir, version=1, seed_byte=1, base_digest=base_digest)
     # Write identical config+bytes digest to trigger digest replay guard.
     (v1_replay_dir / "adapter_config.json").write_text(
         (v0_dir / "adapter_config.json").read_text(encoding="utf-8"), encoding="utf-8"
@@ -238,12 +245,44 @@ def test_hy41_i4_publish_ack_barrier_replay_and_stale_cache_negative_controls_cp
     _write_fake_peft_adapter(
         bad_merged_dir,
         version=1,
-        payload_bytes=b"weights-bad",
+        seed_byte=9,
         base_digest=base_digest,
         modules_to_save=["lm_head"],
     )
     with pytest.raises(PublishBarrierError, match="modules_to_save"):
         coord.publish_version(bad_merged_dir, adapter_version=1, step=1)
+
+    # Negative control: PEFT manifest with empty base_model_digest or unmerged="false" rejected!
+    bad_empty_base = tmp_path / "v1_empty_base"
+    _write_fake_peft_adapter(bad_empty_base, version=1, seed_byte=10, base_digest="")
+    with pytest.raises(PublishBarrierError, match="Base model digest mismatch"):
+        coord.publish_version(bad_empty_base, adapter_version=1, step=1)
+
+    bad_str_unmerged = tmp_path / "v1_str_unmerged"
+    _write_fake_peft_adapter(bad_str_unmerged, version=1, seed_byte=11, base_digest=base_digest)
+    m_str = json.loads((bad_str_unmerged / "adapter_manifest.json").read_text(encoding="utf-8"))
+    m_str["unmerged"] = "false"
+    (bad_str_unmerged / "adapter_manifest.json").write_text(json.dumps(m_str), encoding="utf-8")
+    with pytest.raises(PublishBarrierError, match="unmerged=True"):
+        coord.publish_version(bad_str_unmerged, adapter_version=1, step=1)
+
+    # Negative control: safetensors containing non-LoRA base weight key is rejected fail-closed!
+    bad_nonlora_dir = tmp_path / "v1_nonlora_key"
+    bad_nonlora_hdr = json.dumps(
+        {
+            "model.embed_tokens.weight": {
+                "dtype": "BF16",
+                "shape": [4, 8],
+                "data_offsets": [0, 64],
+            }
+        }
+    ).encode("utf-8")
+    bad_nonlora_raw = struct.pack("<Q", len(bad_nonlora_hdr)) + bad_nonlora_hdr + bytes(64)
+    _write_fake_peft_adapter(
+        bad_nonlora_dir, version=1, payload_bytes=bad_nonlora_raw, base_digest=base_digest
+    )
+    with pytest.raises(PublishBarrierError, match="forbidden non-LoRA key"):
+        coord.publish_version(bad_nonlora_dir, adapter_version=1, step=1)
 
     # Publish v1 -> ACK without cache invalidation rejected!
     art1 = coord.publish_version(v1_dir, adapter_version=1, step=1)
@@ -269,9 +308,7 @@ def test_hy41_i4_publish_ack_barrier_replay_and_stale_cache_negative_controls_cp
         expected_version=1, cache_salt=None, adapter_path_override=shared_path
     )
     v2_dir = tmp_path / "v2"
-    v2_digest = _write_fake_peft_adapter(
-        v2_dir, version=2, payload_bytes=b"weights-v2", base_digest=base_digest
-    )
+    v2_digest = _write_fake_peft_adapter(v2_dir, version=2, seed_byte=3, base_digest=base_digest)
     # Manually test guard without reset: prefix_cache_guard refuses unsalted reuse on same path!
     with pytest.raises(Exception, match="prefix-cache|Stale prefix cache"):
         coord.prefix_cache_guard.check("hy41_lora", shared_path, v2_digest, cache_salt=None)
@@ -353,6 +390,17 @@ def test_hy41_i4_publish_ack_barrier_replay_and_stale_cache_negative_controls_cp
             },
             "checksum mismatch",
         ),
+        (
+            "duplicate_entry_target",
+            {
+                **valid_rfc_manifest,
+                "entries": [
+                    valid_rfc_manifest["entries"][0],
+                    valid_rfc_manifest["entries"][0],
+                ],
+            },
+            "Duplicate target",
+        ),
     ):
         bad_rfc_dir = tmp_path / f"v_rfc_{label}"
         _write_fake_peft_adapter(
@@ -367,9 +415,7 @@ def test_hy41_i4_publish_ack_barrier_replay_and_stale_cache_negative_controls_cp
             ).publish_version(bad_rfc_dir, adapter_version=0, step=0)
 
     bad_schema_dir = tmp_path / "v_bad_schema"
-    _write_fake_peft_adapter(
-        bad_schema_dir, version=0, payload_bytes=b"bad-schema", base_digest=base_digest
-    )
+    _write_fake_peft_adapter(bad_schema_dir, version=0, seed_byte=17, base_digest=base_digest)
     bad_m = json.loads((bad_schema_dir / "adapter_manifest.json").read_text(encoding="utf-8"))
     bad_m["schema_version"] = "unknown-manifest-v99"
     (bad_schema_dir / "adapter_manifest.json").write_text(json.dumps(bad_m), encoding="utf-8")
@@ -438,6 +484,8 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
             self.worker_weights_verified: bool = True
             self.worker_tamper_digest: bool = False
             self.worker_tamper_salt: bool = False
+            self.worker_bad_live_digest: bool = False
+            self.rpc_raise_on_verify: bool = False
 
         def collective_rpc(self, method: str, args: tuple[Any, ...] = ()) -> list[Any]:
             if method == "rlk_model_layout":
@@ -453,16 +501,19 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
                     for r in (0, 1)
                 ]
             if method == "rlk_verify_installed_adapter":
+                if self.rpc_raise_on_verify:
+                    raise RuntimeError("simulated collective_rpc timeout")
                 lora_id, adapter_dir, ver, salt = args
                 dig = "0" * 64 if self.worker_tamper_digest else compute_adapter_digest(adapter_dir)
                 rep_salt = "rlk-hy41:tampered" if self.worker_tamper_salt else salt
+                live_dig = "" if self.worker_bad_live_digest else "a" * 64
                 return [
                     {
                         "rank": r,
                         "pid": 10000 + r,
                         "installed": self.worker_installed if r == 1 else True,
                         "weights_verified": self.worker_weights_verified if r == 1 else True,
-                        "installed_weights_digest": "a" * 64,
+                        "installed_weights_digest": live_dig,
                         "lora_int_id": lora_id,
                         "adapter_version": ver,
                         "adapter_digest": dig,
@@ -482,9 +533,9 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
     v0_dir = tmp_path / "v0"
     v1_dir = tmp_path / "v1"
     v2_dir = tmp_path / "v2"
-    _write_fake_peft_adapter(v0_dir, version=0, payload_bytes=b"v0-bytes", base_digest=base_digest)
-    _write_fake_peft_adapter(v1_dir, version=1, payload_bytes=b"v1-bytes", base_digest=base_digest)
-    _write_fake_peft_adapter(v2_dir, version=2, payload_bytes=b"v2-bytes", base_digest=base_digest)
+    _write_fake_peft_adapter(v0_dir, version=0, seed_byte=21, base_digest=base_digest)
+    _write_fake_peft_adapter(v1_dir, version=1, seed_byte=22, base_digest=base_digest)
+    _write_fake_peft_adapter(v2_dir, version=2, seed_byte=23, base_digest=base_digest)
 
     stub_llm = _StubLLM()
     worker = VllmHy41RolloutWorker(llm=stub_llm, base_model_digest=base_digest, owns_engine=False)
@@ -575,8 +626,26 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
     assert worker._active_lora_request == prev_lora_req
     assert worker.cache_invalidation_count == prev_inv
 
-    # Case 4: worker missing RL_KERNEL_MODE in process env fails closed at worker init!
+    stub_llm.llm_engine.removed_ids.clear()
     stub_llm.worker_tamper_salt = False
+    stub_llm.worker_bad_live_digest = True
+    coord4c = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
+    with pytest.raises(PublishBarrierError, match="invalid installed_weights_digest"):
+        coord4c.publish_and_apply_to_workers([worker], v1_dir, adapter_version=1, step=1)
+    assert stub_llm.llm_engine.removed_ids == [2]
+    assert worker._active_artifact == prev_artifact
+
+    stub_llm.llm_engine.removed_ids.clear()
+    stub_llm.worker_bad_live_digest = False
+    stub_llm.rpc_raise_on_verify = True
+    coord4d = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
+    with pytest.raises(RuntimeError, match="simulated collective_rpc timeout"):
+        coord4d.publish_and_apply_to_workers([worker], v1_dir, adapter_version=1, step=1)
+    assert stub_llm.llm_engine.removed_ids == [2]
+    assert worker._active_artifact == prev_artifact
+
+    # Case 4: worker missing RL_KERNEL_MODE in process env fails closed at worker init!
+    stub_llm.rpc_raise_on_verify = False
     stub_llm.worker_mode = None
     with pytest.raises(ModePropagationError, match="did not receive RL_KERNEL_MODE"):
         VllmHy41RolloutWorker(llm=stub_llm, base_model_digest=base_digest, owns_engine=False)
@@ -679,10 +748,21 @@ def test_hy41_i4_three_view_anti_echo_and_rl_kernel_mode_audit_cpu():
     )
     assert auto_auditor.summary()["case_id"] == "P/P"
 
-    # Off mode verifies 0-bit native parity and rejects unexpected RL-Kernel dispatch.
+    # Off mode verifies 0-bit native parity and rejects NaN/Inf/empty/negative atol & RL-Kernel ops.
     off_auditor = Hy41ModeAuditor(RLKernelMode.OFF)
     baseline = torch.tensor([-1.0, -2.5, -0.25], dtype=torch.float32)
     assert off_auditor.verify_off_mode_native_parity(baseline.clone(), baseline, atol=0.0) == 0.0
+    nan_out = torch.tensor([float("nan"), -2.5, -0.25], dtype=torch.float32)
+    with pytest.raises(ModePropagationError, match="non-finite"):
+        off_auditor.verify_off_mode_native_parity(nan_out, baseline, atol=0.0)
+    with pytest.raises(ModePropagationError, match="empty tensors"):
+        off_auditor.verify_off_mode_native_parity(torch.empty(0), torch.empty(0), atol=0.0)
+    with pytest.raises(ModePropagationError, match="atol must be finite >= 0"):
+        off_auditor.verify_off_mode_native_parity(baseline, baseline, atol=-1e-3)
+    with pytest.raises(ModePropagationError, match="Invalid RL_KERNEL_MODE"):
+        verify_cross_component_mode_propagation(
+            {"RL_KERNEL_MODE": "bogus_mode"}, {"RL_KERNEL_MODE": "off"}
+        )
     with pytest.raises(ModePropagationError, match="RL_KERNEL_MODE=off forbids"):
         off_auditor.record_dispatch(
             "actor",
@@ -709,13 +789,21 @@ def test_hy41_i4_drift_edge_cases_logical_join_and_env_isolation_cpu(
     with pytest.raises(Hy41LiveSmokeError, match="Zero active tokens"):
         compute_pairwise_drift("empty", pos_zero, pos_zero, torch.zeros_like(m2))
 
-    # 3. Matching NaN bits and Inf values MUST fail closed (never count as bit-exact!).
+    # 3. Matching NaN bits, Inf values, and non-binary/NaN masks MUST fail closed!
     nan_t = torch.tensor([float("nan"), -1.0], dtype=torch.float32)
     with pytest.raises(Hy41LiveSmokeError, match="Non-finite"):
         compute_pairwise_drift("nan_pair", nan_t, nan_t.clone(), m2)
     inf_t = torch.tensor([float("-inf"), -1.0], dtype=torch.float32)
     with pytest.raises(Hy41LiveSmokeError, match="Non-finite"):
         compute_pairwise_drift("inf_pair", inf_t, inf_t.clone(), m2)
+    with pytest.raises(Hy41LiveSmokeError, match="Non-finite values in response_mask"):
+        compute_pairwise_drift(
+            "nan_mask", pos_zero, pos_zero, torch.tensor([float("nan"), 1.0], dtype=torch.float32)
+        )
+    with pytest.raises(Hy41LiveSmokeError, match="strictly binary 0/1"):
+        compute_pairwise_drift(
+            "frac_mask", pos_zero, pos_zero, torch.tensor([0.5, 1.0], dtype=torch.float32)
+        )
 
     # 4. RFC #1408 §6.1 logical-key join: permuted rollout records align by
     #    (target_id, logical_pos, policy_version, reasoning_effort), and padding-mask

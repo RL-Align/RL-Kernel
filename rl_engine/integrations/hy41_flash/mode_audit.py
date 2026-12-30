@@ -16,6 +16,7 @@ Wires Hy4.1-flash actor and rollout workers onto :mod:`rl_engine.runtime.policy`
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
@@ -90,8 +91,14 @@ def verify_cross_component_mode_propagation(
             f"RL_KERNEL_MODE must be propagated to both actor ({actor_raw!r}) "
             f"and rollout ({rollout_raw!r})."
         )
-    actor_policy = rl_kernel_mode_policy(actor_raw)
-    rollout_policy = rl_kernel_mode_policy(rollout_raw)
+    try:
+        actor_policy = rl_kernel_mode_policy(actor_raw)
+        rollout_policy = rl_kernel_mode_policy(rollout_raw)
+    except (RuntimeError, ValueError) as exc:
+        raise ModePropagationError(
+            f"Invalid RL_KERNEL_MODE value across actor ({actor_raw!r}) / "
+            f"rollout ({rollout_raw!r}): {exc}"
+        ) from exc
     if actor_policy.mode != rollout_policy.mode:
         raise ModePropagationError(
             f"Split-brain RL_KERNEL_MODE drift: actor={actor_policy.mode.value!r} "
@@ -173,19 +180,38 @@ class Hy41ModeAuditor:
                 f"verify_off_mode_native_parity requires RL_KERNEL_MODE=off, "
                 f"got {self.policy.mode.value!r}."
             )
+        if (
+            isinstance(atol, bool)
+            or not isinstance(atol, (int, float))
+            or not math.isfinite(float(atol))
+            or float(atol) < 0.0
+        ):
+            raise ModePropagationError(f"atol must be finite >= 0, got {atol!r}.")
         if off_tensor.shape != native_baseline.shape:
             raise ModePropagationError(
                 f"Off-mode parity shape mismatch: {tuple(off_tensor.shape)} "
                 f"vs {tuple(native_baseline.shape)}."
             )
-        max_diff = float(
-            (off_tensor.detach().float() - native_baseline.detach().float()).abs().max().item()
-        )
+        if off_tensor.numel() == 0:
+            raise ModePropagationError("Off-mode parity refuses empty tensors (numel() == 0).")
+        off_f = off_tensor.detach().cpu().float()
+        base_f = native_baseline.detach().cpu().float()
+        if not bool(torch.isfinite(off_f).all().item()) or not bool(
+            torch.isfinite(base_f).all().item()
+        ):
+            raise ModePropagationError(
+                "RL_KERNEL_MODE=off parity failed: non-finite values (NaN/Inf) detected."
+            )
+        max_diff = float((off_f - base_f).abs().max().item())
+        if not math.isfinite(max_diff):
+            raise ModePropagationError(
+                f"RL_KERNEL_MODE=off parity produced non-finite diff: {max_diff!r}."
+            )
         self._off_parity_max_diff = max_diff
         if max_diff > float(atol):
             raise ModePropagationError(
                 f"RL_KERNEL_MODE=off diverged from native baseline: "
-                f"max_abs_diff={max_diff:.3e} > atol={atol:.3e}."
+                f"max_abs_diff={max_diff:.3e} > atol={float(atol):.3e}."
             )
         return max_diff
 

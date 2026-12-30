@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
 import struct
 import sys
 import uuid
@@ -47,8 +49,10 @@ from rl_engine.integrations.hy41_flash.mode_audit import (
     scoped_rl_kernel_mode,
     verify_cross_component_mode_propagation,
 )
+from rl_engine.runtime.policy import rl_kernel_mode_policy
 
 CONTRACT = "hy41-i4-live-sync-smoke-v1"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class Hy41LiveSmokeError(RuntimeError):
@@ -209,6 +213,21 @@ def verify_rollout_source(
         )
 
 
+def _validate_binary_mask(mask: torch.Tensor, *, context: str) -> torch.Tensor:
+    """Validate mask contains strictly binary finite values (0/1 or bool) and return bool tensor."""
+    m_cpu = mask.detach().cpu()
+    if m_cpu.dtype == torch.bool:
+        return m_cpu
+    m_f = m_cpu.float()
+    if not bool(torch.isfinite(m_f).all().item()):
+        raise Hy41LiveSmokeError(f"Non-finite values in response_mask during {context}.")
+    if not bool(((m_f == 0.0) | (m_f == 1.0)).all().item()):
+        raise Hy41LiveSmokeError(
+            f"response_mask must contain strictly binary 0/1 values during {context}."
+        )
+    return m_f == 1.0
+
+
 def compute_pairwise_drift(
     pair_name: str,
     lhs: torch.Tensor,
@@ -216,9 +235,9 @@ def compute_pairwise_drift(
     mask: torch.Tensor,
 ) -> LogprobDriftStats:
     """Compute FP32 abs/rel/p99/bit-exact drift statistics over active masked tokens."""
-    a = lhs.detach().float().reshape(-1)
-    b = rhs.detach().float().reshape(-1)
-    m = mask.detach().bool().reshape(-1)
+    a = lhs.detach().cpu().float().reshape(-1)
+    b = rhs.detach().cpu().float().reshape(-1)
+    m = _validate_binary_mask(mask, context=f"drift comparison {pair_name!r}").reshape(-1)
     if a.shape != b.shape or a.shape != m.shape:
         raise Hy41LiveSmokeError(
             f"Drift shape mismatch for {pair_name}: "
@@ -290,10 +309,20 @@ def build_three_view_drift_report(
     # Index rollout log-probs by RFC #1408 §6.1 logical key:
     # (target_id, logical_pos, policy_version, reasoning_effort).
     rollout_capture_ids: list[str] = []
+    seen_request_ids: set[str] = set()
+    seen_capture_ids: set[str] = set()
     rollout_by_key: dict[LogicalTokenKey, float] = {}
     rollout_len_by_row_key: dict[tuple[str, int, str], int] = {}
     for rec in rollout_records:
         verify_rollout_source(rec, rollout_ledger)
+        if rec.request_id in seen_request_ids:
+            raise Hy41LiveSmokeError(f"Duplicate request_id {rec.request_id!r} in rollout_records.")
+        seen_request_ids.add(rec.request_id)
+        if rec.capture_id in seen_capture_ids:
+            raise Hy41LiveSmokeError(
+                f"Duplicate rollout capture_id {rec.capture_id!r} in rollout_records."
+            )
+        seen_capture_ids.add(rec.capture_id)
         if rec.capture_id in (old_policy_capture_id, grad_actor_capture_id):
             raise Hy41LiveSmokeError(
                 f"Rollout capture_id {rec.capture_id!r} collides with actor capture id "
@@ -347,7 +376,7 @@ def build_three_view_drift_report(
     # strict 1-to-1 bijection across all rollout tokens and active masked actor tokens
     # (no missing rollout tokens, no padded active positions, no silently dropped tokens).
     rollout_mat = torch.zeros_like(old_mat)
-    mask_bool = mask_mat.bool()
+    mask_bool = _validate_binary_mask(mask_mat, context="build_three_view_drift_report")
     matched_keys: set[LogicalTokenKey] = set()
     for row_idx, row_key in enumerate(resolved_actor_keys):
         tid, pver, reff = row_key
@@ -510,33 +539,120 @@ class NativeHy41RolloutWorker:
         peft_cfg = json.loads(
             (Path(artifact.adapter_dir) / "adapter_config.json").read_text(encoding="utf-8")
         )
-        rank = int(peft_cfg["r"])
-        alpha = float(peft_cfg["lora_alpha"])
-        targets = tuple(str(t) for t in peft_cfg["target_modules"])
+        if peft_cfg.get("peft_type") != "LORA":
+            raise PublishBarrierError(
+                f"Rank {self.rank} refused non-LORA adapter "
+                f"peft_type={peft_cfg.get('peft_type')!r}."
+            )
+        if peft_cfg.get("modules_to_save"):
+            raise PublishBarrierError(
+                f"Rank {self.rank} refused adapter with forbidden modules_to_save."
+            )
+        if peft_cfg.get("hy41_unmerged") is False:
+            raise PublishBarrierError(f"Rank {self.rank} requires unmerged LoRA weights.")
+        raw_rank = peft_cfg.get("r")
+        raw_alpha = peft_cfg.get("lora_alpha")
+        if isinstance(raw_rank, bool) or not isinstance(raw_rank, int) or raw_rank <= 0:
+            raise PublishBarrierError(f"Rank {self.rank} invalid LoRA rank {raw_rank!r}.")
+        if (
+            isinstance(raw_alpha, bool)
+            or not isinstance(raw_alpha, (int, float))
+            or not math.isfinite(float(raw_alpha))
+            or float(raw_alpha) <= 0.0
+        ):
+            raise PublishBarrierError(f"Rank {self.rank} invalid LoRA alpha {raw_alpha!r}.")
+        rank = raw_rank
+        alpha = float(raw_alpha)
+        raw_targets = peft_cfg.get("target_modules")
+        if (
+            not isinstance(raw_targets, list)
+            or not raw_targets
+            or not all(isinstance(t, str) and t for t in raw_targets)
+            or len(set(raw_targets)) != len(raw_targets)
+        ):
+            raise PublishBarrierError(f"Rank {self.rank} invalid target_modules in adapter_config.")
+        targets = tuple(raw_targets)
+        if sorted(targets) != sorted(artifact.targets):
+            raise PublishBarrierError(
+                f"Rank {self.rank} adapter_config target_modules mismatch "
+                "published artifact targets."
+            )
         tensors = load_file(str(Path(artifact.adapter_dir) / "adapter_model.safetensors"))
+        expected_keys: set[str] = set()
+        for name in targets:
+            expected_keys.add(f"base_model.model.{name}.lora_A.weight")
+            expected_keys.add(f"base_model.model.{name}.lora_B.weight")
+        if set(tensors.keys()) != expected_keys:
+            raise PublishBarrierError(
+                f"Rank {self.rank} adapter safetensors keys do not match expected LoRA targets."
+            )
+        for name in sorted(targets):
+            t_a = tensors[f"base_model.model.{name}.lora_A.weight"]
+            t_b = tensors[f"base_model.model.{name}.lora_B.weight"]
+            if t_a.ndim != 2 or t_b.ndim != 2 or t_a.shape[0] != rank or t_b.shape[1] != rank:
+                raise PublishBarrierError(
+                    f"Rank {self.rank} invalid LoRA shapes on {name!r}: "
+                    f"rank={rank}, A={tuple(t_a.shape)}, B={tuple(t_b.shape)}."
+                )
+            if not bool(torch.isfinite(t_a).all().item()) or not bool(
+                torch.isfinite(t_b).all().item()
+            ):
+                raise PublishBarrierError(
+                    f"Rank {self.rank} non-finite LoRA weights detected on {name!r}."
+                )
 
-        if not self.model._attached_lora_targets:
+        if self.model._attached_lora_targets:
+            if tuple(sorted(self.model._attached_lora_targets.keys())) != tuple(sorted(targets)):
+                raise PublishBarrierError(
+                    f"Rank {self.rank} cannot hot-swap mismatched LoRA target set."
+                )
+            for name in sorted(targets):
+                delta_mod = self.model._attached_lora_targets[name]
+                t_a = tensors[f"base_model.model.{name}.lora_A.weight"]
+                t_b = tensors[f"base_model.model.{name}.lora_B.weight"]
+                if (
+                    int(delta_mod.rank) != rank
+                    or not math.isclose(float(delta_mod.alpha), alpha, rel_tol=1e-6, abs_tol=1e-8)
+                    or tuple(delta_mod.lora_a.shape) != tuple(t_a.shape)
+                    or tuple(delta_mod.lora_b.shape) != tuple(t_b.shape)
+                ):
+                    raise PublishBarrierError(
+                        f"Rank {self.rank} cannot hot-swap incompatible LoRA rank/alpha/shape "
+                        f"on {name!r}."
+                    )
+        else:
             self.model.attach_unmerged_lora(targets, rank=rank, alpha=alpha, dtype=torch.float32)
             self.model.freeze_base_and_engram()
             for p in self.model.parameters():
                 p.requires_grad_(False)
-        elif tuple(sorted(self.model._attached_lora_targets.keys())) != tuple(sorted(targets)):
-            raise PublishBarrierError(
-                f"Rank {self.rank} cannot hot-swap mismatched LoRA target set."
-            )
+
+        # Stage and validate every target tensor on device BEFORE mutating any live GPU weight.
+        staged: list[tuple[str, Any, torch.Tensor, torch.Tensor]] = []
+        for name in sorted(self.model._attached_lora_targets):
+            delta_mod = self.model._attached_lora_targets[name]
+            key_a = f"base_model.model.{name}.lora_A.weight"
+            key_b = f"base_model.model.{name}.lora_B.weight"
+            exp_a = tensors[key_a].to(device=self.device, dtype=delta_mod.lora_a.dtype)
+            exp_b = tensors[key_b].to(device=self.device, dtype=delta_mod.lora_b.dtype)
+            if tuple(exp_a.shape) != tuple(delta_mod.lora_a.shape) or tuple(exp_b.shape) != tuple(
+                delta_mod.lora_b.shape
+            ):
+                raise PublishBarrierError(
+                    f"Rank {self.rank} LoRA shape mismatch on {name!r}: "
+                    f"A={tuple(exp_a.shape)} vs {tuple(delta_mod.lora_a.shape)}, "
+                    f"B={tuple(exp_b.shape)} vs {tuple(delta_mod.lora_b.shape)}."
+                )
+            if not bool(torch.isfinite(exp_a).all().item()) or not bool(
+                torch.isfinite(exp_b).all().item()
+            ):
+                raise PublishBarrierError(
+                    f"Rank {self.rank} non-finite staged LoRA weights on {name!r}."
+                )
+            staged.append((name, delta_mod, exp_a, exp_b))
 
         h_live = hashlib.sha256()
         with torch.no_grad():
-            for name in sorted(self.model._attached_lora_targets):
-                delta_mod = self.model._attached_lora_targets[name]
-                key_a = f"base_model.model.{name}.lora_A.weight"
-                key_b = f"base_model.model.{name}.lora_B.weight"
-                if key_a not in tensors or key_b not in tensors:
-                    raise PublishBarrierError(
-                        f"Rank {self.rank} missing LoRA pair for {name!r} in safetensors."
-                    )
-                exp_a = tensors[key_a].to(device=self.device, dtype=delta_mod.lora_a.dtype)
-                exp_b = tensors[key_b].to(device=self.device, dtype=delta_mod.lora_b.dtype)
+            for name, delta_mod, exp_a, exp_b in staged:
                 delta_mod.lora_a.copy_(exp_a)
                 delta_mod.lora_b.copy_(exp_b)
                 # Read back live installed GPU weights to bind ACK directly to VRAM tensors.
@@ -552,7 +668,7 @@ class NativeHy41RolloutWorker:
                     h_live.update(tag)
                     h_live.update(str(tuple(cpu_t.shape)).encode("ascii"))
                     h_live.update(str(cpu_t.dtype).encode("ascii"))
-                    h_live.update(cpu_t.view(torch.uint8).numpy().tobytes())
+                    h_live.update(cpu_t.reshape(-1).view(torch.uint8).numpy().tobytes())
 
         installed_weights_digest = h_live.hexdigest()
         # Invalidate local prefix-cache entries cleanly on every publish.
@@ -779,6 +895,7 @@ def run_hy41_live_sync_smoke(
             config_fingerprint=cfg_fp,
             global_step=0,
             n_routed_experts=n_routed_experts,
+            model_config=actor_engine.handle._extras.get("model_cfg"),
         )
         v0_receipt = coordinator.publish_and_apply_to_workers(
             workers, v0_dir, adapter_version=0, step=0
@@ -869,9 +986,9 @@ def run_hy41_live_sync_smoke(
             [v for r in v1_on_v0_records for v in r.values()], dtype=torch.float32
         )
         v0_vs_v1_shift = float((v1_on_v0_vec - v0_lp_vec).abs().max().item())
-        if v0_vs_v1_shift <= 0.0:
+        if not math.isfinite(v0_vs_v1_shift) or v0_vs_v1_shift <= 0.0:
             raise Hy41LiveSmokeError(
-                "v1 rollout produced zero log-prob shift relative to v0 on identical trajectories."
+                f"v1 rollout produced invalid log-prob shift ({v0_vs_v1_shift}) relative to v0."
             )
 
         # 8. Recompute actor old-policy & grad-actor views on v1 rollouts for v1 drift report.
@@ -995,6 +1112,7 @@ def _verify_vllm_worker_installed_adapter(
     slot = index_to_id.index(int(lora_int_id))
 
     try:
+        from vllm.lora.layers import FusedMoEWithLoRA
         from vllm.lora.request import LoRARequest
 
         from rl_engine.integrations.hy41_flash.vllm_lora import _holds, _on_other_stage, _slots
@@ -1011,10 +1129,46 @@ def _verify_vllm_worker_installed_adapter(
     except Exception as exc:
         return False, False, False, "", "", 0, f"failed loading expected adapter weights: {exc}"
 
+    if getattr(expected_lora, "modules_to_save", None):
+        return False, False, False, "", "", 0, "expected adapter carries forbidden modules_to_save"
+    installed_keys = set(getattr(installed_lora, "loras", {}).keys())
+    expected_keys = set(getattr(expected_lora, "loras", {}).keys())
+    if installed_keys != expected_keys:
+        return (
+            False,
+            False,
+            True,
+            "",
+            "",
+            0,
+            f"installed LoRA module key set mismatch: "
+            f"extra={sorted(installed_keys - expected_keys)[:3]}, "
+            f"missing={sorted(expected_keys - installed_keys)[:3]}",
+        )
+
+    def _wrapper_slice_buffers(wrapper: Any) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
+        if isinstance(wrapper, FusedMoEWithLoRA):
+            w13_a, w13_b = wrapper.w13_lora_a_stacked, wrapper.w13_lora_b_stacked
+            return {
+                0: (w13_a[0][slot], w13_b[0][slot]),
+                1: (wrapper.w2_lora_a_stacked[0][slot], wrapper.w2_lora_b_stacked[0][slot]),
+                2: (w13_a[1][slot], w13_b[1][slot]),
+            }
+        a_stack = getattr(wrapper, "lora_a_stacked", None)
+        b_stack = getattr(wrapper, "lora_b_stacked", None)
+        if a_stack is None or b_stack is None:
+            return {}
+        return {
+            i: (a_buf[slot, 0], b_buf[slot, 0])
+            for i, (a_buf, b_buf) in enumerate(zip(a_stack, b_stack, strict=True))
+            if a_buf is not None and b_buf is not None
+        }
+
     root = str(getattr(lora_mgr, "_rlk_root", ""))
     wanted: dict[str, set[int]] = {}
     for target in targets:
         wanted.setdefault(target.module, set()).add(target.slice_index or 0)
+    wanted_by_full_name = {root + m: s for m, s in wanted.items()}
 
     h_live = hashlib.sha256()
     checked_slices = 0
@@ -1029,10 +1183,21 @@ def _verify_vllm_worker_installed_adapter(
         exp_weights = expected_lora.get_lora(name)
         if exp_weights is None:
             return False, False, True, "", "", checked_slices, f"missing expected weights {module}"
-        seen: set[int] = set()
+        seen_counts: dict[int, int] = {}
         held: dict[int, bool] = {i: True for i in slices}
         for i, source, buffer in _slots(wrapper, exp_weights, slot):
-            seen.add(i)
+            ab_idx = seen_counts.get(i, 0)
+            seen_counts[i] = ab_idx + 1
+            if ab_idx >= 2:
+                return (
+                    False,
+                    False,
+                    True,
+                    "",
+                    "",
+                    checked_slices,
+                    f"unexpected >2 A/B tensors on {module} slice {i}",
+                )
             ok = _holds(buffer, source)
             held[i] = held.get(i, True) and ok
             if not ok:
@@ -1046,15 +1211,16 @@ def _verify_vllm_worker_installed_adapter(
                     f"live GPU slot weights diverge from {adapter_dir} on {module} slice {i}",
                 )
             if i in slices:
+                ab_tag = "A" if ab_idx == 0 else "B"
                 live_slice = (
                     buffer[tuple(slice(n) for n in source.shape)].detach().contiguous().cpu()
                 )
-                h_live.update(f"{name}:{i}:".encode("utf-8"))
+                h_live.update(f"{name}:{i}:{ab_tag}:".encode("utf-8"))
                 h_live.update(str(tuple(live_slice.shape)).encode("ascii"))
                 h_live.update(str(live_slice.dtype).encode("ascii"))
-                h_live.update(live_slice.view(torch.uint8).numpy().tobytes())
+                h_live.update(live_slice.reshape(-1).view(torch.uint8).numpy().tobytes())
         for i in sorted(slices):
-            if i not in seen or not held.get(i, False):
+            if seen_counts.get(i, 0) != 2 or not held.get(i, False):
                 return (
                     False,
                     False,
@@ -1062,9 +1228,45 @@ def _verify_vllm_worker_installed_adapter(
                     "",
                     "",
                     checked_slices,
-                    f"missing live GPU slot slice {i} on {module}",
+                    f"missing live GPU slot A/B pair for slice {i} on {module}",
                 )
             checked_slices += 1
+        # Verify unadapted slices of this packed wrapper are all zeros at `slot`.
+        for s_idx, (a_buf, b_buf) in sorted(_wrapper_slice_buffers(wrapper).items()):
+            if s_idx in slices:
+                continue
+            if (
+                int(torch.count_nonzero(a_buf).item()) != 0
+                or int(torch.count_nonzero(b_buf).item()) != 0
+            ):
+                return (
+                    False,
+                    False,
+                    True,
+                    "",
+                    "",
+                    checked_slices,
+                    f"unadapted slice {s_idx} on {module} contains non-zero GPU slot weights",
+                )
+
+    # Verify EVERY unadapted wrapped module in manager.modules has all-zero GPU buffers at `slot`.
+    for mod_name, wrapper in sorted(manager.modules.items()):
+        if mod_name in wanted_by_full_name:
+            continue
+        for s_idx, (a_buf, b_buf) in sorted(_wrapper_slice_buffers(wrapper).items()):
+            if (
+                int(torch.count_nonzero(a_buf).item()) != 0
+                or int(torch.count_nonzero(b_buf).item()) != 0
+            ):
+                return (
+                    False,
+                    False,
+                    True,
+                    "",
+                    "",
+                    checked_slices,
+                    f"unadapted module {mod_name} slice {s_idx} contains non-zero GPU slot weights",
+                )
 
     if checked_slices == 0:
         return False, False, True, "", "", 0, "zero verified LoRA GPU slot slices"
@@ -1229,12 +1431,14 @@ class VllmHy41RolloutWorker:
         os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
         parts = [repo_root, plugin_dir] + ([prev_pp] if prev_pp else [])
         os.environ["PYTHONPATH"] = os.pathsep.join(parts)
+        inserted_plugin_path = False
         if plugin_dir not in sys.path:
             sys.path.insert(0, plugin_dir)
-
-        from vllm import LLM
+            inserted_plugin_path = True
 
         try:
+            from vllm import LLM
+
             with scoped_rl_kernel_mode(mode):
                 llm = LLM(
                     model=str(Path(hf_model_path).resolve()),
@@ -1255,6 +1459,9 @@ class VllmHy41RolloutWorker:
                     worker_extension_cls=HY41_I4_WORKER_EXTENSION,
                 )
         finally:
+            if inserted_plugin_path:
+                with_removed = [p for p in sys.path if p != plugin_dir]
+                sys.path[:] = with_removed
             if prev_rollout is None:
                 os.environ.pop("RL_KERNEL_HY41_ROLLOUT", None)
             else:
@@ -1268,12 +1475,19 @@ class VllmHy41RolloutWorker:
             else:
                 os.environ["PYTHONPATH"] = prev_pp
 
-        return cls(
-            llm=llm,
-            base_model_digest=base_model_digest,
-            mode=mode,
-            owns_engine=True,
-        )
+        try:
+            return cls(
+                llm=llm,
+                base_model_digest=base_model_digest,
+                mode=mode,
+                owns_engine=True,
+            )
+        except BaseException:
+            engine = getattr(llm, "llm_engine", None)
+            core = getattr(engine, "engine_core", None)
+            if core is not None and callable(getattr(core, "shutdown", None)):
+                core.shutdown()
+            raise
 
     def shutdown(self) -> None:
         if self._owns_engine and self.llm is not None:
@@ -1313,100 +1527,105 @@ class VllmHy41RolloutWorker:
             if callable(remove_lora):
                 remove_lora(lora_req.lora_int_id)
 
-        reset_ok = self.llm.reset_prefix_cache()
-        if reset_ok is not True:
-            _rollback_lora()
-            raise PublishBarrierError(
-                f"vLLM reset_prefix_cache returned {reset_ok!r} after loading "
-                f"{lora_req.lora_name!r} (v{artifact.adapter_version}); "
-                "refusing to advance active version or emit ACK."
-            )
+        try:
+            reset_ok = self.llm.reset_prefix_cache()
+            if reset_ok is not True:
+                raise PublishBarrierError(
+                    f"vLLM reset_prefix_cache returned {reset_ok!r} after loading "
+                    f"{lora_req.lora_name!r} (v{artifact.adapter_version}); "
+                    "refusing to advance active version or emit ACK."
+                )
 
-        # Collect weight-bound installed adapter verification and executed RL_KERNEL_MODE
-        # directly from EVERY spawned worker process BEFORE mutating any local state!
-        worker_reports = list(
-            self.llm.collective_rpc(
-                "rlk_verify_installed_adapter",
-                args=(
-                    int(lora_req.lora_int_id),
-                    str(artifact.adapter_dir),
-                    int(artifact.adapter_version),
-                    str(artifact.cache_salt),
-                ),
+            # Collect weight-bound installed adapter verification and executed RL_KERNEL_MODE
+            # directly from EVERY spawned worker process BEFORE mutating any local state!
+            worker_reports = list(
+                self.llm.collective_rpc(
+                    "rlk_verify_installed_adapter",
+                    args=(
+                        int(lora_req.lora_int_id),
+                        str(artifact.adapter_dir),
+                        int(artifact.adapter_version),
+                        str(artifact.cache_salt),
+                    ),
+                )
             )
-        )
-        if len(worker_reports) != len(self.ranks):
-            _rollback_lora()
-            raise PublishBarrierError(
-                f"Worker verification returned {len(worker_reports)} reports, "
-                f"expected {len(self.ranks)}."
-            )
+            if len(worker_reports) != len(self.ranks):
+                raise PublishBarrierError(
+                    f"Worker verification returned {len(worker_reports)} reports, "
+                    f"expected {len(self.ranks)}."
+                )
 
-        seen_ranks: set[int] = set()
-        acks: list[RankAck] = []
-        for rep in worker_reports:
-            w_rank = int(rep["rank"])
-            if w_rank not in self.ranks or w_rank in seen_ranks:
-                _rollback_lora()
-                raise PublishBarrierError(
-                    f"Unexpected or duplicate worker rank {w_rank} in verification report."
+            seen_ranks: set[int] = set()
+            acks: list[RankAck] = []
+            for rep in worker_reports:
+                w_rank = int(rep["rank"])
+                if w_rank not in self.ranks or w_rank in seen_ranks:
+                    raise PublishBarrierError(
+                        f"Unexpected or duplicate worker rank {w_rank} in verification report."
+                    )
+                seen_ranks.add(w_rank)
+                if rep.get("installed") is not True or rep.get("weights_verified") is not True:
+                    raise PublishBarrierError(
+                        f"vLLM worker rank {w_rank} failed installed-weight verification "
+                        f"(installed={rep.get('installed')!r}, "
+                        f"weights_verified={rep.get('weights_verified')!r}, "
+                        f"error={rep.get('error', '')!r}) for lora_int_id={lora_req.lora_int_id}."
+                    )
+                if rep.get("unmerged") is not True:
+                    raise PublishBarrierError(
+                        f"vLLM worker rank {w_rank} reported unmerged={rep.get('unmerged')!r}; "
+                        "refusing merged weights."
+                    )
+                rep_ver = int(rep.get("adapter_version", -1))
+                if rep_ver != int(artifact.adapter_version):
+                    raise PublishBarrierError(
+                        f"vLLM worker rank {w_rank} adapter_version mismatch: "
+                        f"got v{rep_ver}, expected v{artifact.adapter_version}."
+                    )
+                rep_digest = str(rep.get("adapter_digest") or "")
+                if rep_digest != artifact.adapter_digest:
+                    raise PublishBarrierError(
+                        f"vLLM worker rank {w_rank} adapter_digest mismatch: "
+                        f"got {rep_digest[:12]!r}, expected {artifact.adapter_digest[:12]!r}."
+                    )
+                rep_salt = str(rep.get("cache_salt") or "")
+                if rep_salt != artifact.cache_salt:
+                    raise PublishBarrierError(
+                        f"vLLM worker rank {w_rank} cache_salt mismatch: "
+                        f"{rep_salt!r} != {artifact.cache_salt!r}."
+                    )
+                live_w_digest = str(rep.get("installed_weights_digest") or "")
+                if not _SHA256_HEX_RE.fullmatch(live_w_digest):
+                    raise PublishBarrierError(
+                        f"vLLM worker rank {w_rank} returned invalid installed_weights_digest "
+                        f"{live_w_digest!r} (expected 64-char hex SHA-256)."
+                    )
+                w_mode_raw = str(rep.get("rl_kernel_mode") or "").strip()
+                try:
+                    w_policy = rl_kernel_mode_policy(w_mode_raw) if w_mode_raw else None
+                except (RuntimeError, ValueError):
+                    w_policy = None
+                if w_policy is None or w_policy.mode != self.policy.mode:
+                    raise PublishBarrierError(
+                        f"vLLM worker rank {w_rank} reported invalid RL_KERNEL_MODE={w_mode_raw!r} "
+                        f"(expected {self.policy.mode.value!r}) during ACK."
+                    )
+                acks.append(
+                    RankAck(
+                        rank=w_rank,
+                        adapter_version=rep_ver,
+                        adapter_digest=rep_digest,
+                        base_model_digest=self.base_model_digest,
+                        cache_invalidated=True,
+                        cache_salt=rep_salt,
+                        unmerged=True,
+                        executed_mode=w_policy.mode.value,
+                        installed_weights_digest=live_w_digest,
+                    )
                 )
-            seen_ranks.add(w_rank)
-            if rep.get("installed") is not True or rep.get("weights_verified") is not True:
-                _rollback_lora()
-                raise PublishBarrierError(
-                    f"vLLM worker rank {w_rank} failed installed-weight verification "
-                    f"(installed={rep.get('installed')!r}, "
-                    f"weights_verified={rep.get('weights_verified')!r}, "
-                    f"error={rep.get('error', '')!r}) for lora_int_id={lora_req.lora_int_id}."
-                )
-            if rep.get("unmerged") is not True:
-                _rollback_lora()
-                raise PublishBarrierError(
-                    f"vLLM worker rank {w_rank} reported unmerged={rep.get('unmerged')!r}; "
-                    "refusing merged weights."
-                )
-            rep_ver = int(rep.get("adapter_version", -1))
-            if rep_ver != int(artifact.adapter_version):
-                _rollback_lora()
-                raise PublishBarrierError(
-                    f"vLLM worker rank {w_rank} adapter_version mismatch: "
-                    f"got v{rep_ver}, expected v{artifact.adapter_version}."
-                )
-            rep_digest = str(rep.get("adapter_digest") or "")
-            if rep_digest != artifact.adapter_digest:
-                _rollback_lora()
-                raise PublishBarrierError(
-                    f"vLLM worker rank {w_rank} adapter_digest mismatch: "
-                    f"got {rep_digest[:12]!r}, expected {artifact.adapter_digest[:12]!r}."
-                )
-            rep_salt = str(rep.get("cache_salt") or "")
-            if rep_salt != artifact.cache_salt:
-                _rollback_lora()
-                raise PublishBarrierError(
-                    f"vLLM worker rank {w_rank} cache_salt mismatch: "
-                    f"{rep_salt!r} != {artifact.cache_salt!r}."
-                )
-            w_mode = str(rep.get("rl_kernel_mode") or "").strip()
-            if not w_mode or w_mode != self.policy.mode.value:
-                _rollback_lora()
-                raise PublishBarrierError(
-                    f"vLLM worker rank {w_rank} reported invalid RL_KERNEL_MODE={w_mode!r} "
-                    f"(expected {self.policy.mode.value!r}) during ACK."
-                )
-            acks.append(
-                RankAck(
-                    rank=w_rank,
-                    adapter_version=rep_ver,
-                    adapter_digest=rep_digest,
-                    base_model_digest=self.base_model_digest,
-                    cache_invalidated=True,
-                    cache_salt=rep_salt,
-                    unmerged=True,
-                    executed_mode=w_mode,
-                    installed_weights_digest=str(rep.get("installed_weights_digest") or ""),
-                )
-            )
+        except BaseException:
+            _rollback_lora()
+            raise
 
         self.cache_invalidation_count += 1
         self._active_artifact = artifact
@@ -1436,6 +1655,15 @@ class VllmHy41RolloutWorker:
             cache_salt=self._active_artifact.cache_salt,
         )
         art = receipt.artifact
+        if (
+            art.adapter_digest != self._active_artifact.adapter_digest
+            or art.adapter_version != self._active_artifact.adapter_version
+        ):
+            raise PublishBarrierError(
+                f"vLLM worker active adapter (v{self._active_artifact.adapter_version}, "
+                f"{self._active_artifact.adapter_digest[:12]}) != committed "
+                f"(v{art.adapter_version}, {art.adapter_digest[:12]})."
+            )
         if auditor is not None:
             strict_requested = auditor.policy.provider_mode == "strict"
             auditor.record_dispatch(
@@ -1470,10 +1698,17 @@ class VllmHy41RolloutWorker:
         )
         # Collect & verify against vLLM worker's sampler-side FP32 LogprobLedger (PR #1470).
         raw_records = rollout_logprobs.collect(self.llm, outputs, drop=True)
+        expected_adapter_id = int(self._active_lora_request.lora_int_id)
         responses: list[list[int]] = []
         records: list[RolloutSampleRecord] = []
         ledger_out: dict[str, WorkerLedgerEntry] = {}
         for prompt, rec in zip(prompts, raw_records, strict=True):
+            rec_aid = getattr(rec, "adapter_id", None)
+            if rec_aid is not None and int(rec_aid) != expected_adapter_id:
+                raise Hy41LiveSmokeError(
+                    f"vLLM ledger recorded adapter_id={rec_aid} for request {rec.request_id!r}, "
+                    f"expected active lora_int_id={expected_adapter_id}."
+                )
             tok_tuple = tuple(int(t) for t in rec.token_ids)
             entry = WorkerLedgerEntry(
                 capture_id=rec.capture_id,
@@ -1508,6 +1743,8 @@ class VllmHy41RolloutWorker:
         """Score fixed responses under the active vLLM adapter via ``prompt_logprobs=0``."""
         from vllm import SamplingParams
 
+        from rl_engine.integrations.hy41_flash import rollout_logprobs
+
         if self._active_artifact is None or self._active_lora_request is None:
             raise PublishBarrierError("vLLM rollout worker has no active adapter loaded.")
         receipt = coordinator.assert_ready_for_sampling(
@@ -1515,22 +1752,56 @@ class VllmHy41RolloutWorker:
             cache_salt=self._active_artifact.cache_salt,
         )
         art = receipt.artifact
+        if (
+            art.adapter_digest != self._active_artifact.adapter_digest
+            or art.adapter_version != self._active_artifact.adapter_version
+        ):
+            raise PublishBarrierError(
+                f"vLLM worker active adapter (v{self._active_artifact.adapter_version}, "
+                f"{self._active_artifact.adapter_digest[:12]}) != committed "
+                f"(v{art.adapter_version}, {art.adapter_digest[:12]})."
+            )
         params = SamplingParams(max_tokens=1, temperature=0.0, prompt_logprobs=0)
         scored_rows: list[list[float]] = []
-        for prompt, resp in zip(prompts, responses, strict=True):
-            full_ids = [int(t) for t in prompt] + [int(t) for t in resp]
+        scored_req_ids: list[str] = []
+        for idx, (prompt, resp) in enumerate(zip(prompts, responses, strict=True)):
+            p_ids = [int(t) for t in prompt]
+            r_ids = [int(t) for t in resp]
+            if not p_ids or not r_ids:
+                raise Hy41LiveSmokeError(
+                    f"score_trajectories row {idx} has empty prompt ({len(p_ids)}) "
+                    f"or response ({len(r_ids)})."
+                )
+            full_ids = p_ids + r_ids
             out = self.llm.generate(
                 {"prompt_token_ids": full_ids, "cache_salt": art.cache_salt},
                 params,
                 lora_request=self._active_lora_request,
                 use_tqdm=False,
             )[0]
-            p_len = len(prompt)
-            resp_lps = [
-                float(step[tok].logprob)
-                for tok, step in zip(resp, out.prompt_logprobs[p_len:], strict=True)
-            ]
+            scored_req_ids.append(out.request_id)
+            if out.prompt_logprobs is None or len(out.prompt_logprobs) != len(full_ids):
+                raise Hy41LiveSmokeError(
+                    f"vLLM score_trajectories row {idx} returned invalid prompt_logprobs."
+                )
+            p_len = len(p_ids)
+            resp_lps: list[float] = []
+            for pos, (tok, step) in enumerate(zip(r_ids, out.prompt_logprobs[p_len:], strict=True)):
+                if step is None or tok not in step:
+                    raise Hy41LiveSmokeError(
+                        f"vLLM score_trajectories row {idx} pos {pos} missing logprob for token "
+                        f"{tok}."
+                    )
+                lp = float(step[tok].logprob)
+                if not math.isfinite(lp):
+                    raise Hy41LiveSmokeError(
+                        f"vLLM score_trajectories row {idx} pos {pos} returned non-finite logprob."
+                    )
+                resp_lps.append(lp)
             scored_rows.append(resp_lps)
+        if scored_req_ids:
+            # Drain worker sampler ledger entries created by the max_tokens=1 scoring probes.
+            rollout_logprobs.read_ledger(self.llm, scored_req_ids, drop=True)
         return scored_rows
 
 
@@ -1627,6 +1898,7 @@ def run_hy41_vllm_live_sync_smoke(
                 config_fingerprint=cfg_fp,
                 global_step=0,
                 n_routed_experts=n_routed_experts,
+                model_config=actor_engine.handle._extras.get("model_cfg"),
             )
             v0_receipt = coordinator.publish_and_apply_to_workers(
                 [worker], v0_dir, adapter_version=0, step=0
@@ -1724,9 +1996,10 @@ def run_hy41_vllm_live_sync_smoke(
                 [v for row in v1_on_v0_lps for v in row], dtype=torch.float32
             )
             v0_vs_v1_shift = float((v1_on_v0_vec - v0_lp_vec).abs().max().item())
-            if v0_vs_v1_shift <= 0.0:
+            if not math.isfinite(v0_vs_v1_shift) or v0_vs_v1_shift <= 0.0:
                 raise Hy41LiveSmokeError(
-                    "Real vLLM v1 rollout produced zero log-prob shift relative to v0."
+                    f"Real vLLM v1 rollout produced invalid log-prob shift ({v0_vs_v1_shift}) "
+                    "relative to v0."
                 )
 
             # 6. Compute v1 actor old-policy & grad-actor views on vLLM's fresh v1 trajectories.
