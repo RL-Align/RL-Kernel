@@ -31,7 +31,7 @@ class AdapterUpdate:
 def shard_factors(blocks: Iterable[nn.Module]) -> None:
     """Shard the trainable factors of each block over all ranks. Frozen weights stay whole.
 
-    PyTorch before 2.12 cannot shard BF16 weights and FP32 factors together.
+    PyTorch 2.7 cannot shard BF16 weights and FP32 factors of one block together.
     """
     for block in blocks:
         frozen = {p for p in block.parameters() if not p.requires_grad}
