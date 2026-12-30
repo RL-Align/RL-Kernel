@@ -9,7 +9,7 @@ the 2×2 merger / projector, which is QW4-58:
   → learned pos-emb 2304 with bilinear interpolation
   → 27 × (LN → attn → residual → LN → MLP → residual).
 
-Attention uses the reused deterministic attention *semantics*
+Default attention uses the deterministic attention *semantics*
 (``NativeAttentionOp``): the CUDA SM90 kernel on main is fixed at head dim
 128, while this ViT uses head dim 72 (1152/16), so the shared PyTorch
 deterministic reference is the attention path here.
@@ -18,6 +18,10 @@ Strict default is ``linear_backend="det_gemm"`` (RFC §5.1): every QKV /
 out-proj / MLP / patch-embed matmul goes through CUDA ``DetGemmOp``. There is
 **no** silent Triton fallback — missing ``_C`` fails closed. Keep
 ``linear_backend="pytorch"`` (``F.linear``) only as the HF-eager gold path.
+
+On the PyTorch backend, hf_reference=True preserves segmented calls with
+Transformers input arithmetic. hf_reference="packed" uses joint projections
+and FP32 softmax within each frame. Its BF16 results can depend on packing.
 
 Det-GEMM is BF16 + CUDA only. Freeze policy is explicit: ``frozen=True``
 (default) puts the module in eval mode and disables ``requires_grad``.
@@ -34,7 +38,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from rl_engine.models.qwen4.spec import Qwen4VisionSpec, VISION_PROFILE
+from rl_engine.models.qwen4.spec import VISION_PROFILE, Qwen4VisionSpec
 from rl_engine.models.qwen4.vision_geometry import (
     vision_cu_seqlens,
     vision_interpolation_indices_and_weights,
@@ -44,6 +48,14 @@ from rl_engine.reference.attention.standard_attn import NativeAttentionOp
 
 LinearBackend = Literal["pytorch", "det_gemm"]
 AttentionBackend = Literal["native_deterministic"]
+HFReference = bool | Literal["packed"]
+
+
+def validate_hf_reference(mode: HFReference, backend: LinearBackend) -> None:
+    if not isinstance(mode, bool) and mode != "packed":
+        raise ValueError("hf_reference must be False, True or 'packed'")
+    if mode and backend != "pytorch":
+        raise ValueError("hf_reference requires linear_backend='pytorch'")
 
 
 def _gelu_pytorch_tanh(x: Tensor) -> Tensor:
@@ -173,13 +185,11 @@ class Qwen4VisionRotaryEmbedding(nn.Module):
 
     def _make_inv_freq(self, device: torch.device | None = None) -> Tensor:
         # Always materialize in fp32: Module.to(dtype=bf16) / weight load must not
-        # permanently quantize the rotary base frequencies (HF keeps them float32).
+        # permanently quantize the rotary base frequencies.
         return 1.0 / (
             self.rope_theta
             ** (
-                torch.arange(
-                    0, self.spatial_dim, 2, dtype=torch.float32, device=device
-                )
+                torch.arange(0, self.spatial_dim, 2, dtype=torch.float32, device=device)
                 / self.spatial_dim
             )
         )
@@ -188,14 +198,19 @@ class Qwen4VisionRotaryEmbedding(nn.Module):
         out = super()._apply(fn, recurse=recurse)
         device = self.inv_freq.device
         # Rebuild after dtype casts — casting bf16→fp32 only restores the label.
-        self.register_buffer(
-            "inv_freq", self._make_inv_freq(device=device), persistent=False
-        )
+        self.register_buffer("inv_freq", self._make_inv_freq(device=device), persistent=False)
         return out
 
-    def forward(self, position_ids: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(
+        self, position_ids: Tensor, *, reference_dtype: torch.dtype | None = None
+    ) -> tuple[Tensor, Tensor]:
+        # HF Module.to(dtype) casts its buffer before FP32 angle computation.
+        # Round a temporary tensor so a reference call never mutates the base.
+        inv_freq = self.inv_freq
+        if reference_dtype is not None:
+            inv_freq = inv_freq.to(reference_dtype)
         # position_ids: [N, 2] → freqs [N, 2, F] → flatten → [N, 2F] → cat → [N, head_dim]
-        freqs = position_ids[..., None].float() * self.inv_freq.to(
+        freqs = position_ids[..., None].float() * inv_freq.to(
             device=position_ids.device, dtype=torch.float32
         )
         cos = freqs.cos().flatten(1)
@@ -238,23 +253,25 @@ class Qwen4VisionPatchEmbed(nn.Module):
         weight = self.proj.weight
         return weight.view(weight.shape[0], -1)
 
-    def forward(self, hidden_states: Tensor) -> Tensor:
+    def forward(self, hidden_states: Tensor, *, hf_reference: bool = False) -> Tensor:
         # hidden_states: [seq, C*T*P*P] packed patches
         weight = self.proj.weight
         bias = self.proj.bias
         x = hidden_states.to(dtype=weight.dtype)
+        if hf_reference:
+            validate_hf_reference(hf_reference, self.linear_backend)
+            # F.linear can fuse bias before BF16 rounding. Use the actual HF
+            # operator rather than assuming a particular bias epilogue.
+            return self.proj(x.reshape(x.shape[0], *weight.shape[1:])).flatten(1)
         w2d = self._weight_2d()
         if self.linear_backend == "pytorch":
             return F.linear(x, w2d, bias)
         if x.dtype != torch.bfloat16:
             raise TypeError(
-                "linear_backend='det_gemm' patch embed requires bfloat16; "
-                f"got {x.dtype}"
+                "linear_backend='det_gemm' patch embed requires bfloat16; " f"got {x.dtype}"
             )
         if x.device.type != "cuda":
-            raise RuntimeError(
-                "linear_backend='det_gemm' patch embed requires CUDA DetGemmOp"
-            )
+            raise RuntimeError("linear_backend='det_gemm' patch embed requires CUDA DetGemmOp")
         if self._det_op is None:
             self._det_op = _load_det_gemm_op()
         flat = x.reshape(-1, w2d.shape[1])
@@ -340,12 +357,42 @@ class Qwen4VisionAttention(nn.Module):
         attn_out = attn_out.transpose(1, 2).contiguous().reshape(seq_len, -1)
         return self.proj(attn_out)
 
-    def forward(
+    def _packed_reference(
         self,
         hidden_states: Tensor,
         cu_seqlens: Tensor,
         position_embeddings: tuple[Tensor, Tensor],
     ) -> Tensor:
+        # Match the row count of both eager projections. Attention itself
+        # remains per frame, including for consecutive frames of one video.
+        q, k, v = (
+            self.qkv(hidden_states)
+            .reshape(len(hidden_states), 3, self.num_heads, self.head_dim)
+            .unbind(1)
+        )
+        q, k = apply_rotary_pos_emb_vision(q, k, *position_embeddings)
+        lengths = cu_seqlens.diff().tolist()
+        contexts = []
+        for frame in zip(*(x.split(lengths) for x in (q, k, v)), strict=True):
+            query, key, value = (x.transpose(0, 1).unsqueeze(0).contiguous() for x in frame)
+            scores = (query @ key.transpose(-1, -2)) * self.scaling
+            # Backward needs the unrounded probabilities saved by softmax.
+            probs = scores.softmax(-1, dtype=torch.float32).to(value.dtype)
+            context = (probs @ value).transpose(1, 2).reshape(len(frame[0]), -1)
+            contexts.append(context)
+        return self.proj(torch.cat(contexts, dim=0))
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        cu_seqlens: Tensor,
+        position_embeddings: tuple[Tensor, Tensor],
+        *,
+        packed_reference: bool = False,
+    ) -> Tensor:
+        if packed_reference:
+            validate_hf_reference("packed", self.qkv.backend)
+            return self._packed_reference(hidden_states, cu_seqlens, position_embeddings)
         # Run each packed image/frame alone so pytorch GEMM/softmax match the
         # unpadded single-sample path bit-for-bit (batch/packing invariance).
         cos, sin = position_embeddings
@@ -356,9 +403,7 @@ class Qwen4VisionAttention(nn.Module):
             _split_by_cu_seqlens(hidden_states, cu_seqlens),
             strict=True,
         ):
-            pieces.append(
-                self._forward_segment(chunk, (cos[start:end], sin[start:end]))
-            )
+            pieces.append(self._forward_segment(chunk, (cos[start:end], sin[start:end])))
         return torch.cat(pieces, dim=0)
 
 
@@ -385,7 +430,14 @@ class Qwen4VisionBlock(nn.Module):
         hidden_states: Tensor,
         cu_seqlens: Tensor,
         position_embeddings: tuple[Tensor, Tensor],
+        *,
+        packed_reference: bool = False,
     ) -> Tensor:
+        if packed_reference:
+            mid = hidden_states + self.attn(
+                self.norm1(hidden_states), cu_seqlens, position_embeddings, packed_reference=True
+            )
+            return mid + self.mlp(self.norm2(mid))
         # Per-segment residuals keep LN/MLP GEMM paths identical to solo runs.
         cos, sin = position_embeddings
         pieces = []
@@ -396,9 +448,7 @@ class Qwen4VisionBlock(nn.Module):
             strict=True,
         ):
             attn_in = self.norm1(chunk)
-            attn_out = self.attn._forward_segment(
-                attn_in, (cos[start:end], sin[start:end])
-            )
+            attn_out = self.attn._forward_segment(attn_in, (cos[start:end], sin[start:end]))
             mid = chunk + attn_out
             pieces.append(mid + self.mlp(self.norm2(mid)))
         return torch.cat(pieces, dim=0)
@@ -436,9 +486,7 @@ class Qwen4VisionViT(nn.Module):
             raise ValueError(f"unsupported linear backend {linear_backend!r}")
         self.linear_backend: LinearBackend = linear_backend
         self.det_gemm_backend_id: str | None = None
-        self.patch_embed = Qwen4VisionPatchEmbed(
-            self.spec, linear_backend=linear_backend
-        )
+        self.patch_embed = Qwen4VisionPatchEmbed(self.spec, linear_backend=linear_backend)
         self.pos_embed = nn.Embedding(self.spec.num_position_embeddings, self.spec.hidden_size)
         self.rotary_emb = Qwen4VisionRotaryEmbedding(self.spec)
         self.blocks = nn.ModuleList(
@@ -457,9 +505,7 @@ class Qwen4VisionViT(nn.Module):
     def resolve_det_gemm_provenance(self) -> str:
         """Fail-closed load of DetGemmOp; record backend id for WS1 provenance."""
         if self.linear_backend != "det_gemm":
-            raise RuntimeError(
-                "resolve_det_gemm_provenance requires linear_backend='det_gemm'"
-            )
+            raise RuntimeError("resolve_det_gemm_provenance requires linear_backend='det_gemm'")
         _load_det_gemm_op()
         backend_id = det_gemm_provenance_id()
         if not backend_id:
@@ -474,7 +520,9 @@ class Qwen4VisionViT(nn.Module):
         for parameter in self.parameters():
             parameter.requires_grad = not self.frozen_policy
 
-    def embed_patches(self, pixel_values: Tensor, grid_thw: Tensor) -> Tensor:
+    def embed_patches(
+        self, pixel_values: Tensor, grid_thw: Tensor, *, hf_reference: HFReference = False
+    ) -> Tensor:
         """Patch embed + interpolated learned absolute positions.
 
         Fail-closed if ``pixel_values`` length does not match ``grid_thw`` token
@@ -482,6 +530,7 @@ class Qwen4VisionViT(nn.Module):
         ``grid_thw=[[1, 2, 2]]``) would silently broadcast across absolute
         positions via ``hidden + pos``.
         """
+        validate_hf_reference(hf_reference, self.linear_backend)
         expected = expected_token_count(grid_thw)
         if pixel_values.ndim != 2:
             raise ValueError(
@@ -506,45 +555,56 @@ class Qwen4VisionViT(nn.Module):
                 f"interpolated position rows {int(interp_indices.shape[0])} != "
                 f"expected token count {expected}"
             )
-        # Per-image patch embed so packed == solo under cuBLAS heuristics and
-        # under det-GEMM (same discipline as the attention / block loops).
-        lengths = [
-            int(t) * int(h) * int(w) for t, h, w in grid_thw.tolist()
-        ]
-        if sum(lengths) != expected:
-            raise ValueError(
-                f"grid_thw token lengths {lengths} do not sum to expected {expected}"
+        if hf_reference == "packed":
+            hidden = self.patch_embed(pixel_values, hf_reference=True)
+        else:
+            # Per-image projection preserves solo GEMM shapes for both existing paths.
+            lengths = [int(t) * int(h) * int(w) for t, h, w in grid_thw.tolist()]
+            if sum(lengths) != expected:
+                raise ValueError(
+                    f"grid_thw token lengths {lengths} do not sum to expected {expected}"
+                )
+            hidden = torch.cat(
+                [
+                    self.patch_embed(chunk, hf_reference=hf_reference)
+                    for chunk in torch.split(pixel_values, lengths, dim=0)
+                ],
+                dim=0,
             )
-        hidden = torch.cat(
-            [self.patch_embed(chunk) for chunk in torch.split(pixel_values, lengths, dim=0)],
-            dim=0,
-        )
         if int(hidden.shape[0]) != expected:
             raise ValueError(
                 f"patch_embed produced {int(hidden.shape[0])} tokens, expected {expected}"
             )
-        # Match Qwen3-VL HF/vLLM: cast interpolation weights to the embedding dtype
-        # before the multiply (do not leave FP32 weights against BF16 embeddings).
         emb = self.pos_embed(interp_indices)
-        weights = interp_weights.to(device=emb.device, dtype=emb.dtype)
-        pos = (emb * weights[:, :, None]).sum(1)
+        if hf_reference:
+            # Transformers 5.26 sums the FP32 weighted embeddings before casting.
+            weights = interp_weights.to(device=emb.device)
+            pos = (emb * weights[:, :, None]).sum(1).to(hidden.dtype)
+        else:
+            weights = interp_weights.to(device=emb.device, dtype=emb.dtype)
+            pos = (emb * weights[:, :, None]).sum(1)
         if int(pos.shape[0]) != int(hidden.shape[0]):
             raise ValueError(
                 f"refusing to add positional embeddings: hidden has "
                 f"{int(hidden.shape[0])} tokens but positions have {int(pos.shape[0])}"
             )
         return hidden + pos
+
     def forward_layers(
         self,
         hidden_states: Tensor,
         grid_thw: Tensor,
         *,
         up_to_layer: int | None = None,
+        hf_reference: HFReference = False,
     ) -> Qwen4VisionVitOutput:
         """Run blocks on already-embedded tokens; optional early exit for per-layer checks."""
         cu_seqlens = vision_cu_seqlens(grid_thw)
         position_ids = vision_position_ids(grid_thw, self.spec.spatial_merge_size)
-        position_embeddings = self.rotary_emb(position_ids)
+        validate_hf_reference(hf_reference, self.linear_backend)
+        position_embeddings = self.rotary_emb(
+            position_ids, reference_dtype=self.pos_embed.weight.dtype if hf_reference else None
+        )
         limit = self.spec.depth if up_to_layer is None else up_to_layer
         if limit < 0 or limit > self.spec.depth:
             raise ValueError(f"up_to_layer must be in [0, {self.spec.depth}], got {limit}")
@@ -553,6 +613,7 @@ class Qwen4VisionViT(nn.Module):
                 hidden_states,
                 cu_seqlens=cu_seqlens,
                 position_embeddings=position_embeddings,
+                packed_reference=hf_reference == "packed",
             )
         return Qwen4VisionVitOutput(
             last_hidden_state=hidden_states,
@@ -560,9 +621,17 @@ class Qwen4VisionViT(nn.Module):
             grid_thw=grid_thw,
         )
 
-    def forward(self, pixel_values: Tensor, grid_thw: Tensor) -> Qwen4VisionVitOutput:
-        hidden = self.embed_patches(pixel_values, grid_thw)
-        return self.forward_layers(hidden, grid_thw)
+    def forward(
+        self, pixel_values: Tensor, grid_thw: Tensor, *, hf_reference: HFReference = False
+    ) -> Qwen4VisionVitOutput:
+        """Opt into Transformers 5.26 eager input arithmetic on the PyTorch backend.
+
+        True keeps per-image projection and native attention. "packed" groups
+        projections and norms across the call with frame-local FP32 softmax.
+        Pass the same mode to embed_patches and forward_layers for staged calls.
+        """
+        hidden = self.embed_patches(pixel_values, grid_thw, hf_reference=hf_reference)
+        return self.forward_layers(hidden, grid_thw, hf_reference=hf_reference)
 
     def patch_numel(self) -> int:
         return (
@@ -583,12 +652,7 @@ def make_synthetic_pixel_values(
     """Pack random patches with the Conv3d input layout expected by the ViT."""
     spec = Qwen4VisionSpec.from_profile()
     n_tokens = int((grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]).sum().item())
-    patch = (
-        spec.in_channels
-        * spec.temporal_patch_size
-        * spec.patch_size
-        * spec.patch_size
-    )
+    patch = spec.in_channels * spec.temporal_patch_size * spec.patch_size * spec.patch_size
     return torch.randn(
         n_tokens,
         patch,
