@@ -237,7 +237,7 @@ def timed(fn, repeat: int) -> tuple[Any, float]:
     return out, (time.perf_counter() - t0) * 1e3 / max(repeat, 1)
 
 
-def run_block(cfg, w, layer, fx, tp: par.TPGroup, ep: tp_block.EPGroup | None):
+def run_block(cfg, w, layer, fx, tp: par.TPGroup, ep: tp_block.EPGroup | None = None):
     sw = tp_block.shard_block_weights(cfg, w, layer, tp, ep)
     hs = par.head_slice(cfg.num_attention_heads, tp)
     streams = tuple(par.split_sequence(s, tp) for s in fx["streams"])
