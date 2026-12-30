@@ -217,8 +217,10 @@ def test_fullgraph_live_positions(monkeypatch, device):
             assert torch.equal(b, expected)
     assert graphs
     for gm in graphs:
-        for name in ("ascend_qk_norm_inference", "ascend_qk_rope_inference"):
-            assert sum(name in str(node.target) for node in gm.graph.nodes) == 2
+        assert sum("ascend_qk_norm_inference" in str(node.target) for node in gm.graph.nodes) == 2
+        assert (
+            sum("ascend_qk_rope_pair_inference" in str(node.target) for node in gm.graph.nodes) == 1
+        )
 
 
 def _make_freqs(values):
@@ -358,3 +360,80 @@ def test_positions_returns_int64_and_validates_freqs_values():
     for bad_pos in (torch.tensor([0.0, 1.0], dtype=torch.float32), torch.tensor([False, True])):
         with pytest.raises(TypeError, match="integer dtype"):
             rope(x_rope, bad_pos, theta=1_000_000)
+
+
+def test_direct_thd_rope_create_graph_preserves_higher_order_grad(monkeypatch):
+    import rl_engine
+    from rl_engine.ops.rope.rope import apply_rope_2d_fp32, build_rope_cos_sin
+
+    def fake_rope_apply(x_2d, cos, sin, sin_sign, rows_per_token=1):
+        # Raw C++ extension returns a detached tensor without autograd metadata.
+        t_len = cos.shape[0]
+        heads_major = (
+            x_2d.detach()
+            .reshape(t_len, rows_per_token, x_2d.shape[-1])
+            .transpose(0, 1)
+            .contiguous()
+            .reshape(-1, x_2d.shape[-1])
+        )
+        rot = apply_rope_2d_fp32(heads_major, cos.detach(), sin.detach(), sin_sign=sin_sign)
+        return (
+            rot.reshape(rows_per_token, t_len, x_2d.shape[-1])
+            .transpose(0, 1)
+            .contiguous()
+            .reshape_as(x_2d)
+            .detach()
+        )
+
+    monkeypatch.setattr(rl_engine, "_C_npu", NS(rope_apply_ascend=fake_rope_apply), raising=False)
+    x = torch.randn(3, 4, 128, dtype=torch.float32, requires_grad=True)
+    positions = torch.tensor([0, 1, 2], dtype=torch.int64)
+    cos, sin = build_rope_cos_sin(positions, 128, theta=1_000_000.0)
+    y = qk._DirectTHDRoPE.apply(x, cos, sin, 4)
+    (grad_x,) = torch.autograd.grad(y.square().sum(), x, create_graph=True)
+    assert grad_x.requires_grad is True
+    (grad2_x,) = torch.autograd.grad(grad_x.sum(), x)
+    assert torch.isfinite(grad2_x).all()
+
+
+def test_rope_custom_ops_validate_ranks_and_positions_dtype():
+    bad_1d = torch.zeros(128, dtype=torch.bfloat16)
+    pos_128 = torch.arange(128, dtype=torch.int64)
+    with pytest.raises(RuntimeError, match="flattened Q/K rows"):
+        torch.ops.rl_kernel.ascend_qk_rope_pair_inference(bad_1d, bad_1d, pos_128)
+    with pytest.raises(RuntimeError, match="head_dim=128"):
+        torch.ops.rl_kernel.ascend_qk_rope_inference(bad_1d, pos_128)
+
+    empty_q = torch.empty(0, 128, dtype=torch.bfloat16)
+    bad_pos = torch.empty(0, dtype=torch.float64)
+    with pytest.raises(RuntimeError, match="flat integer positions"):
+        torch.ops.rl_kernel.ascend_qk_rope_pair_inference(empty_q, empty_q, bad_pos)
+    with pytest.raises(RuntimeError, match="flat integer positions"):
+        torch.ops.rl_kernel.ascend_qk_rope_inference(empty_q.unsqueeze(1), bad_pos)
+
+
+def test_build_rope_cos_sin_no_faketensor_leakage():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from rl_engine.ops.rope.rope import build_rope_cos_sin
+
+    with FakeTensorMode():
+        fake_cos, fake_sin = build_rope_cos_sin(torch.arange(2), 128, validate_positions=False)
+        assert fake_cos.shape == (2, 64) and fake_sin.shape == (2, 64)
+
+    real_cos, real_sin = build_rope_cos_sin(torch.arange(2), 128, validate_positions=False)
+    assert type(real_cos) is torch.Tensor and type(real_sin) is torch.Tensor
+    assert torch.isfinite(real_cos).all() and torch.isfinite(real_sin).all()
+
+
+def test_direct_rope_pair_rejects_negative_cpu_positions(monkeypatch):
+    q = torch.zeros(2, 128, dtype=torch.bfloat16)
+    k = torch.zeros(2, 128, dtype=torch.bfloat16)
+    bad_pos = torch.tensor([-1, 2], dtype=torch.int64)
+    with pytest.raises(ValueError, match="non-negative"):
+        qk._apply_direct_rope_pair(q, k, bad_pos)
+
+    monkeypatch.setattr(qk, "_ops", lambda: (norm, rope))
+    monkeypatch.setattr(qk, "_is_ascend_rope_op", lambda _op, _t: True)
+    with pytest.raises(ValueError, match="non-negative"):
+        torch.ops.rl_kernel.ascend_qk_rope_pair_inference(q, k, bad_pos)

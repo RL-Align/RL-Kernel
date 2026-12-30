@@ -34,6 +34,7 @@ def rope_apply_ascend(
     cos: torch.Tensor,
     sin: torch.Tensor,
     sin_sign: float,
+    rows_per_token: int = 1,
 ) -> torch.Tensor: ...
 def deterministic_paged_decode_ascend(
     q: torch.Tensor,
@@ -84,6 +85,11 @@ def rmsnorm_ascend(
     weight: torch.Tensor,
     rstd: torch.Tensor,
 ) -> torch.Tensor: ...
+def rmsnorm_fused_ascend(  # noqa: E302
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> list[torch.Tensor]: ...
 def embedding_ascend(
     token_ids: torch.Tensor,
     weight: torch.Tensor,

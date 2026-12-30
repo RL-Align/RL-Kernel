@@ -136,10 +136,14 @@ class _RMSNormAscendFunction(torch.autograd.Function):
         # cast, which are order-free IEEE ops — this makes the fused output
         # bitwise identical to NativeRMSNormOp instead of approximating its
         # sum-of-squares/rsqrt arithmetic in-kernel.
-        x_f = x_2d.float()
-        rstd = _fixed_rstd(x_f, float(eps))
-
-        y = _C_npu.rmsnorm_ascend(x_2d, weight, rstd)
+        if (hidden == 4096 or (0 < hidden <= 2048 and hidden % 32 == 0)) and hasattr(
+            _C_npu, "rmsnorm_fused_ascend"
+        ):
+            y, rstd = _C_npu.rmsnorm_fused_ascend(x_2d, weight.contiguous(), float(eps))
+        else:
+            x_f = x_2d.float()
+            rstd = _fixed_rstd(x_f, float(eps))
+            y = _C_npu.rmsnorm_ascend(x_2d, weight, rstd)
 
         ctx.save_for_backward(x_2d, weight, rstd)
         ctx.eps = eps
