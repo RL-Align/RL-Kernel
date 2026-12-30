@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 import torch
 
@@ -61,6 +63,20 @@ def test_hy41_swa_512_validation_cpu():
         hy41_swa_512_attention(q, k, v, s)
     with pytest.raises(ValueError, match="ring capacity"):
         Hy41SwaKvCache(num_seqs=1, num_heads=8, window_size=512, capacity=256, device="cpu")
+    with pytest.raises(ValueError, match="power of two"):
+        Hy41SwaKvCache(num_seqs=1, num_heads=8, d_qk=48, d_v=64, window_size=4, device="cpu")
+    with pytest.raises(ValueError, match="power of two"):
+        Hy41SwaKvCache(num_seqs=1, num_heads=8, d_qk=64, d_v=96, window_size=4, device="cpu")
+    with pytest.raises(TypeError, match="cache dtype"):
+        Hy41SwaKvCache(
+            num_seqs=1,
+            num_heads=8,
+            d_qk=64,
+            d_v=64,
+            window_size=4,
+            dtype=torch.float16,
+            device="cpu",
+        )
     with pytest.raises(TypeError, match="integer dtype"):
         hy41_swa_512_attention_reference_fp64(
             q, k, v, s, cu_seqlens_q=torch.tensor([0.0, 4.0]), cu_seqlens_k=[0, 4]
@@ -457,10 +473,65 @@ def test_hy41_swa_kv_cache_validation_and_atomic_multiseq_preflight():
     with pytest.raises(ValueError, match="exceeding ring capacity"):
         cache.append_and_attend(q_ov, k_ov, v_ov, sinks, cu_seqlens_q=[0, 1, 6])
 
+    # Invalid scale (non-numeric, NaN, Inf, bool) MUST fail BEFORE mutating K/V or seq_lens!
+    bad_scale: Any = "bad_scale"
+    with pytest.raises(ValueError):
+        cache.append_and_attend(
+            q_init, k_init, v_init, sinks, cu_seqlens_q=[0, 2, 4], scale=bad_scale
+        )
+    with pytest.raises(ValueError, match="scale must be finite"):
+        cache.append_and_attend(
+            q_init, k_init, v_init, sinks, cu_seqlens_q=[0, 2, 4], scale=float("nan")
+        )
+    with pytest.raises(ValueError, match="scale must be finite"):
+        cache.append_and_attend(
+            q_init, k_init, v_init, sinks, cu_seqlens_q=[0, 2, 4], scale=float("inf")
+        )
+    bool_scale: Any = True
+    with pytest.raises(TypeError, match="real number"):
+        cache.append_and_attend(
+            q_init, k_init, v_init, sinks, cu_seqlens_q=[0, 2, 4], scale=bool_scale
+        )
+
+    # Unsupported non-power-of-two head dims on a mutated cache instance MUST fail before write!
+    cache.d_qk = 48
+    with pytest.raises(ValueError, match="power of two"):
+        cache.append_and_attend(q_init, k_init, v_init, sinks, cu_seqlens_q=[0, 2, 4])
+    cache.d_qk = 64
+
+    # Inference-only contract: gradient-bearing inputs rejected under grad mode WITHOUT mutation!
+    for grad_args in (
+        (q_init.clone().requires_grad_(True), k_init, v_init, sinks, None),
+        (q_init, k_init.clone().requires_grad_(True), v_init, sinks, None),
+        (q_init, k_init, v_init.clone().requires_grad_(True), sinks, None),
+        (q_init, k_init, v_init, sinks.clone().requires_grad_(True), None),
+        (q_init, k_init, v_init, sinks, g_init.clone().requires_grad_(True)),
+    ):
+        with pytest.raises(ValueError, match="inference-only"):
+            cache.append_and_attend(
+                grad_args[0],
+                grad_args[1],
+                grad_args[2],
+                grad_args[3],
+                cu_seqlens_q=[0, 2, 4],
+                gate=grad_args[4],
+            )
+
     # Every rejected call must have left ring buffer and seq_lens byte-identical.
     assert cache.seq_lens == [2, 2]
     _assert_bytes(cache.k_buf, k_snap)
     _assert_bytes(cache.v_buf, v_snap)
+
+    # Under torch.no_grad(), nn.Parameter-like requires_grad=True inputs run cleanly!
+    with torch.no_grad():
+        out_ng = cache.append_and_attend(
+            q_init.clone().requires_grad_(True),
+            k_init,
+            v_init,
+            sinks.clone().requires_grad_(True),
+            cu_seqlens_q=[0, 2, 4],
+        )
+    assert out_ng.shape == (4, 8, 64) and not out_ng.requires_grad and cache.seq_lens == [4, 4]
 
 
 @_requires_cuda_triton()

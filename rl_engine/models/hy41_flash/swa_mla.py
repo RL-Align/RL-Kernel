@@ -18,12 +18,14 @@ prefill, packed multi-sample sequences, and ring-buffer cached decode.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 import torch
 from torch import Tensor
 
 from rl_engine.backends.shared.triton.hy41_flash.swa_mla import (
+    _MAX_CUDA_GRID_Y,
     SWA_BWD_DKV_KERNEL_ID,
     SWA_BWD_DQ_KERNEL_ID,
     SWA_BWD_DSINK_KERNEL_ID,
@@ -43,6 +45,22 @@ HY41_SWA_V_HEAD_DIM = 256
 
 
 _INTEGER_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+
+
+def _resolve_scale(scale: float | None, d_qk: int) -> float:
+    if scale is None:
+        return float(d_qk ** (-0.5))
+    if isinstance(scale, bool):
+        raise TypeError(f"scale must be a real number, got bool ({scale!r})")
+    resolved = float(scale)
+    if not math.isfinite(resolved):
+        raise ValueError(f"scale must be finite, got {scale!r}")
+    return resolved
+
+
+def _check_pow2_head_dim(dim: int, label: str) -> None:
+    if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0 or (dim & (dim - 1)) != 0:
+        raise ValueError(f"{label} must be a positive power of two, got {dim!r}")
 
 
 def _validate_cu_seqlens(cu_seqlens: Sequence[int] | Tensor, total_tokens: int) -> list[int]:
@@ -348,11 +366,13 @@ def hy41_swa_512_attention(
                 f"expected ({expected_out_shape}, {q.dtype})"
             )
 
+    _check_pow2_head_dim(d_qk, "d_qk")
+    _check_pow2_head_dim(d_v, "d_v")
+    resolved_scale = _resolve_scale(scale, d_qk)
     q_seq_ids, q_pos, q_starts, q_lens, q_offs = _build_packed_metadata(
         cu_q, device=q.device, q_offsets=q_offsets
     )
     k_seq_ids, k_pos, k_starts, k_lens, _ = _build_packed_metadata(cu_k, device=q.device)
-    resolved_scale = d_qk ** (-0.5) if scale is None else float(scale)
 
     out_3d, lse_2d = _Hy41SwaPackedFn.apply(
         q_3d,
@@ -386,12 +406,16 @@ def hy41_swa_512_attention(
 
 
 class Hy41SwaKvCache:
-    """Evicting ring-buffer KV cache for Hy4.1-flash 512-token SWA (0-bit decode parity).
+    """Inference-only evicting ring-buffer KV cache for Hy4.1-flash 512-token SWA.
 
     Stores only the latest ``capacity`` (default ``512``) KV tokens per sample in
     slot ``logical_pos % capacity``, while preserving the exact sample-local
     ``BLOCK_N = 32`` logical reduction order so cached decode and chunked prefill
     match full unevicted prefill bit-for-bit.
+
+    Because evicted KV tokens cannot participate in autograd backward,
+    :meth:`append_and_attend` is strictly inference-only and rejects gradient-bearing
+    inputs when ``torch.is_grad_enabled()`` is True.
     """
 
     def __init__(
@@ -408,6 +432,14 @@ class Hy41SwaKvCache:
     ) -> None:
         if num_seqs < 1 or num_heads < 1 or window_size < 1:
             raise ValueError("num_seqs, num_heads, and window_size must be >= 1")
+        if num_heads > _MAX_CUDA_GRID_Y:
+            raise ValueError(
+                f"num_heads={num_heads} exceeds CUDA gridDim.y limit ({_MAX_CUDA_GRID_Y})"
+            )
+        _check_pow2_head_dim(d_qk, "d_qk")
+        _check_pow2_head_dim(d_v, "d_v")
+        if dtype not in (torch.bfloat16, torch.float32):
+            raise TypeError(f"cache dtype must be bfloat16/float32, got {dtype}")
         cap = window_size if capacity is None else int(capacity)
         if cap < window_size:
             raise ValueError(f"ring capacity ({cap}) must be >= window_size ({window_size})")
@@ -450,8 +482,33 @@ class Hy41SwaKvCache:
         scale: float | None = None,
         return_lse: bool = False,
     ) -> Tensor | tuple[Tensor, Tensor]:
-        """Append chunk/decode KV into the ring buffer and run SWA-512 attention."""
-        # 1. Fail-closed input validation before any cache state mutation.
+        """Append chunk/decode KV into the ring buffer and run inference-only SWA-512 attention."""
+        # 1. Fail-closed input, dimension, scale, and inference-only validation before ANY mutation.
+        _check_pow2_head_dim(self.d_qk, "d_qk")
+        _check_pow2_head_dim(self.d_v, "d_v")
+        if self.num_heads > _MAX_CUDA_GRID_Y:
+            raise ValueError(
+                f"num_heads={self.num_heads} exceeds CUDA gridDim.y limit ({_MAX_CUDA_GRID_Y})"
+            )
+        resolved_scale = _resolve_scale(scale, self.d_qk)
+        if torch.is_grad_enabled():
+            grad_inputs = [
+                name
+                for name, tensor in (
+                    ("q", q),
+                    ("k_new", k_new),
+                    ("v_new", v_new),
+                    ("sinks", sinks),
+                    ("gate", gate),
+                )
+                if tensor is not None and tensor.requires_grad
+            ]
+            if grad_inputs:
+                raise ValueError(
+                    "Hy41SwaKvCache.append_and_attend is inference-only and does not support "
+                    f"autograd backward; detach inputs or run under torch.no_grad() "
+                    f"(got requires_grad=True on {', '.join(grad_inputs)})"
+                )
         if q.ndim != 3 or k_new.ndim != 3 or v_new.ndim != 3:
             raise ValueError("q, k_new, and v_new must be packed 3-D [T, H, D]")
         t_q = q.shape[0]
@@ -543,23 +600,23 @@ class Hy41SwaKvCache:
             cu_q, device=self.device, q_offsets=q_offsets
         )
         k_lens = torch.tensor(self.seq_lens, device=self.device, dtype=torch.int32)
-        resolved_scale = self.d_qk ** (-0.5) if scale is None else float(scale)
 
-        out, lse = swa_packed_forward_triton(
-            q,
-            self.k_buf,
-            self.v_buf,
-            sinks,
-            q_seq_ids=q_seq_ids,
-            q_logical_pos=q_pos,
-            k_seq_starts=self.k_seq_starts,
-            k_seq_lens=k_lens,
-            scale=resolved_scale,
-            window_size=self.window_size,
-            ring_capacity=self.capacity,
-        )
-        if gate is not None:
-            out = swa_sigmoid_gate_forward_triton(out, gate)
+        with torch.no_grad():
+            out, lse = swa_packed_forward_triton(
+                q,
+                self.k_buf,
+                self.v_buf,
+                sinks,
+                q_seq_ids=q_seq_ids,
+                q_logical_pos=q_pos,
+                k_seq_starts=self.k_seq_starts,
+                k_seq_lens=k_lens,
+                scale=resolved_scale,
+                window_size=self.window_size,
+                ring_capacity=self.capacity,
+            )
+            if gate is not None:
+                out = swa_sigmoid_gate_forward_triton(out, gate)
         return (out, lse) if return_lse else out
 
 
