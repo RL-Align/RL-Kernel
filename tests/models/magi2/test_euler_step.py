@@ -70,3 +70,5 @@ def test_reject_invalid_record():
         euler_step(x, x[:1], grid, 0)
     with pytest.raises(ValueError, match="boolean"):
         euler_step(x, x, grid, 0, static=torch.ones(48, dtype=torch.bool))
+    with pytest.raises(ValueError, match="boolean"):
+        euler_step(x, x, grid, 0, static=torch.ones(2, dtype=torch.int8))
