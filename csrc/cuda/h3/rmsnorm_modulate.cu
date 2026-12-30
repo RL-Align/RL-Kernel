@@ -68,6 +68,15 @@ __device__ __forceinline__ __half from_f<__half>(float v) { return __float2half(
 template <typename T>
 __device__ __forceinline__ float round_t(float v) { return to_f(from_f<T>(v)); }
 
+// A row with at most 32 * W vec items (W a power of two below kWarps) is launched with W warps
+// (`row_block`): each thread still takes the items it took among 32 * kWarps threads, and the
+// warps left out held only +0 partials, which the kWarps tree added to each remaining warp's
+// sum before combining them. Adding +0 once per warp reproduces that (it only turns a -0 sum
+// into +0), so the statistics are bitwise those of the full launch.
+__device__ __forceinline__ float add_idle_warps(float s) {
+  return blockDim.y < kWarps ? __fadd_rn(s, 0.0f) : s;
+}
+
 // PyTorch's rms statistics: sequential per thread, shuffle-down, cross-warp tree.
 // Returns sum(v^2) / N on every thread.
 template <typename T>
@@ -83,6 +92,7 @@ __device__ __forceinline__ float row_mean_square(const T* __restrict__ row, int 
     }
   }
   for (int off = 16; off > 0; off >>= 1) s = s + __shfl_down_sync(0xffffffffu, s, off);
+  s = add_idle_warps(s);
   for (int off = blockDim.y / 2; off > 0; off /= 2) {
     if (threadIdx.x == 0 && threadIdx.y >= off && threadIdx.y < 2 * off) buf[threadIdx.y - off] = s;
     __syncthreads();
@@ -99,6 +109,7 @@ __device__ __forceinline__ float row_mean_square(const T* __restrict__ row, int 
 // Same tree for an arbitrary per-element FP32 term; returns the row sum.
 __device__ __forceinline__ float row_sum_tree(float s, float* buf) {
   for (int off = 16; off > 0; off >>= 1) s = s + __shfl_down_sync(0xffffffffu, s, off);
+  s = add_idle_warps(s);
   for (int off = blockDim.y / 2; off > 0; off /= 2) {
     if (threadIdx.x == 0 && threadIdx.y >= off && threadIdx.y < 2 * off) buf[threadIdx.y - off] = s;
     __syncthreads();
@@ -343,6 +354,13 @@ void check_xw(const torch::Tensor& x, const torch::Tensor& w) {
 }
 
 // float32 / float16 / bfloat16 only (float64 has no PyTorch-matching vector path here).
+// The block of one row of n elements: kWarps warps, or fewer when its vec items fit in fewer.
+dim3 row_block(int64_t n) {
+  int warps = kWarps;
+  while (warps > 1 && n / kVec <= 32 * (warps / 2)) warps /= 2;
+  return dim3(32, warps);
+}
+
 #define H3_DISPATCH(TYPE, NAME, ...)                                                       \
   [&] {                                                                                    \
     switch (TYPE) {                                                                        \
@@ -369,7 +387,7 @@ std::vector<torch::Tensor> h3_rmsnorm_forward(torch::Tensor x, torch::Tensor wei
   auto rstd = torch::empty({x.size(0)}, x.options().dtype(at::kFloat));
   auto stream = at::cuda::getCurrentCUDAStream();
   H3_DISPATCH(x.scalar_type(), "h3_rmsnorm_forward", [&] {
-    rmsnorm_modulate_fwd_kernel<T><<<static_cast<unsigned>(x.size(0)), dim3(32, kWarps), 0, stream>>>(
+    rmsnorm_modulate_fwd_kernel<T><<<static_cast<unsigned>(x.size(0)), row_block(n), 0, stream>>>(
         reinterpret_cast<const T*>(x.data_ptr()), reinterpret_cast<const T*>(weight.data_ptr()),
         reinterpret_cast<T*>(y.data_ptr()), rstd.data_ptr<float>(), static_cast<int>(n),
         static_cast<float>(eps), mod);
@@ -432,7 +450,7 @@ std::vector<torch::Tensor> h3_rmsnorm_backward(
     const T* g = reinterpret_cast<const T*>(grad.data_ptr());
     const T* xp = reinterpret_cast<const T*>(x.data_ptr());
     const T* wp = reinterpret_cast<const T*>(weight.data_ptr());
-    rmsnorm_modulate_dx_kernel<T><<<static_cast<unsigned>(rows), dim3(32, kWarps), 0, stream>>>(
+    rmsnorm_modulate_dx_kernel<T><<<static_cast<unsigned>(rows), row_block(n), 0, stream>>>(
         g, xp, wp, rstd.data_ptr<float>(), reinterpret_cast<T*>(dx.data_ptr()),
         static_cast<int>(n), mod);
     rmsnorm_dweight_partial_kernel<T><<<dim3(static_cast<unsigned>(tiles), col_blocks), threads, 0,
@@ -643,7 +661,7 @@ torch::Tensor h3_rmsnorm_backward_dx(torch::Tensor grad, torch::Tensor x, torch:
   const c10::cuda::CUDAGuard guard(x.device());
   auto dx = torch::empty_like(x);
   H3_DISPATCH(x.scalar_type(), "h3_rmsnorm_backward_dx", [&] {
-    rmsnorm_modulate_dx_kernel<T><<<static_cast<unsigned>(x.size(0)), dim3(32, kWarps), 0,
+    rmsnorm_modulate_dx_kernel<T><<<static_cast<unsigned>(x.size(0)), row_block(x.size(1)), 0,
                                     at::cuda::getCurrentCUDAStream()>>>(
         reinterpret_cast<const T*>(grad.data_ptr()), reinterpret_cast<const T*>(x.data_ptr()),
         reinterpret_cast<const T*>(weight.data_ptr()), rstd.data_ptr<float>(),

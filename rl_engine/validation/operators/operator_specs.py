@@ -33,6 +33,17 @@ def _load_object(path: str) -> Any:
 
 
 OP_SPECS = {
+    "h3_mm_rope_3axis_partial": OperatorSpec(
+        name="h3_mm_rope_3axis_partial",
+        op_class="elementwise",
+        gold_path="rl_engine.reference.rope.h3_mm_rope.NativeH3MMRoPEOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.rope.h3_mm_rope.NativeH3MMRoPEOp",
+            "triton": "rl_engine.backends.shared.triton.rope.h3_mm_rope.TritonH3MMRoPEOp",
+        },
+        grad_input_names=("x",),
+    ),
     "h3_full_attention": OperatorSpec(
         name="h3_full_attention",
         op_class="attention",
@@ -81,6 +92,18 @@ OP_SPECS = {
             ),
         },
         grad_input_names=("x", "weight", "bias"),
+    ),
+    "index_select": OperatorSpec(
+        name="index_select",
+        op_class="reduction",
+        gold_path="rl_engine.reference.embedding.index_select.NativeIndexSelectOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.embedding.index_select.NativeIndexSelectOp",
+            "triton": "rl_engine.backends.shared.triton.embedding.index_select.TritonIndexSelectOp",
+        },
+        # The integer indices and selection mode only route the gradient back to x.
+        grad_input_names=("x",),
     ),
     "rms_norm": OperatorSpec(
         name="rms_norm",
@@ -419,6 +442,19 @@ OP_SPECS = {
         candidate_paths={
             "pytorch": "rl_engine.reference.minimax_h3.rmsnorm.NativeH3RMSNormOp",
             "cuda": "rl_engine.backends.cuda.model_specific.minimax_h3.rmsnorm.H3RMSNormCudaOp",
+        },
+        grad_input_names=("x", "weight"),
+    ),
+    "h3_qk_rmsnorm_d128": OperatorSpec(
+        name="h3_qk_rmsnorm_d128",
+        op_class="reduction",
+        gold_path="rl_engine.reference.minimax_h3.qk_rmsnorm.NativeH3QKRMSNormOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.minimax_h3.qk_rmsnorm.NativeH3QKRMSNormOp",
+            "cuda": (
+                "rl_engine.backends.cuda.model_specific.minimax_h3.qk_rmsnorm.H3QKRMSNormCudaOp"
+            ),
         },
         grad_input_names=("x", "weight"),
     ),

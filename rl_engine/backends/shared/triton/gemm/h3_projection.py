@@ -17,12 +17,18 @@ instruction sequence or the order of the reduction on ``M``, ``N`` or the grid:
 Arithmetic: BF16 operands use the tensor-core ``tl.dot`` with an FP32 accumulator;
 FP32 operands use ``input_precision="ieee"`` (no TF32, no reduced-precision reductions).
 The bias is added once in FP32 and the result is rounded once to the output dtype.
+``gemm_f32`` is the FP32 (``ieee``) arithmetic for operands of which either may be stored in BF16:
+they are widened to FP32 in registers after the load (exact), so its bytes are those of ``gemm``
+on FP32 copies of the operands, without the copies (Triton below 3.8 on sm_100 needs them:
+``_ieee_dot_needs_fp32_loads``).
 The accumulation order inside one MMA instruction is the architecture's, so the contract
 is bitwise per architecture family (Hopper wgmma, Ampere/Ada mma.sync), not across them;
 tile configurations below are fixed per dtype and therefore part of the contract.
 """
 
 from __future__ import annotations
+
+import functools
 
 import torch
 
@@ -74,8 +80,8 @@ if HAS_TRITON:
             k_rem = K - k * BLOCK_K
             a = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (offs_k[None, :] < k_rem), other=0.0)
             b = tl.load(b_ptrs, mask=(offs_k[:, None] < k_rem) & (offs_n[None, :] < N), other=0.0)
-            if IEEE:
-                acc = tl.dot(a, b, acc, input_precision="ieee")
+            if IEEE:  # BF16 operands of gemm_f32 are widened here (a no-op for FP32 ones)
+                acc = tl.dot(a.to(tl.float32), b.to(tl.float32), acc, input_precision="ieee")
             else:
                 acc = tl.dot(a, b, acc)
             a_ptrs += BLOCK_K * stride_ak
@@ -124,6 +130,25 @@ def gemm(
 
     dtype = _require(a, b) if bias is None else _require(a, b, bias)
     config = CONFIG_BF16 if dtype == torch.bfloat16 else CONFIG_FP32
+    return _launch(a, b, bias, out_dtype or dtype, a_t, b_t, config, ieee=dtype == torch.float32)
+
+
+@functools.lru_cache(maxsize=None)
+def _ieee_dot_needs_fp32_loads(index: int) -> bool:
+    """Whether this Triton lowers an ``ieee`` dot of BF16 loads to TF32 on CUDA device ``index``.
+
+    Triton 3.7.1 on sm_100 does (``tcgen05.mma kind::tf32``: an FP32 operand is rounded to TF32,
+    and the additions run in another order), also when the kernel widens the BF16 bits itself with
+    integer operations. FP32 loads keep the FP32 instructions. Triton 3.8.0 keeps them for both.
+    """
+
+    release = tuple(int(part) for part in triton.__version__.split(".")[:2])
+    return release < (3, 8) and torch.cuda.get_device_capability(index)[0] == 10
+
+
+def _launch(a, b, bias, out_dtype, a_t, b_t, config, *, ieee):
+    if ieee and _ieee_dot_needs_fp32_loads(a.device.index):
+        a, b = a.float(), b.float()  # exact; a no-op for FP32 operands
     if a_t:
         k, m = a.shape
         sam, sak = a.stride(1), a.stride(0)
@@ -140,7 +165,7 @@ def gemm(
         raise ValueError(f"reduction axes differ: {k} vs {kb}")
     if m == 0 or n == 0 or k == 0:
         raise ValueError("h3 projection GEMM needs non-empty operands")
-    c = torch.empty((m, n), device=a.device, dtype=out_dtype or dtype)
+    c = torch.empty((m, n), device=a.device, dtype=out_dtype)
     grid = (triton.cdiv(m, config["BLOCK_M"]), triton.cdiv(n, config["BLOCK_N"]))
     _projection_kernel[grid](
         a,
@@ -157,7 +182,7 @@ def gemm(
         c.stride(0),
         c.stride(1),
         HAS_BIAS=bias is not None,
-        IEEE=dtype == torch.float32,
+        IEEE=ieee,
         BLOCK_M=config["BLOCK_M"],
         BLOCK_N=config["BLOCK_N"],
         BLOCK_K=config["BLOCK_K"],
@@ -167,6 +192,29 @@ def gemm(
         **({} if torch.version.hip is not None else {"enable_fp_fusion": False}),
     )
     return c
+
+
+def gemm_f32(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    out_dtype: torch.dtype = torch.float32,
+    a_t: bool = False,
+    b_t: bool = False,
+) -> torch.Tensor:
+    """``C = A @ B`` in FP32 ``ieee`` arithmetic (``gemm``'s FP32 configuration) for operands
+    stored as FP32 or BF16, each widened to FP32 in registers: bitwise ``gemm(a.float(),
+    b.float())``. Same layouts and strides as ``gemm``; nothing is copied, except where Triton would
+    not run FP32 arithmetic on BF16 loads (:func:`_ieee_dot_needs_fp32_loads`)."""
+
+    if not HAS_TRITON:
+        raise RuntimeError("triton is required for the H3 projection rows (no cuBLAS fallback)")
+    for t in (a, b):
+        if t.dtype not in (torch.float32, torch.bfloat16):
+            raise TypeError(f"gemm_f32 takes float32 or bfloat16 operands, got {t.dtype}")
+        if not t.is_cuda or t.device != a.device:
+            raise ValueError("gemm_f32 needs tensors on one CUDA device")
+    return _launch(a, b, None, out_dtype, a_t, b_t, CONFIG_FP32, ieee=True)
 
 
 def linear_forward(

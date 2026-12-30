@@ -81,7 +81,10 @@ bash ci/scripts/run_h3_projections.sh tasks
 bash ci/scripts/run_h3_projections.sh tasks-replay
 ```
 
-Set `EVIDENCE_ROOT` to a writable output volume before running. Reports include
+Set `EVIDENCE_ROOT` to a writable output volume before running. `replay` and
+`tasks-replay` compare against `full.json` and `tasks.json` from earlier `full`
+and `tasks` runs in the same `H3_EVIDENCE_DIR`; without that report the script
+exits 2 before any GPU work. Reports include
 source/software identity, actual kernel/cubin hashes, every timing sample and
 forward/dX/dW accuracy and invariance results. The full matrix covers random,
 normalized and cancellation inputs, 13 row counts through 32768, and two

@@ -43,7 +43,11 @@ def h3_strict_cuda_flags() -> list[str]:
     if env_flag(KERNEL_ALIGN_USE_FAST_MATH):
         raise ValueError("RL_KERNEL_H3_STRICT is incompatible with KERNEL_ALIGN_USE_FAST_MATH")
     for name in ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS"):
-        if shlex.split(os.environ.get(name, "")):
+        try:
+            present = bool(shlex.split(os.environ.get(name, "")))
+        except ValueError:  # unbalanced quotes: nvcc still sees a value, so it counts as set
+            present = True
+        if present:
             raise ValueError(f"Unset {name} for the audited RL_KERNEL_H3_STRICT build")
     return [
         "-DRL_KERNEL_H3_STRICT=1",

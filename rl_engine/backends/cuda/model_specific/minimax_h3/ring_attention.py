@@ -37,11 +37,12 @@ import torch
 import torch.distributed as dist
 
 from rl_engine.backends.cuda.attention import h3_full_attention as fa
+from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
 from rl_engine.backends.cuda.model_specific.minimax_h3.parallel import SeqShard, group_peer
 
 CONTRACT = "h3-ring-cp-v1"
 _SCALE = fa._SCALE  # the unsharded op's single dK scaling
-LEGAL_HEADS = (56, 28, 14, 7)  # 56 / tp for tp = 1, 2, 4, 8
+LEGAL_HEADS = fa4_attention.LEGAL_HEADS  # 56 / tp for tp = 1, 2, 4, 8
 
 
 def local_attention(q, k, v, chunk_rows: int = 128) -> torch.Tensor:

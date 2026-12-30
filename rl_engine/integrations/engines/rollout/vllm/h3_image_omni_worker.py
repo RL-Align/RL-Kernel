@@ -211,7 +211,7 @@ class H3ImageOmniWorkerExtension:
                         cp,
                         attention="h3_full",
                         cp_mode=cp_mode,
-                        max_size_bytes=hp.collective_bytes(cp, [max_rows]),
+                        collective_bytes=hp.collective_bytes(cp, [max_rows]),
                     )
                     denoiser = hp.ParallelImageTransformer(strict, grid, sp=sp)
             else:

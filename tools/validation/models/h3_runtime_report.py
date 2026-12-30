@@ -127,16 +127,16 @@ def transition_rows(verl_omni):
     return rows
 
 
-def sized_inputs(device, *, text, frames, side, audio):
-    """A bigger packed request (``side`` x ``side`` latent grid per frame)."""
+def sized_inputs(device, *, text, frames, audio, side=None, height=None, width=None):
+    """A bigger packed request: ``side`` x ``side`` latents per frame, or ``height`` x ``width``."""
 
     from rl_engine.validation.models.h3_cases import h3_fl2va_layout
 
     layout = h3_fl2va_layout(
         num_text_tokens=text,
         num_latent_frames=frames,
-        latent_height=side,
-        latent_width=side,
+        latent_height=side if height is None else height,
+        latent_width=side if width is None else width,
         num_audio_latents=audio,
         device=device,
     )
