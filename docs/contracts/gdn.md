@@ -8,9 +8,12 @@ not qualify a device backend, engine, model, TP/CP layout or provider pair.
 ## Public boundary
 
 `rl_engine.contracts.operators.gdn.GDNContract` describes geometry, scale,
-normalization and numerical profile. The sole executable profile is
-`vllm_decode_v1`, naming the retained arithmetic rather than certifying vLLM
-agreement. Unknown profile names fail explicitly. Geometry is independent of
+normalization and numerical profile. The default profile is `vllm_decode_v1`,
+naming the retained arithmetic rather than certifying vLLM agreement.
+`train_fp32_v1` selects the arithmetic of the Qwen4 training forward (RFC #923
+QW4-18) in the CUDA recurrence and decode, and requires FP32 state; see
+[the operator notes](../operators/gdn.md). The CPU reference runs the same
+expressions for both names. Unknown profile names fail explicitly. Geometry is independent of
 model/provider head widths; HV must be divisible by H.
 
 `rl_engine.reference.linear_attn.gated_delta_rule_sequence` takes:

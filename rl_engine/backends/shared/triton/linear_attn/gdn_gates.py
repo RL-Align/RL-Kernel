@@ -34,6 +34,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 SOFTPLUS_THRESHOLD = 20.0
 L2NORM_EPS = 1e-6
@@ -55,6 +56,38 @@ def gdn_gate_values(a_val, b_val, A_log_val, dt_bias_val, SOFTPLUS_THRESHOLD: tl
 def gdn_l2_normalize(x, EPS: tl.constexpr):
     """``x / sqrt(sum(x*x) + eps)`` over one register vector, in FP32."""
     return x / tl.sqrt(tl.sum(x * x) + EPS)
+
+
+# ``train_fp32_v1``: the expressions of the QW4-18 training forward.
+
+
+@triton.jit
+def gdn_gate_values_log1p(a_val, b_val, A_log_val, dt_bias_val, SOFTPLUS_THRESHOLD: tl.constexpr):
+    """``gdn_gate_values`` with ``log1p``, which keeps the softplus of small ``exp(x)``."""
+    x = a_val + dt_bias_val
+    ex = tl.exp(tl.where(x <= SOFTPLUS_THRESHOLD, x, 0.0))
+    softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, libdevice.log1p(ex), x)
+    g = -tl.exp(A_log_val) * softplus_x
+    beta = tl.sigmoid(b_val)
+    return g, beta
+
+
+@triton.jit
+def sum_groups32(x):
+    """Sum a vector in groups of 32, then the group sums; the length is a multiple of 32."""
+    return tl.sum(tl.sum(tl.reshape(x, (x.shape[0] // 32, 32)), 1), 0)
+
+
+@triton.jit
+def sum_rows_groups32(x):
+    """``sum_groups32`` over the last axis of a matrix."""
+    return tl.sum(tl.sum(tl.reshape(x, (x.shape[0], x.shape[1] // 32, 32)), 2), 1)
+
+
+@triton.jit
+def gdn_l2_normalize_groups32(x, EPS: tl.constexpr):
+    """``gdn_l2_normalize`` with the grouped sum."""
+    return x / tl.sqrt(sum_groups32(x * x) + EPS)
 
 
 @triton.jit
