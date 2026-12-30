@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -95,6 +96,30 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def _make_minimal_lora_safetensors(target: str, *, seed_byte: int = 1) -> tuple[bytes, str]:
+    """Build valid BF16 safetensors bytes for one (lora_A, lora_B) pair + #1504 checksum."""
+    a_bytes = bytes([(seed_byte + i) % 251 for i in range(4 * 8 * 2)])  # [4, 8] BF16
+    b_bytes = bytes([(seed_byte * 7 + i) % 251 for i in range(6 * 4 * 2)])  # [6, 4] BF16
+    key_a = f"base_model.model.{target}.lora_A.weight"
+    key_b = f"base_model.model.{target}.lora_B.weight"
+    header = {
+        key_a: {"dtype": "BF16", "shape": [4, 8], "data_offsets": [0, len(a_bytes)]},
+        key_b: {
+            "dtype": "BF16",
+            "shape": [6, 4],
+            "data_offsets": [len(a_bytes), len(a_bytes) + len(b_bytes)],
+        },
+    }
+    hdr_bytes = json.dumps(header, sort_keys=True).encode("utf-8")
+    raw = struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + a_bytes + b_bytes
+    h = hashlib.sha256()
+    h.update(b"A:(4, 8)torch.bfloat16")
+    h.update(a_bytes)
+    h.update(b"B:(6, 4)torch.bfloat16")
+    h.update(b_bytes)
+    return raw, h.hexdigest()
 
 
 def _write_fake_peft_adapter(
@@ -255,31 +280,91 @@ def test_hy41_i4_publish_ack_barrier_replay_and_stale_cache_negative_controls_cp
         "hy41_lora", shared_path, v2_digest, cache_salt=make_adapter_cache_salt(v2_digest)
     )
 
-    # RFC #1408 entries schema (#1504) is accepted; unknown schema_version fails closed.
+    # RFC #1408 entries schema (#1504) requires non-empty entries, matching adapter_digest,
+    # and per-entry canonical #1504 checksum verified against adapter_model.safetensors!
+    rfc_target = "model.layers.0.self_attn.q_a_proj"
+    rfc_raw, rfc_pair_sum = _make_minimal_lora_safetensors(rfc_target, seed_byte=13)
     rfc_dir = tmp_path / "v_rfc"
     rfc_digest = _write_fake_peft_adapter(
-        rfc_dir, version=0, payload_bytes=b"rfc-bytes", base_digest=base_digest
+        rfc_dir, version=0, payload_bytes=rfc_raw, base_digest=base_digest
     )
-    (rfc_dir / "adapter_manifest.json").write_text(
-        json.dumps(
+    valid_rfc_manifest = {
+        "schema_version": RFC1408_MANIFEST_SCHEMA,
+        "frozen_base_digest": base_digest,
+        "version": 0,
+        "adapter_digest": rfc_digest,
+        "entries": [
             {
-                "schema_version": RFC1408_MANIFEST_SCHEMA,
-                "frozen_base_digest": base_digest,
+                "target": rfc_target,
+                "unmerged": True,
+                "checksum": rfc_pair_sum,
                 "version": 0,
-                "adapter_digest": rfc_digest,
-                "entries": [
-                    {
-                        "target": "model.layers.0.self_attn.q_a_proj",
-                        "unmerged": True,
-                    }
-                ],
+                "frozen_base_digest": base_digest,
             }
-        ),
-        encoding="utf-8",
-    )
+        ],
+    }
+    (rfc_dir / "adapter_manifest.json").write_text(json.dumps(valid_rfc_manifest), encoding="utf-8")
     coord_rfc = AdapterPublishCoordinator(expected_ranks=[0], base_model_digest=base_digest)
     art_rfc = coord_rfc.publish_version(rfc_dir, adapter_version=0, step=0)
     assert art_rfc.adapter_digest == rfc_digest
+
+    # RFC #1408 negative controls: missing entries, empty entries, missing adapter_digest,
+    # missing/tampered entry checksum MUST all fail closed!
+    for label, mutated_manifest, match_re in (
+        (
+            "missing_entries",
+            {k: v for k, v in valid_rfc_manifest.items() if k != "entries"},
+            "non-empty 'entries' list",
+        ),
+        (
+            "empty_entries",
+            {**valid_rfc_manifest, "entries": []},
+            "non-empty 'entries' list",
+        ),
+        (
+            "missing_adapter_digest",
+            {k: v for k, v in valid_rfc_manifest.items() if k != "adapter_digest"},
+            "missing or mismatched adapter_digest",
+        ),
+        (
+            "empty_adapter_digest",
+            {**valid_rfc_manifest, "adapter_digest": ""},
+            "missing or mismatched adapter_digest",
+        ),
+        (
+            "missing_entry_checksum",
+            {
+                **valid_rfc_manifest,
+                "entries": [{"target": rfc_target, "unmerged": True}],
+            },
+            "valid 64-char SHA-256 checksum",
+        ),
+        (
+            "tampered_entry_checksum",
+            {
+                **valid_rfc_manifest,
+                "entries": [
+                    {
+                        "target": rfc_target,
+                        "unmerged": True,
+                        "checksum": "f" * 64,
+                    }
+                ],
+            },
+            "checksum mismatch",
+        ),
+    ):
+        bad_rfc_dir = tmp_path / f"v_rfc_{label}"
+        _write_fake_peft_adapter(
+            bad_rfc_dir, version=0, payload_bytes=rfc_raw, base_digest=base_digest
+        )
+        (bad_rfc_dir / "adapter_manifest.json").write_text(
+            json.dumps(mutated_manifest), encoding="utf-8"
+        )
+        with pytest.raises(PublishBarrierError, match=match_re):
+            AdapterPublishCoordinator(
+                expected_ranks=[0], base_model_digest=base_digest
+            ).publish_version(bad_rfc_dir, adapter_version=0, step=0)
 
     bad_schema_dir = tmp_path / "v_bad_schema"
     _write_fake_peft_adapter(
@@ -350,7 +435,9 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
             self.reset_calls = 0
             self.worker_mode: str | None = "off"
             self.worker_installed: bool = True
+            self.worker_weights_verified: bool = True
             self.worker_tamper_digest: bool = False
+            self.worker_tamper_salt: bool = False
 
         def collective_rpc(self, method: str, args: tuple[Any, ...] = ()) -> list[Any]:
             if method == "rlk_model_layout":
@@ -368,15 +455,18 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
             if method == "rlk_verify_installed_adapter":
                 lora_id, adapter_dir, ver, salt = args
                 dig = "0" * 64 if self.worker_tamper_digest else compute_adapter_digest(adapter_dir)
+                rep_salt = "rlk-hy41:tampered" if self.worker_tamper_salt else salt
                 return [
                     {
                         "rank": r,
                         "pid": 10000 + r,
                         "installed": self.worker_installed if r == 1 else True,
+                        "weights_verified": self.worker_weights_verified if r == 1 else True,
+                        "installed_weights_digest": "a" * 64,
                         "lora_int_id": lora_id,
                         "adapter_version": ver,
                         "adapter_digest": dig,
-                        "cache_salt": salt,
+                        "cache_salt": rep_salt,
                         "rl_kernel_mode": self.worker_mode,
                         "unmerged": True,
                     }
@@ -434,20 +524,59 @@ def test_hy41_i4_vllm_worker_fails_closed_on_false_add_lora_or_reset_cache_cpu(
     with pytest.raises(PublishBarrierError, match="awaiting ACK"):
         coord2.assert_ready_for_sampling(expected_version=2)
 
-    # Case 3: worker reports installed=False or tampered digest -> fails closed & rolls back!
-    coord3 = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
+    # Case 3: worker reports installed=False, weights_verified=False, tampered digest, or tampered
+    # salt -> MUST remove_lora AND leave prior active artifact / lora_request / invalidation count
+    # completely untouched!
     stub_llm.reset_result = True
+    prev_artifact = worker._active_artifact
+    prev_lora_req = worker._active_lora_request
+    prev_inv = worker.cache_invalidation_count
+
+    stub_llm.llm_engine.removed_ids.clear()
     stub_llm.worker_installed = False
-    with pytest.raises(PublishBarrierError, match="reported installed=False"):
-        coord3.publish_and_apply_to_workers([worker], v0_dir, adapter_version=0, step=0)
+    coord3 = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
+    with pytest.raises(PublishBarrierError, match="failed installed-weight verification"):
+        coord3.publish_and_apply_to_workers([worker], v1_dir, adapter_version=1, step=1)
+    assert stub_llm.llm_engine.removed_ids == [2]
+    assert worker._active_artifact == prev_artifact
+    assert worker._active_lora_request == prev_lora_req
+    assert worker.cache_invalidation_count == prev_inv
+
+    stub_llm.llm_engine.removed_ids.clear()
     stub_llm.worker_installed = True
+    stub_llm.worker_weights_verified = False
+    coord3b = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
+    with pytest.raises(PublishBarrierError, match="failed installed-weight verification"):
+        coord3b.publish_and_apply_to_workers([worker], v1_dir, adapter_version=1, step=1)
+    assert stub_llm.llm_engine.removed_ids == [2]
+    assert worker._active_artifact == prev_artifact
+    assert worker._active_lora_request == prev_lora_req
+    assert worker.cache_invalidation_count == prev_inv
+
+    stub_llm.llm_engine.removed_ids.clear()
+    stub_llm.worker_weights_verified = True
     stub_llm.worker_tamper_digest = True
     coord4 = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
-    with pytest.raises(PublishBarrierError, match="digest mismatch"):
-        coord4.publish_and_apply_to_workers([worker], v0_dir, adapter_version=0, step=0)
+    with pytest.raises(PublishBarrierError, match="adapter_digest mismatch"):
+        coord4.publish_and_apply_to_workers([worker], v1_dir, adapter_version=1, step=1)
+    assert stub_llm.llm_engine.removed_ids == [2]
+    assert worker._active_artifact == prev_artifact
+    assert worker._active_lora_request == prev_lora_req
+    assert worker.cache_invalidation_count == prev_inv
+
+    stub_llm.llm_engine.removed_ids.clear()
+    stub_llm.worker_tamper_digest = False
+    stub_llm.worker_tamper_salt = True
+    coord4b = AdapterPublishCoordinator(expected_ranks=worker.ranks, base_model_digest=base_digest)
+    with pytest.raises(PublishBarrierError, match="cache_salt mismatch"):
+        coord4b.publish_and_apply_to_workers([worker], v1_dir, adapter_version=1, step=1)
+    assert stub_llm.llm_engine.removed_ids == [2]
+    assert worker._active_artifact == prev_artifact
+    assert worker._active_lora_request == prev_lora_req
+    assert worker.cache_invalidation_count == prev_inv
 
     # Case 4: worker missing RL_KERNEL_MODE in process env fails closed at worker init!
-    stub_llm.worker_tamper_digest = False
+    stub_llm.worker_tamper_salt = False
     stub_llm.worker_mode = None
     with pytest.raises(ModePropagationError, match="did not receive RL_KERNEL_MODE"):
         VllmHy41RolloutWorker(llm=stub_llm, base_model_digest=base_digest, owns_engine=False)
@@ -684,6 +813,39 @@ def test_hy41_i4_drift_edge_cases_logical_join_and_env_isolation_cpu(
             actor_row_keys=[("traj-B", 1, "low"), ("traj-A", 1, "high")],
         )
 
+    # Partial response_mask dropping a rollout token (hiding drift at traj-B pos 1) MUST fail!
+    drifting_old_lp = old_lp.clone()
+    drifting_old_lp[0, 1] = -99.0
+    partial_mask = torch.tensor([[1.0, 0.0, 0.0], [1.0, 1.0, 1.0]], dtype=torch.float32)
+    with pytest.raises(Hy41LiveSmokeError, match="One-to-one logical-key violation"):
+        build_three_view_drift_report(
+            adapter_version=1,
+            adapter_digest="dig-v1",
+            rollout_records=[rec_a, rec_b],
+            rollout_ledger=ledger,
+            old_policy_log_probs=drifting_old_lp,
+            grad_actor_log_probs=drifting_old_lp,
+            response_mask=partial_mask,
+            old_policy_capture_id="old-partial",
+            grad_actor_capture_id="grad-partial",
+            actor_row_keys=[("traj-B", 1, "low"), ("traj-A", 1, "high")],
+        )
+
+    # Duplicate actor_row_keys (matching traj-A twice and ignoring traj-B) MUST fail!
+    with pytest.raises(Hy41LiveSmokeError, match="duplicate entries"):
+        build_three_view_drift_report(
+            adapter_version=1,
+            adapter_digest="dig-v1",
+            rollout_records=[rec_a, rec_b],
+            rollout_ledger=ledger,
+            old_policy_log_probs=old_lp,
+            grad_actor_log_probs=actor_lp,
+            response_mask=good_mask,
+            old_policy_capture_id="old-dup",
+            grad_actor_capture_id="grad-dup",
+            actor_row_keys=[("traj-A", 1, "high"), ("traj-A", 1, "high")],
+        )
+
     # 5. Unset RL_KERNEL_MODE, legacy VIME_RL_KERNEL_STRICT, and subprocess mode isolation.
     monkeypatch.delenv("RL_KERNEL_MODE", raising=False)
     monkeypatch.delenv("VIME_RL_KERNEL_STRICT", raising=False)
@@ -887,11 +1049,16 @@ def test_hy41_i4_live_sync_smoke_v0_to_v1_three_view_drift_gpu(tmp_path: Path, l
         assert report.v0_adapter_digest in report.v1_invalidated_digests
         assert report.lora_max_abs_delta > 0.0
         assert report.v0_vs_v1_rollout_logprob_shift > 0.0
-        # Native BF16 (RL_KERNEL_MODE=off) exhibits finite batch-shape GEMM drift between
-        # per-sequence decode rollout and packed-THD actor, while old-policy == grad-actor.
+        # Native BF16 (RL_KERNEL_MODE=off) exhibits finite batch-shape GEMM & BF16-LoRA-export
+        # quantization drift between per-sequence decode rollout and packed-THD FP32-LoRA actor,
+        # while old-policy == grad-actor and v1 rollout stays far closer to v1 actor than to v0.
         assert report.v0_drift.rollout_vs_old_policy.max_abs_diff < 5e-2
         assert report.v0_drift.old_policy_vs_grad_actor.max_abs_diff < 1e-4
-        assert report.v1_drift.rollout_vs_old_policy.max_abs_diff < 5e-2
+        assert report.v1_drift.rollout_vs_old_policy.max_abs_diff < 1e-1
+        assert (
+            report.v1_drift.rollout_vs_old_policy.max_abs_diff
+            < report.v0_vs_v1_rollout_logprob_shift
+        )
         assert report.v1_drift.old_policy_vs_grad_actor.max_abs_diff < 1e-4
         assert report.mode_audit["mode"] == "off"
         assert report.mode_audit["fallback_count"] == 0
@@ -1185,6 +1352,57 @@ def test_hy41_i4_real_vllm_verl_mlite_live_sync_smoke_gpu(tmp_path: Path):
         assert w_infos[0]["rl_kernel_mode"] == "off"
         assert int(w_infos[0]["pid"]) != os.getpid()
         assert 1 in w_infos[0]["installed_lora_ids"] and 2 in w_infos[0]["installed_lora_ids"]
+
+        # Weight-bound GPU slot ACK proof on REAL vLLM worker: load v0 into lora_int_id=1,
+        # confirm rlk_verify_installed_adapter passes against v0_dir and FAILS against v1_dir
+        # (proving worker ACK checks live GPU VRAM weights rather than just ID + disk path!).
+        v0_dir = tmp_path / "vllm_live_run" / "adapter_v0"
+        v1_dir = tmp_path / "vllm_live_run" / "adapter_v1"
+        v0_base_digest = json.loads((v0_dir / "adapter_manifest.json").read_text(encoding="utf-8"))[
+            "base_model_digest"
+        ]
+        wb_worker = VllmHy41RolloutWorker.from_checkpoint(
+            hf_model_path=ckpt_dir,
+            base_model_digest=v0_base_digest,
+            plugin_work_dir=tmp_path / "vllm_wb_check",
+            tensor_parallel_size=1,
+            language_model_only=True,
+            max_lora_rank=8,
+            max_model_len=1024,
+            gpu_memory_utilization=0.25,
+            mode=RLKernelMode.OFF,
+        )
+        try:
+            wb_coord = AdapterPublishCoordinator(
+                expected_ranks=wb_worker.ranks, base_model_digest=v0_base_digest
+            )
+            wb_art = wb_coord.publish_version(v0_dir, adapter_version=0, step=0)
+            wb_acks = wb_worker.apply_adapter_and_invalidate(wb_art)
+            assert len(wb_acks) == 1
+            assert len(wb_acks[0].installed_weights_digest) == 64
+
+            # Live GPU slot 1 matches v0_dir bit-for-bit!
+            rep_match = wb_worker.llm.collective_rpc(
+                "rlk_verify_installed_adapter",
+                args=(1, str(v0_dir), 0, wb_art.cache_salt),
+            )[0]
+            assert rep_match["installed"] is True
+            assert rep_match["weights_verified"] is True
+            assert rep_match["checked_slices"] > 0
+            assert rep_match["adapter_digest"] == report.v0_adapter_digest
+            assert rep_match["installed_weights_digest"] == wb_acks[0].installed_weights_digest
+
+            # Asking slot 1 (holding v0 weights in GPU VRAM) to verify against v1_dir MUST fail!
+            rep_mismatch = wb_worker.llm.collective_rpc(
+                "rlk_verify_installed_adapter",
+                args=(1, str(v1_dir), 1, make_adapter_cache_salt(report.v1_adapter_digest)),
+            )[0]
+            assert rep_mismatch["installed"] is False
+            assert rep_mismatch["weights_verified"] is False
+            assert rep_mismatch["adapter_digest"] == ""
+            assert "diverge" in rep_mismatch["error"]
+        finally:
+            wb_worker.shutdown()
 
         # Real vLLM Strict mode must fail closed with StrictModeFallbackError!
         with pytest.raises(StrictModeFallbackError, match="RL_KERNEL_MODE=strict rejected"):

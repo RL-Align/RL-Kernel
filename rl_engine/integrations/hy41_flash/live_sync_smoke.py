@@ -18,6 +18,7 @@ and a self-contained GPU :class:`NativeHy41RolloutWorker` backed by an independe
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import struct
@@ -337,11 +338,17 @@ def build_three_view_drift_report(
             raise Hy41LiveSmokeError(
                 f"actor_row_keys length {len(resolved_actor_keys)} != actor batch size {bsz}."
             )
+    if len(set(resolved_actor_keys)) != len(resolved_actor_keys):
+        raise Hy41LiveSmokeError(
+            "One-to-one logical-key violation: duplicate entries found in actor_row_keys."
+        )
 
-    # Align rollout log-probs onto actor rows strictly via logical keys, failing closed
-    # whenever response_mask is active on any missing or padded position!
+    # Align rollout log-probs onto actor rows strictly via logical keys, enforcing a
+    # strict 1-to-1 bijection across all rollout tokens and active masked actor tokens
+    # (no missing rollout tokens, no padded active positions, no silently dropped tokens).
     rollout_mat = torch.zeros_like(old_mat)
     mask_bool = mask_mat.bool()
+    matched_keys: set[LogicalTokenKey] = set()
     for row_idx, row_key in enumerate(resolved_actor_keys):
         tid, pver, reff = row_key
         if pver != int(adapter_version):
@@ -369,7 +376,23 @@ def build_three_view_drift_report(
                 )
                 if tok_key not in rollout_by_key:
                     raise Hy41LiveSmokeError(f"Logical-key join missing rollout token {tok_key!r}.")
+                if tok_key in matched_keys:
+                    raise Hy41LiveSmokeError(
+                        f"One-to-one logical-key violation: duplicate match on {tok_key!r}."
+                    )
+                matched_keys.add(tok_key)
                 rollout_mat[row_idx, pos] = rollout_by_key[tok_key]
+
+    unmatched_rollout = set(rollout_by_key.keys()) - matched_keys
+    if unmatched_rollout:
+        first_missing = sorted(
+            unmatched_rollout,
+            key=lambda k: (k.target_id, k.policy_version, k.reasoning_effort, k.logical_pos),
+        )[:5]
+        raise Hy41LiveSmokeError(
+            f"One-to-one logical-key violation: {len(unmatched_rollout)} rollout token(s) "
+            f"dropped by actor response_mask (first: {first_missing!r})."
+        )
 
     return ThreeViewDriftReport(
         adapter_version=int(adapter_version),
@@ -502,21 +525,36 @@ class NativeHy41RolloutWorker:
                 f"Rank {self.rank} cannot hot-swap mismatched LoRA target set."
             )
 
+        h_live = hashlib.sha256()
         with torch.no_grad():
-            for name, delta_mod in self.model._attached_lora_targets.items():
+            for name in sorted(self.model._attached_lora_targets):
+                delta_mod = self.model._attached_lora_targets[name]
                 key_a = f"base_model.model.{name}.lora_A.weight"
                 key_b = f"base_model.model.{name}.lora_B.weight"
                 if key_a not in tensors or key_b not in tensors:
                     raise PublishBarrierError(
                         f"Rank {self.rank} missing LoRA pair for {name!r} in safetensors."
                     )
-                delta_mod.lora_a.copy_(
-                    tensors[key_a].to(device=self.device, dtype=delta_mod.lora_a.dtype)
-                )
-                delta_mod.lora_b.copy_(
-                    tensors[key_b].to(device=self.device, dtype=delta_mod.lora_b.dtype)
-                )
+                exp_a = tensors[key_a].to(device=self.device, dtype=delta_mod.lora_a.dtype)
+                exp_b = tensors[key_b].to(device=self.device, dtype=delta_mod.lora_b.dtype)
+                delta_mod.lora_a.copy_(exp_a)
+                delta_mod.lora_b.copy_(exp_b)
+                # Read back live installed GPU weights to bind ACK directly to VRAM tensors.
+                live_a = delta_mod.lora_a.detach()
+                live_b = delta_mod.lora_b.detach()
+                if not torch.equal(live_a, exp_a) or not torch.equal(live_b, exp_b):
+                    raise PublishBarrierError(
+                        f"Rank {self.rank} live installed LoRA weights diverged on {name!r}."
+                    )
+                for tag, live_t in ((b"A:", live_a), (b"B:", live_b)):
+                    cpu_t = live_t.contiguous().cpu()
+                    h_live.update(name.encode("utf-8"))
+                    h_live.update(tag)
+                    h_live.update(str(tuple(cpu_t.shape)).encode("ascii"))
+                    h_live.update(str(cpu_t.dtype).encode("ascii"))
+                    h_live.update(cpu_t.view(torch.uint8).numpy().tobytes())
 
+        installed_weights_digest = h_live.hexdigest()
         # Invalidate local prefix-cache entries cleanly on every publish.
         self._prefix_cache.clear()
         self.cache_invalidation_count += 1
@@ -531,6 +569,7 @@ class NativeHy41RolloutWorker:
             cache_salt=artifact.cache_salt,
             unmerged=True,
             executed_mode=str(os.environ.get("RL_KERNEL_MODE", "")),
+            installed_weights_digest=installed_weights_digest,
         )
 
     def sample_batch(
@@ -924,12 +963,129 @@ except ImportError:
     _BaseHy41WorkerExt = object  # type: ignore[misc,assignment]
 
 
+def _verify_vllm_worker_installed_adapter(
+    lora_mgr: Any,
+    lora_int_id: int,
+    adapter_dir: str,
+) -> tuple[bool, bool, bool, str, str, int, str]:
+    """Read back live GPU LoRA slot buffers on a vLLM worker and verify against ``adapter_dir``.
+
+    Returns ``(installed, weights_verified, unmerged, adapter_digest, installed_weights_digest,
+    checked_slices, error_reason)``. Never mutates manager state or GPU slot buffers.
+    """
+    if lora_mgr is None:
+        return False, False, False, "", "", 0, "worker has no lora_manager"
+    list_fn = getattr(lora_mgr, "list_adapters", None)
+    installed_ids = [int(x) for x in list_fn()] if callable(list_fn) else []
+    if int(lora_int_id) not in installed_ids:
+        return False, False, False, "", "", 0, f"lora_int_id={lora_int_id} not registered"
+
+    manager = getattr(lora_mgr, "_adapter_manager", None)
+    if manager is None:
+        return False, False, False, "", "", 0, "worker lora_manager missing _adapter_manager"
+    registered = getattr(manager, "_registered_adapters", {})
+    installed_lora = registered.get(int(lora_int_id))
+    if installed_lora is None:
+        return False, False, False, "", "", 0, f"lora_int_id={lora_int_id} missing adapter entry"
+    if getattr(installed_lora, "modules_to_save", None):
+        return False, False, False, "", "", 0, "installed adapter carries forbidden modules_to_save"
+    index_to_id = list(getattr(manager, "lora_index_to_id", ()))
+    if int(lora_int_id) not in index_to_id:
+        return False, False, False, "", "", 0, f"lora_int_id={lora_int_id} not active in GPU slot"
+    slot = index_to_id.index(int(lora_int_id))
+
+    try:
+        from vllm.lora.request import LoRARequest
+
+        from rl_engine.integrations.hy41_flash.vllm_lora import _holds, _on_other_stage, _slots
+
+        verify_req = LoRARequest(
+            lora_name=f"rlk_verify_{int(lora_int_id)}",
+            lora_int_id=int(lora_int_id),
+            lora_path=str(adapter_dir),
+        )
+        targets = lora_mgr._rlk_targets(verify_req)
+        expected_lora = lora_mgr._load_adapter(verify_req)
+        manager._validate_moe_lora_format(expected_lora)
+        manager._create_merged_loras_inplace(expected_lora)
+    except Exception as exc:
+        return False, False, False, "", "", 0, f"failed loading expected adapter weights: {exc}"
+
+    root = str(getattr(lora_mgr, "_rlk_root", ""))
+    wanted: dict[str, set[int]] = {}
+    for target in targets:
+        wanted.setdefault(target.module, set()).add(target.slice_index or 0)
+
+    h_live = hashlib.sha256()
+    checked_slices = 0
+    for module in sorted(wanted):
+        slices = wanted[module]
+        name = root + module
+        wrapper = manager.modules.get(name)
+        if wrapper is None:
+            if _on_other_stage(manager.model, name):
+                continue
+            return False, False, True, "", "", checked_slices, f"missing wrapped module {module}"
+        exp_weights = expected_lora.get_lora(name)
+        if exp_weights is None:
+            return False, False, True, "", "", checked_slices, f"missing expected weights {module}"
+        seen: set[int] = set()
+        held: dict[int, bool] = {i: True for i in slices}
+        for i, source, buffer in _slots(wrapper, exp_weights, slot):
+            seen.add(i)
+            ok = _holds(buffer, source)
+            held[i] = held.get(i, True) and ok
+            if not ok:
+                return (
+                    False,
+                    False,
+                    True,
+                    "",
+                    "",
+                    checked_slices,
+                    f"live GPU slot weights diverge from {adapter_dir} on {module} slice {i}",
+                )
+            if i in slices:
+                live_slice = (
+                    buffer[tuple(slice(n) for n in source.shape)].detach().contiguous().cpu()
+                )
+                h_live.update(f"{name}:{i}:".encode("utf-8"))
+                h_live.update(str(tuple(live_slice.shape)).encode("ascii"))
+                h_live.update(str(live_slice.dtype).encode("ascii"))
+                h_live.update(live_slice.view(torch.uint8).numpy().tobytes())
+        for i in sorted(slices):
+            if i not in seen or not held.get(i, False):
+                return (
+                    False,
+                    False,
+                    True,
+                    "",
+                    "",
+                    checked_slices,
+                    f"missing live GPU slot slice {i} on {module}",
+                )
+            checked_slices += 1
+
+    if checked_slices == 0:
+        return False, False, True, "", "", 0, "zero verified LoRA GPU slot slices"
+    return (
+        True,
+        True,
+        True,
+        compute_adapter_digest(adapter_dir),
+        h_live.hexdigest(),
+        checked_slices,
+        "",
+    )
+
+
 class Hy41I4WorkerExtension(_BaseHy41WorkerExt):  # type: ignore[valid-type,misc]
-    """vLLM worker extension exposing per-rank runtime mode and installed-adapter RPCs.
+    """vLLM worker extension exposing per-rank runtime mode and weight-bound ACK RPCs.
 
     Extends PR #1470's ``Hy41FlashWorkerExtension`` so every spawned vLLM worker
-    directly reports its own process ``RL_KERNEL_MODE``, installed LoRA IDs, and
-    SHA-256 adapter digest rather than letting the coordinator synthesize them.
+    directly reports its own process ``RL_KERNEL_MODE``, reads back live GPU LoRA slot
+    buffers to verify exact bitwise parity against ``adapter_dir``, and binds its ACK
+    digest directly to the installed GPU weights.
     """
 
     def rlk_worker_runtime_info(self) -> dict[str, Any]:
@@ -954,24 +1110,33 @@ class Hy41I4WorkerExtension(_BaseHy41WorkerExt):  # type: ignore[valid-type,misc
         adapter_version: int,
         cache_salt: str,
     ) -> dict[str, Any]:
-        """Verify directly on this worker that ``lora_int_id`` is loaded & hash its files."""
+        """Verify live GPU LoRA slot buffers on this worker match ``adapter_dir`` bit-for-bit."""
         rank = int(getattr(self, "rank", 0))
         runner = getattr(self, "model_runner", None)
         lora_mgr = getattr(runner, "lora_manager", None) if runner is not None else None
-        list_fn = getattr(lora_mgr, "list_adapters", None) if lora_mgr is not None else None
-        installed_ids = [int(x) for x in list_fn()] if callable(list_fn) else []
-        installed = int(lora_int_id) in installed_ids
-        digest = compute_adapter_digest(adapter_dir) if installed else ""
+        (
+            installed,
+            weights_verified,
+            unmerged,
+            digest,
+            live_weights_digest,
+            checked_slices,
+            error_reason,
+        ) = _verify_vllm_worker_installed_adapter(lora_mgr, int(lora_int_id), str(adapter_dir))
         return {
             "rank": rank,
             "pid": os.getpid(),
             "installed": bool(installed),
+            "weights_verified": bool(weights_verified),
+            "checked_slices": int(checked_slices),
+            "installed_weights_digest": live_weights_digest,
+            "error": error_reason,
             "lora_int_id": int(lora_int_id),
             "adapter_version": int(adapter_version),
             "adapter_digest": digest,
             "cache_salt": str(cache_salt),
             "rl_kernel_mode": os.environ.get("RL_KERNEL_MODE"),
-            "unmerged": True,
+            "unmerged": bool(unmerged),
         }
 
 
@@ -1142,19 +1307,23 @@ class VllmHy41RolloutWorker:
                 f"(v{artifact.adapter_version}, id={lora_req.lora_int_id}); "
                 "refusing to advance active version or emit ACK."
             )
-        reset_ok = self.llm.reset_prefix_cache()
-        if reset_ok is not True:
+
+        def _rollback_lora() -> None:
             remove_lora = getattr(self.llm.llm_engine, "remove_lora", None)
             if callable(remove_lora):
                 remove_lora(lora_req.lora_int_id)
+
+        reset_ok = self.llm.reset_prefix_cache()
+        if reset_ok is not True:
+            _rollback_lora()
             raise PublishBarrierError(
                 f"vLLM reset_prefix_cache returned {reset_ok!r} after loading "
                 f"{lora_req.lora_name!r} (v{artifact.adapter_version}); "
                 "refusing to advance active version or emit ACK."
             )
 
-        # Collect installed adapter digest, installation status, and executed RL_KERNEL_MODE
-        # directly from EVERY spawned worker process (never synthesize on coordinator).
+        # Collect weight-bound installed adapter verification and executed RL_KERNEL_MODE
+        # directly from EVERY spawned worker process BEFORE mutating any local state!
         worker_reports = list(
             self.llm.collective_rpc(
                 "rlk_verify_installed_adapter",
@@ -1167,43 +1336,75 @@ class VllmHy41RolloutWorker:
             )
         )
         if len(worker_reports) != len(self.ranks):
-            remove_lora = getattr(self.llm.llm_engine, "remove_lora", None)
-            if callable(remove_lora):
-                remove_lora(lora_req.lora_int_id)
+            _rollback_lora()
             raise PublishBarrierError(
                 f"Worker verification returned {len(worker_reports)} reports, "
                 f"expected {len(self.ranks)}."
             )
 
+        seen_ranks: set[int] = set()
         acks: list[RankAck] = []
         for rep in worker_reports:
             w_rank = int(rep["rank"])
-            if rep.get("installed") is not True:
-                remove_lora = getattr(self.llm.llm_engine, "remove_lora", None)
-                if callable(remove_lora):
-                    remove_lora(lora_req.lora_int_id)
+            if w_rank not in self.ranks or w_rank in seen_ranks:
+                _rollback_lora()
                 raise PublishBarrierError(
-                    f"vLLM worker rank {w_rank} reported installed={rep.get('installed')!r} "
-                    f"for lora_int_id={lora_req.lora_int_id}."
+                    f"Unexpected or duplicate worker rank {w_rank} in verification report."
                 )
-            w_mode = str(rep.get("rl_kernel_mode") or "")
-            if not w_mode:
-                remove_lora = getattr(self.llm.llm_engine, "remove_lora", None)
-                if callable(remove_lora):
-                    remove_lora(lora_req.lora_int_id)
+            seen_ranks.add(w_rank)
+            if rep.get("installed") is not True or rep.get("weights_verified") is not True:
+                _rollback_lora()
                 raise PublishBarrierError(
-                    f"vLLM worker rank {w_rank} reported empty RL_KERNEL_MODE during ACK."
+                    f"vLLM worker rank {w_rank} failed installed-weight verification "
+                    f"(installed={rep.get('installed')!r}, "
+                    f"weights_verified={rep.get('weights_verified')!r}, "
+                    f"error={rep.get('error', '')!r}) for lora_int_id={lora_req.lora_int_id}."
+                )
+            if rep.get("unmerged") is not True:
+                _rollback_lora()
+                raise PublishBarrierError(
+                    f"vLLM worker rank {w_rank} reported unmerged={rep.get('unmerged')!r}; "
+                    "refusing merged weights."
+                )
+            rep_ver = int(rep.get("adapter_version", -1))
+            if rep_ver != int(artifact.adapter_version):
+                _rollback_lora()
+                raise PublishBarrierError(
+                    f"vLLM worker rank {w_rank} adapter_version mismatch: "
+                    f"got v{rep_ver}, expected v{artifact.adapter_version}."
+                )
+            rep_digest = str(rep.get("adapter_digest") or "")
+            if rep_digest != artifact.adapter_digest:
+                _rollback_lora()
+                raise PublishBarrierError(
+                    f"vLLM worker rank {w_rank} adapter_digest mismatch: "
+                    f"got {rep_digest[:12]!r}, expected {artifact.adapter_digest[:12]!r}."
+                )
+            rep_salt = str(rep.get("cache_salt") or "")
+            if rep_salt != artifact.cache_salt:
+                _rollback_lora()
+                raise PublishBarrierError(
+                    f"vLLM worker rank {w_rank} cache_salt mismatch: "
+                    f"{rep_salt!r} != {artifact.cache_salt!r}."
+                )
+            w_mode = str(rep.get("rl_kernel_mode") or "").strip()
+            if not w_mode or w_mode != self.policy.mode.value:
+                _rollback_lora()
+                raise PublishBarrierError(
+                    f"vLLM worker rank {w_rank} reported invalid RL_KERNEL_MODE={w_mode!r} "
+                    f"(expected {self.policy.mode.value!r}) during ACK."
                 )
             acks.append(
                 RankAck(
                     rank=w_rank,
-                    adapter_version=int(rep["adapter_version"]),
-                    adapter_digest=str(rep["adapter_digest"]),
+                    adapter_version=rep_ver,
+                    adapter_digest=rep_digest,
                     base_model_digest=self.base_model_digest,
                     cache_invalidated=True,
-                    cache_salt=str(rep["cache_salt"]),
-                    unmerged=bool(rep.get("unmerged", True)),
+                    cache_salt=rep_salt,
+                    unmerged=True,
                     executed_mode=w_mode,
+                    installed_weights_digest=str(rep.get("installed_weights_digest") or ""),
                 )
             )
 

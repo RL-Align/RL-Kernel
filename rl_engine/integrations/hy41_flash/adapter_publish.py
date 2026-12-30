@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import struct
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +31,13 @@ SUPPORTED_MANIFEST_SCHEMAS: tuple[str, ...] = (
     PEFT_EXPORT_MANIFEST_SCHEMA,
     RFC1408_MANIFEST_SCHEMA,
 )
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFETENSORS_DTYPE_TO_TORCH: dict[str, str] = {
+    "BF16": "torch.bfloat16",
+    "F32": "torch.float32",
+    "F16": "torch.float16",
+    "F64": "torch.float64",
+}
 
 
 class PublishBarrierError(RuntimeError):
@@ -55,6 +64,72 @@ def compute_adapter_digest(adapter_dir: str | Path) -> str:
         while chunk := f.read(1 << 22):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def compute_safetensors_pair_checksums(weights_path: str | Path) -> dict[str, str]:
+    """Compute #1504's canonical ``adapter_pair_checksum`` per target directly from safetensors."""
+    raw = Path(weights_path).read_bytes()
+    if len(raw) < 8:
+        raise PublishBarrierError(
+            f"Malformed adapter_model.safetensors at {weights_path}: file shorter than 8 bytes."
+        )
+    hdr_len = struct.unpack("<Q", raw[:8])[0]
+    if hdr_len == 0 or 8 + hdr_len > len(raw):
+        raise PublishBarrierError(
+            f"Malformed adapter_model.safetensors header at {weights_path} (hdr_len={hdr_len})."
+        )
+    try:
+        header = json.loads(raw[8 : 8 + hdr_len].decode("utf-8"))
+    except Exception as exc:
+        raise PublishBarrierError(
+            f"Malformed adapter_model.safetensors JSON header at {weights_path}: {exc}"
+        ) from exc
+    if not isinstance(header, dict):
+        raise PublishBarrierError(f"Malformed safetensors header at {weights_path}.")
+
+    data_offset = 8 + hdr_len
+    pairs: dict[str, dict[str, tuple[tuple[int, ...], str, bytes]]] = {}
+    for key, meta in header.items():
+        if key == "__metadata__":
+            continue
+        m = re.fullmatch(r"(?:base_model\.model\.)?(.+)\.lora_([AB])\.weight", str(key))
+        if m is None:
+            continue
+        if not isinstance(meta, dict):
+            raise PublishBarrierError(f"Malformed tensor metadata for {key!r} in {weights_path}.")
+        dt_str = _SAFETENSORS_DTYPE_TO_TORCH.get(str(meta.get("dtype", "")))
+        if dt_str is None:
+            raise PublishBarrierError(
+                f"Unsupported safetensors dtype {meta.get('dtype')!r} for {key!r}."
+            )
+        offsets = meta.get("data_offsets")
+        shape = tuple(int(d) for d in meta.get("shape", ()))
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or offsets[0] < 0
+            or offsets[1] < offsets[0]
+            or data_offset + offsets[1] > len(raw)
+        ):
+            raise PublishBarrierError(f"Invalid data_offsets for {key!r} in {weights_path}.")
+        tensor_bytes = raw[data_offset + offsets[0] : data_offset + offsets[1]]
+        pairs.setdefault(m.group(1), {})[m.group(2)] = (shape, dt_str, tensor_bytes)
+
+    checksums: dict[str, str] = {}
+    for target, ab in pairs.items():
+        if "A" not in ab or "B" not in ab:
+            raise PublishBarrierError(
+                f"Incomplete LoRA pair for {target!r} in {weights_path} (missing lora_A or lora_B)."
+            )
+        h = hashlib.sha256()
+        for tag, slot in ((b"A:", "A"), (b"B:", "B")):
+            shape, dt_str, tbytes = ab[slot]
+            h.update(tag)
+            h.update(str(shape).encode("ascii"))
+            h.update(dt_str.encode("ascii"))
+            h.update(tbytes)
+        checksums[target] = h.hexdigest()
+    return checksums
 
 
 def make_adapter_cache_salt(digest: str) -> str:
@@ -128,6 +203,7 @@ class RankAck:
     cache_salt: str
     unmerged: bool = True
     executed_mode: str = ""
+    installed_weights_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -223,29 +299,73 @@ class AdapterPublishCoordinator:
                     f"Unsupported adapter manifest schema_version={schema_ver!r}; "
                     f"expected one of {SUPPORTED_MANIFEST_SCHEMAS}."
                 )
-            if schema_ver == RFC1408_MANIFEST_SCHEMA and "entries" in manifest:
-                entries = manifest.get("entries") or []
-                if not entries or not all(bool(e.get("unmerged", False)) for e in entries):
+            if schema_ver == RFC1408_MANIFEST_SCHEMA:
+                entries = manifest.get("entries")
+                if not isinstance(entries, list) or not entries:
                     raise PublishBarrierError(
-                        "RFC #1408 adapter manifest entries must all have unmerged=True."
+                        "RFC #1408 adapter manifest must contain a non-empty 'entries' list."
                     )
-                if manifest.get("adapter_digest") and manifest.get("adapter_digest") != digest:
+                m_digest = str(manifest.get("adapter_digest") or "")
+                if not m_digest or m_digest != digest:
                     raise PublishBarrierError(
-                        f"Adapter manifest digest mismatch: "
-                        f"manifest={manifest.get('adapter_digest')} vs computed={digest}."
+                        f"RFC #1408 adapter manifest missing or mismatched adapter_digest: "
+                        f"manifest={m_digest!r} vs computed={digest!r}."
                     )
                 if int(manifest.get("version", -1)) != int(adapter_version):
                     raise PublishBarrierError(
                         f"Adapter manifest version {manifest.get('version')} != "
                         f"requested publish version {adapter_version}."
                     )
-                m_base = str(manifest.get("frozen_base_digest", ""))
-                if m_base and m_base != self.base_model_digest:
+                m_base = str(manifest.get("frozen_base_digest") or "")
+                if not m_base or m_base != self.base_model_digest:
                     raise PublishBarrierError(
-                        f"Base model digest mismatch: adapter built on {m_base[:12]} "
-                        f"vs rollout base {self.base_model_digest[:12]}."
+                        f"Base model digest mismatch: adapter built on {m_base[:12]!r} "
+                        f"vs rollout base {self.base_model_digest[:12]!r}."
                     )
-                targets = tuple(sorted({str(e["target"]) for e in entries}))
+                pair_checksums = compute_safetensors_pair_checksums(weights_path)
+                seen_targets: set[str] = set()
+                for idx, entry in enumerate(entries):
+                    if not isinstance(entry, dict):
+                        raise PublishBarrierError(
+                            f"RFC #1408 adapter manifest entry[{idx}] must be an object."
+                        )
+                    if entry.get("unmerged") is not True:
+                        raise PublishBarrierError(
+                            "RFC #1408 adapter manifest entries must all have unmerged=True."
+                        )
+                    target = str(entry.get("target") or "")
+                    if not target:
+                        raise PublishBarrierError(
+                            f"RFC #1408 adapter manifest entry[{idx}] is missing target."
+                        )
+                    if "version" in entry and int(entry["version"]) != int(adapter_version):
+                        raise PublishBarrierError(
+                            f"RFC #1408 entry {target!r} version {entry['version']} != "
+                            f"requested publish version {adapter_version}."
+                        )
+                    e_base = entry.get("frozen_base_digest")
+                    if e_base is not None and str(e_base) != self.base_model_digest:
+                        raise PublishBarrierError(
+                            f"RFC #1408 entry {target!r} frozen_base_digest mismatch."
+                        )
+                    checksum = str(entry.get("checksum") or "")
+                    if not _SHA256_HEX_RE.fullmatch(checksum):
+                        raise PublishBarrierError(
+                            f"RFC #1408 entry {target!r} must carry a valid 64-char SHA-256 "
+                            f"checksum, got {checksum!r}."
+                        )
+                    expected_checksum = pair_checksums.get(target)
+                    if expected_checksum is None:
+                        raise PublishBarrierError(
+                            f"RFC #1408 entry {target!r} not found in adapter_model.safetensors."
+                        )
+                    if checksum != expected_checksum:
+                        raise PublishBarrierError(
+                            f"RFC #1408 entry {target!r} checksum mismatch: "
+                            f"manifest={checksum[:12]} vs safetensors={expected_checksum[:12]}."
+                        )
+                    seen_targets.add(target)
+                targets = tuple(sorted(seen_targets))
             else:
                 if not bool(manifest.get("unmerged", False)):
                     raise PublishBarrierError(
@@ -483,5 +603,6 @@ __all__ = [
     "PublishedAdapterArtifact",
     "RankAck",
     "compute_adapter_digest",
+    "compute_safetensors_pair_checksums",
     "make_adapter_cache_salt",
 ]
