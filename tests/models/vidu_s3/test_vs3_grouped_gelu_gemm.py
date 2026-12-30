@@ -262,6 +262,91 @@ def test_backward_accuracy_determinism_and_invariance(use_lora):
             assert (gw[0][empty] == 0).all() and (gw[1][empty] == 0).all()
 
 
+def _expert_grads(x, ids, fc1, fc2, lo, dy_tok):
+    """dX and the trained weights' gradients (fc1/fc2, or the four LoRA factors)."""
+    from rl_engine.kernels.ops.cuda.moe.route_plan import build_plan_cuda
+    from rl_engine.models.vidu_s3.moe import MoEWeights, experts_strict
+
+    params = [fc1.clone().requires_grad_(lo is None), fc2.clone().requires_grad_(lo is None)]
+    lp = None
+    if lo is not None:
+        lp = ops.ExpertLoRA(*[t.clone().requires_grad_(True) for t in lo[:4]], lo.scale)
+    xr = x.clone().requires_grad_(True)
+    plan = build_plan_cuda(ids, E, K)
+    mw = MoEWeights(None, None, None, *params, K, lp)  # type: ignore[arg-type]
+    y = experts_strict(xr, mw, plan)
+    dy_rows = torch.empty_like(y)
+    dy_rows[plan.inv.reshape(-1)] = dy_tok.reshape(-1, H)
+    y.backward(dy_rows)
+    owners = params if lp is None else lp[:4]
+    return xr.grad, [p.grad for p in owners]
+
+
+def _poison_allocator(shapes) -> None:
+    # Leave NaN-filled blocks of the gradients' sizes in the caching allocator, so a
+    # gradient buffer whose empty-expert slices were never written would read NaN.
+    for shape in shapes:
+        torch.full(shape, float("nan"), dtype=BF, device="cuda")
+
+
+def _positive_zero(t: torch.Tensor) -> bool:
+    return bool((t.contiguous().view(torch.int16) == 0).all())  # +0.0 in BF16, not -0.0 or NaN
+
+
+@pytest.mark.parametrize("use_lora", [False, True])
+def test_empty_experts_get_exact_zero_weight_grads(use_lora):
+    """An expert with no routed rows gets dW == +0 (fc1, fc2 or every LoRA factor).
+
+    Two routings: empty experts at the start, in the middle (adjacent) and at the end
+    of the expert range, and all tokens on the last K experts. The other experts' dW
+    and dX match the FP32 reference, are run-to-run identical, and do not change when
+    the empty experts' weights change.
+    """
+    fc1, fc2, lo = _weights(6, lora=use_lora)
+    lo = lo if use_lora else None
+    t = 300
+    x = _x(t, 6)
+    g = torch.Generator(device="cuda").manual_seed(66)
+    dy_tok = (torch.randn(t, K, H, generator=g, device="cuda") * 0.1).to(BF)
+    gc = torch.Generator(device="cpu").manual_seed(6)
+    spread_empty = [0, 1, 13, 14, 15, E - 1]
+    live = torch.tensor([e for e in range(E) if e not in spread_empty])
+    spread = torch.stack([live[torch.randperm(live.numel(), generator=gc)[:K]] for _ in range(t)])
+    last_k = torch.arange(E - K, E).repeat(t, 1)
+    for ids in (spread.cuda(), last_k.cuda()):
+        empty = torch.ones(E, dtype=torch.bool, device="cuda")
+        empty[ids.unique()] = False
+        assert int(empty.sum()) in (len(spread_empty), E - K)
+        # a full routing first, so the allocator has held non-zero gradients of these sizes
+        _expert_grads(x, _ids(t, 7), fc1, fc2, lo, dy_tok)
+        shapes = [p.shape for p in (lo[:4] if lo is not None else (fc1, fc2))]
+        _poison_allocator(shapes)
+        dx, gw = _expert_grads(x, ids, fc1, fc2, lo, dy_tok)
+        for gr in gw:
+            assert _positive_zero(gr[empty]), "empty expert weight gradient is not +0"
+            assert torch.isfinite(gr[~empty].float()).all()
+            assert gr[~empty].abs().amax() > 0
+        _poison_allocator(shapes)
+        dx2, gw2 = _expert_grads(x, ids, fc1, fc2, lo, dy_tok)
+        assert torch.equal(dx, dx2) and all(torch.equal(a, b) for a, b in zip(gw, gw2))
+        rx, rw, rl = _fp32_reference(x, ids, fc1, fc2, lo, dy_tok)
+        assert _rel(dx, rx) < 2e-2
+        for got, ref in zip(gw, rl if lo is not None else rw):
+            assert _rel(got, ref) < 2e-2
+        # the empty experts' weights do not reach any output or gradient
+        other1, other2 = fc1.clone(), fc2.clone()
+        other1[empty] = (torch.randn_like(other1[empty].float()) * 3).to(BF)
+        other2[empty] = (torch.randn_like(other2[empty].float()) * 3).to(BF)
+        lo_other = None
+        if lo is not None:
+            facs = [f.clone() for f in lo[:4]]
+            for f in facs:
+                f[empty] = (torch.randn_like(f[empty].float()) * 3).to(BF)
+            lo_other = ops.ExpertLoRA(*facs, lo.scale)
+        dx3, gw3 = _expert_grads(x, ids, other1, other2, lo_other, dy_tok)
+        assert torch.equal(dx3, dx) and all(torch.equal(a, b) for a, b in zip(gw3, gw))
+
+
 def test_dense_router_gemms_backward_split():
     """Dense (E = 1) FP32 output and the hi/mid/lo FP32 left operand used by the router."""
     from rl_engine.backends.shared.triton.moe import grouped_gelu_gemm as gg

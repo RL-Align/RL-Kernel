@@ -276,3 +276,29 @@ def test_combine_autograd_matches_golden():
     out.backward(dout)
     ref_dv, ref_dw = ops.combine_backward(dout, vals.detach()[plan.inv], w.detach())
     assert torch.equal(vals.grad[plan.inv], ref_dv) and torch.equal(w.grad, ref_dw)
+
+
+@needs_cuda
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_tensors_on_another_gpu_are_refused():
+    import rl_engine._C as ext
+
+    t, k, e, h = 4, 8, 32, 2048
+    logits, bias = torch.randn(t, e, device="cuda"), torch.zeros(e, device="cuda")
+    weights = torch.empty(t, k, device="cuda")
+    ids = torch.empty(t, k, dtype=torch.int64, device="cuda")
+    ext.vidu_router_topk(logits, bias, k, weights, ids, None)
+    for args in (
+        (logits, bias.to("cuda:1"), k, weights, ids),
+        (logits, bias, k, weights, ids.to(1)),
+    ):
+        with pytest.raises(RuntimeError, match="like the logits"):
+            ext.vidu_router_topk(*args, None)
+    with pytest.raises(RuntimeError, match="like the logits"):
+        ext.vidu_router_replay(logits, ids.to("cuda:1"), weights)
+    values = torch.zeros(t * k, h, dtype=BF, device="cuda")
+    inv = torch.arange(t * k, device="cuda").view(t, k)
+    out = torch.empty(t, h, dtype=BF, device="cuda")
+    ext.moe_fma_combine(values, inv, weights, out)
+    with pytest.raises(RuntimeError, match="all tensors must be on"):
+        ext.moe_fma_combine(values.to("cuda:1"), inv, weights, out)
