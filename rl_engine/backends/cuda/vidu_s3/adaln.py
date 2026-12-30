@@ -134,6 +134,8 @@ def projection_backward(
             d_b = d_b + d_pre[s]
         d_b = d_b.to(*bias_like)
     if need_temb:
+        if not weight.is_cuda:
+            raise RuntimeError("the temb gradient runs a Triton GEMM: weight must be on CUDA")
         w32 = weight.detach()
         rows = [_fp32_gemm(d_pre[s : s + 1].contiguous(), w32) for s in range(steps)]
         d_act = torch.cat(rows)
