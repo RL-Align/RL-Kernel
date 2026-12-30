@@ -134,6 +134,16 @@ def test_unapproved_kernel(profile, kernel):
         check_run(profile, make_readbacks(profile))
 
 
+def test_missing_kernel(profile):
+    """The error names the first operator that the profile leaves out."""
+    readbacks = list(make_readbacks(profile))
+    profile = replace(profile, kernels={})
+    with pytest.raises(
+        ValueError, match=rf"^{readbacks[0].operator}\.kernel: .* approved set\(\)$"
+    ):
+        check_run(profile, readbacks)
+
+
 def test_missing_readback(profile):
     readbacks = [x for x in make_readbacks(profile) if x.operator != "rms_norm"]
     with pytest.raises(ValueError, match=r"^no readback of \['rms_norm'\]\Z"):
