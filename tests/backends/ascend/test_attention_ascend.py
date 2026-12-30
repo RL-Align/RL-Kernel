@@ -259,6 +259,22 @@ class TestAscendAttentionCorrectness:
         for grad in grads[1:]:
             assert torch.count_nonzero(grad.cpu()[:, :, ~mask[0].cpu()]) == 0
 
+    def test_causal_future_tiles_have_zero_gradients(self, dtype):
+        # Query 63 sees exactly the first 64 keys. The next two tiles are future keys.
+        op = _get_op()
+        qkv = _make_qkv(1, 2, 1, 129, 129, dtype)
+        q, k, v = (x.requires_grad_() for x in qkv)
+        out = op(q, k, v, causal=True)
+        dout = torch.zeros_like(out)
+        dout[:, :, :64] = 1
+        dq, dk, dv = torch.autograd.grad(out, qkv, dout)
+        prefix = tuple(x[:, :, :64].contiguous() for x in qkv)
+        ref = op(*prefix, causal=True)
+        grads = torch.autograd.grad(ref, prefix, torch.ones_like(ref))
+        for actual, expected in zip((dq, dk, dv), grads, strict=True):
+            _assert_same_bits(actual[:, :, :64], expected)
+            assert torch.count_nonzero(actual[:, :, 64:].cpu()) == 0
+
     def test_explicit_scale(self, dtype):
         op = _get_op()
         q, k, v = _make_qkv(1, 4, 4, 32, 32, dtype)
