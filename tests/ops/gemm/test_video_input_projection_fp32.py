@@ -1,23 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""H3 FP32 projection accuracy, actual autograd, and logical-row invariance."""
+"""H3 FP32 input projection: canonical linear, FP32 GEMM trees and the video patch layouts.
 
-import json
+``test_video_projections_fp32.py`` holds the properties shared with the output projection.
+"""
 
 import pytest
 import torch
 
-from rl_engine.contracts.numerical import load_contract
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
 from rl_engine.ops.gemm.canonical_linear import canonical_linear_fp32
-from rl_engine.ops.gemm.video_input_projection_fp32 import VideoInputProjectionFP32Op
-from rl_engine.reference.gemm.video_input_projection_fp32 import NativeVideoInputProjectionFP32Op
-
-HAS_SM90 = (
-    torch.cuda.is_available()
-    and torch.version.hip is None
-    and torch.cuda.get_device_capability() == (9, 0)
+from tests.ops.gemm._video_projection import (
+    HAS_SM90,
+    assert_accuracy,
+    assert_bytes,
+    backend_op,
+    check_accuracy_and_bi,
+    logical_keys,
+    projection_data,
+    requires_sm90,
+    run,
 )
 
 
@@ -122,7 +125,7 @@ def test_cpu_callers_retain_stable_normalization(monkeypatch):
     assert torch.equal(actual, values)
 
 
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
+@requires_sm90
 def test_small_canonical_uses_retain_stable_normalization(monkeypatch):
     from rl_engine.ops.autograd import canonical_backward as canonical
 
@@ -139,129 +142,6 @@ def test_small_canonical_uses_retain_stable_normalization(monkeypatch):
     assert torch.equal(actual, values)
 
 
-def _op():
-    from rl_engine.backends.shared.triton.gemm.video_input_projection_fp32 import (
-        TritonVideoInputProjectionFP32Op,
-    )
-
-    return TritonVideoInputProjectionFP32Op()
-
-
-def _keys(rows, device):
-    return torch.stack(
-        (torch.zeros(rows, dtype=torch.int64, device=device), torch.arange(rows, device=device)),
-        dim=1,
-    )
-
-
-def _data(rows, device="cuda", *, seed=420):
-    generator = torch.Generator(device=device).manual_seed(seed)
-    return (
-        torch.randn(rows, 96, generator=generator, device=device) * 0.125,
-        torch.randn(5376, 96, generator=generator, device=device) * 0.0625,
-        torch.randn(5376, generator=generator, device=device) * 0.125,
-        torch.randn(rows, 5376, generator=generator, device=device) * 0.0625,
-    )
-
-
-def _run(op, data, keys, chunks=None, *, train_weight=True, train_bias=True):
-    x, weight, bias, grad = [None if t is None else t.detach().clone() for t in data]
-    x.requires_grad_(True)
-    weight.requires_grad_(train_weight)
-    if bias is not None:
-        bias.requires_grad_(train_bias)
-    cuts = chunks if chunks is not None else [torch.arange(x.shape[0], device=x.device)]
-    with canonical_backward_session() as session:
-        outputs = [
-            op(
-                x.index_select(0, ix),
-                weight,
-                bias,
-                logical_keys=keys.index_select(0, ix),
-                parameter_id="proj_in",
-            )
-            for ix in cuts
-        ]
-        torch.autograd.backward(outputs, [grad.index_select(0, ix) for ix in cuts])
-        session.validate_complete()
-    # Scatter the per-call outputs back to physical row order.
-    y = torch.empty(x.shape[0], 5376, device=x.device)
-    for ix, out in zip(cuts, outputs, strict=True):
-        y.index_copy_(0, ix, out.detach())
-    return y, x.grad, weight.grad, None if bias is None else bias.grad
-
-
-def _assert_accuracy(actual, expected, kind):
-    threshold = load_contract()["judgments"][kind]["by_op_class"]["reduction"]["float32"]
-    assert actual.shape == expected.shape
-    # Bound comparison temporaries for full Ref2VA outputs; compare every element.
-    for a, b in zip(actual.split(4096), expected.split(4096), strict=True):
-        torch.testing.assert_close(a.cpu(), b.cpu(), atol=threshold["atol"], rtol=threshold["rtol"])
-
-
-def _assert_bytes(a, b):
-    assert torch.equal(
-        a.detach().contiguous().view(torch.int32), b.detach().contiguous().view(torch.int32)
-    )
-
-
-@pytest.mark.parametrize("output", ["y", "dx", "dw", "dbias"])
-@pytest.mark.parametrize(
-    "candidate,reference,violations,non_finite",
-    [
-        (1.0, 1.0, 0, 0),
-        (2.0, 1.0, 1, 0),
-        (float("nan"), 1.0, 1, 1),
-        (1.0, float("nan"), 1, 1),
-        (float("inf"), 1.0, 1, 1),
-        (1.0, float("inf"), 1, 1),
-        (float("inf"), float("inf"), 1, 1),
-        (-float("inf"), 1.0, 1, 1),
-    ],
-)
-def test_benchmark_accuracy_rejects_non_finite(
-    output, candidate, reference, violations, non_finite
-):
-    from benchmarks.operators.gemm.benchmark_video_input_projection_fp32 import _accuracy
-
-    names = ("y", "dx", "dw", "dbias")
-    actual = [torch.ones(2) for _ in names]
-    gold = [torch.ones(2) for _ in names]
-    actual[names.index(output)][0] = candidate
-    gold[names.index(output)][0] = reference
-    report = _accuracy(actual, gold)
-    for name in names:
-        assert report[name]["out_of_tolerance"] == (violations if name == output else 0)
-        assert report[name]["non_finite_elements"] == (non_finite if name == output else 0)
-    if non_finite:
-        assert report[output]["max_abs_error"] is None
-    json.dumps(report, allow_nan=False)
-
-
-def test_benchmark_accuracy_checks_all_comparison_chunks():
-    from benchmarks.operators.gemm.benchmark_video_input_projection_fp32 import _accuracy
-
-    actual = [torch.ones(4097, 2) for _ in range(4)]
-    gold = [torch.ones_like(t) for t in actual]
-    actual[0][0, 0] = 2.0
-    actual[0][-1, 1] = 4.0
-    actual[1][-1, 0] = float("nan")
-    gold[2][-1, 0] = float("inf")
-    actual[3][-1, 1] += 1e-5
-    report = _accuracy(actual, gold)
-    for name, a, b in zip(("y", "dx", "dw", "dbias"), actual, gold, strict=True):
-        error = (a - b).abs()
-        finite = torch.isfinite(a) & torch.isfinite(b)
-        policy = report[name]
-        limit = policy["atol"] + policy["rtol"] * b.abs()
-        assert policy["out_of_tolerance"] == int(((error > limit) | ~finite).sum())
-        assert policy["non_finite_elements"] == int((~finite).sum())
-        assert policy["max_abs_error"] == (
-            error.max().item() if torch.isfinite(error).all() else None
-        )
-    json.dumps(report, allow_nan=False)
-
-
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_canonical_linear_bias_and_legacy_call(with_bias):
     torch.manual_seed(420)
@@ -271,7 +151,7 @@ def test_canonical_linear_bias_and_legacy_call(with_bias):
     grad = torch.randn(7, 5)
     with canonical_backward_session() as session:
         y = canonical_linear_fp32(
-            x, weight, _keys(7, "cpu"), parameter_id="weight", family="pytorch", bias=bias
+            x, weight, logical_keys(7, "cpu"), parameter_id="weight", family="pytorch", bias=bias
         )
         y.backward(grad)
         session.validate_complete()
@@ -318,7 +198,7 @@ def test_canonical_linear_custom_matmul_covers_all_vjps(with_bias, monkeypatch):
             y = canonical_linear_fp32(
                 x,
                 weight,
-                _keys(7, "cpu"),
+                logical_keys(7, "cpu"),
                 parameter_id="weight",
                 family="pytorch",
                 bias=bias,
@@ -367,7 +247,7 @@ def test_canonical_linear_default_triton_retains_existing_dispatch(monkeypatch):
     try:
         with canonical_backward_session() as session:
             output = canonical_linear_fp32(
-                x, weight, _keys(7, "cpu"), parameter_id="weight", family="triton"
+                x, weight, logical_keys(7, "cpu"), parameter_id="weight", family="triton"
             )
             output.backward(grad)
             session.validate_complete()
@@ -389,202 +269,24 @@ def test_input_gradient_without_parameter_session():
     torch.testing.assert_close(x.grad, torch.full_like(x, 4))
 
 
-class _CPUAdapter(VideoInputProjectionFP32Op):
-    family = "pytorch"
-
-    def _check_backend(self, x):
-        pass
-
-
-@pytest.mark.parametrize("frozen", ["weight", "bias", "both"])
-def test_frozen_parameter_registration(frozen):
-    result = _run(
-        _CPUAdapter(),
-        _data(2, "cpu"),
-        _keys(2, "cpu"),
-        train_weight=frozen not in ("weight", "both"),
-        train_bias=frozen not in ("bias", "both"),
-    )
-    assert (result[2] is None) == (frozen in ("weight", "both"))
-    assert (result[3] is None) == (frozen in ("bias", "both"))
-
-
-@pytest.mark.parametrize(
-    "invalid,error_type,message",
-    [
-        ("dtype", TypeError, "x must have dtype torch.float32"),
-        ("shape", ValueError, "x must have non-empty shape"),
-        ("empty", ValueError, "x must have non-empty shape"),
-        ("bias", ValueError, "bias must have shape"),
-        ("noncontiguous", ValueError, "x must be contiguous"),
-        ("keys", ValueError, "logical_keys must be contiguous int64"),
-        ("duplicates", ValueError, "active logical keys must be unique"),
-        ("duplicates_across_uses", ValueError, "active logical keys must be unique"),
-        ("session", RuntimeError, "parameter gradients require canonical_backward_session"),
-    ],
-)
-def test_invalid_inputs(invalid, error_type, message):
-    x, weight, bias, _ = _data(2, "cpu")
-    keys = _keys(2, "cpu")
-    if invalid == "dtype":
-        x = x.bfloat16()
-    elif invalid == "shape":
-        x = x[:, :95].contiguous()
-    elif invalid == "empty":
-        x = x[:0]
-    elif invalid == "bias":
-        bias = bias[:10]
-    elif invalid == "noncontiguous":
-        x = torch.empty(2, 192)[:, ::2]
-    elif invalid == "keys":
-        keys = keys.int()
-    elif invalid == "duplicates":
-        keys.zero_()
-    weight.requires_grad_(True)
-    op = _CPUAdapter()
-    if invalid == "session":
-        with pytest.raises(error_type, match=message):
-            op(x, weight, bias, logical_keys=keys, parameter_id="p")
-        return
-    with canonical_backward_session():
-        if invalid == "duplicates_across_uses":
-            op(x, weight, bias, logical_keys=keys, parameter_id="p")
-            # Each call has unique keys, but the second overlaps the first.
-            keys = keys.clone()
-            keys[:, 1] += 1
-        with pytest.raises(error_type, match=message):
-            op(x, weight, bias, logical_keys=keys, parameter_id="p")
-
-
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
-@pytest.mark.parametrize("rows", [1, 9, 17, 65, 129, 257])
-@pytest.mark.parametrize("with_bias", [False, True])
-def test_forward_and_actual_gradients(rows, with_bias):
-    data = list(_data(rows))
-    if not with_bias:
-        data[2] = None
-    # _run clones optional bias separately to keep the production call identical.
-    if not with_bias:
-        x, weight, _, grad = data
-        x, weight = x.requires_grad_(), weight.requires_grad_()
-        with canonical_backward_session() as session:
-            y = _op()(x, weight, logical_keys=_keys(rows, "cuda"), parameter_id="p")
-            y.backward(grad)
-            session.validate_complete()
-        actual = (y, x.grad, weight.grad)
-    else:
-        actual = _run(_op(), data, _keys(rows, "cuda"))
-    cx, cw = data[0].detach().cpu().requires_grad_(), data[1].detach().cpu().requires_grad_()
-    cb = None if not with_bias else data[2].detach().cpu().requires_grad_()
-    gold = NativeVideoInputProjectionFP32Op()(cx, cw, cb)
-    gold.backward(data[3].cpu())
-    expected = (gold, cx.grad, cw.grad) if cb is None else (gold, cx.grad, cw.grad, cb.grad)
-    for i, (a, b) in enumerate(zip(actual, expected, strict=True)):
-        _assert_accuracy(a, b, "forward_accuracy" if i == 0 else "gradient_accuracy")
-
-
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
-@pytest.mark.parametrize("rows", [9, 65, 127, 128, 129, 257])
-def test_parameter_bi_permutation_chunk_padding(rows):
-    op, data, keys = _op(), _data(rows), _keys(rows, "cuda")
-    _check_parameter_bi(op, data, keys)
-
-
-def _check_parameter_bi(op, data, keys):
-    rows = data[0].shape[0]
-    baseline = _run(op, data, keys)
-    order = torch.randperm(rows, device="cuda")
-    permuted = _run(
-        op,
-        [t.index_select(0, order) if i in (0, 3) else t for i, t in enumerate(data)],
-        keys.index_select(0, order),
-    )
-    inverse = order.argsort()
-    for i in range(4):
-        _assert_bytes(baseline[i], permuted[i].index_select(0, inverse) if i < 2 else permuted[i])
-    del permuted
-    chunks = list(torch.tensor_split(order, 3))
-    chunked = _run(op, data, keys, chunks)
-    for a, b in zip(baseline, chunked, strict=True):
-        _assert_bytes(a, b)
-    del chunked
-    padded = [
-        torch.cat((data[0], torch.randn(7, 96, device="cuda"))),
-        data[1],
-        data[2],
-        torch.cat((data[3], torch.randn(7, 5376, device="cuda"))),
-    ]
-    padded_keys = torch.cat((keys, torch.full((7, 2), -1, device="cuda", dtype=torch.int64)))
-    result = _run(op, padded, padded_keys)
-    for i, (a, b) in enumerate(zip(baseline, result, strict=True)):
-        _assert_bytes(a, b[:rows] if i < 2 else b)
-    del result, padded
-    repeated = _run(op, data, keys)
-    for a, b in zip(baseline, repeated, strict=True):
-        _assert_bytes(a, b)
-
-
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
+@requires_sm90
 def test_row_placement_and_unrelated_rows():
-    op, data = _op(), _data(65)
-    single = _run(op, [data[0][:1], data[1], data[2], data[3][:1]], _keys(1, "cuda"))
+    op, data = backend_op("input"), projection_data("input", 65)
+    single = run(op, [data[0][:1], data[1], data[2], data[3][:1]], logical_keys(1, "cuda"))
     data[0][37] = data[0][0]
     data[3][37] = data[3][0]
-    batch = _run(op, data, _keys(65, "cuda"))
-    _assert_bytes(single[0][0], batch[0][37])
-    _assert_bytes(single[1][0], batch[1][37])
+    batch = run(op, data, logical_keys(65, "cuda"))
+    assert_bytes(single[0][0], batch[0][37])
+    assert_bytes(single[1][0], batch[1][37])
     changed = [t.clone() for t in data]
     changed[0][0:30] += 3
     changed[3][0:30] -= 2
-    result = _run(op, changed, _keys(65, "cuda"))
-    _assert_bytes(batch[0][37], result[0][37])
-    _assert_bytes(batch[1][37], result[1][37])
+    result = run(op, changed, logical_keys(65, "cuda"))
+    assert_bytes(batch[0][37], result[0][37])
+    assert_bytes(batch[1][37], result[1][37])
 
 
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
-@pytest.mark.parametrize("expanded_upstream", [False, True])
-def test_noncontiguous_upstream_and_forward_graph(expanded_upstream):
-    op = _op()
-    x, weight, bias, grad = _data(17)
-    # Cover both transposed random gradients and zero-stride expanded gradients.
-    grad = (
-        torch.ones((), device="cuda").expand_as(grad)
-        if expanded_upstream
-        else grad.t().contiguous().t()
-    )
-    assert not grad.is_contiguous()
-    with canonical_backward_session() as session:
-        y = op(
-            x.requires_grad_(),
-            weight.requires_grad_(),
-            bias.requires_grad_(),
-            logical_keys=_keys(17, "cuda"),
-            parameter_id="p",
-        )
-        y.backward(grad)
-        session.validate_complete()
-    cx, cw, cb = [t.detach().cpu().requires_grad_() for t in (x, weight, bias)]
-    gold = NativeVideoInputProjectionFP32Op()(cx, cw, cb)
-    gold.backward(grad.cpu())
-    for actual, expected in zip(
-        (x.grad, weight.grad, bias.grad), (cx.grad, cw.grad, cb.grad), strict=True
-    ):
-        _assert_accuracy(actual, expected, "gradient_accuracy")
-    with torch.no_grad():
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            for _ in range(3):
-                expected = op(x, weight, bias)
-        torch.cuda.current_stream().wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            output = op(x, weight, bias)
-        graph.replay()
-        _assert_bytes(output, expected)
-
-
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
+@requires_sm90
 @pytest.mark.parametrize(
     "num_frames,latent_height,latent_width,expected_rows",
     [
@@ -612,11 +314,10 @@ def test_patch_path(num_frames, latent_height, latent_width, expected_rows):
     x = NativeVideoPatchPackUnpackOp().pack(latent).reshape(-1, 96).float()
     assert x.shape == (expected_rows, 96)
     grad = torch.randn(x.shape[0], 5376, device="cuda") * 0.0625
-    data, keys = (x, weight, bias, grad), _keys(x.shape[0], "cuda")
-    _check_projection_accuracy_and_bi(data, keys)
+    check_accuracy_and_bi("input", (x, weight, bias, grad))
 
 
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
+@requires_sm90
 @pytest.mark.parametrize("variant,expected_rows", [("fl2va", 108576), ("ref2va", 364608)])
 def test_conditioned_patch_path(variant, expected_rows):
     from rl_engine.reference.packing.video_patch_pack_unpack import NativeVideoPatchPackUnpackOp
@@ -652,31 +353,7 @@ def test_conditioned_patch_path(variant, expected_rows):
     weight = torch.randn(5376, 96, device="cuda") * 0.0625
     bias = torch.randn(5376, device="cuda") * 0.125
     grad = torch.randn(expected_rows, 5376, device="cuda") * 0.0625
-    _check_projection_accuracy_and_bi((x, weight, bias, grad), _keys(expected_rows, "cuda"))
-
-
-def _check_projection_accuracy_and_bi(data, keys):
-    x, weight, bias, grad = data
-    actual = _run(_op(), data, keys)
-    cx, cw, cb = [t.detach().cpu().requires_grad_() for t in (x, weight, bias)]
-    gold = NativeVideoInputProjectionFP32Op()(cx, cw, cb)
-    gold.backward(grad.cpu())
-    for i, (a, b) in enumerate(zip(actual, (gold, cx.grad, cw.grad, cb.grad), strict=True)):
-        _assert_accuracy(a, b, "forward_accuracy" if i == 0 else "gradient_accuracy")
-    # Release the accuracy outputs before the separate permutation/chunk/padding checks.
-    del actual, gold, cx, cw, cb
-    _check_parameter_bi(_op(), data, keys)
-
-
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
-def test_default_cuda_dispatch():
-    from rl_engine.runtime.registry import KernelRegistry
-
-    op = KernelRegistry().get_op("video_input_projection_fp32", device="cuda")
-    assert op.backend_info()["backend_id"] == "triton-video-input-projection-fp32"
-    x, weight, bias, _ = _data(3)
-    with torch.no_grad():
-        _assert_bytes(op(x, weight, bias), _op()(x, weight, bias))
+    check_accuracy_and_bi("input", (x, weight, bias, grad))
 
 
 def _fp32_tree_reference(a, b):
@@ -699,7 +376,7 @@ def _fp32_tree_reference(a, b):
     return nodes[plan.root]
 
 
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
+@requires_sm90
 @pytest.mark.parametrize("k", [31, 33, 129, 5376])
 def test_fp32_tree_preserves_fp32_nodes(k):
     from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_tree_gemm
@@ -708,13 +385,13 @@ def test_fp32_tree_preserves_fp32_nodes(k):
     a, b = torch.randn(3, k, device="cuda"), torch.randn(k, 5, device="cuda")
     output = _triton_tree_gemm(a, b, output_dtype=torch.float32)
     assert output.dtype == torch.float32
-    _assert_bytes(output.cpu(), _fp32_tree_reference(a, b))
+    assert_bytes(output.cpu(), _fp32_tree_reference(a, b))
     with torch.inference_mode():
         inference = _triton_tree_gemm(a, b, output_dtype=torch.float32)
-    _assert_bytes(inference, output)
+    assert_bytes(inference, output)
 
 
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
+@requires_sm90
 def test_fp32_tree_workspace_chunking(monkeypatch):
     from rl_engine.backends.shared.triton.gemm import det_gemm
     from rl_engine.backends.shared.triton.gemm.video_input_projection_fp32 import (
@@ -726,26 +403,10 @@ def test_fp32_tree_workspace_chunking(monkeypatch):
     plan = det_gemm._build_tree_plan(129)
     monkeypatch.setattr(det_gemm, "_MAX_TREE_WORKSPACE_ELEMENTS", plan.node_count * 5 * 2)
     actual = projection_gemm_fp32(a, b)
-    _assert_bytes(actual, expected)
+    assert_bytes(actual, expected)
     monkeypatch.setattr(det_gemm, "_MAX_TREE_WORKSPACE_ELEMENTS", plan.node_count * 2)
     # Exercise output-column chunking when even one whole row exceeds budget.
-    _assert_bytes(projection_gemm_fp32(a, b), expected)
-
-
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
-@pytest.mark.parametrize("rows", [129, 13104])
-@pytest.mark.parametrize("seed", [420, 421, 422, 423])
-def test_standard_normal_long_reduction(rows, seed):
-    # Unscaled inputs expose cancellation error in the 5376-term input VJP.
-    data = _data(rows, seed=seed)
-    data = tuple(t / scale for t, scale in zip(data, (0.125, 0.0625, 0.125, 0.0625), strict=True))
-    actual = _run(_op(), data, _keys(rows, "cuda"))
-    cx, cw, cb = [t.detach().cpu().requires_grad_() for t in data[:3]]
-    gold = NativeVideoInputProjectionFP32Op()(cx, cw, cb)
-    gold.backward(data[3].cpu())
-    for i, (a, b) in enumerate(zip(actual, (gold, cx.grad, cw.grad, cb.grad), strict=True)):
-        _assert_accuracy(a, b, "forward_accuracy" if i == 0 else "gradient_accuracy")
-    _check_parameter_bi(_op(), data, _keys(rows, "cuda"))
+    assert_bytes(projection_gemm_fp32(a, b), expected)
 
 
 def test_cpu_fp32_reference_long_dot_accuracy():
@@ -757,10 +418,10 @@ def test_cpu_fp32_reference_long_dot_accuracy():
     expected = (a.double() @ b.double()).float()
     actual = _reference_matmul_fp32(a, b)
     assert actual.dtype == torch.float32
-    _assert_accuracy(actual, expected, "gradient_accuracy")
+    assert_accuracy(actual, expected, "gradient_accuracy")
 
 
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
+@requires_sm90
 @pytest.mark.parametrize("k", [127, 128, 129, 5376, 13104, 32768, 32769, 102816])
 def test_fp32_chunked_gemm_strides_and_workspace(k, monkeypatch):
     from rl_engine.backends.shared.triton.gemm import det_gemm
@@ -775,11 +436,11 @@ def test_fp32_chunked_gemm_strides_and_workspace(k, monkeypatch):
     b = torch.randn(k, 96, device="cuda")
     expected = projection_gemm_fp32(a.contiguous(), b)
     actual = projection_gemm_fp32(a, b)
-    _assert_bytes(actual, expected)
-    _assert_accuracy(actual, _reference_matmul_fp32(a, b), "gradient_accuracy")
+    assert_bytes(actual, expected)
+    assert_accuracy(actual, _reference_matmul_fp32(a, b), "gradient_accuracy")
     chunks = (k + 127) // 128
     monkeypatch.setattr(det_gemm, "_MAX_TREE_WORKSPACE_ELEMENTS", chunks * 96 * 2)
-    _assert_bytes(projection_gemm_fp32(a, b), expected)
+    assert_bytes(projection_gemm_fp32(a, b), expected)
 
 
 @pytest.mark.parametrize("bias_uses", ["all", "partial", "distinct"])
@@ -792,7 +453,7 @@ def test_canonical_bias_sharing_requires_matching_contributions(bias_uses, monke
     biases = [torch.randn(5, requires_grad=True) for _ in range(2)]
     grad = torch.randn(7, 5)
     indices = [torch.tensor([4, 1, 6]), torch.tensor([0, 5, 2, 3])]
-    keys = _keys(7, "cpu")
+    keys = logical_keys(7, "cpu")
     keys[2, 0] = -1
     normalized = []
     original = CanonicalBackwardSession._normalize
@@ -842,7 +503,7 @@ def test_canonical_bias_sharing_requires_matching_contributions(bias_uses, monke
         assert all(a[1] is not b[1] for i, a in enumerate(normalized) for b in normalized[i + 1 :])
 
 
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
+@requires_sm90
 @pytest.mark.parametrize("k", [64, 65, 128, 1024, 13104])
 def test_fp32_tree_default_schedule_and_bias_match_scalar_reference(k):
     from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_tree_gemm
@@ -861,11 +522,11 @@ def test_fp32_tree_default_schedule_and_bias_match_scalar_reference(k):
         )
 
     result = gemm(a, b)
-    _assert_bytes(result.cpu(), _fp32_tree_reference(a, b))
-    _assert_bytes(gemm(a[:1], b), result[:1])
+    assert_bytes(result.cpu(), _fp32_tree_reference(a, b))
+    assert_bytes(gemm(a[:1], b), result[:1])
 
 
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
+@requires_sm90
 @pytest.mark.parametrize(
     "k,fused",
     [
@@ -897,12 +558,12 @@ def test_bias_tree_workspace_preserves_chunked_outputs(k, fused, monkeypatch):
     for nodes in node_arrays:
         assert bool(torch.all((nodes >= 0) & (nodes < plan.host.node_count)))
     expected = det_gemm._triton_tree_gemm(a, b, output_dtype=torch.float32)
-    _assert_bytes(expected.cpu(), _fp32_tree_reference(a, b))
+    assert_bytes(expected.cpu(), _fp32_tree_reference(a, b))
     monkeypatch.setattr(det_gemm, "_MAX_TREE_WORKSPACE_ELEMENTS", plan.host.node_count * 2)
-    _assert_bytes(det_gemm._triton_tree_gemm(a, b, output_dtype=torch.float32), expected)
+    assert_bytes(det_gemm._triton_tree_gemm(a, b, output_dtype=torch.float32), expected)
 
 
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
+@requires_sm90
 @pytest.mark.parametrize("rows", [1, 3])
 @pytest.mark.parametrize("k", [129, 5376, 13104])
 def test_shortened_fp32_leaves_preserve_padded_arithmetic(rows, k, monkeypatch):
@@ -936,39 +597,19 @@ def test_shortened_fp32_leaves_preserve_padded_arithmetic(rows, k, monkeypatch):
         padded = det_gemm._triton_tree_gemm(
             a, b, output_dtype=torch.float32, preserve_a_strides=True
         )
-        _assert_bytes(output, padded)
+        assert_bytes(output, padded)
 
 
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
+@requires_sm90
 @pytest.mark.parametrize("rows", [1, 17, 129])
 def test_forward_bias_fusion_preserves_fp32_rounding(rows):
     from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_gemm_fp32
 
-    x, weight, bias, _ = _data(rows)
+    x, weight, bias, _ = projection_data("input", rows)
     gemm = _triton_gemm_fp32
     rhs = weight.t().contiguous()
     expected = gemm(x, rhs) + bias
     actual = gemm(x, rhs, bias=bias)
-    _assert_bytes(actual, expected)
+    assert_bytes(actual, expected)
     with torch.no_grad():
-        _assert_bytes(_op()(x, weight, bias), expected)
-
-
-@pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
-@pytest.mark.parametrize("frozen", ["weight", "bias", "both"])
-def test_backend_frozen_parameters_preserve_trainable_gradients(frozen):
-    op = _op()
-    data, keys = _data(129), _keys(129, "cuda")
-    expected = _run(op, data, keys)
-    actual = _run(
-        op,
-        data,
-        keys,
-        train_weight=frozen not in ("weight", "both"),
-        train_bias=frozen not in ("bias", "both"),
-    )
-    for i, (value, gold) in enumerate(zip(actual, expected, strict=True)):
-        if i == 2 and frozen in ("weight", "both") or i == 3 and frozen in ("bias", "both"):
-            assert value is None
-        else:
-            _assert_bytes(value, gold)
+        assert_bytes(backend_op("input")(x, weight, bias), expected)

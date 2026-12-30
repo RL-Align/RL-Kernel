@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""H3 FP32 output projection accuracy, logical-row BI, and video selection."""
+"""H3 FP32 output projection: canonical row copies, video selection and the task layouts.
+
+``test_video_projections_fp32.py`` holds the properties shared with the input projection.
+"""
 
 import hashlib
-import json
 import math
 
 import pytest
@@ -12,198 +14,20 @@ import torch
 
 from rl_engine.contracts.numerical import load_contract
 from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
-from rl_engine.ops.gemm.video_output_projection_fp32 import VideoOutputProjectionFP32Op
 from rl_engine.reference.gemm.video_output_projection_fp32 import (
     NativeVideoOutputProjectionFP32Op,
     _reference_matmul_fp32,
 )
-
-HAS_SM90 = (
-    torch.cuda.is_available()
-    and torch.version.hip is None
-    and torch.cuda.get_device_capability() == (9, 0)
+from tests.ops.gemm._video_projection import (
+    assert_accuracy,
+    assert_bytes,
+    assert_result_accuracy,
+    backend_op,
+    logical_keys,
+    projection_data,
+    requires_sm90,
+    run,
 )
-requires_sm90 = pytest.mark.skipif(not HAS_SM90, reason="requires CUDA SM90")
-
-
-def _op():
-    from rl_engine.backends.shared.triton.gemm.video_output_projection_fp32 import (
-        TritonVideoOutputProjectionFP32Op,
-    )
-
-    return TritonVideoOutputProjectionFP32Op()
-
-
-def _keys(rows, device):
-    return torch.stack(
-        (torch.zeros(rows, dtype=torch.int64, device=device), torch.arange(rows, device=device)),
-        dim=1,
-    )
-
-
-def _data(rows, device="cuda", *, seed=420, scaled=True):
-    generator = torch.Generator(device=device).manual_seed(seed)
-    shapes = ((rows, 5376), (96, 5376), (96,), (rows, 96))
-    values = [torch.randn(shape, generator=generator, device=device) for shape in shapes]
-    if scaled:
-        # In-place scaling avoids a second full hidden-state allocation in large cases.
-        for value, scale in zip(values, (0.125, 0.0625, 0.125, 0.0625), strict=True):
-            value.mul_(scale)
-    return values
-
-
-def _run(op, data, keys, chunks=None, *, train_weight=True, train_bias=True):
-    x, weight, bias, grad = [None if t is None else t.detach().clone() for t in data]
-    x.requires_grad_(True)
-    weight.requires_grad_(train_weight)
-    if bias is not None:
-        bias.requires_grad_(train_bias)
-    cuts = chunks if chunks is not None else [torch.arange(x.shape[0], device=x.device)]
-    with canonical_backward_session() as session:
-        outputs = [
-            op(
-                x.index_select(0, ix),
-                weight,
-                bias,
-                logical_keys=keys.index_select(0, ix),
-                parameter_id="proj_out",
-            )
-            for ix in cuts
-        ]
-        torch.autograd.backward(outputs, [grad.index_select(0, ix) for ix in cuts])
-        session.validate_complete()
-    y = torch.empty(x.shape[0], 96, dtype=torch.float32, device=x.device)
-    for ix, out in zip(cuts, outputs, strict=True):
-        y.index_copy_(0, ix, out.detach())
-    return y, x.grad, weight.grad, None if bias is None else bias.grad
-
-
-def _reference(data):
-    x, weight, bias, grad = data
-    x, weight = [t.detach().cpu().requires_grad_() for t in (x, weight)]
-    bias = None if bias is None else bias.detach().cpu().requires_grad_()
-    output = NativeVideoOutputProjectionFP32Op()(x, weight, bias)
-    output.backward(grad.cpu())
-    return output, x.grad, weight.grad, None if bias is None else bias.grad
-
-
-def _assert_accuracy(actual, expected, kind):
-    threshold = load_contract()["judgments"][kind]["by_op_class"]["reduction"]["float32"]
-    assert actual.shape == expected.shape
-    for a, b in zip(actual.split(4096), expected.split(4096), strict=True):
-        torch.testing.assert_close(a.cpu(), b.cpu(), atol=threshold["atol"], rtol=threshold["rtol"])
-
-
-def _assert_result_accuracy(actual, expected):
-    for i, (a, b) in enumerate(zip(actual, expected, strict=True)):
-        if a is None or b is None:
-            assert a is b
-        else:
-            _assert_accuracy(a, b, "forward_accuracy" if i == 0 else "gradient_accuracy")
-
-
-def _assert_bytes(actual, expected):
-    if actual is None or expected is None:
-        assert actual is expected
-        return
-    assert torch.equal(
-        actual.detach().contiguous().view(torch.int32),
-        expected.detach().contiguous().view(torch.int32),
-    )
-
-
-class _CPUAdapter(VideoOutputProjectionFP32Op):
-    family = "pytorch"
-
-    def _check_backend(self, x):
-        pass
-
-
-@pytest.mark.parametrize("with_bias", [False, True])
-def test_cpu_reference_matches_fp64_linear(with_bias):
-    data = _data(3, "cpu")
-    if not with_bias:
-        data[2] = None
-    actual = _reference(data)
-    x, weight, bias, grad = [None if value is None else value.double() for value in data]
-    output = x @ weight.t()
-    if bias is not None:
-        output = output + bias
-    expected = (output, grad @ weight, grad.t() @ x, None if bias is None else grad.sum(0))
-    _assert_result_accuracy(
-        actual, tuple(None if value is None else value.float() for value in expected)
-    )
-
-
-@pytest.mark.parametrize("with_bias", [False, True])
-def test_cpu_reference_and_input_only_gradient(with_bias):
-    data = _data(3, "cpu")
-    x, weight, bias, grad = data
-    if not with_bias:
-        bias = data[2] = None
-    x.requires_grad_(True)
-    output = _CPUAdapter()(x, weight, bias)
-    output.backward(grad)
-    expected = _reference(data)
-    _assert_accuracy(output, expected[0], "forward_accuracy")
-    _assert_accuracy(x.grad, expected[1], "gradient_accuracy")
-    assert weight.grad is None
-    assert bias is None or bias.grad is None
-
-
-@pytest.mark.parametrize("frozen", ["weight", "bias", "both"])
-def test_frozen_parameter_registration(frozen):
-    result = _run(
-        _CPUAdapter(),
-        _data(2, "cpu"),
-        _keys(2, "cpu"),
-        train_weight=frozen not in ("weight", "both"),
-        train_bias=frozen not in ("bias", "both"),
-    )
-    assert (result[2] is None) == (frozen in ("weight", "both"))
-    assert (result[3] is None) == (frozen in ("bias", "both"))
-
-
-@pytest.mark.parametrize(
-    "source,value",
-    [
-        ("candidate", float("nan")),
-        ("candidate", float("inf")),
-        ("reference", float("inf")),
-    ],
-)
-def test_benchmark_accuracy_rejects_non_finite(source, value):
-    from benchmarks.operators.gemm.benchmark_video_output_projection_fp32 import _accuracy
-
-    actual = [torch.ones(3, 2), torch.ones(3, 3), torch.ones(2, 3), torch.ones(2)]
-    gold = [tensor.clone() for tensor in actual]
-    for tensor in actual if source == "candidate" else gold:
-        tensor[(0,) * tensor.ndim] = value
-    report = _accuracy(actual, gold)
-    for name in ("y", "dx", "dw", "dbias"):
-        assert report[name]["out_of_tolerance"] == 1
-        assert report[name]["non_finite_elements"] == 1
-        assert report[name]["max_abs_error"] is None
-        assert report[name]["checked_elements"] == report[name]["total_elements"]
-    json.dumps(report, allow_nan=False)
-
-
-def test_benchmark_accuracy_checks_all_comparison_chunks():
-    from benchmarks.operators.gemm.benchmark_video_output_projection_fp32 import _accuracy
-
-    actual = [torch.ones(4097, 2), torch.ones(4097, 3), torch.ones(2, 3), torch.ones(2)]
-    gold = [tensor.clone() for tensor in actual]
-    # Cross the comparison's 4096-row boundary and include an interior dW column.
-    actual[0][-1, 0] = float("nan")
-    actual[1][-1, 2] = float("inf")
-    actual[2][-1, 1] = -float("inf")
-    report = _accuracy(actual, gold)
-    for name in ("y", "dx", "dw", "dbias"):
-        assert report[name]["out_of_tolerance"] == (name != "dbias")
-        assert report[name]["non_finite_elements"] == (name != "dbias")
-        assert report[name]["max_abs_error"] == (0.0 if name == "dbias" else None)
-        assert report[name]["checked_elements"] == report[name]["total_elements"]
-    json.dumps(report, allow_nan=False)
 
 
 @pytest.mark.parametrize("rows", [1, 129, 4097])
@@ -223,7 +47,7 @@ def test_benchmark_reference_preserves_full_reductions(rows):
         grad.sum(dim=0),
     )
     for a, b in zip(actual, expected, strict=True):
-        _assert_bytes(a, b)
+        assert_bytes(a, b)
 
 
 @pytest.fixture(
@@ -348,10 +172,10 @@ def test_canonical_multi_use_rows_preserve_reducer_and_bias_sharing(
             ) * 0.5
             rows = [part.clone() for part in source.split((3, 2, 3))]
             grads = [part.clone() for part in grad.split((3, 2, 3))]
-            for logical_keys in keys:
+            for use_keys in keys:
                 contribution = object()
-                session.register(name, logical_keys, contribution=contribution)
-                session.register(f"{name}.bias", logical_keys, contribution=contribution)
+                session.register(name, use_keys, contribution=contribution)
+                session.register(f"{name}.bias", use_keys, contribution=contribution)
             parameters.append((name, rows, grads, source, grad))
 
         for name, rows, grads, source, grad in parameters:
@@ -362,7 +186,7 @@ def test_canonical_multi_use_rows_preserve_reducer_and_bias_sharing(
             def weight_reducer(ordered_rows, ordered_grads):
                 assert ordered_rows.dtype == source.dtype
                 assert torch.equal(ordered_rows.view(torch.uint8), expected_rows.view(torch.uint8))
-                _assert_bytes(ordered_grads, expected_grads)
+                assert_bytes(ordered_grads, expected_grads)
                 normalized_grads.append(ordered_grads)
                 return (ordered_grads.unsqueeze(2) * ordered_rows.float().unsqueeze(1)).sum(0)
 
@@ -381,10 +205,10 @@ def test_canonical_multi_use_rows_preserve_reducer_and_bias_sharing(
                     expected_weight = (
                         expected_grads.unsqueeze(2) * expected_rows.float().unsqueeze(1)
                     ).sum(0)
-                    _assert_bytes(dweight, expected_weight)
-                    _assert_bytes(dbias, expected_grads.sum(0))
+                    assert_bytes(dweight, expected_weight)
+                    assert_bytes(dbias, expected_grads.sum(0))
             assert torch.equal(torch.cat(rows).view(torch.uint8), source.view(torch.uint8))
-            _assert_bytes(torch.cat(grads), grad)
+            assert_bytes(torch.cat(grads), grad)
         session.validate_complete()
         assert not session._normalized
 
@@ -428,8 +252,8 @@ def test_canonical_direct_row_copy_routing(
     )
 
     def reducer(ordered_rows, ordered_grads):
-        _assert_bytes(ordered_rows, source.index_select(0, order))
-        _assert_bytes(ordered_grads, grad.index_select(0, order))
+        assert_bytes(ordered_rows, source.index_select(0, order))
+        assert_bytes(ordered_grads, grad.index_select(0, order))
         return ordered_rows.clone()
 
     with canonical_backward_session() as session:
@@ -439,139 +263,12 @@ def test_canonical_direct_row_copy_routing(
             if submission < uses - 1:
                 assert result is None
         session.validate_complete()
-    _assert_bytes(result, source.index_select(0, order))
+    assert_bytes(result, source.index_select(0, order))
     assert len(calls) == int(expected_direct)
     if calls:
         assert torch.equal(calls[0], order)
-    _assert_bytes(torch.cat(rows), source)
-    _assert_bytes(torch.cat(grads), grad)
-
-
-@pytest.mark.parametrize(
-    "invalid,error_type,message",
-    [
-        ("dtype", TypeError, "x must have dtype torch.float32"),
-        ("weight_dtype", TypeError, "weight must have dtype torch.float32"),
-        ("bias_dtype", TypeError, "bias must have dtype torch.float32"),
-        ("shape", ValueError, "x must have non-empty shape"),
-        ("rank", ValueError, "x must have non-empty shape"),
-        ("empty", ValueError, "x must have non-empty shape"),
-        ("weight_shape", ValueError, "weight must have shape"),
-        ("bias_shape", ValueError, "bias must have shape"),
-        ("noncontiguous", ValueError, "x must be contiguous"),
-        ("keys_dtype", ValueError, "logical_keys must be contiguous int64"),
-        ("keys_shape", ValueError, "logical_keys must have shape"),
-        ("missing_keys", TypeError, "parameter gradients require logical_keys"),
-        ("parameter_id", ValueError, "parameter gradients require a non-empty parameter_id"),
-        ("duplicates", ValueError, "active logical keys must be unique"),
-        ("duplicates_across_uses", ValueError, "active logical keys must be unique"),
-        ("session", RuntimeError, "parameter gradients require canonical_backward_session"),
-    ],
-)
-def test_invalid_inputs(invalid, error_type, message):
-    x, weight, bias, _ = _data(2, "cpu")
-    keys, parameter_id = _keys(2, "cpu"), "proj_out"
-    if invalid == "dtype":
-        x = x.bfloat16()
-    elif invalid == "weight_dtype":
-        weight = weight.bfloat16()
-    elif invalid == "bias_dtype":
-        bias = bias.bfloat16()
-    elif invalid == "shape":
-        x = x[:, :5375].contiguous()
-    elif invalid == "rank":
-        x = x.reshape(1, 1, 2, 5376)
-    elif invalid == "empty":
-        x = x[:0]
-    elif invalid == "weight_shape":
-        weight = weight[:95]
-    elif invalid == "bias_shape":
-        bias = bias[:95]
-    elif invalid == "noncontiguous":
-        x = torch.empty(2, 10752)[:, ::2]
-    elif invalid == "keys_dtype":
-        keys = keys.int()
-    elif invalid == "keys_shape":
-        keys = keys[:1]
-    elif invalid == "missing_keys":
-        keys = None
-    elif invalid == "parameter_id":
-        parameter_id = " "
-    elif invalid == "duplicates":
-        keys.zero_()
-    weight.requires_grad_(True)
-    op = _CPUAdapter()
-    if invalid == "session":
-        with pytest.raises(error_type, match=message):
-            op(x, weight, bias, logical_keys=keys, parameter_id=parameter_id)
-        return
-    with canonical_backward_session():
-        if invalid == "duplicates_across_uses":
-            op(x, weight, bias, logical_keys=keys, parameter_id=parameter_id)
-            keys = keys.clone()
-            keys[:, 1] += 1
-        with pytest.raises(error_type, match=message):
-            op(x, weight, bias, logical_keys=keys, parameter_id=parameter_id)
-
-
-@requires_sm90
-@pytest.mark.parametrize("rows", [1, 9, 17, 65, 96, 97, 128, 129, 257])
-@pytest.mark.parametrize("with_bias", [False, True])
-def test_forward_and_actual_gradients(rows, with_bias):
-    data = _data(rows)
-    if not with_bias:
-        data[2] = None
-    _assert_result_accuracy(_run(_op(), data, _keys(rows, "cuda")), _reference(data))
-
-
-@requires_sm90
-@pytest.mark.parametrize("rows", [9, 65, 96, 97, 127, 128, 129, 257])
-def test_parameter_bi_permutation_chunk_padding(rows):
-    _check_parameter_bi(_data(rows))
-
-
-def _check_parameter_bi(data):
-    rows = data[0].shape[0]
-    op, keys = _op(), _keys(rows, "cuda")
-    baseline = _run(op, data, keys)
-    generator = torch.Generator(device="cuda").manual_seed(421)
-    order = torch.randperm(rows, generator=generator, device="cuda")
-    permuted = _run(
-        op,
-        [t.index_select(0, order) if i in (0, 3) else t for i, t in enumerate(data)],
-        keys.index_select(0, order),
-    )
-    inverse = order.argsort()
-    for i, (actual, expected) in enumerate(zip(permuted, baseline, strict=True)):
-        _assert_bytes(actual.index_select(0, inverse) if i < 2 else actual, expected)
-    chunked = _run(op, data, keys, list(torch.tensor_split(order, 3)))
-    for actual, expected in zip(chunked, baseline, strict=True):
-        _assert_bytes(actual, expected)
-    padded = [
-        torch.cat((data[0], torch.randn(7, 5376, device="cuda"))),
-        data[1],
-        data[2],
-        torch.cat((data[3], torch.randn(7, 96, device="cuda"))),
-    ]
-    padded_keys = torch.cat((keys, torch.full((7, 2), -1, device="cuda", dtype=torch.int64)))
-    result = _run(op, padded, padded_keys)
-    for i, (actual, expected) in enumerate(zip(result, baseline, strict=True)):
-        _assert_bytes(actual[:rows] if i < 2 else actual, expected)
-    for actual, expected in zip(_run(op, data, keys), baseline, strict=True):
-        _assert_bytes(actual, expected)
-
-
-@requires_sm90
-@pytest.mark.parametrize(
-    "seed,rows",
-    [(seed, rows) for seed in (420, 421, 422, 423) for rows in (129, 13104)] + [(420, 5376)],
-)
-def test_standard_normal_long_reduction(rows, seed):
-    # Output projection moves the 5376-term dot into forward; dW reduces over rows.
-    # At 5376 rows, dbias shares the one-row forward GEMM shape.
-    data = _data(rows, seed=seed, scaled=False)
-    _assert_result_accuracy(_run(_op(), data, _keys(rows, "cuda")), _reference(data))
-    _check_parameter_bi(data)
+    assert_bytes(torch.cat(rows), source)
+    assert_bytes(torch.cat(grads), grad)
 
 
 @requires_sm90
@@ -583,7 +280,7 @@ def test_existing_canonical_linear_bf16_call_preserves_accuracy_and_bi(rows, hid
     x = (torch.randn(rows, hidden, generator=generator, device="cuda") * 0.125).bfloat16()
     weight = (torch.randn(outputs, hidden, generator=generator, device="cuda") * 0.0625).bfloat16()
     grad = torch.randn(rows, outputs, generator=generator, device="cuda") * 0.0625
-    keys = _keys(rows, "cuda")
+    keys = logical_keys(rows, "cuda")
 
     def run(cuts):
         inputs, parameter = [value.detach().clone().requires_grad_() for value in (x, weight)]
@@ -611,7 +308,7 @@ def test_existing_canonical_linear_bf16_call_preserves_accuracy_and_bi(rows, hid
     for cuts in ([order], list(torch.tensor_split(order, 3))):
         reordered = run(cuts)
         for actual, expected in zip(reordered, baseline, strict=True):
-            _assert_bytes(actual, expected)
+            assert_bytes(actual, expected)
     assert baseline[0].dtype == torch.float32
     assert baseline[1].dtype == baseline[2].dtype == torch.bfloat16
 
@@ -621,7 +318,7 @@ def test_existing_canonical_linear_bf16_call_preserves_accuracy_and_bi(rows, hid
         _reference_matmul_fp32(cg, cw),
         _reference_matmul_fp32(cg.t(), cx),
     )
-    _assert_accuracy(baseline[0], reference[0], "forward_accuracy")
+    assert_accuracy(baseline[0], reference[0], "forward_accuracy")
     threshold = load_contract()["judgments"]["gradient_accuracy"]["by_op_class"]["reduction"][
         "bfloat16"
     ]
@@ -648,93 +345,35 @@ def test_chunked_gemm_workspace_slices_preserve_strided_inputs(monkeypatch, k_si
     assert budget < chunks * rows * columns < shared_gemm._MAX_TREE_WORKSPACE_ELEMENTS
     monkeypatch.setattr(shared_gemm, "_MAX_TREE_WORKSPACE_ELEMENTS", budget)
     sliced = shared_gemm._triton_chunked_gemm_fp32(a, b)
-    _assert_bytes(sliced, baseline)
-    _assert_accuracy(sliced, _reference_matmul_fp32(a, b), "forward_accuracy")
-
-
-@requires_sm90
-@pytest.mark.parametrize("frozen", ["weight", "bias", "both"])
-def test_backend_frozen_parameters_preserve_trainable_gradients(frozen):
-    data = _data(17)
-    actual = _run(
-        _op(),
-        data,
-        _keys(17, "cuda"),
-        train_weight=frozen not in ("weight", "both"),
-        train_bias=frozen not in ("bias", "both"),
-    )
-    expected = list(_reference(data))
-    if frozen in ("weight", "both"):
-        expected[2] = None
-    if frozen in ("bias", "both"):
-        expected[3] = None
-    _assert_result_accuracy(actual, expected)
+    assert_bytes(sliced, baseline)
+    assert_accuracy(sliced, _reference_matmul_fp32(a, b), "forward_accuracy")
 
 
 @requires_sm90
 def test_batch_placement_and_unrelated_rows():
-    op = _op()
-    x, weight, bias, grad = _data(39)
+    op = backend_op("output")
+    x, weight, bias, grad = projection_data("output", 39)
     x = x.reshape(3, 13, 5376)
     grad = grad.reshape(3, 13, 96)
-    single = _run(op, (x[1], weight, bias, grad[1]), _keys(13, "cuda"))
+    single = run(op, (x[1], weight, bias, grad[1]), logical_keys(13, "cuda"))
     x.requires_grad_(True)
     # Frozen parameters exercise ordinary autograd without a parameter session.
     output = op(x, weight, bias)
     output.backward(grad)
-    _assert_bytes(output[1], single[0])
-    _assert_bytes(x.grad[1], single[1])
+    assert_bytes(output[1], single[0])
+    assert_bytes(x.grad[1], single[1])
     with torch.no_grad():
         changed = x.detach().clone()
         changed[0].add_(5)
         changed[2].sub_(7)
-        _assert_bytes(op(changed, weight, bias)[1], output[1])
-
-
-@requires_sm90
-@pytest.mark.parametrize("rows", [17, 129])
-@pytest.mark.parametrize("expanded_upstream", [False, True])
-def test_noncontiguous_upstream_and_forward_graph(expanded_upstream, rows):
-    op = _op()
-    x, weight, bias, grad = _data(rows)
-    grad = (
-        torch.ones((), device="cuda").expand_as(grad)
-        if expanded_upstream
-        else grad.t().contiguous().t()
-    )
-    assert not grad.is_contiguous()
-    with canonical_backward_session() as session:
-        output = op(
-            x.requires_grad_(),
-            weight.requires_grad_(),
-            bias.requires_grad_(),
-            logical_keys=_keys(rows, "cuda"),
-            parameter_id="proj_out",
-        )
-        output.backward(grad)
-        session.validate_complete()
-    _assert_result_accuracy(
-        (output, x.grad, weight.grad, bias.grad), _reference((x, weight, bias, grad))
-    )
-    with torch.no_grad():
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            for _ in range(3):
-                expected = op(x, weight, bias)
-        torch.cuda.current_stream().wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            captured = op(x, weight, bias)
-        graph.replay()
-        _assert_bytes(captured, expected)
+        assert_bytes(op(changed, weight, bias)[1], output[1])
 
 
 @requires_sm90
 @pytest.mark.parametrize("with_bias", [False, True])
 def test_projection_then_video_index_select(with_bias):
     # PyTorch selection is a test-only integration reference for packed_index_select.
-    x, weight, bias, _ = _data(51)
+    x, weight, bias, _ = projection_data("output", 51)
     x = x.reshape(3, 17, 5376).requires_grad_()
     weight.requires_grad_(True)
     bias = bias.requires_grad_() if with_bias else None
@@ -742,11 +381,11 @@ def test_projection_then_video_index_select(with_bias):
     generator = torch.Generator(device="cuda").manual_seed(422)
     selected_grad = torch.randn(3, 5, 96, generator=generator, device="cuda") * 0.0625
     with canonical_backward_session() as session:
-        full = _op()(
+        full = backend_op("output")(
             x,
             weight,
             bias,
-            logical_keys=_keys(51, "cuda"),
+            logical_keys=logical_keys(51, "cuda"),
             parameter_id="proj_out",
         )
         selected = full.index_select(1, video_indices)
@@ -757,7 +396,7 @@ def test_projection_then_video_index_select(with_bias):
     reference = NativeVideoOutputProjectionFP32Op()(cx, cw, cb)
     reference_selected = reference.index_select(1, video_indices.cpu())
     reference_selected.backward(selected_grad.cpu())
-    _assert_result_accuracy(
+    assert_result_accuracy(
         (selected, x.grad, weight.grad, None if bias is None else bias.grad),
         (reference_selected, cx.grad, cw.grad, None if cb is None else cb.grad),
     )
@@ -767,14 +406,14 @@ def test_projection_then_video_index_select(with_bias):
     # An explicit full gradient gives the same projection VJP as unique row selection.
     full_grad = torch.zeros_like(full)
     full_grad.index_copy_(1, video_indices, selected_grad)
-    explicit = _run(
-        _op(),
+    explicit = run(
+        backend_op("output"),
         (x.detach().reshape(51, 5376), weight, bias, full_grad.reshape(51, 96)),
-        _keys(51, "cuda"),
+        logical_keys(51, "cuda"),
     )
-    _assert_bytes(x.grad.reshape(51, 5376), explicit[1])
-    _assert_bytes(weight.grad, explicit[2])
-    _assert_bytes(None if bias is None else bias.grad, explicit[3])
+    assert_bytes(x.grad.reshape(51, 5376), explicit[1])
+    assert_bytes(weight.grad, explicit[2])
+    assert_bytes(None if bias is None else bias.grad, explicit[3])
 
     # Move rows and their logical keys together. Remap video_indices so selection
     # still returns the same logical video rows in the same order.
@@ -783,35 +422,26 @@ def test_projection_then_video_index_select(with_bias):
     px = x.detach().index_select(1, order).requires_grad_()
     pw = weight.detach().clone().requires_grad_()
     pb = None if bias is None else bias.detach().clone().requires_grad_()
-    permuted_keys = _keys(51, "cuda").reshape(3, 17, 2).index_select(1, order).reshape(51, 2)
+    permuted_keys = logical_keys(51, "cuda").reshape(3, 17, 2).index_select(1, order).reshape(51, 2)
     with canonical_backward_session() as session:
-        projected = _op()(px, pw, pb, logical_keys=permuted_keys, parameter_id="proj_out")
+        projected = backend_op("output")(
+            px, pw, pb, logical_keys=permuted_keys, parameter_id="proj_out"
+        )
         permuted_selection = projected.index_select(1, inverse.index_select(0, video_indices))
         permuted_selection.backward(selected_grad)
         session.validate_complete()
-    _assert_bytes(permuted_selection, selected)
-    _assert_bytes(px.grad.index_select(1, inverse), x.grad)
-    _assert_bytes(pw.grad, weight.grad)
-    _assert_bytes(None if pb is None else pb.grad, None if bias is None else bias.grad)
+    assert_bytes(permuted_selection, selected)
+    assert_bytes(px.grad.index_select(1, inverse), x.grad)
+    assert_bytes(pw.grad, weight.grad)
+    assert_bytes(None if pb is None else pb.grad, None if bias is None else bias.grad)
     assert torch.count_nonzero(px.grad[:, unused.index_select(0, order)]) == 0
 
 
 @requires_sm90
-def test_default_cuda_dispatch():
-    from rl_engine.runtime.registry import KernelRegistry
-
-    op = KernelRegistry().get_op("video_output_projection_fp32", device="cuda")
-    assert op.backend_info()["backend_id"] == "triton-video-output-projection-fp32"
-    x, weight, bias, _ = _data(3)
-    with torch.no_grad():
-        _assert_bytes(op(x, weight, bias), _op()(x, weight, bias))
-
-
-@requires_sm90
 def test_projection_rejects_mixed_devices():
-    x, weight, bias, _ = _data(2)
+    x, weight, bias, _ = projection_data("output", 2)
     with pytest.raises(ValueError, match="projection tensors must be on the same device"):
-        _op()(x, weight.cpu(), bias)
+        backend_op("output")(x, weight.cpu(), bias)
 
 
 def _layout(variant, frames, height, width, context_rows):
@@ -865,7 +495,7 @@ def _layout_accuracy(data, actual):
     """Check every result using the memory-bounded, full-K CPU reference."""
     from benchmarks.operators.gemm.benchmark_video_output_projection_fp32 import _reference
 
-    _assert_result_accuracy(actual, _reference(*data))
+    assert_result_accuracy(actual, _reference(*data))
 
 
 @requires_sm90
@@ -891,7 +521,7 @@ def test_packed_multi_request_accuracy_and_bi(profiles):
     requests = [layouts[profile] for profile in profiles]
     padded_lengths = [math.ceil(rows / 64) * 64 for rows, _ in requests]
     total_rows = sum(padded_lengths)
-    data = _data(total_rows, seed=420)
+    data = projection_data("output", total_rows, seed=420)
     keys = torch.full((total_rows, 2), -1, device="cuda", dtype=torch.int64)
     video_mask = torch.zeros(total_rows, dtype=torch.bool, device="cuda")
     request_indices = []
@@ -915,8 +545,8 @@ def test_packed_multi_request_accuracy_and_bi(profiles):
             _tensor_digest(value, active_rows if i < 2 else None) for i, value in enumerate(result)
         )
 
-    op = _op()
-    baseline = _run(op, data, keys)
+    op = backend_op("output")
+    baseline = run(op, data, keys)
     # Exclude padding from the reference and check every active output/gradient.
     _layout_accuracy(
         (
@@ -943,7 +573,7 @@ def test_packed_multi_request_accuracy_and_bi(profiles):
     del independent
 
     # All request forwards register before backward within the same session.
-    per_request = _run(op, data, keys, chunks=request_indices)
+    per_request = run(op, data, keys, chunks=request_indices)
     assert result_digest(per_request, active) == expected
     del per_request
     generator = torch.Generator(device="cuda").manual_seed(421)
@@ -952,7 +582,7 @@ def test_packed_multi_request_accuracy_and_bi(profiles):
         for ix in reversed(request_indices)
     ]
     for cuts in ([torch.cat(reordered_requests)], reordered_requests):
-        reordered = _run(op, data, keys, chunks=cuts)
+        reordered = run(op, data, keys, chunks=cuts)
         assert result_digest(reordered, active) == expected
         del reordered
 
@@ -973,7 +603,7 @@ def test_packed_multi_request_accuracy_and_bi(profiles):
         ]
     )
     padded_active = torch.nonzero(padded_keys[:, 0] >= 0, as_tuple=True)[0]
-    padded_result = _run(op, padded_data, padded_keys)
+    padded_result = run(op, padded_data, padded_keys)
     assert result_digest(padded_result, padded_active) == expected
 
 
@@ -1001,13 +631,13 @@ def test_projection_rejects_oversized_parameter_reduction(monkeypatch, gradient)
 def _run_layout(rows, video_ranges, *, permuted_chunks):
     # Regeneration keeps only one pass resident on the GPU. Outputs are represented
     # by complete byte digests on the host, not by another 12.6 GiB dX tensor.
-    data = _data(rows)
+    data = projection_data("output", rows)
     x, weight, bias, grad = data
     mask = torch.zeros(rows, dtype=torch.bool, device="cuda")
     for start, end in video_ranges:
         mask[start:end] = True
     grad[~mask] = 0
-    keys = _keys(rows, "cuda")
+    keys = logical_keys(rows, "cuda")
     order = None
     if permuted_chunks:
         generator = torch.Generator(device="cuda").manual_seed(421)
@@ -1026,7 +656,7 @@ def _run_layout(rows, video_ranges, *, permuted_chunks):
         cuts = (0, rows // 3, 2 * rows // 3, rows) if permuted_chunks else (0, rows)
         for start, end in zip(cuts[:-1], cuts[1:], strict=True):
             outputs.append(
-                _op()(
+                backend_op("output")(
                     x[start:end],
                     weight,
                     bias,
