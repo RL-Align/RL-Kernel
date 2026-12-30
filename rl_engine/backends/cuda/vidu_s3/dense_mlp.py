@@ -97,6 +97,8 @@ def mm(a: Tensor, b: Tensor, gemm: Gemm) -> Tensor:
     k2, n = b.shape
     if k != k2:
         raise ValueError(f"GEMM K mismatch: {k} vs {k2}")
+    if not a.is_cuda or a.device != b.device:
+        raise ValueError(f"GEMM operands must share one GPU, got {a.device} and {b.device}")
     c = torch.empty((m, n), device=a.device, dtype=F32)
     if m == 0 or n == 0:
         return c
@@ -239,6 +241,13 @@ def _check(x: Tensor, w1: Tensor, w2: Tensor, kind: Kind, lora1, lora2, gemm: Ge
     for name, t in (("x", x), ("fc1", w1), ("fc2", w2)):
         if not t.is_cuda or t.dtype != BF:
             raise TypeError(f"{name} must be a bf16 CUDA tensor")
+    operands = [("fc1", w1), ("fc2", w2)]
+    for name, lora in (("lora1", lora1), ("lora2", lora2)):
+        if lora is not None:
+            operands += [(f"{name}.a", lora.a), (f"{name}.b", lora.b)]
+    for name, t in operands:
+        if t.device != x.device:
+            raise ValueError(f"{name} must be on {x.device} like x, got {t.device}")
     hidden = x.shape[-1]
     if w1.dim() != 2 or w1.shape[1] != hidden:
         raise ValueError(f"fc1 must be [F, {hidden}], got {tuple(w1.shape)}")
@@ -252,6 +261,8 @@ def _check(x: Tensor, w1: Tensor, w2: Tensor, kind: Kind, lora1, lora2, gemm: Ge
             continue
         if gemm == "torch":
             raise ValueError("gemm='torch' is the released reference path; it takes no LoRA")
+        if lora.a.dim() != 2 or not lora.a.is_floating_point() or not lora.b.is_floating_point():
+            raise ValueError("LoRA A and B must be floating-point matrices")
         r = lora.a.shape[0]
         if lora.a.shape != (r, k_in) or lora.b.shape != (n_out, r):
             raise ValueError(
