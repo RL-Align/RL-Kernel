@@ -260,7 +260,8 @@ def lora_linear(
 def base_linear(x: Tensor, w: Tensor, gemm: Gemm = "tc") -> Tensor:
     """The base ``bf16(x W^T)`` on the same fixed-order GEMM (what ``B = 0`` must reproduce)."""
     x2 = x.contiguous().view(-1, x.shape[-1])
-    return _dm().mm(x2, w.t(), gemm).to(x.dtype).view(*x.shape[:-1], w.shape[0])
+    y, _ = _dm()._linear32(x2, w, None, gemm)
+    return y.to(x.dtype).view(*x.shape[:-1], w.shape[0])
 
 
 def merged_weight(w: Tensor, a: Tensor, b: Tensor, scale: float) -> Tensor:

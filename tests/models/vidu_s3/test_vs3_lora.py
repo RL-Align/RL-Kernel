@@ -129,3 +129,16 @@ def test_merged_weight_differs_from_unmerged_in_bf16():
     assert not torch.equal(
         wm.float(), exact
     )  # the merge re-rounds to bf16: that is the cost measured
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("gemm", ["tma", "tc", "ieee"])
+def test_base_linear_is_the_zero_b_adapter_on_every_gemm(gemm):
+    if gemm == "tma" and torch.cuda.get_device_capability() < (9, 0):
+        pytest.skip("tma needs SM90")
+    x, w, a = (
+        torch.randn(s, device="cuda").to(torch.bfloat16) for s in ((5, 256), (64, 256), (4, 256))
+    )
+    base = L.base_linear(x, w, gemm)
+    assert base.dtype == torch.bfloat16
+    assert torch.equal(base, L.lora_linear(x, w, a, w.new_zeros(64, 4), 2.0, gemm))
