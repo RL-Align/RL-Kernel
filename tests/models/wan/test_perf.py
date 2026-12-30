@@ -48,9 +48,12 @@ def test_protocol(monkeypatch, fixture):
     monkeypatch.setattr(torch.cuda, "memory_allocated", record("live", 10))
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", record("peak", 30))
     ticks = iter(range(10000))
-    monkeypatch.setattr(
-        "rl_engine.validation.models.native_reference.perf_counter", lambda: next(ticks)
-    )
+
+    def clock():
+        events.append("clock")
+        return next(ticks)
+
+    monkeypatch.setattr("rl_engine.validation.models.native_reference.perf_counter", clock)
     report = compare_modes(fixture, "strict", lambda mode: build(mode, events, digest))
     json.dumps(report, allow_nan=False)
     expected = []
@@ -59,7 +62,7 @@ def test_protocol(monkeypatch, fixture):
         step = (mode, name, field)
         expected.extend([step] * warmup)
         expected.extend(["synchronize", "live", "reset_peak_memory_stats"])
-        expected.extend([step, "synchronize"] * repeats)
+        expected.extend(["clock", step, "synchronize", "clock"] * repeats)
         expected.append("peak")
 
     for mode in ("eager", "compile"):
@@ -154,6 +157,7 @@ def test_cuda_comparison():
         }
 
     report = compare_modes("synthetic", "smoke", bind)
+    assert set(report) == {"eager", "compile"}
     for result in report.values():
         assert result["measurements"]["train"]["peak_extra_bytes"]["strict"] > 0
 
@@ -172,4 +176,8 @@ def test_ratio_and_mode_identity(monkeypatch):
     assert stats["ratio_to_native"]["strict"] == 1.5
     assert stats["peak_ratio_to_native"]["strict"] == 0.5
     with pytest.raises(ValueError, match="between modes"):
-        compare_modes("wan13-short", "strict", lambda mode: build(mode, [], mode[0] * 64))
+        compare_modes(
+            "wan13-short",
+            "strict",
+            lambda mode: build(mode, [], ("a" if mode == "eager" else "b") * 64),
+        )
