@@ -211,7 +211,10 @@ def test_fused_qk_norm_follows_new_inputs_in_a_cuda_graph():
     from rl_engine.backends.cuda.rope.rope import RoPESM90Op
 
     op = RoPESM90Op()
-    assert op.norm_matches_torch(torch.device("cuda", torch.cuda.current_device()))
+    device = torch.device("cuda", torch.cuda.current_device())
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        assert op.norm_matches_torch(device, dtype)
+    assert set(op._norm_matches.values()) == {True} and len(op._norm_matches) == 3
     cos, sin = op.position_table(4000, HEAD_DIM, theta=1_000_000.0, device=torch.device("cuda"))
     rows = (_random(32, Q_HEADS * HEAD_DIM, seed=1), _random(32, KV_HEADS * HEAD_DIM, seed=2))
     weights = (_random(HEAD_DIM, seed=3), _random(HEAD_DIM, seed=4))

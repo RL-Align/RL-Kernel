@@ -248,7 +248,7 @@ class RoPESM90Op:
     norm_head_dim = 128
 
     def __init__(self) -> None:
-        self._norm_matches: dict[torch.device, bool] = {}
+        self._norm_matches: dict[tuple[torch.device, torch.dtype], bool] = {}
         if not sm90_rope_available():
             raise RuntimeError(
                 "CUDA RoPE kernels 'rope_apply[_token_major]_sm90' are not compiled into _C. "
@@ -327,7 +327,7 @@ class RoPESM90Op:
         """Per-head RMSNorm of rollout Q and K, then ``rotate_pair``, in one launch.
 
         Heads are ``norm_head_dim`` wide. The bits are those of ``F.rms_norm`` and
-        ``rotate_pair`` if :meth:`norm_matches_torch` is true for the device.
+        ``rotate_pair`` if :meth:`norm_matches_torch` is true for the device and dtype.
         """
         self._check_device(query)
         tensors = (query, key, query_weight, key_weight, positions, cos, sin)
@@ -336,33 +336,38 @@ class RoPESM90Op:
                 return _launch_qk_norm_rope(*tensors, query_eps, key_eps)
         return _qk_norm_rope_token_major_sm90(*tensors, query_eps, key_eps)
 
-    def norm_matches_torch(self, device: torch.device) -> bool:
+    def norm_matches_torch(self, device: torch.device, dtype: torch.dtype) -> bool:
         """Whether the fused kernel has the bits of the separate operators here.
 
         The kernel repeats the operations of PyTorch's RMSNorm kernel, which other
-        PyTorch versions may change. FP32 rows show any difference in the last bit;
-        the BF16 output would hide most of them. Checked once per device, outside
-        graph capture.
+        PyTorch versions may change. Rows of ``dtype`` take the path of the real calls.
+        FP32 rows also have to match: they show a difference in the last bit, which a
+        BF16 output would mostly hide. Checked once per device and dtype, outside graph
+        capture.
         """
         if not hasattr(_C, "qk_norm_rope_token_major_sm90"):
             return False
-        if device not in self._norm_matches:
-            self._norm_matches[device] = self._compare_with_torch_norm(device)
-            if not self._norm_matches[device]:
-                logger.warning(
-                    "The fused QK-Norm and RoPE kernel does not match F.rms_norm of PyTorch %s "
-                    "bit for bit on %s; the separate strict operators stay in use.",
-                    torch.__version__,
-                    device,
-                )
-        return self._norm_matches[device]
+        checked = dict.fromkeys((dtype, torch.float32))
+        for probe in checked:
+            if (device, probe) not in self._norm_matches:
+                self._norm_matches[device, probe] = self._compare_with_torch_norm(device, probe)
+                if not self._norm_matches[device, probe]:
+                    logger.warning(
+                        "The fused QK-Norm and RoPE kernel does not match F.rms_norm of PyTorch %s "
+                        "bit for bit for %s on %s; the separate strict operators stay in use.",
+                        torch.__version__,
+                        probe,
+                        device,
+                    )
+        return all(self._norm_matches[device, probe] for probe in checked)
 
-    def _compare_with_torch_norm(self, device: torch.device) -> bool:
+    def _compare_with_torch_norm(self, device: torch.device, dtype: torch.dtype) -> bool:
         dim, tokens, eps = self.norm_head_dim, 256, 1e-6
         generator = torch.Generator(device=device).manual_seed(0)
 
         def random(*shape: int) -> Tensor:
-            return torch.randn(*shape, device=device, dtype=torch.float32, generator=generator)
+            values = torch.randn(*shape, device=device, dtype=torch.float32, generator=generator)
+            return values.to(dtype)
 
         with torch.inference_mode():
             rows = (random(tokens, 2 * dim), random(tokens, dim))

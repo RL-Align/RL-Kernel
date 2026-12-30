@@ -1116,6 +1116,7 @@ _SM90_ROPE_COS = "_rl_kernel_sm90_rope_cos_bits"
 _SM90_ROPE_SIN = "_rl_kernel_sm90_rope_sin_bits"
 _SM90_ROPE_VIEWS = "_rl_kernel_sm90_rope_views"
 _SM90_QK_NORM_ROPE = "_rl_kernel_sm90_qk_norm_rope"
+_SM90_QK_NORM_ROPE_BACKEND = "rlkernel.qk_norm_rope.fused_sm90.v1"
 _SM90_QK_NORM_ROPE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -1216,6 +1217,7 @@ def _sm90_qk_norm_rope_supported(
 ) -> bool:
     """Whether Q/K norm and RoPE of this module can run as one kernel with the same bits."""
     norms = [getattr(attention, name, None) for name in ("q_norm", "k_norm")]
+    dtype = getattr(getattr(norms[0], "weight", None), "dtype", None)
     rotary = getattr(attention, "rotary_emb", None)
     cos = getattr(rotary, _SM90_ROPE_COS, None)
     return (
@@ -1223,11 +1225,16 @@ def _sm90_qk_norm_rope_supported(
         and type(rotary) is rotary_cls
         and cos is not None
         and getattr(attention, "head_dim", None) == operator.norm_head_dim
+        and dtype in _SM90_QK_NORM_ROPE_DTYPES
         and all(
-            type(norm) is rms_norm_cls and norm.has_weight and norm.variance_size_override is None
+            norm is not None
+            and type(norm) is rms_norm_cls
+            and norm.has_weight
+            and norm.variance_size_override is None
+            and norm.weight.dtype == dtype
             for norm in norms
         )
-        and operator.norm_matches_torch(cos.device)
+        and operator.norm_matches_torch(cos.device, dtype)
     )
 
 
@@ -2546,10 +2553,10 @@ def _patch_qwen3_strict_model(
         def sm90_attention_forward(instance, positions, hidden_states):
             assert integration is not None
             if (
-                not getattr(instance, _SM90_QK_NORM_ROPE, False)
+                # The dtype whose bits were compared with F.rms_norm; None: no fused path.
+                getattr(instance, _SM90_QK_NORM_ROPE, None) != hidden_states.dtype
                 or positions.ndim != 1
                 or hidden_states.ndim != 2
-                or hidden_states.dtype not in _SM90_QK_NORM_ROPE_DTYPES
                 or hidden_states.dtype != instance.q_norm.weight.dtype
                 or hidden_states.dtype != instance.k_norm.weight.dtype
             ):
@@ -2566,11 +2573,13 @@ def _patch_qwen3_strict_model(
                 query_eps=instance.q_norm.variance_epsilon,
                 key_eps=instance.k_norm.variance_epsilon,
             )
+            # The "rmsnorm" record is shared with the hidden-size norms of the layer, which are
+            # separate operators, so the "rope" record names the fused kernel.
             integration.record_group_execution(
                 G1, "rmsnorm", "rlkernel.rms_norm.strict.v1", dependency=query
             )
             integration.record_group_execution(
-                G1, "rope", "rlkernel.rope.aligned.v1", dependency=key
+                G1, "rope", _SM90_QK_NORM_ROPE_BACKEND, dependency=key
             )
             output, _ = instance.o_proj(instance.attn(query, key, v))
             return output
@@ -2581,7 +2590,7 @@ def _patch_qwen3_strict_model(
             if cuda_rope is not None and _sm90_qk_norm_rope_supported(
                 cuda_rope, instance, rms_norm_cls, rotary_cls
             ):
-                setattr(instance, _SM90_QK_NORM_ROPE, True)
+                setattr(instance, _SM90_QK_NORM_ROPE, instance.q_norm.weight.dtype)
             if use_strict_projections:
                 if getattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, None) != "qkv":
                     setattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, "qkv")
