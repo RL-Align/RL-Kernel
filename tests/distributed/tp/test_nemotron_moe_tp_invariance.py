@@ -87,7 +87,7 @@ class _Weights:
         self.bias = _randn((_EXPERTS,), 10, device, 0.01, torch.float32)
 
 
-def _run(w: _Weights, t: int, tp: int, rank: int, collective, device):
+def _run(w: _Weights, t: int, tp: int, rank: int, collective, device, autocast: bool = False):
     """One forward + backward at TP ``tp``; returns the output and every gradient."""
 
     x = _randn((t, _HIDDEN), 20 + t, device).requires_grad_()
@@ -101,18 +101,19 @@ def _run(w: _Weights, t: int, tp: int, rank: int, collective, device):
     down = [leaf(d[si]) for d in w.down]
     shared_up, shared_down = leaf(w.shared_up[:, so]), leaf(w.shared_down[so])
     router = w.router.detach().clone().requires_grad_()
-    out = moe_layer_tp(
-        x,
-        router,
-        w.bias,
-        up,
-        down,
-        shared_up,
-        shared_down,
-        deterministic_gemm_triton,
-        collective,
-        top_k=_TOP_K,
-    )
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+        out = moe_layer_tp(
+            x,
+            router,
+            w.bias,
+            up,
+            down,
+            shared_up,
+            shared_down,
+            deterministic_gemm_triton,
+            collective,
+            top_k=_TOP_K,
+        )
     out.backward(dy)
     return {
         "out": out.detach(),
@@ -175,6 +176,10 @@ def _worker(rank: int, init_method: str) -> None:
                     t0 = time.time()
                     got = _run(weights, t, tp, rank, coll, device)
                     _compare(f"moe T={t} tp={tp}", got, oracle[t], tp, rank)
+                    # BF16 autocast must not change a bit: the router runs with autocast off,
+                    # and the strict GEMMs and FP32 combine are not autocast ops.
+                    got = _run(weights, t, tp, rank, coll, device, autocast=True)
+                    _compare(f"moe autocast T={t} tp={tp}", got, oracle[t], tp, rank)
                     if rank == 0:
                         print(
                             f"[tp_invariance] moe tp={tp} T={t} OK {time.time() - t0:.1f}s",

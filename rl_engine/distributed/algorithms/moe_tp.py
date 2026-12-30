@@ -61,10 +61,15 @@ def route_tokens(
     top_k: int,
     scaling: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """FP32 sigmoid router; returns ``ids [T,k]`` (ascending) and ``weights [T,k]``."""
+    """FP32 sigmoid router; returns ``ids [T,k]`` (ascending) and ``weights [T,k]``.
 
-    logits = x.float() @ router_weight.float().T
-    return route_scores(logits.sigmoid(), correction_bias.float(), top_k, scaling)
+    Autocast is disabled here: under BF16 autocast the matmul would run in BF16, change the
+    routing, and hand BF16 scores to ``route_scores`` next to the FP32 bias.
+    """
+
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        logits = x.float() @ router_weight.float().T
+        return route_scores(logits.sigmoid(), correction_bias.float(), top_k, scaling)
 
 
 def _routed_experts_fp32(

@@ -103,3 +103,47 @@ def test_layer_adds_the_unrounded_routed_sum() -> None:
     expected = (routed + shared.float()).half()
     got = moe_layer_tp(x, router, bias, up, down, shared_up, shared_down, gemm, None, top_k=_TOP_K)
     assert torch.equal(got, expected)
+
+
+def _bits(t: torch.Tensor) -> torch.Tensor:
+    return t.view({2: torch.int16, 4: torch.int32}[t.element_size()])
+
+
+def _strict_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    # Stands in for the strict GEMMs, which autocast does not touch.
+    with torch.autocast(device_type=a.device.type, enabled=False):
+        return (a.float() @ b.float()).to(a.dtype)
+
+
+def _layer_with_grads(autocast: bool) -> list[torch.Tensor]:
+    torch.manual_seed(2)
+    up = [u.bfloat16().requires_grad_() for u in _weights(_EXPERTS, _HIDDEN, _INTER)]
+    down = [d.bfloat16().requires_grad_() for d in _weights(_EXPERTS, _INTER, _HIDDEN)]
+    shared_up = torch.randn(_HIDDEN, _INTER).bfloat16().requires_grad_()
+    shared_down = torch.randn(_INTER, _HIDDEN).bfloat16().requires_grad_()
+    x = torch.randn(6, _HIDDEN).bfloat16().requires_grad_()
+    router = torch.randn(_EXPERTS, _HIDDEN, requires_grad=True)
+    bias = torch.randn(_EXPERTS) * 0.01
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+        out = moe_layer_tp(
+            x, router, bias, up, down, shared_up, shared_down, _strict_gemm, None, top_k=_TOP_K
+        )
+    out.backward(torch.randn(out.shape).bfloat16())
+    grads = [x.grad, router.grad, shared_up.grad, shared_down.grad]
+    grads += [p.grad for p in up + down if p.grad is not None]
+    return [out.detach(), *grads]
+
+
+def test_bf16_autocast_leaves_the_router_and_layer_bits_unchanged() -> None:
+    x, router = torch.randn(5, _HIDDEN).bfloat16(), torch.randn(_EXPERTS, _HIDDEN)
+    bias = torch.randn(_EXPERTS) * 0.01
+    plain = route_tokens(x, router, bias, _TOP_K, 2.5)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        cast = route_tokens(x, router, bias, _TOP_K, 2.5)
+    assert cast[1].dtype == torch.float32
+    assert torch.equal(cast[0], plain[0]) and torch.equal(cast[1], plain[1])
+
+    expected, got = _layer_with_grads(False), _layer_with_grads(True)
+    assert len(got) == len(expected) > 4
+    for a, b in zip(got, expected):
+        assert a.dtype == b.dtype and torch.equal(_bits(a), _bits(b))
