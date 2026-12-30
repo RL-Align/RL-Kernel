@@ -3,7 +3,7 @@
 """Preview positive/negative conditioning and Row 30 calibration checks."""
 
 from dataclasses import replace
-from types import SimpleNamespace
+from copy import deepcopy
 
 import pytest
 import torch
@@ -16,13 +16,16 @@ from tools.validation.models.magi2_text import CALIBRATION, REQUESTS, grade
 class TextModel(torch.nn.Module):
     def __init__(self):
         super().__init__()
+        self.layers = torch.nn.ModuleList(torch.nn.Identity() for _ in range(3))
         self.weight = torch.nn.Parameter(torch.ones(()))
 
     def forward(self, *, input_ids, attention_mask, output_hidden_states, return_dict):
         assert torch.equal(attention_mask, torch.ones_like(input_ids))
-        assert output_hidden_states and return_dict and not torch.is_grad_enabled()
+        assert not output_hidden_states and return_dict and not torch.is_grad_enabled()
         hidden = input_ids.unsqueeze(-1).expand(-1, -1, 5120).bfloat16()
-        return SimpleNamespace(hidden_states=(None, hidden, hidden + 1, hidden + 2))
+        for layer in self.layers:
+            hidden = layer(hidden) + 1
+        return hidden
 
 
 def encoder():
@@ -57,16 +60,37 @@ def refs():
     ids = torch.tensor([[1, 2]])
     feature = torch.ones(1, 2, 3, dtype=torch.bfloat16)
     candidate = TextCondition("ok", ids, torch.ones_like(ids), feature)
-    released = vars(candidate)
-    fp32 = dict(released, embedding=feature.float())
-    limit = compute_tensor_limit("text", [(key, feature, feature.float()) for key in CALIBRATION])
+    released = deepcopy(vars(candidate))
+    fp32 = dict(released, embedding=feature.float() + 0.01)
+    limit = compute_tensor_limit(
+        "text", [(key, feature, feature.float() + i / 1024) for i, key in enumerate(CALIBRATION, 1)]
+    )
     return candidate, released, fp32, limit
 
 
 def test_frozen_calibration_and_held_out_requests():
     assert len(set(CALIBRATION.values())) == 6
     assert all(REQUESTS[k] not in CALIBRATION.values() for k in ("held_positive", "held_negative"))
-    assert grade(*refs())["equal_bits"]
+    candidate, bf, fp, limit = refs()
+    assert limit.rel_l2_limit > 0
+    assert grade(candidate, bf, fp, limit)["equal_bits"]
+    candidate.embedding[0, 0, 0] += 1 / 128
+    result = grade(candidate, bf, fp, limit)
+    assert not result["equal_bits"]
+    assert 0 < result["relative_l2"] <= limit.rel_l2_limit
+
+
+def test_hook_removed_after_forward_error(monkeypatch):
+    enc = encoder()
+    layer = enc.model.layers[-3]
+
+    def fail(_x):
+        raise RuntimeError("decoder failure")
+
+    monkeypatch.setattr(enc.model.layers[-1], "forward", fail)
+    with pytest.raises(RuntimeError, match="decoder failure"):
+        enc.encode("prompt")
+    assert not layer._forward_hooks
 
 
 @pytest.mark.parametrize(

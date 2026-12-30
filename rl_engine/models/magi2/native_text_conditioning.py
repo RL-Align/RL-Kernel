@@ -78,14 +78,22 @@ class PreviewTextEncoder:
         if not ids.numel() or ids.shape != mask.shape or not mask.all():
             raise ValueError("Expected a single unpadded Preview text sequence")
         device = next(self.model.parameters()).device
-        result = self.model(
-            input_ids=ids.to(device),
-            attention_mask=mask.to(device),
-            output_hidden_states=True,
-            return_dict=True,
-        )
-        # Row 03 sets skip_layer=2. Do not return the final normalized hidden state.
-        hidden = result.hidden_states[-3].contiguous()
+        # Row 03 selects hidden_states[-3]. Retain just that decoder output
+        # instead of the full 65-state history for a 7,000-token prompt.
+        selected = []
+
+        def capture(_layer, _inputs, output):
+            selected.append(output)
+
+        with self.model.layers[-3].register_forward_hook(capture):
+            self.model(
+                input_ids=ids.to(device),
+                attention_mask=mask.to(device),
+                output_hidden_states=False,
+                return_dict=True,
+            )
+        (hidden,) = selected
+        hidden = hidden.contiguous()
         if hidden.shape != (*ids.shape, 5120) or hidden.dtype != torch.bfloat16:
             raise ValueError("Unexpected Preview text feature layout or dtype")
         if not torch.isfinite(hidden).all():
