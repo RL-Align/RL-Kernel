@@ -39,6 +39,7 @@ def make_operator_inputs(
         "linear_logp": _make_linear_logp_inputs,
         "batch_invariant_logp": _make_batch_invariant_logp_inputs,
         "rope": _make_rope_inputs,
+        "multi_axis_rope": _make_multi_axis_rope_inputs,
         "silu": _make_silu_inputs,
         "swiglu": _make_swiglu_inputs,
         "final_logit_softcap": _make_final_logit_softcap_inputs,
@@ -75,6 +76,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "linear_logp": f"{batch}x{seq}x{_normalized_dim(args)}x{vocab}",
         "batch_invariant_logp": f"{batch}x{seq}x{vocab}",
         "rope": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
+        "multi_axis_rope": f"{batch}x{seq}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}x128",
         "silu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "swiglu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "final_logit_softcap": f"{batch}x{seq}x{vocab}",
@@ -256,6 +258,25 @@ def _make_batch_invariant_logp_inputs(
     return {
         "logits": _floating_tensor((batch, seq, vocab), args, dtype, device, offset=0),
         "target_ids": _token_ids((batch, seq), vocab, args, device),
+    }
+
+
+def _make_multi_axis_rope_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    from rl_engine.models.qwen_image21.rope_3axis import build_rope_table
+
+    batch, seq = _batch_seq(args)
+    if _arg_int(args, "head_dim", DEFAULT_HEAD_DIM) != 128:
+        raise ValueError("multi_axis_rope requires head_dim=128")
+    heads = _arg_int(args, "n_heads", DEFAULT_N_HEADS)
+    row = torch.arange(seq, device="cpu", dtype=torch.int64)
+    positions = torch.stack((row % 7, (row // 127) % 4096, row % 127 - 63), dim=-1)
+    cos, sin = build_rope_table(positions, device=device)
+    return {
+        "x": _floating_tensor((batch, seq, heads, 128), args, dtype, device, offset=0),
+        "cos": cos,
+        "sin": sin,
     }
 
 
