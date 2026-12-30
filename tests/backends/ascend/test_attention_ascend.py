@@ -644,3 +644,205 @@ class TestAscendRegistryDispatch:
 
         op = kernel_registry.get_op("attn", device="npu")
         assert type(op).__name__ == "NativeAttentionOp"
+
+
+@requires_ascend
+@pytest.mark.parametrize("poison_k", [False, True])
+def test_backward_masked_nonfinite_v_does_not_propagate_nan(poison_k):
+    op = _get_op()
+    q = torch.zeros(1, 1, 1, _D, dtype=torch.bfloat16, device="npu", requires_grad=True)
+    k = torch.zeros(1, 1, 2, _D, dtype=torch.bfloat16, device="npu")
+    if poison_k:
+        k[0, 0, 1, :] = float("nan")
+    k.requires_grad_(True)
+    v = torch.ones(1, 1, 2, _D, dtype=torch.bfloat16, device="npu")
+    v[0, 0, 1, :] = float("nan")
+    v.requires_grad_(True)
+    mask = torch.tensor([[True, False]], dtype=torch.bool, device="npu")
+
+    out = op(q, k, v, causal=False, key_padding_mask=mask)
+    grad_out = torch.full_like(out, 0.5)
+    out.backward(grad_out)
+    for grad in (q.grad, k.grad, v.grad):
+        assert grad is not None and torch.isfinite(grad).all()
+    assert torch.equal(
+        v.grad[0, 0, 0].cpu().view(torch.uint16),
+        torch.full((_D,), 0.5, dtype=torch.bfloat16).view(torch.uint16),
+    )
+    assert v.grad[0, 0, 1].cpu().view(torch.uint16).eq(0).all()
+    assert k.grad[0, 0, 1].cpu().view(torch.uint16).eq(0).all()
+
+
+@requires_ascend
+def test_uncached_causal_backward_overflow_dov_no_nan(monkeypatch):
+    # Uncached backward Pass 3 (Skv=4097 > 4096): finite BF16_MAX * 4.0 overflows
+    # dOV to +Inf at causal-masked key 4095 for row 0 (visible keys 0..4094).
+    op = _get_op()
+    skv = 4097
+    bf16_max = torch.finfo(torch.bfloat16).max
+    q = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    k = torch.ones(1, 1, skv, _D, dtype=torch.bfloat16, device="npu")
+    v = torch.zeros(1, 1, skv, _D, dtype=torch.bfloat16, device="npu")
+    v[0, 0, 4095, 0] = bf16_max
+    grad_out = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    grad_out[0, 0, 0, 0] = 4.0
+
+    def run(mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_BWD", mode)
+        qc = q.detach().clone().requires_grad_(True)
+        kc = k.detach().clone().requires_grad_(True)
+        vc = v.detach().clone().requires_grad_(True)
+        out = op(qc, kc, vc, causal=True)
+        out.backward(grad_out)
+        return qc.grad.detach().cpu(), kc.grad.detach().cpu(), vc.grad.detach().cpu()
+
+    dq_cv, dk_cv, dv_cv = run("cube")
+    dq_vec, dk_vec, dv_vec = run("vector")
+    assert torch.isfinite(dq_cv[:, :, 0, :]).all()
+    assert torch.isfinite(dk_cv).all()
+    assert torch.isfinite(dv_cv).all()
+    assert torch.equal(dq_cv[:, :, 0, :].view(torch.uint16), dq_vec[:, :, 0, :].view(torch.uint16))
+    assert torch.equal(dk_cv.view(torch.uint16), dk_vec.view(torch.uint16))
+    torch.testing.assert_close(dv_cv.float(), dv_vec.float(), atol=1e-3, rtol=1e-2)
+
+
+@requires_ascend
+@pytest.mark.parametrize("poison_k", [False, True])
+@pytest.mark.parametrize("use_all_true_mask", [False, True])
+def test_backward_causal_same_tile_nonfinite_v_or_k_matches_vector(
+    monkeypatch, poison_k, use_all_true_mask
+):
+    # Same-tile causal-masked non-finite V or K must not contaminate row 0 grads.
+    op = _get_op()
+    q = torch.zeros(1, 1, 2, _D, dtype=torch.bfloat16, device="npu")
+    k = torch.zeros(1, 1, 2, _D, dtype=torch.bfloat16, device="npu")
+    if poison_k:
+        k[0, 0, 1, :] = float("nan")
+    v = torch.ones(1, 1, 2, _D, dtype=torch.bfloat16, device="npu")
+    if not poison_k:
+        v[0, 0, 1, :] = float("nan")
+    mask = torch.ones(1, 2, dtype=torch.bool, device="npu") if use_all_true_mask else None
+    grad_out = torch.zeros(1, 1, 2, _D, dtype=torch.bfloat16, device="npu")
+    grad_out[0, 0, 0, :] = 0.5
+
+    def run(mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_BWD", mode)
+        qc = q.detach().clone().requires_grad_(True)
+        kc = k.detach().clone().requires_grad_(True)
+        vc = v.detach().clone().requires_grad_(True)
+        out = op(qc, kc, vc, causal=True, key_padding_mask=mask)
+        out.backward(grad_out)
+        return qc.grad.detach().cpu(), kc.grad.detach().cpu(), vc.grad.detach().cpu()
+
+    dq_cv, dk_cv, dv_cv = run("cube")
+    dq_vec, dk_vec, dv_vec = run("vector")
+    assert torch.isfinite(dq_cv[0, 0, 0]).all()
+    if not poison_k:
+        assert torch.isfinite(dv_cv[0, 0, 0]).all()
+    for cv_t, vec_t in ((dq_cv, dq_vec), (dk_cv, dk_vec), (dv_cv, dv_vec)):
+        assert torch.equal(torch.isnan(cv_t), torch.isnan(vec_t))
+        valid = ~torch.isnan(vec_t)
+        assert torch.equal(cv_t[valid].view(torch.uint16), vec_t[valid].view(torch.uint16))
+
+
+@requires_ascend
+@pytest.mark.parametrize("pollute", ["v", "do"])
+@pytest.mark.parametrize("order", ["ab", "ba"])
+def test_backward_mixed_batch_nonfinite_preserves_clean_request_bitwise(
+    monkeypatch, pollute, order
+):
+    # A non-finite V or dO in request B must not switch clean request A from Cube to Vector.
+    op = _get_op()
+    qa = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    ka = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    va = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    va[0, 0, :, 0] = (
+        torch.tensor([129, 260, 388], dtype=torch.float32, device="npu").to(torch.bfloat16) / 256.0
+    )
+    doa = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    doa[0, 0, 2, 0] = 1.0
+    doa[0, 0, 0, 1] = 0.5
+
+    qb = qa.clone()
+    kb = ka.clone()
+    vb = va.clone()
+    dob = doa.clone()
+    if pollute == "v":
+        vb[0, 0, 2, 0] = float("nan")
+    else:
+        dob[0, 0, 2, 0] = float("nan")
+
+    def run(q_in, k_in, v_in, do_in, mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_BWD", mode)
+        qc = q_in.detach().clone().requires_grad_(True)
+        kc = k_in.detach().clone().requires_grad_(True)
+        vc = v_in.detach().clone().requires_grad_(True)
+        out = op(qc, kc, vc, causal=True)
+        out.backward(do_in)
+        return qc.grad.detach().cpu(), kc.grad.detach().cpu(), vc.grad.detach().cpu()
+
+    dqa_cube, dka_cube, dva_cube = run(qa, ka, va, doa, "cube")
+    dqb_vec, dkb_vec, dvb_vec = run(qb, kb, vb, dob, "vector")
+
+    if order == "ab":
+        q_mix = torch.cat([qa, qb], dim=0)
+        k_mix = torch.cat([ka, kb], dim=0)
+        v_mix = torch.cat([va, vb], dim=0)
+        do_mix = torch.cat([doa, dob], dim=0)
+        idx_a, idx_b = 0, 1
+    else:
+        q_mix = torch.cat([qb, qa], dim=0)
+        k_mix = torch.cat([kb, ka], dim=0)
+        v_mix = torch.cat([vb, va], dim=0)
+        do_mix = torch.cat([dob, doa], dim=0)
+        idx_a, idx_b = 1, 0
+
+    dq_m, dk_m, dv_m = run(q_mix, k_mix, v_mix, do_mix, "cube")
+    for got, ref in (
+        (dq_m[idx_a : idx_a + 1], dqa_cube),
+        (dk_m[idx_a : idx_a + 1], dka_cube),
+        (dv_m[idx_a : idx_a + 1], dva_cube),
+    ):
+        assert torch.equal(got.view(torch.uint16), ref.view(torch.uint16))
+
+    for got, ref in (
+        (dq_m[idx_b : idx_b + 1], dqb_vec),
+        (dk_m[idx_b : idx_b + 1], dkb_vec),
+        (dv_m[idx_b : idx_b + 1], dvb_vec),
+    ):
+        assert torch.equal(torch.isnan(got), torch.isnan(ref))
+        valid = ~torch.isnan(ref)
+        assert torch.equal(got[valid].view(torch.uint16), ref[valid].view(torch.uint16))
+
+
+@requires_ascend
+@pytest.mark.parametrize("causal", [True, False])
+def test_backward_flt_max_grad_out_no_nan(monkeypatch, causal):
+    # Finite FP32 grad_out=FLT_MAX overflows BF16 RNE split to Inf; per-(b, hkv) scan
+    # must route to Vector fallback for both causal=True and causal=False without NaN.
+    op = _get_op()
+    q = torch.zeros(1, 1, 1, _D, dtype=torch.bfloat16, device="npu")
+    k = torch.zeros(1, 1, 1, _D, dtype=torch.bfloat16, device="npu")
+    v = torch.zeros(1, 1, 1, _D, dtype=torch.bfloat16, device="npu")
+    grad_out = torch.zeros(1, 1, 1, _D, dtype=torch.float32, device="npu")
+    grad_out[0, 0, 0, 0] = torch.finfo(torch.float32).max
+
+    def run(mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_BWD", mode)
+        qc = q.detach().clone().requires_grad_(True)
+        kc = k.detach().clone().requires_grad_(True)
+        vc = v.detach().clone().requires_grad_(True)
+        out = op.forward_fp32(qc, kc, vc, causal=causal)
+        out.backward(grad_out)
+        return qc.grad.detach().cpu(), kc.grad.detach().cpu(), vc.grad.detach().cpu()
+
+    dq_cv, dk_cv, dv_cv = run("cube")
+    dq_vec, dk_vec, dv_vec = run("vector")
+    zeros = torch.zeros_like(dq_cv)
+    assert torch.equal(dq_cv.view(torch.uint16), zeros.view(torch.uint16))
+    assert torch.equal(dk_cv.view(torch.uint16), zeros.view(torch.uint16))
+    assert not torch.isnan(dv_cv).any()
+    assert torch.equal(dv_cv[..., 1:].view(torch.uint16), zeros[..., 1:].view(torch.uint16))
+    assert torch.equal(dq_cv.view(torch.uint16), dq_vec.view(torch.uint16))
+    assert torch.equal(dk_cv.view(torch.uint16), dk_vec.view(torch.uint16))
+    assert torch.equal(dv_cv.view(torch.uint16), dv_vec.view(torch.uint16))
