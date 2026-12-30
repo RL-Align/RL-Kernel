@@ -144,6 +144,21 @@ _ROCM_NVCC_FLAGS_WITH_SEPARATE_VALUE = {
 }
 
 
+# PyTorch accepts these named aliases in TORCH_CUDA_ARCH_LIST; expand each to
+# the majors it covers so the gating matches torch's own arch parser (else e.g.
+# ``8.6;Hopper`` would drop the Hopper part and omit the RoPE source).
+_NAMED_CUDA_ARCH_MAJORS: dict[str, set[int]] = {
+    "maxwell": {5},
+    "pascal": {6},
+    "volta": {7},
+    "turing": {7},
+    "ampere": {8},
+    "ada": {8},
+    "hopper": {9},
+    "blackwell": {10, 12},
+}
+
+
 def _target_cuda_arch_majors(cc_major: int) -> set[int]:
     """Architecture majors selected by TORCH_CUDA_ARCH_LIST, else the build host."""
     arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
@@ -151,7 +166,12 @@ def _target_cuda_arch_majors(cc_major: int) -> set[int]:
         return {cc_major}
     majors: set[int] = set()
     for entry in arch_list.replace(";", " ").split():
-        base = entry.split("+")[0].strip().rstrip("aA")
+        raw = entry.split("+")[0].strip()
+        named = _NAMED_CUDA_ARCH_MAJORS.get(raw.lower())
+        if named is not None:
+            majors |= named
+            continue
+        base = raw.rstrip("aA")
         if "." in base:
             try:
                 majors.add(int(base.split(".")[0]))
