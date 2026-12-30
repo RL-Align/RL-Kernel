@@ -113,6 +113,11 @@ $ENGINE_PYTHON $kernels join --set $OUT/set --errors $OUT/kernels.json --b200 $B
 [`native-errors.json`](https://github.com/Andzy324/RL-Kernel/blob/f29f55d2df6e7583adb6175ca84c1633c90326f9/evidence/vace/native-errors.json),
 which `join` checks by its SHA-256.
 
+The replay of the blocks needs `recipe-seed42.capture.json`, which `capture` writes and the published
+set does not have, and flash must repeat the captured outputs exactly, which another card need not
+do. On the published set or on another card, `measure --without-blocks` measures velocity and hints
+of all three fixtures. `merge` and `join` do not take such a result yet.
+
 No command replaces an existing output. For the runs that stored their tensors, `finish` computes the
 velocity differences between the arms again from those tensors, and stops if they differ. It also
 stops if the recipe's sampler or trainer step does not repeat the recorded log-probabilities exactly.
@@ -162,12 +167,14 @@ limits, from different runs:
 | NVIDIA B200 | [Andzy324](https://github.com/Andzy324/RL-Kernel/tree/f29f55d2df6e7583adb6175ca84c1633c90326f9/evidence/vace) | the two blocks | 1 for each kernel |
 
 `rl_engine/validation/models/vace_native_kernels.json` has the largest error of each tensor, card and
-kernel, and the SHA-256 of each source. The file from the B200 does not name its card; the name comes
-from the RFC. Velocity and hints have no data from the B200, and `no_data` in the limits says so.
+kernel, and the SHA-256 of each source. The file from the B200 does not name its card, and
+its README says that it "cannot certify hardware-specific limits"; the name of the card, and the use
+of the values for its limits, come from the RFC. Velocity and hints have no data from the B200, and
+`no_data` in the limits says so.
 
 | Limits, relative L2 | Without adapter | With adapter |
 | --- | --- | --- |
-| Velocity | 0.0954 | 0.0934 |
+| Velocity | 0.0954 | 0.0933 |
 | Hints | 0.0245 to 0.0965 | 0.0248 to 0.0984 |
 | Block outputs | 0.0062 to 0.0093 | 0.0063 to 0.0095 |
 | Block input gradients | 0.0084 to 0.0172 | 0.0090 to 0.0161 |
@@ -178,7 +185,9 @@ these two cards, with the recorded versions and any of the three kernels for BF1
 come from one card. It refuses other cards, and velocity and hints on the B200. It does not check
 the driver of a B200, because the source does not state it.
 
-The next table counts how often a wrong result is refused. Each refused result fails the relative L2.
+The next table counts how often a wrong result is refused. Each refused result fails the relative
+L2, but for 9 of the 21 hint tensors in the row of one step of each fixture: these fail only the
+error over RMS.
 The errors are in `controls` and `other_step` in `report` of `metrics.json`. Those of the missing
 adapter come from the stored tensors of the arms with and without it. The 72 places are 36 steps in
 two CFG branches.
@@ -201,6 +210,12 @@ must include hints and blocks, not velocity alone.
 The hints and blocks do not show the last two rows either: the hints are recorded before the scale,
 and the block replays do not contain the scaled addition. Row 05 of the RFC is to test that
 addition. Another scale as *declared input* is refused by the comparison of `hint_scales`.
+
+**A correct result can fail the error over RMS of a block tensor.** Moving only the largest element
+of a stored BF16 tensor by one BF16 step puts 8 of the 636 block tensors, counted at each step with
+and without the adapter, above this limit. Before the errors were joined it was 14. A row that meets
+this case reports it: only the error over RMS fails, in one element, and the relative L2 is within
+its limit. The comparison makes no exception.
 
 **Held-out runs stay within the limits.** The limits over RMS were built again without one kernel of
 one card, without one kernel on both cards, and without one card. None of the errors left out was
