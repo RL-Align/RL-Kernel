@@ -4,13 +4,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 
 import pytest
+import torch
 
 from rl_engine.models.vidu_s3 import streaming as S
 from rl_engine.models.vidu_s3.joint_attention import JointAttention
+from rl_engine.reference.vidu_s3 import ops
 from rl_engine.reference.vidu_s3.block import GOLDEN, Kernels
 from rl_engine.reference.vidu_s3.ops import moe as golden_moe
 from rl_engine.validation.models import vidu_s3_operator_trace as T
@@ -95,6 +98,31 @@ def test_golden_run_is_marked_golden_and_strict_profile_with_joint_slot_flags_fa
     assert [r.provenance for r in bypass.records] == ["fallback"]
     assert "fell back" in T.check_profile(bypass.records)[0]
     assert kernels.trace is trace
+
+
+@pytest.mark.parametrize("claimed", ["fa4", "sage"])
+def test_a_backend_label_cannot_contradict_the_callable(claimed):
+    cfg, fx, inputs = _setup("avatar-mini", chunks=2)
+    for kernels in (_strict_kernels(cfg), GOLDEN):  # golden JointAttention, golden attention
+        traced = T.trace_kernels(kernels, T.OperatorTrace("x"), attention_backend=claimed)
+        with pytest.raises(T.TraceError, match="runs eager"):
+            S.rollout(fx, inputs, kernels=traced)
+    fa4 = JointAttention.for_numerics(cfg.numerics)  # reports its own backend
+    trace = T.OperatorTrace("x")
+    traced = T.trace_kernels(Kernels(joint_attention=fa4), trace)
+    q = torch.zeros(2, 2, 128)
+    with contextlib.suppress(Exception):  # refuses CPU tensors after the record is made
+        traced.joint_attention(q, [("video", q, q)])
+    assert [r.attention_backend for r in trace.records] == ["fa4"]
+
+
+def test_a_backend_label_names_a_callable_that_does_not_say():
+    fn = Kernels(attention=lambda q, k, v: ops.attention(q, k, v))
+    q = torch.zeros(2, 2, 128, dtype=torch.bfloat16)
+    for label, want in (("sage", "sage"), (None, "other")):
+        trace = T.OperatorTrace("x")
+        T.trace_kernels(fn, trace, attention_backend=label).attention(q, q, q)
+        assert [r.attention_backend for r in trace.records] == [want]
 
 
 def test_strict_profile_rejects_sage_and_quantised_backends():

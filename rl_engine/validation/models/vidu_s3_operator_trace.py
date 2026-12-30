@@ -186,8 +186,9 @@ def trace_kernels(
 ) -> Kernels:
     """Wrap ``kernels`` so every call is recorded and forwarded unchanged.
 
-    ``attention_backend`` names the backend of a strict attention slot when it cannot
-    be read from the callable (one of :data:`ATTENTION_BACKENDS`); ``labels`` overrides
+    ``attention_backend`` names the backend of an attention slot whose callable does not
+    say it (one of :data:`ATTENTION_BACKENDS`); a value that contradicts a callable which
+    does (:class:`JointAttention`, the golden attention) is refused. ``labels`` overrides
     an operator's implementation id by slot name.
     """
     labels = labels or {}
@@ -204,14 +205,15 @@ def trace_kernels(
         return "strict"
 
     def backend_of(fn: Any) -> str:
-        if attention_backend is not None:
-            return attention_backend
-        b = getattr(fn, "backend", None)
-        if b == "golden":
-            return "eager"
-        if b in ATTENTION_BACKENDS:
-            return str(b)
-        return "eager" if fn is ops.attention else "other"
+        b = "golden" if fn is ops.attention else getattr(fn, "backend", None)
+        known = "eager" if b == "golden" else str(b) if b in ATTENTION_BACKENDS else None
+        if known is None:
+            return attention_backend or "other"
+        if attention_backend not in (None, known):
+            raise TraceError(
+                f"attention_backend={attention_backend!r}, but {implementation_id(fn)} runs {known}"
+            )
+        return known
 
     def wrap_attention(fn: Callable[..., Tensor]) -> Callable[..., Tensor]:
         def call(q: Tensor, k: Tensor, v: Tensor) -> Tensor:

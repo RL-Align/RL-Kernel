@@ -34,7 +34,8 @@ import torch  # noqa: E402
 from benchmarks.vidu_s3._gate import Gate, parse_args  # noqa: E402
 from benchmarks.vidu_s3.cuda_graph_gate import pro_config, strict_kernels  # noqa: E402
 from rl_engine.models.vidu_s3 import streaming as S  # noqa: E402
-from rl_engine.reference.vidu_s3.block import GOLDEN  # noqa: E402
+from rl_engine.reference.vidu_s3 import ops  # noqa: E402
+from rl_engine.reference.vidu_s3.block import GOLDEN, Kernels  # noqa: E402
 from rl_engine.validation.models import vidu_s3_operator_trace as T  # noqa: E402
 from rl_engine.validation.models.vidu_s3_trajectory import first_drift  # noqa: E402
 
@@ -58,7 +59,7 @@ def variant_section(gate: Gate, variant: str, chunks: int) -> dict[str, Any]:
     def run(trace: T.OperatorTrace | None):
         kernels = strict_kernels(cfg, moe=moe, gate=gate)
         if trace is not None:
-            kernels = T.trace_kernels(kernels, trace, top_k=cfg.top_k, attention_backend="fa4")
+            kernels = T.trace_kernels(kernels, trace, top_k=cfg.top_k)
         with S.deterministic_algorithms():
             return S.rollout(fx, inputs, kernels=kernels)
 
@@ -126,7 +127,8 @@ def golden_section(gate: Gate) -> None:
         calls=len(tr.records),
     )
     sage = T.OperatorTrace("avatar-mini")
-    kernels = T.trace_kernels(GOLDEN, sage, attention_backend="sage")
+    sage_kernels = Kernels(attention=lambda q, k, v: ops.attention(q, k, v))  # stands in for Sage
+    kernels = T.trace_kernels(sage_kernels, sage, attention_backend="sage")
     q = torch.zeros(2, 2, 128, dtype=torch.bfloat16, device="cuda")
     kernels.attention(q, q, q)
     gate.flag(
