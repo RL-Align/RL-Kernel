@@ -314,6 +314,49 @@ class TestCudaBackward:
         again = self._grads(ours, (x, w, table), grad)
         assert all(torch.equal(a, b) for a, b in zip(got, again))
 
+    @pytest.mark.parametrize("modulated", [True, False])
+    def test_a_frozen_weight_and_table_get_no_gradient_and_dx_is_unchanged(
+        self, modulated, monkeypatch
+    ):
+        """Under LoRA the norm weight and the AdaLN table are frozen: the backward returns the
+        full backward's ``dx`` alone and never builds the sorted segment tiles."""
+
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import rmsnorm as rn
+
+        g = torch.Generator(device="cpu").manual_seed(15)
+        w = (torch.rand(5376, generator=g) + 0.5).bfloat16().cuda()
+        table = (torch.randn(9, 2 * 5376, generator=g) * 0.5).bfloat16().cuda()
+        ti, tags = h3_packed_layout(1031, 3, seed=15)
+        index = ti * 3 + tags
+        x = _x((2, 1031, 5376), seed=15)
+        grad = _x((2, 1031, 5376), seed=16, scale=1.0)
+        op = _cuda_op()
+
+        def grads(frozen):
+            leaves = [x.detach().clone().requires_grad_(True)]
+            leaves += [t.detach().clone().requires_grad_(not frozen) for t in (w, table)]
+            if modulated:
+                shift, scale = leaves[2].chunk(2, dim=-1)
+                out = op.forward_modulated(leaves[0], leaves[1], shift, scale, index)
+            else:
+                out = op(leaves[0], leaves[1])
+            returned = out.grad_fn.apply(grad)
+            out.backward(grad)
+            return returned, leaves
+
+        full_returned, full = grads(False)
+        assert full[1].grad is not None
+
+        def no_tiles(*_a, **_k):
+            raise AssertionError("frozen weight and table need no segment tiles")
+
+        monkeypatch.setattr(rn, "_segment_tiles", no_tiles)
+        returned, frozen = grads(True)
+        assert all(r is None for r in returned[1:])
+        assert torch.equal(returned[0], full_returned[0])
+        assert torch.equal(frozen[0].grad, full[0].grad)
+        assert frozen[1].grad is None and frozen[2].grad is None
+
     @pytest.mark.parametrize("seq", [257, 1024, 4097])
     def test_modulated_gradients_meet_contract_against_golden(self, seq):
         # Against forward_modulated_fp32 before it stored norm(x) and 1 + scale

@@ -58,9 +58,16 @@ against a different graph.
 
 ## Today's One-Block Result
 
-On block 0 (tiny layout, H100) the trace reports 17 calls and 9 non-`row` nodes: 7
-`interim` (O, gate-up and down GEMMs, QK norm, attention, SwiGLU, ...) and 2 `reference`
-(RoPE of Q and K). That list is exactly the work the unclaimed and claimed rows still owe;
+On block 0 (tiny layout), in a run where attention **and** the three GEMM rows all ran their
+interim operators (attention without `H3FullAttentionOp` or with `CandidateOps(attention="interim")`,
+and the GEMMs off SM90 or with `CandidateOps(gemm_rows="interim")`) and the CUDA Q/K RMSNorm row
+loaded (this is a conditional example, not a fixed backend), the trace reports 17 calls and 5
+non-`row` nodes, all `interim` (O, gate-up and down GEMMs, attention, SwiGLU); the two MM-RoPE
+nodes are `row`. Where `H3FullAttentionOp` runs, attention is `row`, and on SM90 with the GEMM
+rows so are the three GEMMs: down to 1 non-`row` node (SwiGLU). Where the CUDA Q/K row does not
+load, `bindings(ops)` reports `q_norm` and `k_norm` as `reference` (`NativeH3QKRMSNormOp`), two
+more non-`row` nodes in either count (7 and 3). The trace records what the run bound
+(`h3_block.bindings(ops)`). Its non-`row` list is exactly the work the unclaimed and claimed rows still owe;
 `h3_operator_trace.py verify --block 0` exits non-zero until it is empty. The block hook
 only sees node names, so every call also reports its accumulator, split policy and fallback
 state as not observed; `--allow row interim reference --allow-unobserved` checks the

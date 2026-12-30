@@ -53,12 +53,18 @@ def _repeat_positions(index: torch.Tensor, rows: int) -> torch.Tensor:
     states the same contract instead of letting floor division build a shorter position list.
     """
 
+    _check_repeats(index, rows)
+    return index.repeat(rows // index.shape[0])
+
+
+def _check_repeats(index: torch.Tensor, rows: int) -> None:
+    """Refuse a row count that is not a whole number of repeats of ``index``."""
+
     if index.numel() == 0 or rows % index.shape[0] != 0:
         raise ValueError(
             f"{rows} flattened rows are not a whole number of repeats of an index of "
             f"length {index.shape[0]}"
         )
-    return index.repeat(rows // index.shape[0])
 
 
 class _H3AdaLNRowGatherCuda(torch.autograd.Function):

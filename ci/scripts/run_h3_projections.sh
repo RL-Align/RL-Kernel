@@ -6,6 +6,12 @@ cd "$repo_root"
 mode="${1:-smoke}"
 case "$mode" in smoke|full|replay|tasks|tasks-replay) ;; *) echo 'Expected smoke, full, replay, tasks or tasks-replay' >&2; exit 2 ;; esac
 : "${H3_EVIDENCE_DIR:?Set H3_EVIDENCE_DIR to the local evidence directory}"
+# Replays compare against an earlier run's report; check before any GPU work.
+case "$mode" in replay) baseline=full.json ;; tasks-replay) baseline=tasks.json ;; *) baseline= ;; esac
+if [[ -n "$baseline" && ! -f "$H3_EVIDENCE_DIR/$baseline" ]]; then
+    echo "$mode needs $H3_EVIDENCE_DIR/$baseline from an earlier ${baseline%.json} run; see docs/operators/h3-projections.md" >&2
+    exit 2
+fi
 mkdir -p "$H3_EVIDENCE_DIR"
 export TRITON_CACHE_DIR="$H3_EVIDENCE_DIR/cache-$mode"
 export OMP_NUM_THREADS=1

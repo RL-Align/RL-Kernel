@@ -14,9 +14,9 @@ from __future__ import annotations
 import pytest
 import torch
 
+from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm as bg
 from rl_engine.backends.cuda.model_specific.minimax_h3 import fixed_fp32_gemm as fx
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
-from rl_engine.backends.shared.triton.gemm import h3_projection as g
 
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -101,7 +101,8 @@ def _fixed_kernel_calls(fn) -> int:
 
 def test_each_tensor_parallel_projection_uses_its_rows_kernel():
     assert par.CONTRACT == "h3-parallel-v2"
-    assert par.KERNELS == {"projection": g.gemm, "fixed": fx.gemm}
+    # the rows' launches behind h3-base-gemm-v1 (quack where it gives their bytes)
+    assert par.KERNELS == {"projection": bg.projection, "fixed": bg.gemm}
     import inspect
 
     from rl_engine.validation.models import h3_sglang_rollout, h3_tp
@@ -109,7 +110,7 @@ def test_each_tensor_parallel_projection_uses_its_rows_kernel():
     # the call itself, not its text: a comment or a reformat neither passes nor breaks this
     assert _fixed_kernel_calls(h3_tp.run_tp_block_rows) == 1  # gate/up; Q/K/V keep projection
     assert _fixed_kernel_calls(h3_sglang_rollout._canonical) >= 1
-    assert inspect.signature(par._units_partial).parameters["kernel"].default is fx.gemm
+    assert inspect.signature(par._units_partial).parameters["kernel"].default is bg.gemm
 
 
 @needs_gpu
@@ -209,7 +210,7 @@ def test_crosscheck_diff_compares_bytes_and_flags_non_finite():
 def test_an_unknown_kernel_name_raises():
     with pytest.raises(ValueError, match="unknown kernel 'fixd'"):
         par.kernel_of("fixd")
-    assert par.kernel_of("fixed") is fx.gemm and par.kernel_of("projection") is g.gemm
+    assert par.kernel_of("fixed") is bg.gemm and par.kernel_of("projection") is bg.projection
 
 
 @needs_gpu
