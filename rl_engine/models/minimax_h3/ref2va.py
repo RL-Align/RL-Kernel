@@ -477,87 +477,39 @@ def build_ref2va_layout(
         raise ValueError("ref2va needs at least one reference block")
     text_token_tags = pl.check_text_token_tags(text_token_tags)
     target = pl.target_geometry(height, width, num_frames)
-    num_latent_frames, num_audio_latents = target["num_latent_frames"], target["num_audio_latents"]
-    latent_height, latent_width = target["latent_height"], target["latent_width"]
-    _, patch_h, patch_w = pl.PATCH_SIZE
+    _, target_width_grid = pl.frame_position_grid(target["latent_height"], target["latent_width"])
     channels = pl.AUDIO_CHANNELS
-
-    def video_rows(b: ReferenceBlock) -> int:
-        return b.latent_frames * (b.latent_height // patch_h) * (b.latent_width // patch_w)
-
     for b in blocks:
         if b.audio_rows % channels:
             raise ValueError(f"soundtrack rows {b.audio_rows} are not {channels}-channel major")
-    num_text = int(text_token_tags.shape[0])
-    num_target_video = num_latent_frames * (latent_height // patch_h) * (latent_width // patch_w)
-    num_target_audio = num_audio_latents * channels
-    num_ref_video = sum(video_rows(b) for b in blocks)
-    num_ref_audio = sum(b.audio_rows for b in blocks)
-    sequence_length = num_text + num_ref_video + num_ref_audio + num_target_audio + num_target_video
 
-    position_ids = torch.zeros(sequence_length, 3, dtype=torch.float64)
-    position_ids[:num_text, 0] = torch.arange(num_text, dtype=torch.float64)
-    target_frame_grid, target_width_grid = pl.frame_position_grid(latent_height, latent_width)
-
-    video_indices: list[torch.Tensor] = []
-    audio_indices: list[torch.Tensor] = []
-    cursor = num_text
-    rotary_time = float(num_text)
+    conditions: list[tuple[str, torch.Tensor]] = []
+    rotary_time = float(text_token_tags.shape[0])
     for b in blocks:
+        latents = b.audio_rows // channels
         if b.kind == "image":
-            rows = slice(cursor, cursor + video_rows(b))
-            cursor = rows.stop
-            video_indices.append(torch.arange(rows.start, rows.stop))
             frame_grid, _ = pl.frame_position_grid(b.latent_height, b.latent_width)
-            position_ids[rows, 0] = rotary_time
-            position_ids[rows, 1:] = frame_grid
+            conditions.append(("video", pl.video_positions([rotary_time], frame_grid)))
             rotary_time += 1.0  # one integer slot, not a latent frame's 5/3 units
         elif b.kind == "audio":
-            latents = b.audio_rows // channels
-            rows = slice(cursor, cursor + b.audio_rows)
-            cursor = rows.stop
-            audio_indices.append(torch.arange(rows.start, rows.stop))
-            pl.fill_audio_positions(position_ids, rows, latents, rotary_time, target_width_grid)
+            positions = pl.audio_positions(latents, rotary_time, target_width_grid)
+            conditions.append(("audio", positions))
             rotary_time += float(latents)
         elif b.kind == "video":
-            latents = b.audio_rows // channels
-            audio_rows = slice(cursor, cursor + b.audio_rows)
-            vrows = slice(audio_rows.stop, audio_rows.stop + video_rows(b))
-            cursor = vrows.stop
-            audio_indices.append(torch.arange(audio_rows.start, audio_rows.stop))
-            video_indices.append(torch.arange(vrows.start, vrows.stop))
             frame_grid, width_grid = pl.frame_position_grid(b.latent_height, b.latent_width)
-            pl.fill_audio_positions(position_ids, audio_rows, latents, rotary_time, width_grid)
-            frame_time = pl.temporal_position_grid(b.latent_frames, rotary_time)
-            position_ids[vrows, 0] = frame_time.repeat_interleave(frame_grid.shape[0])
-            position_ids[vrows, 1:] = frame_grid.repeat(b.latent_frames, 1)
+            times = pl.temporal_position_grid(b.latent_frames, rotary_time)
+            conditions.append(("audio", pl.audio_positions(latents, rotary_time, width_grid)))
+            conditions.append(("video", pl.video_positions(times, frame_grid)))
             rotary_time += max(float(latents), pl.video_span(b.latent_frames, span_summation))
         else:
             raise ValueError(f"unknown reference kind {b.kind!r}")
-
-    audio_start = cursor
-    video_start = audio_start + num_target_audio
-    pl.fill_audio_positions(
-        position_ids,
-        slice(audio_start, video_start),
-        num_audio_latents,
-        rotary_time,
-        target_width_grid,
-    )
-    frame_time = pl.temporal_position_grid(num_latent_frames, rotary_time)
-    position_ids[video_start:, 0] = frame_time.repeat_interleave(target_frame_grid.shape[0])
-    position_ids[video_start:, 1:] = target_frame_grid.repeat(num_latent_frames, 1)
-
-    return pl.build_layout(
+    return pl.assemble_layout(
         workflow=WORKFLOW,
         text_token_tags=text_token_tags,
-        position_ids=position_ids,
-        video_indices=torch.cat(video_indices + [torch.arange(video_start, sequence_length)]),
-        audio_indices=torch.cat(audio_indices + [torch.arange(audio_start, video_start)]),
-        num_condition_video_rows=num_ref_video,
-        num_condition_audio_rows=num_ref_audio,
+        conditions=conditions,
+        target=target,
+        rotary_time=rotary_time,
         geometry={
-            **target,
             "reference_blocks": [b.to_dict() for b in blocks],
             "span_summation": span_summation,
         },
@@ -580,14 +532,10 @@ def ref2va_initial_rows(
 
     if layout.variant != "Ref2VA":
         raise pl.VariantMismatch(f"{layout.variant} layout handed to the Ref2VA row builder")
-    condition_rows = pl.pack_condition_rows(condition_latents, generator=generator, device=device)
-    if condition_rows.shape[0] != layout.num_condition_video_rows:
-        raise ValueError(
-            f"layout reserved {layout.num_condition_video_rows} reference video rows, the latents "
-            f"pack into {condition_rows.shape[0]}"
-        )
-    target_video, target_audio = pl.draw_generated_rows(
-        layout.geometry,
+    video, target_audio = pl.draw_initial_rows(
+        layout,
+        condition_latents,
+        "layout reserved {} reference video rows, the latents pack into {}",
         generator=generator,
         device=device,
         latent_channels=latent_channels,
@@ -599,7 +547,6 @@ def ref2va_initial_rows(
             f"layout reserved {layout.num_condition_audio_rows} reference audio rows, the "
             f"soundtracks pack into {reference_audio}"
         )
-    video = torch.cat([condition_rows, target_video]) if condition_rows.numel() else target_video
     audio = torch.cat([rows.to(device) for rows in audio_condition_latents] + [target_audio])
     return video, audio
 

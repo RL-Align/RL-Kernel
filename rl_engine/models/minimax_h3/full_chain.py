@@ -1086,7 +1086,7 @@ def _record_media(
 
 def _fl2va_front(
     request: FL2VARequest, components: ChainComponents, rec: ChainRecorder
-) -> tuple[TextConditions, pl.PackedLayout, list[tuple[str, torch.Tensor]], dict[str, Any]]:
+) -> tuple[TextConditions, pl.PackedLayout, list[torch.Tensor], list[torch.Tensor]]:
     from rl_engine.models.minimax_h3 import fl2va
 
     raw = [
@@ -1119,13 +1119,12 @@ def _fl2va_front(
         anchors=prepared.anchors,
         workflow=request.workflow,
     )
-    inputs = {f"condition_latents.{i}": tensor_digest(z) for i, z in enumerate(condition_latents)}
-    return text, layout, [("video", z) for z in condition_latents], inputs
+    return text, layout, condition_latents, []
 
 
 def _ref2va_front(
     request: Ref2VARequest, components: ChainComponents, rec: ChainRecorder
-) -> tuple[TextConditions, pl.PackedLayout, list[tuple[str, torch.Tensor]], dict[str, Any]]:
+) -> tuple[TextConditions, pl.PackedLayout, list[torch.Tensor], list[torch.Tensor]]:
     from rl_engine.models.minimax_h3 import ref2va
 
     kinds = ref2va.validate_references(request.references)
@@ -1179,10 +1178,7 @@ def _ref2va_front(
         num_frames=prepared.num_frames,
         span_summation=request.span_summation,
     )
-    inputs = {f"condition_latents.{i}": tensor_digest(z) for i, z in enumerate(condition_latents)}
-    inputs.update({f"audio_rows.{i}": tensor_digest(r) for i, r in enumerate(audio_rows)})
-    conditions = [("video", z) for z in condition_latents] + [("audio", r) for r in audio_rows]
-    return text, layout, conditions, inputs
+    return text, layout, condition_latents, audio_rows
 
 
 def _ref_visual(ref: Any) -> Any:
@@ -1330,20 +1326,25 @@ def run_chain(
     rec = ChainRecorder(keep_tensors=keep_tensors, inject=inject, text_source=text_source)
     if isinstance(request, FL2VARequest):
         variant = "FL2VA"
-        text, layout, conditions, layout_inputs = _fl2va_front(request, components, rec)
+        text, layout, visual, soundtracks = _fl2va_front(request, components, rec)
     elif isinstance(request, Ref2VARequest):
         variant = "Ref2VA"
-        text, layout, conditions, layout_inputs = _ref2va_front(request, components, rec)
+        text, layout, visual, soundtracks = _ref2va_front(request, components, rec)
     else:
         raise TypeError(f"unsupported request type {type(request).__name__}")
     denoiser = components.denoiser
     # H16: an FL2VA layout never meets transformer_ref weights, nor Ref2VA transformer/ ones.
     pl.check_pipeline_identity(layout, transformer_variant=denoiser.variant)
 
-    layout_inputs = dict(layout_inputs)
-    layout_inputs["prompt_embeds"] = tensor_digest(text.prompt_embeds)
-    layout_inputs["text_token_tags"] = tensor_digest(text.text_token_tags)
-    layout_art = pl.layout_artifact(layout, inputs=layout_inputs)
+    layout_inputs = {
+        "prompt_embeds": text.prompt_embeds,
+        "text_token_tags": text.text_token_tags,
+        **{f"condition_latents.{i}": z for i, z in enumerate(visual)},
+        **{f"audio_rows.{i}": r for i, r in enumerate(soundtracks)},
+    }
+    layout_art = pl.layout_artifact(
+        layout, inputs={name: tensor_digest(t) for name, t in layout_inputs.items()}
+    )
     rec.record(
         "packed_layout",
         [("layout_artifact", layout_art["artifact_sha256"])]
@@ -1364,17 +1365,13 @@ def run_chain(
         from rl_engine.models.minimax_h3 import fl2va
 
         video_rows, audio_rows = fl2va.fl2va_initial_rows(
-            layout, [z for _, z in conditions], generator=generator, device=device
+            layout, visual, generator=generator, device=device
         )
     else:
         from rl_engine.models.minimax_h3 import ref2va
 
         video_rows, audio_rows = ref2va.ref2va_initial_rows(
-            layout,
-            [z for kind, z in conditions if kind == "video"],
-            [r for kind, r in conditions if kind == "audio"],
-            generator=generator,
-            device=device,
+            layout, visual, soundtracks, generator=generator, device=device
         )
     video_rows = rec.apply("initial_rows", "video_rows", video_rows, 0)
     audio_rows = rec.apply("initial_rows", "audio_rows", audio_rows, 0)

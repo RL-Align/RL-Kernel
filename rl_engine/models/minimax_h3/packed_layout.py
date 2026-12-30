@@ -497,6 +497,67 @@ def build_layout(
     return layout
 
 
+def audio_positions(
+    num_audio_latents: int, rotary_time: float, width_grid: torch.Tensor
+) -> torch.Tensor:
+    """``(2 * num_audio_latents, 3)`` positions of one block, by :func:`fill_audio_positions`."""
+
+    positions = torch.zeros(num_audio_latents * AUDIO_CHANNELS, 3, dtype=torch.float64)
+    fill_audio_positions(positions, slice(None), num_audio_latents, rotary_time, width_grid)
+    return positions
+
+
+def video_positions(
+    times: torch.Tensor | Sequence[float], frame_grid: torch.Tensor
+) -> torch.Tensor:
+    """``(frames * rows per frame, 3)`` positions of latent frames at rotary ``times``."""
+
+    time = torch.as_tensor(times, dtype=torch.float64).repeat_interleave(frame_grid.shape[0])
+    return torch.cat([time[:, None], frame_grid.repeat(len(times), 1)], dim=1)
+
+
+def assemble_layout(
+    *,
+    workflow: str,
+    text_token_tags: torch.Tensor,
+    conditions: Sequence[tuple[str, torch.Tensor]],
+    target: Mapping[str, int],
+    rotary_time: float,
+    geometry: Mapping[str, Any],
+) -> PackedLayout:
+    """``[text | conditions | target audio | target video]``, the target's clock at ``rotary_time``.
+
+    ``conditions`` are ``("video" | "audio", positions)`` blocks in packed order and ``target`` is
+    :func:`target_geometry`'s, which leads the recorded geometry.
+    """
+
+    text = torch.zeros(text_token_tags.shape[0], 3, dtype=torch.float64)
+    text[:, 0] = torch.arange(text.shape[0], dtype=torch.float64)
+    frame_grid, width_grid = frame_position_grid(target["latent_height"], target["latent_width"])
+    times = temporal_position_grid(target["num_latent_frames"], rotary_time)
+    blocks = [
+        ("text", text),
+        *conditions,
+        ("audio", audio_positions(target["num_audio_latents"], rotary_time, width_grid)),
+        ("video", video_positions(times, frame_grid)),
+    ]
+    rows: dict[str, list[torch.Tensor]] = {"text": [], "video": [], "audio": []}
+    start = 0
+    for stream, positions in blocks:
+        rows[stream].append(torch.arange(start, start + len(positions)))
+        start += len(positions)
+    return build_layout(
+        workflow=workflow,
+        text_token_tags=text_token_tags,
+        position_ids=torch.cat([positions for _, positions in blocks]),
+        video_indices=torch.cat(rows["video"]),
+        audio_indices=torch.cat(rows["audio"]),
+        num_condition_video_rows=sum(len(r) for r in rows["video"][:-1]),
+        num_condition_audio_rows=sum(len(r) for r in rows["audio"][:-1]),
+        geometry={**target, **geometry},
+    )
+
+
 def check_text_token_tags(text_token_tags: torch.Tensor) -> torch.Tensor:
     tags = torch.as_tensor(text_token_tags)
     if tags.ndim != 1 or tags.dtype not in (torch.int32, torch.int64):
@@ -625,21 +686,31 @@ def pack_condition_rows(
     return torch.cat(packed)
 
 
-def draw_generated_rows(
-    geometry: Mapping[str, Any],
+def draw_initial_rows(
+    layout: PackedLayout,
+    condition_latents: Sequence[torch.Tensor],
+    mismatch: str,
     *,
     generator: torch.Generator | None,
     device: torch.device | str = "cpu",
     latent_channels: int = VAE_LATENT_CHANNELS,
     audio_latent_channels: int = AUDIO_LATENT_CHANNELS,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Target video noise (latent tensor, then patchified) then audio noise (row layout), of a
-    layout's ``geometry``. Conditions are drawn *before* this."""
+    """``(video rows, target audio rows)`` of a layout, the noised conditions leading the video.
 
+    Draw order: one noise per condition, the target video latent, the target audio rows.
+    ``mismatch`` is the error (reserved, packed) when the conditions do not fill their rows.
+    """
+
+    conditions = pack_condition_rows(condition_latents, generator=generator, device=device)
+    if conditions.shape[0] != layout.num_condition_video_rows:
+        raise ValueError(mismatch.format(layout.num_condition_video_rows, conditions.shape[0]))
+    geometry = layout.geometry
     size = (geometry["num_latent_frames"], geometry["latent_height"], geometry["latent_width"])
-    video_rows = patchify_video_latents(randn((1, latent_channels, *size), generator, device))
+    video = patchify_video_latents(randn((1, latent_channels, *size), generator, device))
     audio_shape = (geometry["num_audio_latents"] * AUDIO_CHANNELS, audio_latent_channels)
-    return video_rows, randn(audio_shape, generator, device)
+    audio = randn(audio_shape, generator, device)
+    return torch.cat([conditions, video]) if len(conditions) else video, audio
 
 
 # --- pipeline identity (H16) --------------------------------------------------------------

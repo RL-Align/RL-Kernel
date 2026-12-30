@@ -69,7 +69,7 @@ their outputs as inputs.
     that is what the pipeline hands the scheduler. A Python-float `t` would keep `1 - t` in
     fp64 and give other bytes (probe H15).
   - `pack_condition_rows` makes one draw per condition, in packed order.
-  - `draw_generated_rows` draws the target video latent, then the audio rows. A CPU
+  - `draw_initial_rows` draws the conditions, the target video latent, then the audio rows. A CPU
     generator draws on the CPU, as `randn_tensor` does.
 
 ## FL2VA
