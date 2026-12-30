@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""RMSNorm in BF16 with one and with two roundings, at the widths and epsilons of Cosmos3."""
+"""RMSNorm in BF16 with one and with two roundings, for Cosmos3 and LingBot-VLA 2.0."""
 
 from functools import partial
 from unittest.mock import Mock
@@ -22,9 +22,11 @@ from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
 from rl_engine.validation.common.batch_invariance import bits_equal
 
 NORMS = {1: RMSNormTritonOp(), 2: TwoRoundingsOp()} if _TRITON_AVAILABLE else {}
-# Cosmos3-Edge has one rounding, Cosmos3-Nano has two.
+# Cosmos3-Edge has one rounding. Cosmos3-Nano (128, 4096) and LingBot-VLA 2.0 (128, 768, 2560)
+# have two.
 each_form = pytest.mark.parametrize(
-    "roundings, width, eps", [(1, 128, 1e-5), (1, 2048, 1e-5), (2, 128, 1e-6), (2, 4096, 1e-6)]
+    "roundings, width, eps",
+    [(1, 128, 1e-5), (1, 2048, 1e-5)] + [(2, width, 1e-6) for width in (128, 768, 2560, 4096)],
 )
 pytestmark = [
     each_form,
