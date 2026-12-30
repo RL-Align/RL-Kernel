@@ -19,11 +19,13 @@ Provenance is one of ``strict`` (a registered strict kernel was called), ``golde
 a strict kernel in the profile but the call went to the golden: an error under the
 strict profile). :func:`check_profile` turns that into a verdict.
 
-Selected experts come from replaying the golden router on the layer input: the
-strict MoE kernel does not return its routing, and the golden router agrees with it
-except on exact score ties (row 18). The record says so
+Selected experts come from replaying the golden router on the layer input, not from the
+kernel under trace; the golden router agrees with the strict one except on exact score
+ties (row 18). The record says so
 (``experts_source = golden_router_replay``) and stores a digest plus per-expert
 counts, never token data.
+
+A kernel hook the trace does not record is refused, so a trace never leaves a call out.
 
 Records carry shapes, dtypes, names and digests of integer routing tensors only:
 no activations, no weights.
@@ -57,6 +59,8 @@ _GOLDEN_FUNCTIONS: dict[str, Callable[..., Any]] = {
     "attention": ops.attention,
     "rotary": apply_rotary,
 }
+# Hooks of ``Kernels`` without a record; the phase tables of ``positions`` are inputs, not calls.
+_UNRECORDED = ("linear", "norm", "qk_norm_rope", "gelu_mlp", "swiglu_mlp", "embed", "velocity_head")
 
 
 class TraceError(ValueError):
@@ -150,19 +154,12 @@ class OperatorTrace:
 
 
 def _experts_summary(
-    x: Tensor, w: Mapping[str, Tensor], top_k: int, keep: bool
-) -> dict[str, Any] | None:
-    keys = (
-        "x_mlp.router.proj.weight",
-        "x_mlp.router.gate.weight",
-        "x_mlp.router.expert_bias",
-    )
-    if not all(k in w for k in keys):
-        return None
+    x: Tensor, proj: Tensor, gate: Tensor, expert_bias: Tensor, top_k: int, keep: bool
+) -> dict[str, Any]:
     with torch.no_grad():
-        r = ops.router(x, w[keys[0]], w[keys[1]], w[keys[2]], top_k)
+        r = ops.router(x, proj, gate, expert_bias, top_k)
     idx = r.indices.cpu()
-    counts = torch.bincount(idx.flatten(), minlength=int(w[keys[1]].shape[0]))
+    counts = torch.bincount(idx.flatten(), minlength=int(gate.shape[0]))
     out: dict[str, Any] = {
         "experts_source": "golden_router_replay",
         "top_k": top_k,
@@ -181,7 +178,6 @@ def trace_kernels(
     kernels: Kernels,
     trace: OperatorTrace,
     *,
-    top_k: int = 8,
     attention_backend: str | None = None,
     labels: Mapping[str, str] | None = None,
 ) -> Kernels:
@@ -192,6 +188,9 @@ def trace_kernels(
     does (:class:`JointAttention`, the golden attention) is refused. ``labels`` overrides
     an operator's implementation id by slot name.
     """
+    unknown = [h for h in _UNRECORDED if getattr(kernels, h) is not None]
+    if unknown:
+        raise TraceError(f"the trace does not record the kernel hooks {unknown}")
     labels = labels or {}
     strict_attention = kernels.joint_attention is not None
 
@@ -261,8 +260,10 @@ def trace_kernels(
 
         return call
 
-    def wrap_moe(fn: Callable[..., Tensor]) -> Callable[..., Tensor]:
-        def call(x: Tensor, w: Mapping[str, Tensor]) -> Tensor:
+    def wrap_moe(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def call(
+            x: Tensor, proj: Tensor, gate: Tensor, bias: Tensor, fc1: Tensor, fc2: Tensor, k: int
+        ) -> Any:
             trace.add(
                 op="moe",
                 impl=labels.get("moe", implementation_id(fn)),
@@ -270,9 +271,9 @@ def trace_kernels(
                 dtype=str(x.dtype),
                 shapes=[list(x.shape)],
                 quant=trace.quant,
-                experts=_experts_summary(x, w, top_k, trace.keep_experts),
+                experts=_experts_summary(x, proj, gate, bias, k, trace.keep_experts),
             )
-            return fn(x, w)
+            return fn(x, proj, gate, bias, fc1, fc2, k)
 
         return call
 

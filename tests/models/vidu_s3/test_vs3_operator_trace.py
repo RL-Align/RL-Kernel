@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import json
 
 import pytest
@@ -154,23 +155,12 @@ def test_moe_records_selected_experts_and_matches_untraced_output():
     cfg, fx, inputs = _setup("avatar-pro", chunks=2, layers=2)
     assert cfg.is_moe_layer(1)
 
-    def moe(x, w):
-        return golden_moe(
-            x,
-            w["x_mlp.router.proj.weight"],
-            w["x_mlp.router.gate.weight"],
-            w["x_mlp.router.expert_bias"],
-            w["x_mlp.experts.linear_fc1.weight"],
-            w["x_mlp.experts.linear_fc2.weight"],
-            cfg.top_k,
-        )[0]
-
     base = Kernels(
-        joint_attention=JointAttention.for_numerics(cfg.numerics, backend="golden"), moe=moe
+        joint_attention=JointAttention.for_numerics(cfg.numerics, backend="golden"), moe=golden_moe
     )
     trace = T.OperatorTrace("avatar-pro")
     plain = S.rollout(fx, inputs, kernels=base)
-    traced = S.rollout(fx, inputs, kernels=T.trace_kernels(base, trace, top_k=cfg.top_k))
+    traced = S.rollout(fx, inputs, kernels=T.trace_kernels(base, trace))
     assert first_drift(plain.ledger, traced.ledger) is None
     moes = [r for r in trace.records if r.op == "moe"]
     assert moes and all(r.layer == 1 for r in moes)  # layer 0 is the dense block
@@ -179,7 +169,7 @@ def test_moe_records_selected_experts_and_matches_untraced_output():
     assert len(e["indices_sha256"]) == 64 and 1 <= e["distinct_experts"] <= cfg.num_experts
     # the digest is deterministic: a second traced rollout reproduces the whole trace
     trace2 = T.OperatorTrace("avatar-pro")
-    S.rollout(fx, inputs, kernels=T.trace_kernels(base, trace2, top_k=cfg.top_k))
+    S.rollout(fx, inputs, kernels=T.trace_kernels(base, trace2))
     assert T.trace_digest(trace) == T.trace_digest(trace2)
 
 
@@ -217,3 +207,37 @@ def test_a_trace_refuses_cuda_graphs():
     with pytest.raises(ValueError, match="needs eager runs"):
         # no shared pool: a pool handle needs a CUDA build, and the refusal must not
         S.rollout(fx, inputs, kernels=kernels, graphs=GraphCache(shared_pool=False))
+
+
+def test_a_trace_refuses_a_hook_it_does_not_record():
+    kernels = Kernels(linear=lambda x, w, b=None: ops.linear(x, w, b))
+    with pytest.raises(T.TraceError, match="linear"):
+        T.trace_kernels(kernels, T.OperatorTrace("x"))
+    # every hook of ``Kernels`` is recorded, refused or known not to be an operator call
+    recorded = {"attention", "rotary", "joint_attention", "moe"}
+    names = {f.name for f in dataclasses.fields(Kernels)}
+    assert names == recorded | set(T._UNRECORDED) | {"positions", "trace"}
+
+
+@pytest.mark.parametrize("variant", ["avatar-pro", "avatar-mini"])
+def test_a_trace_sees_every_evaluation_whatever_the_history_cache(variant):
+    cfg, fx, inputs = _setup(variant, chunks=3)
+    digests = []
+    for cached in (True, False):
+        trace = T.OperatorTrace(variant)
+        kernels = T.trace_kernels(_strict_kernels(cfg), trace)
+        S.rollout(fx, inputs, kernels=kernels, cache_history=cached)
+        digests.append(T.trace_digest(trace))
+    assert digests[0] == digests[1]
+
+
+def test_editing_pro_blocks_are_in_the_trace():
+    cfg, fx, inputs = _setup("editing-pro", chunks=2)
+    trace = T.OperatorTrace("editing-pro")
+    plain = S.rollout(fx, inputs, kernels=_strict_kernels(cfg))
+    traced = S.rollout(fx, inputs, kernels=T.trace_kernels(_strict_kernels(cfg), trace))
+    assert first_drift(plain.ledger, traced.ledger) is None
+    scopes = {(r.chunk, r.step, r.layer) for r in trace.records}
+    steps = range(1, len(cfg.numerics.timesteps))
+    assert {(-1, -1, 1), (1, -1, 1), *((1, s, 1) for s in steps)} <= scopes
+    T.validate_trace(trace.to_json())

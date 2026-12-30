@@ -61,7 +61,7 @@ def variant_section(gate: Gate, variant: str, chunks: int) -> dict[str, Any]:
     def run(trace: T.OperatorTrace | None):
         kernels = strict_kernels(cfg, moe=moe, gate=gate)
         if trace is not None:
-            kernels = T.trace_kernels(kernels, trace, top_k=cfg.top_k)
+            kernels = T.trace_kernels(kernels, trace)
         with S.deterministic_algorithms():
             return S.rollout(fx, inputs, kernels=kernels)
 

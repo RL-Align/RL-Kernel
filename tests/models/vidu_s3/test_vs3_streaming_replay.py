@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
+import torch
 
 from rl_engine.models.vidu_s3 import streaming as S
 from rl_engine.models.vidu_s3.joint_attention import BatchPlacement, JointAttention
@@ -121,3 +122,47 @@ def test_strict_replay_with_batch_placement(variant):
             )
             report = S.parity_report(ro.ledger, rp.ledger, (5, 7))
             assert report["pass"], report
+
+
+@pytest.mark.parametrize("variant", ["avatar-pro", "avatar-mini"])
+@pytest.mark.parametrize("cache_references", [True, False])
+def test_history_reuse_within_a_chunk_changes_no_byte(variant, cache_references, monkeypatch):
+    cfg = S.tiny_config(variant)
+    fx = S.random_fixture(cfg, seed=1)
+    inputs = S.random_inputs(
+        cfg,
+        chunks=8,
+        seed=2,
+        prompt_changes=(4,),
+        reference_changes=(6,),
+        cache_references=cache_references,
+    )
+    built: list[int] = []
+    for name in ("ready_pro_history", "ready_mini_history"):
+        real = getattr(S, name)
+        monkeypatch.setattr(S, name, lambda *a, _f=real, **k: built.append(1) or _f(*a, **k))
+
+    def digests(ledger):
+        return [(e.key, e.digest) for e in ledger.entries]
+
+    def grads(replay):
+        S.probe_loss(replay.velocities).backward()
+        return [None if t.grad is None else t.grad for w in tfx.blocks for t in w.values()]
+
+    reused = S.rollout(fx, inputs)
+    # one build per layer and body chunk (chunk 1.. all have a history)
+    assert len(built) == len(fx.blocks) * (inputs.num_chunks - 1)
+    rebuilt = S.rollout(fx, inputs, cache_history=False)
+    assert len(built) == len(fx.blocks) * (inputs.num_chunks - 1)
+    assert digests(reused.ledger) == digests(rebuilt.ledger)
+
+    # A golden replay without self-replay needs the history gradient, so it never reuses.
+    for kernels in (_replay_kernels(cfg), S.GOLDEN):
+        results = []
+        for cache in (True, False):
+            tfx = fx.trainable()
+            rp = S.replay(tfx, inputs, reused.trace, (5, 6), kernels=kernels, cache_history=cache)
+            results.append((digests(rp.ledger), grads(rp)))
+        assert results[0][0] == results[1][0]
+        for a, b in zip(results[0][1], results[1][1]):
+            assert (a is None) == (b is None) and (a is None or torch.equal(a, b))
