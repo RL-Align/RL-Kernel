@@ -13,6 +13,9 @@
 // the returned algorithm per (device, problem, operand alignment, reduction mask,
 // workspace size). The heuristic is a pure function of those inputs, so the
 // cached algorithm is the one torch would pick and the bits are the same.
+// Token counts vary per batch, so a long run keeps meeting new problems: the cache
+// holds a fixed number of plans and drops the least recently used one. A dropped
+// plan is only built again, from the same inputs, so the limit cannot change bits.
 //
 // It also keeps its own cuBLASLt handle (per thread and device) and its own
 // workspace (per device and stream) instead of asking torch for them on every
@@ -42,6 +45,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -136,10 +140,67 @@ std::mutex& plan_mutex() {
   return mutex;
 }
 
-std::unordered_map<PlanKey, std::shared_ptr<Plan>, PlanKeyHash>& plan_cache() {
+// Plans in order of last use, most recent first. Every method needs plan_mutex().
+// Dropping a plan while its GEMM is queued or captured in a CUDA graph is safe:
+// cuBLASLt reads the descriptors and the algorithm only during the call, and a
+// thread that is still in the call holds its own shared_ptr.
+class PlanCache {
+ public:
+  std::shared_ptr<Plan> find(const PlanKey& key) {
+    const auto it = index_.find(key);
+    if (it == index_.end()) {
+      return nullptr;
+    }
+    plans_.splice(plans_.begin(), plans_, it->second);
+    return it->second->second;
+  }
+
+  // Keeps the plan already there if another thread built the same one first.
+  std::shared_ptr<Plan> insert(const PlanKey& key, std::shared_ptr<Plan> plan) {
+    if (auto present = find(key)) {
+      return present;
+    }
+    plans_.emplace_front(key, plan);
+    index_.emplace(key, plans_.begin());
+    trim();
+    return plan;
+  }
+
+  void set_limit(size_t limit) {
+    limit_ = limit;
+    trim();
+  }
+
+  void clear() {
+    index_.clear();
+    plans_.clear();
+  }
+
+  size_t limit() const { return limit_; }
+  size_t size() const { return plans_.size(); }
+
+ private:
+  using Entry = std::pair<PlanKey, std::shared_ptr<Plan>>;
+
+  void trim() {
+    while (plans_.size() > limit_) {
+      index_.erase(plans_.back().first);
+      plans_.pop_back();
+    }
+  }
+
+  // One token count needs about a dozen plans (forward and both gradients of each
+  // projection), and every layer reuses them, so this covers hundreds of recent
+  // token counts in a few MB of host memory.
+  size_t limit_ = 4096;
+  std::list<Entry> plans_;
+  std::unordered_map<PlanKey, std::list<Entry>::iterator, PlanKeyHash> index_;
+};
+
+PlanCache& plan_cache() {
   // Leaked on purpose: destroying cuBLASLt descriptors after the CUDA context is
   // gone at interpreter exit is unsafe.
-  static auto* cache = new std::unordered_map<PlanKey, std::shared_ptr<Plan>, PlanKeyHash>();
+  static auto* cache = new PlanCache();
   return *cache;
 }
 
@@ -393,10 +454,8 @@ torch::Tensor det_gemm_cublaslt_cached_mm(torch::Tensor mat1, torch::Tensor mat2
   std::shared_ptr<Plan> plan;
   {
     std::lock_guard<std::mutex> lock(plan_mutex());
-    auto& cache = plan_cache();
-    auto it = cache.find(key);
-    if (it != cache.end()) {
-      plan = it->second;
+    plan = plan_cache().find(key);
+    if (plan) {
       ++cached_hits;
     }
   }
@@ -404,7 +463,7 @@ torch::Tensor det_gemm_cublaslt_cached_mm(torch::Tensor mat1, torch::Tensor mat2
     auto built = build_plan(key, handle);
     std::lock_guard<std::mutex> lock(plan_mutex());
     ++cached_heuristic_calls;
-    plan = plan_cache().emplace(key, std::move(built)).first->second;
+    plan = plan_cache().insert(key, std::move(built));
   }
   if (!plan->found) {
     // torch falls back to cublasGemmEx when cuBLASLt has no algorithm; so do we.
@@ -444,6 +503,14 @@ std::vector<int64_t> det_gemm_cublaslt_resources() {
     free += static_cast<int64_t>(entry.second.size());
   }
   return {owned_handles, free, static_cast<int64_t>(workspaces().size())};
+}
+
+int64_t det_gemm_cublaslt_cache_set_limit(int64_t limit) {
+  TORCH_CHECK(limit >= 1, "the cached det_gemm plan limit must be at least 1, got ", limit);
+  std::lock_guard<std::mutex> lock(plan_mutex());
+  const auto previous = static_cast<int64_t>(plan_cache().limit());
+  plan_cache().set_limit(static_cast<size_t>(limit));
+  return previous;
 }
 
 void det_gemm_cublaslt_cache_clear() {

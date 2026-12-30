@@ -269,6 +269,7 @@ torch::Tensor det_gemm_cublaslt_cached_mm(torch::Tensor mat1, torch::Tensor mat2
                                           std::optional<torch::Tensor> out);
 std::vector<int64_t> det_gemm_cublaslt_cache_stats();
 std::vector<int64_t> det_gemm_cublaslt_resources();
+int64_t det_gemm_cublaslt_cache_set_limit(int64_t limit);
 void det_gemm_cublaslt_cache_clear();
 #endif
 // SiLU / SwiGLU Declarations (elementwise activation, general CUDA)
@@ -1055,6 +1056,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "[cached plans, heuristic queries, cache hits] of det_gemm_cublaslt_cached");
     m.def("det_gemm_cublaslt_resources", &det_gemm_cublaslt_resources,
           "[own cuBLASLt handles created, free in the pool, own workspaces per (device, stream)]");
+    m.def("det_gemm_cublaslt_cache_set_limit", &det_gemm_cublaslt_cache_set_limit,
+          py::arg("limit"),
+          "Set how many plans det_gemm_cublaslt_cached keeps (least recently used go first); "
+          "returns the previous limit");
     m.def("det_gemm_cublaslt_cache_clear", &det_gemm_cublaslt_cache_clear,
           "Drop every cached det_gemm_cublaslt_cached plan");
 #endif

@@ -146,7 +146,12 @@ def test_native_arms_load_only_the_fused_rope_backend(plan):
     assert "numerics_backend" not in made.config["actor"]["megatron"]
 
 
-GEMM = {"RL_KERNEL_DET_GEMM_BACKEND", "CUBLAS_WORKSPACE_CONFIG", "CUBLASLT_WORKSPACE_SIZE"}
+GEMM = {
+    "RL_KERNEL_DET_GEMM_BACKEND",
+    "RL_KERNEL_DET_GEMM_LT_CACHE",
+    "CUBLAS_WORKSPACE_CONFIG",
+    "CUBLASLT_WORKSPACE_SIZE",
+}
 ATTENTION = {"VLLM_ATTENTION_BACKEND", "FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED"}
 COLLECTIVES = {"NCCL_NVLS_ENABLE"}
 
@@ -186,6 +191,15 @@ def test_strict_runs_through_the_group_plan(plan):
     assert made.arm_env["RL_KERNEL_GROUPS"] == "G1,G2,G3,G4,G5"
     assert GEMM | ATTENTION | COLLECTIVES <= set(made.arm_env)
     assert made.selection is None
+
+
+def test_the_cached_gemm_is_on_and_a_run_can_turn_it_off(plan):
+    name = "RL_KERNEL_DET_GEMM_LT_CACHE"
+    assert plan("B1")[0].arm_env[name] == "1"
+    made, _ = plan("B1", {"extra_env": {name: "0"}})
+    assert made.arm_env[name] == made.env[name] == "0"
+    for role in ("actor", "rollout"):
+        assert made.config[role]["scheduling_spec"][0]["env_vars"][name] == "0"
 
 
 def test_the_controller_does_not_leak_numerics_into_an_arm(plan, monkeypatch):

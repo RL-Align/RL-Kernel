@@ -127,6 +127,9 @@ implementation hashes recorded in the manifest.
   strict GEMM and RoPE paths are SM90-only today, so the native baseline uses
   the same hardware (open question Q2).
 - **vLLM CUDA graphs** use `FULL_DECODE_ONLY` in every arm.
+- **Strict GEMMs** (arms with G2 or G4) use the
+  [cached cuBLASLt path](../../../operators/det-gemm.md#cached-cublaslt-path-cuda).
+  It gives the same bits with less host time per call.
 - **Native fused kernels**, e.g. TE fused RoPE, are on wherever a native
   operator runs, including the native groups of B2 and the operators outside
   the RL-Kernel set in B1.

@@ -84,6 +84,24 @@ design on paths without the SM90 TMA schedule; see
 with TF32 disabled (the fair, same-FP32-path baseline), not as a speedup. A
 slower deterministic baseline is the accepted first milestone (#146).
 
+### Cached cuBLASLt path (CUDA)
+
+With `RL_KERNEL_DET_GEMM_BACKEND=cublaslt_nosplitk`, a strict GEMM is the cuBLASLt
+call `torch.mm` makes, with split-K off. By default every call builds its
+descriptors and asks cuBLASLt for an algorithm. `RL_KERNEL_DET_GEMM_LT_CACHE=1`
+keeps both per problem (shape, layout, operand alignment, workspace size) and
+issues the same call with them, so the bits are the same. It covers the forward
+and both gradients. The route line of the GEMM then ends with `lt_cache=on`.
+
+It matters most when many small GEMMs run eagerly. On torch 2.10 to 2.12 it also
+avoids parsing `CUBLAS_WORKSPACE_CONFIG`, which the strict settings need, on every
+call.
+
+The cache keeps the 4,096 most recently used problems.
+`rl_engine._C.det_gemm_cublaslt_cache_stats()` returns the plans held, the
+algorithm queries and the cache hits, and
+`rl_engine._C.det_gemm_cublaslt_cache_set_limit(n)` changes the limit.
+
 ### Fused canonical-leaf groups (CUDA)
 
 The baseline Triton tree materializes every leaf and every internal node of the

@@ -96,6 +96,8 @@ def engine_environment(config: ArealConfig, spec: RunSpec) -> dict[str, str]:
         env["RL_KERNEL_DET_GEMM_BACKEND"] = "cublaslt_nosplitk"
         env["CUBLAS_WORKSPACE_CONFIG"] = ":16:8"
         env["CUBLASLT_WORKSPACE_SIZE"] = "1"
+        # Same cuBLASLt call and bits, without the per-call set-up on the host.
+        env["RL_KERNEL_DET_GEMM_LT_CACHE"] = "1"
     if config.group_enabled(G3):
         env["VLLM_ATTENTION_BACKEND"] = "FLASH_ATTN"
         # FA4 compiles each kernel on first use; the persistent cache reloads the same ones.
