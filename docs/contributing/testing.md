@@ -40,8 +40,8 @@ python -m pytest tests/contracts/test_tolerance_contract.py tests/validation/ope
 `max_abs_dlogp`, `approx_kl0`, and `clipfrac0` are the sole chain-level logprob
 aggregates; gradient pass/fail uses independent `gradient_*` verdicts.
 
-CUDA BF16 and Triton-on-CUDA BF16 gtest + C8 `--execute` run in
-`.github/workflows/ws1-gtest-gpu.yml` (RunPod). Local equivalent:
+CUDA BF16 and Triton-on-CUDA BF16 gtest + C8 `--execute` are no longer run in
+GitHub CI (the RunPod `ws1-gtest-gpu.yml` workflow was removed). Run them on a GPU host:
 
 ```bash
 bash ci/scripts/run_ws1_gtest.sh
@@ -49,7 +49,7 @@ bash ci/scripts/run_ws1_gtest.sh
 
 The C8 JSON is written outside the repo (`${TMPDIR:-/tmp}/ws1-c8-ci.json` unless
 `WS1_C8_JSON` is set) so the recorded git provenance is not dirtied by the
-artifact itself. The GitHub workflow uploads that file as a CI artifact.
+artifact itself.
 
 ## Documentation Build
 
