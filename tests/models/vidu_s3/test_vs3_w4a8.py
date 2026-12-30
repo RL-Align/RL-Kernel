@@ -408,3 +408,43 @@ def test_row_index_outside_the_activation_is_refused(bad, with_lora):
     assert _same(
         ops.grouped_w4a8_linear(x, gw, offsets, row_index=ok, lora=lora, check_range=False), want
     )
+
+
+@cuda
+@pytest.mark.parametrize("bad", [[0, 2, 9], [0, 2, 5], [1, 2, 6], [0, 7, 6]])
+def test_offsets_that_do_not_cover_the_rows_are_refused(bad):
+    ops = _ops()
+    x, w = _x(6, 256, dev="cuda"), _weight(64, 256, experts=2, dev="cuda")
+    offsets = torch.tensor(bad, dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="must ascend from 0 to 6"):
+        ops.grouped_w4a8_linear(x, w, offsets)
+    with pytest.raises(ValueError, match="must ascend from 0 to 6"):
+        ops.plan_rows(offsets, 6)
+
+
+@cuda
+def test_inputs_that_want_a_gradient_are_refused():
+    ops = _ops()
+    x, w = _x(6, 256, dev="cuda"), _weight(64, 256, dev="cuda")
+    q, scale = ops.quantize_rows(x, w.inv_smooth)
+    lora = _lora(64, 256, 4, dev="cuda")
+    wants = [
+        t.clone().requires_grad_(True) for t in (x, w.inv_smooth, scale, lora.a, w.channel_scale)
+    ]
+    xg, smooth, sg, ag, channel = wants
+    grouped = _weight(64, 256, experts=2, dev="cuda")
+    offsets = torch.tensor([0, 2, 6], dtype=torch.int32, device="cuda")
+    calls = [
+        lambda: ops.quantize_rows(xg, w.inv_smooth),
+        lambda: ops.quantize_rows(x, smooth),
+        lambda: ops.w4a8_linear_prequantized(q, sg, w, dtype=BF),
+        lambda: ops.w4a8_linear_prequantized(q, scale, w._replace(channel_scale=channel), dtype=BF),
+        lambda: ops.w4a8_linear(xg, w),
+        lambda: ops.w4a8_linear(x, w, lora=lora._replace(a=ag)),
+        lambda: ops.grouped_w4a8_linear(xg, grouped, offsets),
+    ]
+    for call in calls:
+        with pytest.raises(RuntimeError, match="forward-only"):
+            call()
+        with torch.no_grad():
+            call()

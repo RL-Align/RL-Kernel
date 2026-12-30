@@ -48,6 +48,11 @@ def _extension():
     return ext
 
 
+def _forward_only(*tensors: Tensor) -> None:
+    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+        raise RuntimeError("the W4A8 linear is a forward-only performance path (no gradient)")
+
+
 def _check_activation(x: Tensor, dtype: torch.dtype) -> None:
     if not x.is_cuda or x.dtype not in ACT_DTYPES:
         raise ValueError(f"x must be a CUDA fp16, bf16 or fp32 tensor, got {x.dtype} on {x.device}")
@@ -107,12 +112,21 @@ class RowPlan(NamedTuple):
     block_start: Tensor
 
 
-def plan_rows(expert_offsets: Tensor, rows: int) -> RowPlan:
-    """Plan of ``rows`` routed rows sorted by expert; ``expert_offsets`` is int32 ``[E + 1]``."""
+def plan_rows(expert_offsets: Tensor, rows: int, *, check_range: bool = True) -> RowPlan:
+    """Plan of ``rows`` routed rows sorted by expert; ``expert_offsets`` is int32 ``[E + 1]``.
+
+    The kernels index with the offsets, so they must ascend from 0 to ``rows``. Checking that
+    syncs with the host; ``check_range=False`` skips it and the caller then guarantees it.
+    """
     if not expert_offsets.is_cuda or expert_offsets.dtype != torch.int32:
         raise ValueError(f"expert_offsets must be CUDA int32, got {expert_offsets.dtype}")
     if expert_offsets.dim() != 1 or expert_offsets.numel() < 2 or rows < 0:
         raise ValueError(f"expert_offsets must be [E + 1], got {list(expert_offsets.shape)}")
+    if check_range:
+        ends = torch.stack((expert_offsets[0], expert_offsets[-1], expert_offsets.diff().min()))
+        first, last, step = ends.tolist()
+        if first != 0 or last != rows or step < 0:
+            raise ValueError(f"expert_offsets must ascend from 0 to {rows}, got {first} to {last}")
     if not rows:
         none = expert_offsets.new_empty(0)
         return RowPlan(expert_offsets, none, none, none)
@@ -170,6 +184,7 @@ def quantize_rows(x: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tensor]:
     Column-parallel ranks share ``inv_smooth``, so a rank may quantize its rows, gather the int8
     rows and scales, and call :func:`w4a8_linear_prequantized`: same bytes as :func:`w4a8_linear`.
     """
+    _forward_only(x, inv_smooth)
     _check_activation(x, torch.float32)
     kp = padded_width(x.shape[1])
     if inv_smooth.shape != (kp,) or inv_smooth.dtype != torch.float32:
@@ -182,6 +197,7 @@ def w4a8_linear_prequantized(
     q: Tensor, row_scale: Tensor, w: W4A8Weight, *, dtype: torch.dtype
 ) -> Tensor:
     """The GEMM on rows already quantized with this weight's ``inv_smooth``."""
+    _forward_only(row_scale, w.channel_scale)
     if not q.is_cuda or q.dtype != torch.int8 or q.dim() != 2 or q.shape[1] % K_BLOCK:
         raise ValueError("q must be a CUDA int8 [M, Kp] tensor with Kp a multiple of 128")
     if row_scale.shape != (q.shape[0],) or row_scale.dtype != torch.float32:
@@ -197,6 +213,7 @@ def w4a8_linear(
     x: Tensor, w: W4A8Weight, *, lora: LowRank | None = None, dtype: torch.dtype | None = None
 ) -> Tensor:
     """Dense W4A8 projection of ``x [M, K]``; ``[M, N]`` in ``dtype`` (default ``x.dtype``)."""
+    _forward_only(x, w.inv_smooth, w.channel_scale, *(lora[:2] if lora else ()))
     dtype = x.dtype if dtype is None else dtype
     _check_activation(x, dtype)
     rows, k = x.shape
@@ -224,9 +241,10 @@ def grouped_w4a8_linear(
     ``routes`` is the int32 ``[E + 1]`` expert offsets of the routed rows, or a :func:`plan_rows`
     result when several projections share one routing. With ``row_index`` routed row ``i`` reads
     ``x[row_index[i]]`` (fc1); without it ``x`` already holds one row per route (fc2).
-    ``check_range=False`` skips the host sync that refuses indices outside ``x``; the caller then
-    guarantees them.
+    ``check_range=False`` skips the host syncs that refuse indices outside ``x`` and offsets that
+    do not ascend from 0 to ``rows``; the caller then guarantees them.
     """
+    _forward_only(x, w.inv_smooth, w.channel_scale, *(lora[:2] if lora else ()))
     dtype = x.dtype if dtype is None else dtype
     _check_activation(x, dtype)
     k = x.shape[1]
@@ -251,7 +269,11 @@ def grouped_w4a8_linear(
                 raise ValueError(f"row_index [{lo}, {hi}] is outside the {x.shape[0]} rows of x")
     r = 0 if lora is None else _check_lora(lora, (experts,), n, k, x.device)
     ext = _extension()
-    plan = routes if isinstance(routes, RowPlan) else plan_rows(expert_offsets, rows)
+    plan = (
+        routes
+        if isinstance(routes, RowPlan)
+        else plan_rows(expert_offsets, rows, check_range=check_range)
+    )
     if plan.expert_of_row.shape != (rows,):
         raise ValueError(f"the plan covers {plan.expert_of_row.shape[0]} rows, not {rows}")
     ids = plan.expert_of_row

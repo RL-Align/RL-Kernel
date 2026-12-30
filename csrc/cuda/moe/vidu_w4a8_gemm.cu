@@ -453,7 +453,8 @@ void vidu_w4a8_quantize(torch::Tensor x, std::optional<torch::Tensor> row_index,
   check_tensor(row_scale, "row_scale", at::kFloat, {rows}, device);
   if (expert_ids) {
     check_tensor(*expert_ids, "expert_ids", at::kInt, {rows}, device);
-    TORCH_CHECK(inv_smooth.dim() == 2, "grouped inv_smooth must be [E, Kp]");
+    TORCH_CHECK(inv_smooth.dim() == 2 && (rows == 0 || inv_smooth.size(0) > 0),
+                "grouped inv_smooth must be [E, Kp] with E > 0");
     check_tensor(inv_smooth, "inv_smooth", at::kFloat, {inv_smooth.size(0), kp}, device);
   } else {
     check_tensor(inv_smooth, "inv_smooth", at::kFloat, {kp}, device);
@@ -493,9 +494,12 @@ void vidu_w4a8_lora_down(torch::Tensor x, std::optional<torch::Tensor> row_index
   TORCH_CHECK(z.dim() == 2 && z.size(1) >= 1, "z must be [rows, r]");
   const int64_t rows = z.size(0), r = z.size(1), k = x.size(-1);
   check_input(x, row_index, rows);
+  TORCH_CHECK(k <= INT32_MAX && r <= INT32_MAX, "K or the LoRA rank does not fit an int32");
   const auto device = x.device();
   check_tensor(z, "z", at::kFloat, {rows, r}, device);
   if (expert_ids) {
+    TORCH_CHECK(a.dim() == 3 && (rows == 0 || a.size(0) > 0),
+                "grouped lora A must be [E, r, K] with E > 0");
     check_tensor(*expert_ids, "expert_ids", at::kInt, {rows}, device);
     check_tensor(a, "lora A", at::kBFloat16, {a.size(0), r, k}, device);
   } else {
@@ -566,6 +570,7 @@ void vidu_w4a8_gemm(torch::Tensor q, torch::Tensor row_scale, torch::Tensor weig
   if (z) {
     TORCH_CHECK(z->dim() == 2 && z->size(1) >= 1, "z must be [rows, r]");
     r = z->size(1);
+    TORCH_CHECK(r <= INT32_MAX, "the LoRA rank does not fit an int32");
     check_tensor(*z, "z", at::kFloat, {rows, r}, device);
     if (grouped) check_tensor(*lora_b, "lora B", at::kBFloat16, {experts, n, r}, device);
     else check_tensor(*lora_b, "lora B", at::kBFloat16, {n, r}, device);

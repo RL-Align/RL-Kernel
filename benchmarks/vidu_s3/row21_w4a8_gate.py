@@ -527,8 +527,11 @@ def time_grouped(arms: Arms, x, h, w1, w2, ids, plan: Plan) -> None:
         arms.time(f"{b} | release", lambda: arms.moe.grouped_w4a8_linear(h, *w2, routing))
     if arms.ops:
         # Like the release's ``dispatch``, the plan is built once per routing, outside fc1 and fc2.
-        routes = arms.ops.plan_rows(plan.offsets, len(h))
-        arms.time("block1 routing plan | kernel", lambda: arms.ops.plan_rows(plan.offsets, len(h)))
+        routes = arms.ops.plan_rows(plan.offsets, len(h), check_range=False)
+        arms.time(
+            "block1 routing plan | kernel",
+            lambda: arms.ops.plan_rows(plan.offsets, len(h), check_range=False),
+        )
         for label, lora in (("kernel", False), ("kernel+lora", True)):
             l1 = adapter(w1.weight.shape[1], x.shape[1], RANK, len(w1.weight)) if lora else None
             l2 = adapter(w2.weight.shape[1], h.shape[1], RANK, len(w2.weight)) if lora else None
