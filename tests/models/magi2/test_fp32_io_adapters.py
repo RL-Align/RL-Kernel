@@ -514,3 +514,110 @@ def test_live_row03_official_pre_and_post_adapters_fwd_and_bwd() -> None:
         print(f"[row03 {name}] rel_l2={rl2:.6e} max/rms={m_r:.6e}")
         assert rl2 <= 1.0e-4
         assert m_r <= 5.0e-3
+
+
+def test_packed_time():
+    from rl_engine.reference.model_specific.magi2.fp32_io_adapters import packed_time_features
+
+    t = torch.tensor([0.75, 0.5])
+    ids = torch.tensor([1, 0, 2, 2, -1])
+    out = packed_time_features(t, ids, 4)
+    torch.testing.assert_close(
+        out[:4],
+        sinusoidal_embedding_1d_fp32(64, torch.tensor([0.5, 0.75, 0.0, 0.0])),
+        rtol=0,
+        atol=0,
+    )
+    assert not out[4].any()
+    assert out[2, :32].eq(1).all()
+    with pytest.raises(ValueError, match="time id"):
+        packed_time_features(t, ids, 5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_482b_io():
+    gen = torch.Generator(device="cuda").manual_seed(165407)
+    width = 24576
+
+    def draw(*shape):
+        return torch.randn(*shape, device="cuda", generator=gen)
+
+    ids = torch.tensor([0, 1, 2, 0, 2], device="cuda")
+    times = torch.tensor([0, 1, 2, 2, 2], device="cuda")
+    grids = draw(2).sigmoid()
+    x = draw(len(ids), 5120)
+    params = []
+    for c in (48, 64, 5120):
+        params.extend([draw(width, c) / math.sqrt(c), draw(width)])
+
+    def pre(n):
+        return adapters.magi2_pre_adapter(
+            x[:n], ids[:n], grids, *params, time_ids=times[:n], valid=min(n, 4)
+        )
+
+    y = pre(5)
+    for i in range(len(ids)):
+        token = adapters.magi2_pre_adapter(
+            x[i : i + 1],
+            ids[i : i + 1],
+            grids,
+            *params,
+            time_ids=times[i : i + 1],
+            valid=int(i < 4),
+        )
+        assert torch.equal(_bits(token), _bits(y[i : i + 1]))
+    with pytest.raises(ValueError, match="time_ids"):
+        adapters.magi2_pre_adapter(x, ids, grids, *params, time_ids=times)
+    with pytest.raises(ValueError, match="64-channel"):
+        adapters.magi2_pre_adapter(
+            x, ids, grids, *params, time_ids=times, valid=4, time_channel_dim=32
+        )
+    assert not y[-1, :64].any()
+    for i, tag in enumerate(ids.tolist()):
+        w, b = params[2 * tag : 2 * tag + 2]
+        gold = F.linear(x[i, : w.shape[1]].double(), w[64:].double(), b[64:].double())
+        torch.testing.assert_close(y[i, 64:].double(), gold, **WS1_RED_FP32)
+    assert torch.equal(y[2, :64], y[3, :64])
+    assert not torch.equal(y[0, :64], y[3, :64])
+
+    h = draw(5, width).requires_grad_()
+    video, audio = [draw(c, width) / math.sqrt(width) for c in (48, 64)]
+    dy = draw(5, 64)
+
+    def post(n):
+        z = adapters.magi2_post_adapter(h[:n], ids[:n], None, video, None, audio)
+        return z, torch.autograd.grad(z, h, dy[:n])[0][:n]
+
+    out, dx = post(5)
+    native = magi2_post_adapter_reference_fp32(h, ids, None, video, None, audio)
+    torch.testing.assert_close(out, native, **WS1_RED_FP32)
+    for n in (1, 2, 5):
+        for a, b in zip(post(n), (out, dx), strict=True):
+            assert torch.equal(_bits(a), _bits(b[:n]))
+    hd = h.detach().double().requires_grad_()
+    normalized = hd * torch.rsqrt(hd.square().mean(-1, keepdim=True) + 1e-6)
+    ref = torch.zeros_like(out, dtype=torch.float64)
+    for tag, w in enumerate((video, audio)):
+        ref[ids == tag, : len(w)] = F.linear(normalized[ids == tag], w.double())
+    torch.testing.assert_close(out.double(), ref, **WS1_RED_FP32)
+    torch.testing.assert_close(
+        dx.double(), torch.autograd.grad(ref, hd, dy.double())[0], **WS1_RED_FP32
+    )
+    with pytest.raises(ValueError, match="both"):
+        adapters.magi2_post_adapter(h, ids, None, video, draw(width), audio)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_482b_shifted_time_grids():
+    from rl_engine.reference.model_specific.magi2.fp32_io_adapters import packed_time_features
+
+    t = torch.linspace(1.0, 0.0, 11)[:-1]
+    grids = torch.stack([s * t / (1 + (s - 1) * t) for s in (7.0, 3.0)], dim=1).cuda()
+    ids = torch.arange(3, device="cuda")
+    for row in grids:
+        actual = packed_time_features(row, ids, 3)
+        # Reproduce the upstream FP32 frequencies before the FP64 trig check.
+        freq = torch.exp(-math.log(10000.0) * torch.arange(32, device="cuda") / 32)
+        angles = ((F.pad(row, (0, 1)) * 1000.0)[:, None] * freq).double()
+        gold = torch.cat([angles.cos(), angles.sin()], dim=1)
+        torch.testing.assert_close(actual.double(), gold, **WS1_EW_FP32)

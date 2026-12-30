@@ -226,7 +226,7 @@ if HAS_TRITON:
             od = d0 + tl.arange(0, BLOCK_D)
             mask = od < D
             xv = tl.load(x_ptr + base + od, mask=mask, other=0.0)
-            wv = tl.load(w_ptr + od, mask=mask, other=0.0) + 1.0
+            wv = 1.0 if w_ptr is None else tl.load(w_ptr + od, mask=mask, other=0.0) + 1.0
             tl.store(y_ptr + base + od, xv * rstd * wv, mask=mask)
 
     @triton.jit
@@ -249,7 +249,7 @@ if HAS_TRITON:
             od = d0 + tl.arange(0, BLOCK_D)
             mask = od < D
             xv = tl.load(x_ptr + base + od, mask=mask, other=0.0)
-            wv = tl.load(w_ptr + od, mask=mask, other=0.0) + 1.0
+            wv = 1.0 if w_ptr is None else tl.load(w_ptr + od, mask=mask, other=0.0) + 1.0
             dyv = tl.load(dy_ptr + base + od, mask=mask, other=0.0)
             dot_acc = dot_acc + (dyv * wv) * xv
         coeff = tl.sum(dot_acc, axis=0) * (rstd * rstd) / D.to(tl.float32)
@@ -257,7 +257,7 @@ if HAS_TRITON:
             od = d0 + tl.arange(0, BLOCK_D)
             mask = od < D
             xv = tl.load(x_ptr + base + od, mask=mask, other=0.0)
-            wv = tl.load(w_ptr + od, mask=mask, other=0.0) + 1.0
+            wv = 1.0 if w_ptr is None else tl.load(w_ptr + od, mask=mask, other=0.0) + 1.0
             dyv = tl.load(dy_ptr + base + od, mask=mask, other=0.0)
             dxv = (dyv * wv - xv * coeff) * rstd
             tl.store(dx_ptr + base + od, dxv, mask=mask)
@@ -404,7 +404,7 @@ def reduce_rows_fp32(x: torch.Tensor, chunk_t: int = _BIAS_CHUNK_M) -> torch.Ten
 
 
 def rmsnorm_bias1_fwd(
-    x: torch.Tensor, weight: torch.Tensor, eps: float
+    x: torch.Tensor, weight: torch.Tensor | None, eps: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
     t, d = x.shape
     y = torch.empty_like(x)
@@ -428,7 +428,7 @@ def rmsnorm_bias1_fwd(
 
 def rmsnorm_bias1_bwd(
     x: torch.Tensor,
-    weight: torch.Tensor,
+    weight: torch.Tensor | None,
     dy: torch.Tensor,
     rstd: torch.Tensor,
     *,
