@@ -553,6 +553,16 @@ def test_supported_param_offsets_use_distinct_streams():
     assert len(checksums) == 4
 
 
+def test_cpu_mix_seed_preserves_distinct_offsets():
+    # The previous 63-bit mixer aliased these offsets in the low 32 seed bits that
+    # the CPU generator consumes, producing identical CPU rounding streams.
+    assert sr_module._mix_seed(7, 20351) != sr_module._mix_seed(7, 149654)
+    updated, _, _ = _sub_ulp_case()
+    first = stochastic_round(updated, torch.bfloat16, seed=7, param_offset=20351)
+    second = stochastic_round(updated, torch.bfloat16, seed=7, param_offset=149654)
+    assert not torch.equal(first, second)
+
+
 def test_adapter_checksum_frames_order_and_boundaries():
     first = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
     second = torch.tensor([3.0], dtype=torch.bfloat16)

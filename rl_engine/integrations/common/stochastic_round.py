@@ -15,8 +15,10 @@ parameter's cumulative element offset in the flat adapter stream is recorded in
 the update manifest returned by :func:`copy_parameter_masters_`: the Triton path
 adds it to the per-element RNG counter (``idx + param_offset``), while the
 fallback folds it into the per-parameter generator seed via ``_mix_seed`` and
-starts a fresh generator at the start of the parameter, keeping streams disjoint
-through distinct mixed seeds rather than counter ranges. ``param_offset`` is
+starts a fresh generator at the start of the parameter. PyTorch's CPU generator
+only consumes 32 seed bits, so ``_mix_seed`` maps ``(seed, offset)`` bijectively
+onto 32 bits for a fixed seed, keeping streams disjoint through distinct mixed
+seeds rather than counter ranges. ``param_offset`` is
 validated in ``[0, 2**31)``; out-of-range values are rejected instead of being
 silently truncated. The manifest also records each parameter's rounding
 route/reason and checksum, plus the aggregate checksum of the rounded parameters.
@@ -61,7 +63,7 @@ _ROUTE_MIXED = "mixed"
 _FALLBACK_CHUNK_ELEMENTS = 1 << 22
 _FALLBACK_WARNED = False
 _PARAM_OFFSET_LIMIT = 1 << 31
-_MIX_SEED_MASK = (1 << 63) - 1
+_MIX_SEED_MASK = (1 << 32) - 1
 
 
 def derive_seed(run_seed: int, step: int, parameter_index: int) -> int:
@@ -81,12 +83,18 @@ def derive_seed(run_seed: int, step: int, parameter_index: int) -> int:
 
 
 def _mix_seed(seed: int, offset: int) -> int:
-    """Mix ``seed`` and ``offset`` injectively into a 63-bit generator seed."""
+    """Mix ``seed`` and ``offset`` into a 32-bit CPU generator seed.
 
-    value = (int(seed) ^ (int(offset) * 0x9E3779B97F4A7C15)) & _MIX_SEED_MASK
-    value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & _MIX_SEED_MASK
-    value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & _MIX_SEED_MASK
-    value ^= value >> 31
+    PyTorch's CPU generator keeps only the low 32 seed bits, so a 63-bit mixer
+    can alias distinct offsets. Every step here is a bijection on 32-bit values
+    (odd multiplication and xor-shift right), so for a fixed seed distinct
+    accepted offsets map to distinct generator seeds.
+    """
+
+    value = (int(seed) ^ (int(offset) * 0x9E3779B1)) & _MIX_SEED_MASK
+    value = ((value ^ (value >> 16)) * 0x7FEB352D) & _MIX_SEED_MASK
+    value = ((value ^ (value >> 15)) * 0x846CA68B) & _MIX_SEED_MASK
+    value ^= value >> 16
     return value & _MIX_SEED_MASK
 
 
