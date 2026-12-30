@@ -82,6 +82,12 @@ jobs:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
             tests/ops/linear_attn/ tests/reference/linear_attn/
 
+      - name: Run SwiGLU Reference and Benchmark Tests (CPU-only)
+        run: |
+          python -m pytest -q \
+            tests/reference/test_swiglu_packed.py \
+            tests/benchmarks/test_swiglu_packed_benchmark.py
+
       - name: Run GDN Batch-Invariance Regression Tests (AVX2)
         env:
           ATEN_CPU_CAPABILITY: avx2
@@ -113,6 +119,7 @@ jobs:
         run: |
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
             tests/validation/ablation/test_attention_ablation.py \
+            tests/validation/ablation/test_qwen4_overlay.py \
             tests/contracts/operators/test_attention_contract.py \
             tests/ops/attention/test_attention_cross_config_binding.py \
             tests/ops/attention/test_attention_preprocess.py \
@@ -127,7 +134,12 @@ jobs:
           python -m pytest tests/ops/attention/test_kv_cache_attention.py -v -k "not large and not gpu"
 
       - name: Run WS2 Attention Contract Tests (CPU-safe)
-        run: python -m pytest tests/contracts/operators/test_attention_contract.py -v
+        run: |
+          python -m pytest \
+            tests/contracts/operators/test_attention_contract.py \
+            tests/contracts/operators/test_qsa_block_select_contract.py \
+            tests/ops/attention/test_qsa_block_select_cuda.py \
+            -v -rs
 
       - name: Run WS2 Logprob Contract Tests (CPU-safe)
         run: |

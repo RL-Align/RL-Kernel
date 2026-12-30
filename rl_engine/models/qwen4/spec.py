@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""QW4-01: offline Qwen/Qwen4-35B-A3B metadata and text output contract."""
+"""QW4-01 text fingerprint + QW4-57/58 vision profile for Qwen4-35B-A3B."""
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Any
+from typing import Any, Mapping
 
 MODEL_ID = "Qwen/Qwen4-35B-A3B"
 REVISIONS = {
@@ -82,12 +82,16 @@ MTP_PROFILE: dict[str, Any] = {
     "mtp_use_hidden_state_from_layer": None,
 }
 VISION_PROFILE: dict[str, Any] = {
+    # Keys must match released config.json so QW4-01 validate_architecture
+    # can _check fixture vision_config against this profile.
     "model_type": "qwen4_moe_vision",
     "depth": 27,
     "hidden_size": 1152,
     "out_hidden_size": 2048,
     "num_heads": 16,
     "intermediate_size": 4304,
+    "in_channels": 3,
+    "initializer_range": 0.02,
     "patch_size": 16,
     "temporal_patch_size": 2,
     "spatial_merge_size": 2,
@@ -95,6 +99,19 @@ VISION_PROFILE: dict[str, Any] = {
     "hidden_act": "gelu_pytorch_tanh",
     "deepstack_visual_indexes": [],
 }
+
+# HF defaults omitted from released config.json (QW4-57/58 VisionSpec only).
+VISION_ROPE_PARAMETERS: dict[str, Any] = {
+    "rope_type": "axial",
+    "rope_theta": 10000.0,
+}
+VISION_INTERPOLATION_MODE = "bilinear"
+VISION_INTERPOLATION_ALIGN_CORNERS = True
+
+# Compatibility aliases used by QW4-57+ imports.
+HF_MODEL_ID = MODEL_ID
+HF_REVISION = REVISIONS["huggingface"]
+MODELSCOPE_REVISION = REVISIONS["modelscope"]
 
 # RFC #923 §2 semantics that a text runtime must preserve. These are not HF config keys.
 TEXT_SEMANTICS: dict[str, Any] = {
@@ -216,3 +233,101 @@ class Qwen4Spec:
             config, json.loads(tokenizer_bytes), trust_remote_code=trust_remote_code
         )
         return cls(source, revision, tuple(config["text_config"]["layer_types"]))
+
+@dataclass(frozen=True)
+class Qwen4VisionSpec:
+    """Fail-closed vision-tower dimensions for Qwen4-35B-A3B."""
+
+    depth: int
+    hidden_size: int
+    out_hidden_size: int
+    intermediate_size: int
+    num_heads: int
+    in_channels: int
+    patch_size: int
+    temporal_patch_size: int
+    spatial_merge_size: int
+    num_position_embeddings: int
+    hidden_act: str
+    rope_theta: float
+    rope_type: str
+    interpolation_mode: str
+    interpolation_align_corners: bool
+
+    @property
+    def head_dim(self) -> int:
+        if self.hidden_size % self.num_heads != 0:
+            raise ValueError(
+                f"hidden_size {self.hidden_size} not divisible by num_heads {self.num_heads}"
+            )
+        return self.hidden_size // self.num_heads
+
+    @property
+    def num_grid_per_side(self) -> int:
+        side = int(self.num_position_embeddings**0.5)
+        if side * side != self.num_position_embeddings:
+            raise ValueError(
+                f"num_position_embeddings {self.num_position_embeddings} is not a square"
+            )
+        return side
+
+    @property
+    def spatial_merge_unit(self) -> int:
+        return self.spatial_merge_size * self.spatial_merge_size
+
+    @classmethod
+    def from_profile(cls, profile: Mapping[str, Any] | None = None) -> Qwen4VisionSpec:
+        p = dict(VISION_PROFILE if profile is None else profile)
+        rope = dict(p.get("rope_parameters") or VISION_ROPE_PARAMETERS)
+        return cls(
+            depth=int(p["depth"]),
+            hidden_size=int(p["hidden_size"]),
+            out_hidden_size=int(p["out_hidden_size"]),
+            intermediate_size=int(p["intermediate_size"]),
+            num_heads=int(p["num_heads"]),
+            in_channels=int(p.get("in_channels", 3)),
+            patch_size=int(p["patch_size"]),
+            temporal_patch_size=int(p["temporal_patch_size"]),
+            spatial_merge_size=int(p["spatial_merge_size"]),
+            num_position_embeddings=int(p["num_position_embeddings"]),
+            hidden_act=str(p["hidden_act"]),
+            rope_theta=float(rope["rope_theta"]),
+            rope_type=str(rope["rope_type"]),
+            interpolation_mode=str(
+                p.get("interpolation_mode", VISION_INTERPOLATION_MODE)
+            ),
+            interpolation_align_corners=bool(
+                p.get(
+                    "interpolation_align_corners",
+                    VISION_INTERPOLATION_ALIGN_CORNERS,
+                )
+            ),
+        )
+
+    @classmethod
+    def from_config_dict(cls, config: Mapping[str, Any]) -> Qwen4VisionSpec:
+        vision = config.get("vision_config", config)
+        merged = dict(VISION_PROFILE)
+        merged.update(dict(vision))
+        if not merged.get("rope_parameters"):
+            merged["rope_parameters"] = dict(VISION_ROPE_PARAMETERS)
+        return cls.from_profile(merged)
+
+    def validate_against(self, other: Mapping[str, Any], *, label: str = "config") -> None:
+        expected = {
+            "depth": self.depth,
+            "hidden_size": self.hidden_size,
+            "out_hidden_size": self.out_hidden_size,
+            "intermediate_size": self.intermediate_size,
+            "num_heads": self.num_heads,
+            "in_channels": self.in_channels,
+            "patch_size": self.patch_size,
+            "temporal_patch_size": self.temporal_patch_size,
+            "spatial_merge_size": self.spatial_merge_size,
+            "num_position_embeddings": self.num_position_embeddings,
+            "hidden_act": self.hidden_act,
+        }
+        for key, want in expected.items():
+            got = other.get(key)
+            if got != want:
+                raise ValueError(f"{label}.{key}={got!r} != pinned {want!r}")
