@@ -17,7 +17,7 @@ What is real and what is not: the weights are the released ones. The conditionin
 states, reference latents, speech features, noise) are seeded random tensors of the right shapes, so
 this gate says nothing about the text, audio and VAE front ends (rows 30-32) or about image quality.
 
-The training view of the fixture clones only the three gradient-probe weights per block
+The training view of the fixture clones only the gradient-probe weights of each block
 (``GRAD_NAMES``); the other tensors are shared, so the Avatar-Mini weights (38 GB) fit once on one
 80 GB card.
 
