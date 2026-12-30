@@ -118,139 +118,75 @@ def test_measure_interleaves_and_records_both_orders(cuda_clock, keys):
     assert not any(key.endswith("_setup") for key in row)
 
 
-@pytest.mark.parametrize("operator", ["norm", "gather", "gate", "final"])
+def _packed_index(seq):
+    return torch.arange(seq) % 3
+
+
+# operator: provider, the candidate's argument order in the provider's, and the shapes of the
+# floating-point inputs that the report's own input helper would make on the GPU for S rows.
+_PERF_INPUTS = {
+    "norm": ("norm_modulate", range(5), lambda s: [(1, s, 4), (4,), (3, 4), (3, 4)]),
+    "gate": ("gate_residual", (0, 2, 3, 1), lambda s: [(3, 24), (1, s, 4), (1, s, 4)]),
+    "final": ("final_adaln_out", range(6), lambda s: [(1, s, 4), (4,), (3, 2), (8, 2), (8,)]),
+    "gather": ("adaln_row_gather", range(3), None),
+}
+
+
+@pytest.mark.parametrize("operator", _PERF_INPUTS)
 def test_backward_perf_cases_prepare_fresh_cpu_graphs_before_events(
     monkeypatch, cuda_clock, operator
 ):
     prepared_leaves = []
-    previous_threads = torch.get_num_threads()
-    torch.set_num_threads(1)
+    name, order, shapes = _PERF_INPUTS[operator]
+    provider = getattr(h3_report, f"provider_{name}")
 
-    def track_backward(outputs):
-        tensors = outputs if isinstance(outputs, tuple) else (outputs,)
+    def advance(milliseconds):
+        cuda_clock.time += milliseconds
 
-        def backward_hook(grad):
-            cuda_clock.time += 2.0 / len(tensors)
-            return grad
-
-        for tensor in tensors:
-            tensor.register_hook(backward_hook)
+    def timed_provider(*args):
+        """The provider on the fake clock: 1 ms forward, 2 ms backward; keeps the graph's leaves."""
+        leaves = [t for arg in args for t in (arg if isinstance(arg, tuple) else (arg,))]
+        leaves = [t if t.is_leaf else t._base for t in leaves if t.requires_grad]
+        advance(1.0)
+        outputs = provider(*args)
+        if leaves:
+            assert not cuda_clock.active
+            prepared_leaves.append(leaves)
+            tensors = outputs if isinstance(outputs, tuple) else (outputs,)
+            for tensor in tensors:
+                tensor.register_hook(lambda grad: advance(2.0 / len(tensors)))
         return outputs
 
-    def track(fn, leaves, *args):
-        if leaves[0].requires_grad:
-            assert not cuda_clock.active
-            prepared_leaves.append([leaf if leaf.is_leaf else leaf._base for leaf in leaves])
-        cuda_clock.time += 1.0
-        outputs = fn(*leaves, *args)
-        return track_backward(outputs) if leaves[0].requires_grad else outputs
+    def candidate(*args, **kwargs):
+        if operator == "gather":
+            args = (args[0].chunk(6, dim=-1), *args[1:])
+        return timed_provider(*(args[position] for position in order))
 
-    if operator == "norm":
-
-        def inputs(seq):
-            return (
-                torch.randn(1, seq, 4),
-                torch.ones(4),
-                torch.randn(3, 4),
-                torch.randn(3, 4),
-                torch.arange(seq) % 3,
-            )
-
-        provider = h3_report.provider_norm_modulate
-
-        def forward(x, weight, shift, scale, index, **kwargs):
-            return track(provider, [x, weight, shift, scale], index)
-
-        monkeypatch.setattr(h3_report, "NORM_SEQ_LENS", (2, 3))
-        monkeypatch.setattr(h3_report, "_norm_inputs", inputs)
-        monkeypatch.setattr(h3_report, "provider_norm_modulate", forward)
-        op = SimpleNamespace(forward_modulated=forward)
-        build = h3_report._norm_perf
-    elif operator == "gate":
-
-        def inputs(seq):
-            return (
-                torch.randn(3, 24),
-                torch.randn(1, seq, 4),
-                torch.randn(1, seq, 4),
-                torch.arange(seq) % 3,
-            )
-
-        provider = h3_report.provider_gate_residual
-
-        def forward(residual, y, gate, index, **kwargs):
-            return track(lambda r, y_, g: provider(r, g, index, y_), [residual, y, gate])
-
-        monkeypatch.setattr(h3_report, "NORM_SEQ_LENS", (2, 3))
-        monkeypatch.setattr(h3_report, "_gate_inputs", inputs)
+    monkeypatch.setattr(h3_report, f"provider_{name}", timed_provider)
+    monkeypatch.setattr(h3_report, "NORM_SEQ_LENS", (2, 3))
+    monkeypatch.setattr(h3_report, "GATHER_SEQ_LENS", (2, 3))
+    randn, generator = torch.randn, torch.Generator
+    if operator == "gather":  # it makes its inputs in place
+        monkeypatch.setattr(torch, "randn", lambda *a, **k: randn(*a, **(k | {"device": "cpu"})))
+        monkeypatch.setattr(torch, "Generator", lambda device: generator())
         monkeypatch.setattr(
-            h3_report, "provider_gate_residual", lambda r, g, i, y: forward(r, y, g, i)
+            h3_report, "h3_packed_layout", lambda s, n, seed: (_packed_index(s), _packed_index(s))
         )
-        op = SimpleNamespace(forward=forward)
-        build = h3_report._gate_perf
-    elif operator == "final":
-
-        def inputs(seq):
-            return (
-                torch.randn(1, seq, 4),
-                torch.ones(4),
-                torch.randn(3, 2),
-                torch.randn(8, 2),
-                torch.randn(8),
-                torch.arange(seq) % 3,
-            )
-
-        def forward(x, nw, temb, w, b, ti):
-            def compute(x, nw, temb, w, b):
-                rows = torch.nn.functional.linear(torch.nn.functional.silu(temb), w, b)
-                shift, scale = rows.chunk(2, dim=-1)
-                norm = torch.nn.functional.rms_norm(x, (4,), nw)
-                return norm * (1 + scale[ti]) + shift[ti]
-
-            return track(compute, [x, nw, temb, w, b])
-
-        monkeypatch.setattr(h3_report, "NORM_SEQ_LENS", (2, 3))
-        monkeypatch.setattr(h3_report, "_final_inputs", inputs)
-        monkeypatch.setattr(h3_report, "provider_final_adaln_out", forward)
-        op = forward
-        build = h3_report._final_perf
     else:
-        randn, cpu_generator = torch.randn, torch.Generator
-
-        def cpu_randn(*args, **kwargs):
-            return randn(*args, **(kwargs | {"device": "cpu"}))
-
-        provider = h3_report.provider_adaln_row_gather
-
-        def forward(rows, ti, tags, **kwargs):
-            def gather(leaf, ti, tags):
-                return provider(leaf.chunk(6, dim=-1), ti, tags)
-
-            return track(gather, [rows], ti, tags)
-
-        def provider_forward(chunks, ti, tags):
-            if chunks[0].requires_grad:
-                assert not cuda_clock.active
-                prepared_leaves.append([chunks[0]._base])
-            cuda_clock.time += 1.0
-            outputs = provider(chunks, ti, tags)
-            return track_backward(outputs) if chunks[0].requires_grad else outputs
-
-        monkeypatch.setattr(torch, "randn", cpu_randn)
-        monkeypatch.setattr(torch, "Generator", lambda device: cpu_generator())
-        monkeypatch.setattr(h3_report, "GATHER_SEQ_LENS", (2, 3))
         monkeypatch.setattr(
             h3_report,
-            "h3_packed_layout",
-            lambda seq, num, seed: (torch.arange(seq) % num, torch.arange(seq) % 3),
+            f"_{operator}_inputs",
+            lambda s: (*(randn(shape) for shape in shapes(s)), _packed_index(s)),
         )
-        monkeypatch.setattr(h3_report, "provider_adaln_row_gather", provider_forward)
-        op = SimpleNamespace(forward=forward)
-        build = h3_report._gather_perf
+    op = candidate
+    if operator != "final":
+        op = SimpleNamespace(forward=candidate, forward_modulated=candidate)
 
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
     try:
         registry = SimpleNamespace(get_op=lambda *args, **kwargs: op)
-        for case in build(registry):
+        for case in getattr(h3_report, f"_{operator}_perf")(registry):
             row = h3_report.measure(case, warmup=1, iters=2)
             assert row["backward_timing_scope"] == "backward_only"
             assert row["candidate_backward_us"] == pytest.approx(2000.0)
