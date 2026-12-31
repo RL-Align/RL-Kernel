@@ -98,15 +98,15 @@ def compare_updates(
     )
     failed = {}
 
-    def check(boundary, value, reference, scale, tier, name=""):
-        error = (value - reference.double()).abs()
+    def check(boundary, candidate, reference, scale, tier, name=""):
+        error = (candidate - reference.double()).abs()
         limit = tier.atol * scale + tier.rtol * reference.double().abs()
         # Where the reference is all zeros, the result must be too.
         within = error <= limit * bool(reference.any())
         if not (within & error.isfinite()).all():
             key = f"{boundary} {name}".strip()
             failed[key] = compare_tensors(
-                value, reference, stream="adapter", boundary=boundary, name=key
+                candidate, reference, stream="adapter", boundary=boundary, name=key
             )
 
     check("norm", actual.norm, expected.norm, expected.norm, reduction)

@@ -12,7 +12,6 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
-from torch.distributed import fsdp
 
 from rl_engine.models.kandinsky.av_layout import KANDINSKY_LITE_VIDEO_SPEC
 from rl_engine.models.kandinsky.evidence import tensor_digest
@@ -27,7 +26,7 @@ from rl_engine.models.kandinsky.strict_cuda_profile import (
 pytestmark = [
     pytest.mark.cuda_only,
     pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs"),
-    pytest.mark.skipif(not hasattr(fsdp, "fully_shard"), reason="needs FSDP2"),
+    pytest.mark.skipif(torch.__version__ < "2.7", reason="needs ignored_params"),
 ]
 WIDTH, LR = 128, 1e-3
 SAMPLE_MAP = ((0,), (1,))
@@ -192,8 +191,8 @@ def test_limits(layouts):
     failed = compare_updates(actual, expected, SAMPLE_MAP, LR)
     names = "gradients factor", "clipped factor", "changes factor", "changes unmoved"
     assert list(failed) == ["norm", *names]
-    mismatch = failed["changes factor"].first_mismatch
-    assert (mismatch.name, mismatch.flat_index) == ("changes factor", 1)
+    first_mismatch = failed["changes factor"].first_mismatch
+    assert (first_mismatch.name, first_mismatch.flat_index) == ("changes factor", 1)
 
 
 def test_repeats(layouts):
