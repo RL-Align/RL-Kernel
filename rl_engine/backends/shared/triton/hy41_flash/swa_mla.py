@@ -200,8 +200,8 @@ if _TRITON_AVAILABLE:
         NUM_BLOCKS,
         BLOCK_T: tl.constexpr,
     ):
-        h = tl.program_id(0).to(tl.int64)
-        b = tl.program_id(1).to(tl.int64)
+        b = tl.program_id(0).to(tl.int64)
+        h = tl.program_id(1).to(tl.int64)
         if h >= H or b >= NUM_BLOCKS:
             return
         h_i64 = tl.cast(H, tl.int64)
@@ -734,7 +734,7 @@ def swa_packed_backward_triton(
             num_blocks = triton.cdiv(t_q, block_t)
             partial = torch.empty((h_size, num_blocks), device=q.device, dtype=torch.float32)
             with torch.cuda.device(q.device):
-                _hy41_swa_packed_bwd_dsink_part_kernel[(h_size, num_blocks)](
+                _hy41_swa_packed_bwd_dsink_part_kernel[(num_blocks, h_size)](
                     dsink_tok,
                     partial,
                     t_q,
