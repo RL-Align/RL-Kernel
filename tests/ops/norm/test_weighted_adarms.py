@@ -10,7 +10,7 @@ import torch
 
 from rl_engine.backends.cuda.gemm.token_linear import token_linear
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
-from rl_engine.ops.norm.rms_norm import _pair_sum, adarms
+from rl_engine.ops.norm.rms_norm import _pair_sum, adarms, rms_norm
 from rl_engine.validation.common.batch_invariance import bits_equal
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -18,7 +18,7 @@ SAMPLES, TOKENS, WIDTH = 64, 51, 768
 
 
 def make_inputs():
-    """BF16 tokens, weight, scale, shift and output gradient. The gradients have an RMS near 1."""
+    """BF16 tokens, weight, scale, shift and output gradient."""
     generator = torch.Generator("cuda").manual_seed(0)
     randn = partial(torch.randn, generator=generator, device="cuda")
     x = randn(SAMPLES, TOKENS, WIDTH)
@@ -30,14 +30,14 @@ def make_inputs():
 
 
 def run(function, *inputs):
-    """The output and the gradients of the tokens, the weight, the scale and the shift."""
+    """The output and the gradient of every input before the output gradient ``dy``."""
     *leaves, dy = inputs
     leaves = [t.detach().requires_grad_() for t in leaves]
     y = function(*leaves)
     return [y.detach(), *torch.autograd.grad(y, leaves, dy)]
 
 
-def weighted_adarms(x, weight, scale, shift, **eps):
+def apply_norm(x, weight, scale, shift, **eps):
     y, gate = adarms(x, torch.cat([scale, shift], dim=-1), weight=weight, **eps)
     assert gate.numel() == 0
     return y
@@ -59,27 +59,33 @@ def within_tier(actual, expected, judgment="gradient_accuracy"):
 @pytest.mark.parametrize("eps", [{}, {"eps": 1e-3}])
 def test_reference(eps):
     """FP32 inputs show the values before the rounding. BF16 inputs round them once."""
-    inputs = make_inputs()
-    function = partial(weighted_adarms, **eps)
+    x, weight, scale, shift, dy = make_inputs()
+    dy[0] /= 32
+    # With these factors all gradients have an RMS near 1.
+    inputs = x / 32, weight, scale * 0.6 - 1, shift * 3, dy
+    function = partial(apply_norm, **eps)
     expected = run(partial(reference, **eps), *(t.double() for t in inputs))
-    exact = run(function, *(t.float() for t in inputs))
+    x, weight, scale, shift, dy = (t.float() for t in inputs)
+    exact = run(function, x, weight, scale, shift, dy)
     assert within_tier(exact[0], expected[0], "forward_accuracy")
     assert all(map(within_tier, exact[1:], expected[1:]))
     for rounded, value in zip(run(function, *inputs), exact):
         assert bits_equal(rounded, value.bfloat16())
 
-    x, weight, scale, shift, _ = (t.float() for t in inputs)
     for wrong in ((scale - 1, shift), (shift, scale)):  # without the one, swapped
         assert not within_tier(function(x, weight, *wrong), expected[0], "forward_accuracy")
 
 
-def test_no_weight():
-    """A missing weight is a weight of ones, also in the gradients. The gate keeps its bits."""
+def test_defaults():
+    """A missing weight is one, also in the gradients, and a missing shift is zero."""
     x, weight, scale, shift, dy = make_inputs()
-    expected = run(weighted_adarms, x, torch.ones_like(weight), scale, shift, dy)
+    ones = torch.ones_like(weight)
+    expected = run(lambda x, *factors: apply_norm(x, ones, *factors), x, scale, shift, dy)
     actual = run(lambda x, *factors: adarms(x, torch.cat(factors, dim=-1))[0], x, scale, shift, dy)
-    assert all(map(bits_equal, actual, (*expected[:2], *expected[3:])))
-    gate = adarms(x, torch.cat([scale, shift, dy[:, 0]], dim=-1), weight=weight)[1]
+    assert all(map(bits_equal, actual, expected))
+    unshifted = rms_norm(x, scale.float()[:, None], weight=weight.float())
+    assert bits_equal(unshifted, apply_norm(x, weight, scale, torch.zeros_like(shift)))
+    gate = adarms(x, torch.cat([scale, shift, dy[:, 0]], dim=-1).float(), weight=weight)[1]
     assert bits_equal(gate, dy[:, :1])
 
 
@@ -87,10 +93,10 @@ def test_no_weight():
 def test_chunk_size(dtype):
     """One sample has the same bits alone and in a chunk, also with other strides."""
     x, weight, scale, shift, dy = (t.to(dtype) for t in make_inputs())
-    expected = run(weighted_adarms, x, weight, scale, shift, dy)
+    expected = run(apply_norm, x, weight, scale, shift, dy)
     for size in (1, 7):
         parts = [
-            run(weighted_adarms, part[0], weight, *part[1:])
+            run(apply_norm, part[0], weight, *part[1:])
             for part in zip(*(t.split(size) for t in (x, scale, shift, dy)))
         ]
         parts = list(zip(*parts))
@@ -102,7 +108,7 @@ def test_chunk_size(dtype):
             assert bits_equal(_pair_sum(dy.mT)[..., 0], expected[4])
             assert bits_equal(_pair_sum(torch.stack(dweight, dim=-1))[:, 0], expected[2])
     strided = [t.mT.contiguous().mT if t.ndim > 1 else t for t in (x, weight, scale, shift, dy)]
-    assert all(map(bits_equal, run(weighted_adarms, *strided), expected))
+    assert all(map(bits_equal, run(apply_norm, *strided), expected))
 
 
 def test_modulation_layers():
@@ -111,13 +117,13 @@ def test_modulation_layers():
     generator = torch.Generator("cuda").manual_seed(1)
     layers = (0.01 * torch.randn(2, WIDTH, WIDTH, generator=generator, device="cuda")).bfloat16()
 
-    def norm(x, weight, condition):
+    def norm(x, condition):
         scale, shift = (token_linear(condition, layer, fixed_tile=True) for layer in layers)
-        return weighted_adarms(x, weight, scale, shift)
+        return apply_norm(x, weight, scale, shift)
 
-    y, dx, _, dcondition = run(norm, x, weight, condition, dy)
+    y, dx, dcondition = run(norm, x, condition, dy)
     for i in (0, 5, SAMPLES - 1):
         row = slice(i, i + 1)
-        alone = run(norm, x[row], weight, condition[row], dy[row])
+        alone = run(norm, x[row], condition[row], dy[row])
         assert bits_equal(alone[0], y[row]) and bits_equal(alone[1], dx[row])
-        assert bits_equal(alone[3], dcondition[row])
+        assert bits_equal(alone[2], dcondition[row])
