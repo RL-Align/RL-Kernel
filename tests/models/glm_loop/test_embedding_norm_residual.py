@@ -1415,6 +1415,33 @@ def test_validate_logical_keys_valid_path_avoids_unique(monkeypatch: pytest.Monk
     assert validate_logical_keys(single, expected_rows=1, require_active=True) is single
 
 
+def test_validate_logical_keys_normalizes_unindexed_cuda_device() -> None:
+    normalize = glm_mod._normalize_expected_device
+    assert normalize("cuda", torch.device("cuda:0")) == torch.device("cuda:0")
+    assert normalize("cuda", torch.device("cuda", 3)) == torch.device("cuda", 3)
+    assert normalize(torch.device("cuda"), torch.device("cuda:1")) == torch.device("cuda:1")
+    assert normalize("cuda:1", torch.device("cuda:0")) == torch.device("cuda:1")
+    assert normalize("cuda", torch.device("cpu")) == torch.device("cuda")
+
+    keys = torch.tensor([[0, 0], [1, 0]], dtype=torch.long)
+    assert validate_logical_keys(keys, expected_rows=2, device="cpu", require_active=True) is keys
+    with pytest.raises(ValueError, match="expected device cuda"):
+        validate_logical_keys(keys, expected_rows=2, device="cuda", require_active=True)
+    with pytest.raises(ValueError, match="expected device cuda:0"):
+        validate_logical_keys(keys, expected_rows=2, device="cuda:0", require_active=True)
+
+
+@requires_cuda
+def test_validate_logical_keys_accepts_unindexed_cuda_string_on_cuda() -> None:
+    keys = torch.tensor([[0, 0], [1, 0]], dtype=torch.long, device="cuda")
+    assert validate_logical_keys(keys, expected_rows=2, device="cuda", require_active=True) is keys
+    actual = torch.device("cuda", keys.device.index)
+    assert validate_logical_keys(keys, expected_rows=2, device=actual, require_active=True) is keys
+    wrong = torch.device("cuda", int(keys.device.index or 0) + 1)
+    with pytest.raises(ValueError, match=f"expected device {wrong}"):
+        validate_logical_keys(keys, expected_rows=2, device=wrong, require_active=True)
+
+
 def test_logical_key_validation_runs_once_per_canonical_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

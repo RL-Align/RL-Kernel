@@ -199,6 +199,16 @@ def _validate_embedding_output(
     return output
 
 
+def _normalize_expected_device(device: torch.device | str, actual: torch.device) -> torch.device:
+    expected = torch.device(device)
+    # Unindexed ``cuda`` (e.g. the string ``"cuda"``) does not compare equal to
+    # the concrete index on a CUDA tensor; only normalize when actual is CUDA so
+    # non-CUDA mismatches keep the same error behavior.
+    if expected.type == "cuda" and expected.index is None and actual.type == "cuda":
+        expected = torch.device("cuda", actual.index)
+    return expected
+
+
 def validate_logical_keys(
     logical_keys: torch.Tensor,
     *,
@@ -233,7 +243,9 @@ def validate_logical_keys(
         raise ValueError(
             f"logical key rows {int(logical_keys.shape[0])} != expected rows {expected_rows}"
         )
-    if device is not None and logical_keys.device != torch.device(device):
+    if device is not None and logical_keys.device != _normalize_expected_device(
+        device, logical_keys.device
+    ):
         raise ValueError(f"logical keys device {logical_keys.device} != expected device {device}")
 
     # Keep every check on fixed-shape device tensors and synchronize once on
