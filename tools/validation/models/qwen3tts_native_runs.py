@@ -131,7 +131,6 @@ class EngineProbe:
             return forward(request_ids, *args, **kwargs)
 
         def replace_codes(module: Any, args: tuple, output: torch.Tensor) -> torch.Tensor:
-            output = output.clone()
             for index, request_id in enumerate(decoded_ids):
                 request = runner.requests[request_id]
                 frame = request.num_computed_tokens - len(request.prompt_token_ids)
@@ -143,7 +142,9 @@ class EngineProbe:
         def sample_recorded(*args: Any, **kwargs: Any) -> Any:
             tokens, log_probs = sample(*args, **kwargs)
             for index, request_id in enumerate(filter(None, runner.input_batch.req_ids)):
-                tokens[index] = self.token_ids[min(sampled[request_id], len(self.token_ids) - 1)]
+                position = min(sampled[request_id], len(self.token_ids) - 1)
+                # Assigning a number would wait for the GPU.
+                tokens[index].fill_(self.token_ids[position])
                 sampled[request_id] += 1
             return tokens, log_probs
 
@@ -215,6 +216,8 @@ def start_engine(root: Path, folder: Path) -> AsyncOmni:
         max_num_seqs=REQUESTS,
         enforce_eager=True,
         enable_prefix_caching=False,
+        enable_chunked_prefill=True,
+        disable_log_stats=True,
         logprobs_mode="processed_logprobs",
         seed=RECIPE_SEED,
         attention_config={"backend": "TRITON_ATTN"},
@@ -227,7 +230,7 @@ async def generate_samples(
 ) -> list[Sample]:
     """One sample for each case and seed, with at most eight requests in flight.
 
-    The recipe has no seeds. A seed gives a request its own random generators, which costs time.
+    The recipe seeds no single request. Such a seed adds random generators, which costs time.
     """
     settings = fixture(name)
     speaker = make_speaker_embedding().tolist()
@@ -247,11 +250,11 @@ async def generate_samples(
             "prompt_token_ids": [1] * prompt_length(case["text_ids"]),
             "additional_information": additional_information,
         }
-        talker, decoder = map(copy.copy, engine.default_sampling_params_list)
+        talker, decoder = engine.default_sampling_params_list
+        talker = copy.copy(talker)
         talker.temperature = settings["temperature"]
         talker.top_p, talker.top_k = settings["top_p"], settings["top_k"]
         talker.max_tokens = settings["max_response_tokens"]
-        talker.min_tokens = settings["min_tokens"]
         talker.repetition_penalty = 1.0
         talker.logprobs = 0
         if seed is not None:
@@ -327,19 +330,22 @@ async def run_engine(root: Path, folder: Path) -> tuple[dict[str, dict[str, list
     rounds, prompts, peak = [], defaultdict(list), 0.0
     for _ in range(ROUNDS):
         steps: list[float] = []
+        round_prompts = defaultdict(list)
         while len(steps) < warmup + timed:
             await replay("tts-recipe", case, REQUESTS, longest)
             durations, prompt_passes, allocated = await call("read_replay")
             steps += durations
             peak = max(peak, allocated)
             for requests, elapsed in prompt_passes:
-                prompts[requests].append(elapsed)
+                round_prompts[requests].append(elapsed)
         rounds.append(steps[warmup : warmup + timed])
+        for requests, times in round_prompts.items():
+            prompts[requests].append(times)
     engine.shutdown()
     timing = {
         "decode_step": summarize(rounds) | {"tokens": len(longest.token_ids), "requests": REQUESTS},
         "prompt_pass": {
-            requests: {"passes": len(prompts[requests])} | summarize([prompts[requests]])
+            requests: {"passes": sum(map(len, prompts[requests]))} | summarize(prompts[requests])
             for requests in sorted(prompts)
         },
         "decode_peak_gib": peak,
@@ -363,7 +369,7 @@ def start_trainer(root: Path, folder: Path) -> Any:
     torch.distributed.init_process_group(
         "nccl", init_method=f"file://{folder.resolve()}/rendezvous", rank=0, world_size=1
     )
-    engine = EngineRegistry.new(
+    trainer = EngineRegistry.new(
         model_type="omni_model",
         backend="fsdp",
         model_config=OmniModelConfig(
@@ -390,6 +396,7 @@ def start_trainer(root: Path, folder: Path) -> Any:
             use_orig_params=True,
             use_torch_compile=False,
             wrap_policy={"min_num_params": 0},
+            use_no_sync_for_gradient_accumulation=False,
         ),
         optimizer_config=FSDPOptimizerConfig(
             lr=1e-6,
@@ -401,30 +408,30 @@ def start_trainer(root: Path, folder: Path) -> Any:
         ),
         checkpoint_config=CheckpointConfig(),
     )
-    engine.initialize()
-    return engine
+    trainer.initialize()
+    return trainer
 
 
 def make_nested_tensor(tensors: Iterable[torch.Tensor]) -> torch.Tensor:
     return torch.nested.as_nested_tensor(list(tensors), layout=torch.jagged)
 
 
-def make_batch(samples: list[Sample]) -> TensorDict:
+def make_batch(rollouts: list[Sample]) -> TensorDict:
     """The trainer's batch for these rollouts, without the inputs of the loss."""
-    responses = [torch.tensor(sample.token_ids) for sample in samples]
+    responses = [torch.tensor(sample.token_ids) for sample in rollouts]
     ones = make_nested_tensor(torch.ones(len(x)) for x in responses)
     batch = TensorDict(
         {
-            "prompts": make_nested_tensor(torch.zeros(1, dtype=torch.long) for _ in samples),
+            "prompts": make_nested_tensor(torch.zeros(1, dtype=torch.long) for _ in rollouts),
             "responses": make_nested_tensor(responses),
             "input_ids": make_nested_tensor(torch.nn.functional.pad(x, (1, 0)) for x in responses),
             "position_ids": make_nested_tensor(torch.arange(len(x) + 1) for x in responses),
             "loss_mask": ones,
             "response_mask": ones,
         },
-        batch_size=len(samples),
+        batch_size=len(rollouts),
     )
-    replays = [{"text_ids": x.text_ids, "audio_codes": x.audio_codes} for x in samples]
+    replays = [{"text_ids": x.text_ids, "audio_codes": x.audio_codes} for x in rollouts]
     tensordict_utils.assign_non_tensor(
         batch,
         temperature=1.0,
@@ -432,7 +439,7 @@ def make_batch(samples: list[Sample]) -> TensorDict:
         pad_mode=DatasetPadMode.NO_PADDING,
         use_dynamic_bsz=False,
         micro_batch_size_per_gpu=1,
-        global_batch_size=len(samples),
+        global_batch_size=len(rollouts),
         calculate_entropy=True,
         use_fused_kernels=False,
         extra_fields=[{QWEN3_TTS_REPLAY_KEY: replay} for replay in replays],
@@ -440,19 +447,19 @@ def make_batch(samples: list[Sample]) -> TensorDict:
     return batch
 
 
-def score(trainer: Any, samples: list[Sample]) -> list[torch.Tensor]:
+def score(trainer: Any, rollouts: list[Sample]) -> list[torch.Tensor]:
     """The log-probabilities of the trainer for the tokens of these rollouts."""
     with trainer.eval_mode():
-        output = trainer.forward_backward_batch(make_batch(samples), None, forward_only=True)
+        output = trainer.forward_backward_batch(make_batch(rollouts), None, forward_only=True)
     return [x[:-1].float().cpu() for x in output["model_output"]["log_probs"].unbind()]
 
 
-def make_train_batch(samples: list[Sample], scores: list[torch.Tensor]) -> TensorDict:
+def make_train_batch(rollouts: list[Sample], scores: list[torch.Tensor]) -> TensorDict:
     """One mini-batch of the recipe at its first update, where actor and reference are equal.
 
     The reward is the length of the speech in seconds, as in the smoke test of VeRL-Omni.
     """
-    batch = make_batch(samples)
+    batch = make_batch(rollouts)
     tensordict_utils.assign_non_tensor(batch, calculate_entropy=False)
     batch["old_log_probs"] = batch["ref_log_prob"] = make_nested_tensor(scores)
     durations = torch.tensor([(len(x) - 1) * FRAME_SECONDS for x in scores])
@@ -505,7 +512,7 @@ def relative_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
 
 
 def compare_operators(trainer: Any, sample: Sample, path: Path) -> list[dict[str, Any]]:
-    """Output of each operator in the engine and in the trainer, in the order of the engine.
+    """Difference between the outputs of engine and trainer for each operator, in engine order.
 
     The text projection is compared on the three header tokens, where the prompt holds nothing else.
     Then comes the input of layer 0, the sum of the embeddings. The engine has one matrix
@@ -576,13 +583,12 @@ def make_loss() -> Callable:
 def repeat_gradients(trainer: Any, batch: TensorDict) -> dict[str, int]:
     """How many gradients differ between two equal training steps."""
     gradients, loss = [], make_loss()
-    with trainer.train_mode():
-        for _ in range(2):
-            trainer.optimizer_zero_grad()
+    for _ in range(2):
+        # The gradients are cleared at the end of the block.
+        with trainer.train_mode():
             trainer.forward_backward_batch(batch, loss)
             parameters = trainer.module.parameters()
             gradients.append([x.grad.cpu() for x in parameters if x.grad is not None])
-        trainer.optimizer_zero_grad()
     different = sum(not bits_equal(*pair) for pair in zip(*gradients))
     return {"tensors": len(gradients[0]), "different": different}
 
@@ -656,9 +662,9 @@ def main() -> None:
     report: dict[str, Any] = {"environment": environment(), "fixtures": {}, "operators": {}}
 
     for name, found in samples.items():
-        scores = [[score(trainer, run) for _ in range(2)] for run in found["runs"]]
+        scores = [[score(trainer, rollouts) for _ in range(2)] for rollouts in found["runs"]]
         report["fixtures"][name] = {
-            "runs": [gaps(run, first) for run, (first, _) in zip(found["runs"], scores)],
+            "runs": [gaps(rollouts, x[0]) for rollouts, x in zip(found["runs"], scores)],
             "engine_repeat": run_differences(found["runs"]),
             "scoring_repeat": [
                 sum(not bits_equal(*pair) for pair in zip(*repeated)) for repeated in scores
