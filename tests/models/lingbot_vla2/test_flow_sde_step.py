@@ -81,7 +81,7 @@ def test_reference(index, device):
 @pytest.mark.parametrize("index", STEPS)
 def test_deterministic(index):
     x_t, v_t, noise, grid = make_inputs([index] * 2, "cpu")
-    # A noise of zero would change the sign of a zero, and its correction would overflow.
+    # Adding +0 flips -0. The sum in the correction overflows at indices 8 and 9.
     x_t[0, 0, 0], v_t[0, 0, 0], noise[0, 0, 0] = -0.0, 0.0, 1.0
     x_t[0, 0, 1] = v_t[0, 0, 1] = 2e38
     v_t.requires_grad_()
@@ -110,7 +110,7 @@ def test_velocity_gradient(index):
 @pytest.mark.parametrize("device", DEVICES)
 def test_mixed_indices(device):
     """Samples with different steps give the bits that each gives alone."""
-    x_t, v_t, noise, (timesteps, indices, mask) = make_inputs(list(STEPS), device)
+    x_t, v_t, noise, (timesteps, indices, mask) = make_inputs(STEPS, device)
     step = flow_sde_step(x_t, v_t, timesteps, indices, mask, noise_level=NOISE_LEVEL, noise=noise)
     for row in torch.arange(NUM_STEPS)[:, None]:
         arguments = x_t[row], v_t[row], timesteps, indices[row], mask
@@ -161,7 +161,7 @@ def test_rlinf(device, rlinf):
     """Every bit of the time grid of RLinf, of its rollout with ten samples, one for each
     stochastic step, and of its score with the gradient. Each sample takes the deterministic
     step at the other nine."""
-    x_t, weight, _, (timesteps, sde_steps, mask) = make_inputs(list(STEPS), device)
+    x_t, weight, _, (timesteps, sde_steps, mask) = make_inputs(STEPS, device)
     assert bits_equal(timesteps, rlinf["_times"](SimpleNamespace(num_steps=NUM_STEPS), device))
 
     def velocity_fn(latent, time):
