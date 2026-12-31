@@ -123,9 +123,10 @@ python -m tools.validation.models.qwen3tts_layer_calibration time ROOT FOLDER
 `record` reads `rollouts.safetensors` of the native runs and writes the inputs of layer 14 for the
 longest sample of each of the seven texts, with the gradient of the recipe's loss at the output of
 the layer. `run` needs only these inputs. It computes the layer and the logits in BF16 and in FP32
-and writes `limits.json` for the GPU it runs on. The FP32 run has the BF16 values of the weights,
-the inputs, the rotary tables and the gradient. `time` times the layer alone with the counts of the
-timing protocol, one training step and one decode step of eight requests.
+and writes `limits.json` for the GPU it runs on. The FP32 layer has the BF16 values of the weights,
+the input, the rotary tables and the gradient. For the logits, the FP32 model has the BF16 values of
+the weights and of the speaker embedding. `time` times the layer alone with the counts of the timing
+protocol: forward and backward of the longest input, and its last decode step with eight requests.
 
 | File | Content |
 | --- | --- |
@@ -145,7 +146,7 @@ seven inputs. All are valid:
 | --- | ---: |
 | 18 boundaries of the layer, with its output | 0.0032 to 0.0172 |
 | 12 gradients, of the input and of all weights | 0.0192 to 0.0552 |
-| Logits of the sampled tokens | 0.0193 |
+| Logits that score the recorded tokens | 0.0193 |
 
 The rollouts for these inputs come from an earlier run of vLLM-Omni on both fixtures. In BF16, the
 layer alone gives the bits that it gives inside the full model, and a second run gives equal bits.
