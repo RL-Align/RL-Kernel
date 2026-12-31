@@ -247,6 +247,19 @@ OP_SPECS = {
         },
         grad_input_names=("gate", "up"),
     ),
+    "swiglu_two_roundings": OperatorSpec(
+        name="swiglu_two_roundings",
+        op_class="elementwise",
+        gold_path="rl_engine.reference.activation.swiglu_two_roundings.SwiGLUTwoRoundingsReference",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": (
+                "rl_engine.reference.activation.swiglu_two_roundings.SwiGLUTwoRoundingsReference"
+            ),
+            "cuda": "rl_engine.backends.cuda.activation.swiglu_two_roundings.SwiGLUTwoRoundingsOp",
+        },
+        grad_input_names=("gate", "up"),
+    ),
     "final_logit_softcap": OperatorSpec(
         name="final_logit_softcap",
         op_class="elementwise",
