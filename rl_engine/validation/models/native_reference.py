@@ -8,14 +8,30 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Container, Iterable, Mapping
 from importlib import import_module
 from importlib.metadata import distribution, version
+from importlib.util import find_spec
 from pathlib import Path
 from statistics import median
 from time import perf_counter
+from typing import Any, TypeVar
 
 import torch
+
+from rl_engine.validation.common.artifacts import sha256_file
+
+T = TypeVar("T")
+DEFAULT_PACKAGES = (
+    "torch",
+    "diffusers",
+    "transformers",
+    "peft",
+    "safetensors",
+    "vllm",
+    "triton",
+)
 
 
 def source_revision(name: str) -> str:
@@ -36,6 +52,22 @@ def source_revision(name: str) -> str:
     return commit
 
 
+def provenance(
+    *sources: str,
+    packages: Iterable[str] = DEFAULT_PACKAGES,
+    files: Mapping[str, str | Path] | None = None,
+) -> dict[str, Any]:
+    """Record installed package versions, upstream source revisions and script digests."""
+    info: dict[str, Any] = {
+        "versions": {k: version(k) for k in packages if find_spec(k) is not None},
+        "revisions": {k: source_revision(k) for k in sources},
+    }
+    if files:
+        for key, path in files.items():
+            info[key] = sha256_file(Path(path))
+    return info
+
+
 def environment(*, packages: tuple[str, ...], sources: tuple[str, ...]) -> dict:
     return {
         "gpu": torch.cuda.get_device_name(),
@@ -44,9 +76,48 @@ def environment(*, packages: tuple[str, ...], sources: tuple[str, ...]) -> dict:
             ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], text=True
         ).strip(),
         "cuda": torch.version.cuda,
-        "versions": {k: version(k) for k in packages},
-        "revisions": {k: source_revision(k) for k in sources},
+        **provenance(*sources, packages=packages),
     }
+
+
+def sdpa_backends(events: Iterable[Any]) -> dict[str, int]:
+    """Count lowered ATen SDPA kernel dispatches from profiler events."""
+    counts = Counter(e.name for e in events)
+    return {
+        k: n
+        for k, n in counts.items()
+        if k.startswith("aten::_scaled_dot_product_") and "attention" in k
+    }
+
+
+def check_sdpa_backends(
+    kernels: Mapping[str, int],
+    *,
+    expected_calls: int,
+    allowed_backends: Container[str] | None = None,
+) -> None:
+    """Verify the total number of lowered SDPA calls and their allowed backend names."""
+    total = sum(kernels.values())
+    invalid = any(
+        count <= 0 or (allowed_backends is not None and name not in allowed_backends)
+        for name, count in kernels.items()
+    )
+    if total != expected_calls or invalid:
+        raise ValueError(f"expected {expected_calls} SDPA calls, got {dict(kernels)}")
+
+
+def profile_sdpa(
+    forward: Callable[[], T],
+    *,
+    expected_calls: int,
+    allowed_backends: Container[str] | None = None,
+) -> tuple[T, dict[str, int]]:
+    """Run forward under the CPU profiler and verify lowered SDPA kernel dispatches."""
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+        result = forward()
+    kernels = sdpa_backends(trace.events())
+    check_sdpa_backends(kernels, expected_calls=expected_calls, allowed_backends=allowed_backends)
+    return result, kernels
 
 
 def differences(
