@@ -29,12 +29,12 @@ def weights():
     """FP32 weights with the scales that RLinf starts from, and biases as after some training."""
     generator = torch.Generator("cuda").manual_seed(42)
     randn = partial(torch.randn, generator=generator, device="cuda")
-    head = {}
+    weights = {}
     for index, (inputs, outputs) in enumerate(zip(WIDTHS, WIDTHS[1:])):
         scale = (2 / outputs) ** 0.5 if outputs > 1 else 0.02
-        head[f"value_head.mlp.{2 * index}.weight"] = scale * randn(outputs, inputs)
-        head[f"value_head.mlp.{2 * index}.bias"] = 0.1 * randn(outputs)
-    return head
+        weights[f"value_head.mlp.{2 * index}.weight"] = scale * randn(outputs, inputs)
+        weights[f"value_head.mlp.{2 * index}.bias"] = 0.1 * randn(outputs)
+    return weights
 
 
 def make_inputs(samples):
@@ -69,15 +69,17 @@ def reference(mean, state, weights):
     return hidden
 
 
-def is_outside(actual, expected, dtype=torch.bfloat16, judgment="gradient_accuracy"):
+def compute_mismatch_mask(actual, expected, dtype=torch.bfloat16, judgment="gradient_accuracy"):
     """The elements over the limit, with both tensors scaled by a power of two to an RMS near 1.
 
     The layers return BF16, so its tier also holds for the values and gradients stored in FP32.
     """
+    if not expected.any():
+        return actual != 0
     scale = torch.exp2(-expected.double().square().mean().sqrt().log2().round())
     tier = resolve_tolerance(load_contract(), judgment=judgment, op_class="reduction", dtype=dtype)
     actual, expected = (scale * t.double() for t in (actual, expected))
-    return (actual - expected).abs() > tier.atol + tier.rtol * expected.abs()
+    return ~((actual - expected).abs() <= tier.atol + tier.rtol * expected.abs())
 
 
 def test_reference(weights):
@@ -96,10 +98,13 @@ def test_reference(weights):
     actual = run(partial(value_head, prefix_out, mask, state), weights, grad)
     expected = run(partial(reference, mean, state), weights, grad)
     assert actual[0].dtype == torch.float32
-    assert not is_outside(actual[0], expected[0], judgment="forward_accuracy").any()
-    assert not any(is_outside(*pair).any() for pair in zip(actual[1:], expected[1:]))
+    assert not compute_mismatch_mask(actual[0], expected[0], judgment="forward_accuracy").any()
+    assert not any(compute_mismatch_mask(*pair).any() for pair in zip(actual[1:], expected[1:]))
     # In FP32 only the few gradients differ that follow another BF16 rounding.
-    fine = [is_outside(*pair, torch.float32).ravel() for pair in zip(actual[1:], expected[1:])]
+    fine = [
+        compute_mismatch_mask(*pair, torch.float32).ravel()
+        for pair in zip(actual[1:], expected[1:])
+    ]
     assert torch.cat(fine).double().mean() < 1e-3
 
 
@@ -131,9 +136,7 @@ def test_rlinf(weights):
         pytest.skip("RLINF is not set")
     path = Path(os.environ["RLINF"], "rlinf/models/embodiment/modules/value_head.py")
     with torch.device("cuda"):
-        head = runpy.run_path(str(path))["ValueHead"](
-            WIDTHS[0], WIDTHS[1:3], activation="relu", bias_last=True
-        )
+        head = runpy.run_path(str(path))["ValueHead"](WIDTHS[0], activation="relu", bias_last=True)
     head.load_state_dict({k.removeprefix("value_head."): x for k, x in weights.items()})
     head.bfloat16()
     prefix_out, mask, state = make_inputs(16)
@@ -141,6 +144,6 @@ def test_rlinf(weights):
     valid = mask.to(prefix_out.dtype).unsqueeze(-1)
     pooled = (prefix_out * valid).sum(1) / valid.sum(1).clamp_min(1)
     assert bits_equal(prefix_mean(prefix_out, mask), pooled)
-    expected = head(torch.cat((pooled, state), dim=-1)).float()
+    expected = head(torch.cat((pooled, state), dim=-1))
     values = value_head(prefix_out, mask, state, weights)
-    assert not is_outside(values, expected, judgment="forward_accuracy").any()
+    assert not compute_mismatch_mask(values, expected, judgment="forward_accuracy").any()
