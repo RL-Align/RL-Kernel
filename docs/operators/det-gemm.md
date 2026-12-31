@@ -17,7 +17,7 @@ rows around it.
 ## Guarantees
 
 - Forward `C = A @ B`, backward `dA = dC·Bᵀ`, `dB = Aᵀ·dC`.
-- BF16 inputs, FP32 accumulation, no TF32, no split-K, fixed K-loop order.
+- BF16 inputs with a fixed reduction order, no TF32 and no split-K.
 - Bitwise-identical output for a fixed row across batch=1/N, chunked-prefill
   on/off, and padding layouts.
 
@@ -25,7 +25,7 @@ rows around it.
 
 | Backend | Deterministic | Notes |
 |---|---|---|
-| CUDA (`DetGemmOp`) | yes | Hand-written kernel. First milestone is a naive FP32 implementation (correctness first); a tensor-core (`mma.sync`) pass matching `prefix_shared_attention.cu` follows. NVIDIA SM80+. |
+| CUDA (`DetGemmOp`) | yes | Fixed reduction tree with a scalar path and optional SM90 tensor-core tiles. See the FP32 profiles below. |
 | Triton (`TritonDetGemmOp`) | yes | Autotune/split-K disabled. CUDA fuses canonical leaf groups; SM12x uses an FP32 IEEE dot leaf, other CUDA keeps the established schedule. ROCm keeps the swept gfx942 leaf table. |
 | Ascend (`DetGemmAscendOp`) | yes | Ascend C (CANN) Cube + Vector forward and backward. Mirrors the CUDA kernel's mid-split K tree: 32-element leaves are accumulated in FP32 on the Cube unit and rounded once to BF16, then merged by BF16 adds in fixed ascending leaf order; every output (row, 128-column tile) is produced by the Cube 64x128x32 leaf passes and merged by one Vector block in fixed mid-split order, so no split-K merge exists. Reductions up to `32 × 2^20 = 33,554,432` elements. |
 | PyTorch (`NativeGemmOp`) | **no** | Plain `torch.matmul`. Reference & benchmark target ONLY — cuBLAS is not batch-invariant. Excluded from registry dispatch. |
@@ -33,6 +33,20 @@ rows around it.
 Registry dispatch for `det_gemm` includes only the deterministic backends
 (CUDA → Triton on CUDA/ROCm, Ascend on NPU). The PyTorch op must be called
 explicitly.
+
+### Native CUDA FP32 profiles
+
+- `forward_fp32(a, b)` returns the same bits as `op(a, b).float()`. Each leaf
+  accumulates in FP32, then the leaves and tree merges round to BF16. Only the
+  final store widens the result. Triton and MUSA have their own accumulation
+  rules, so this equivalence applies only to the native CUDA tree.
+- `forward_accum_fp32(a, b)` uses a fixed 256-thread rowwise reduction in FP32
+  on Hopper. Each call materializes a contiguous transpose of `b` and converts
+  both inputs to FP32 as needed. Build with `KERNEL_ALIGN_FORCE_SM90=1` for
+  this binding and `KERNEL_ALIGN_DET_GEMM_SM90=1` for the tiled tree.
+
+Both operands must be on the same CUDA device. Kernels run on that device's
+current stream, and an empty reduction returns zeros.
 
 ### Ascend NPU backend
 
