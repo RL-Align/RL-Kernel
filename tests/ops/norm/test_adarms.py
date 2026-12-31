@@ -114,7 +114,7 @@ def test_stored_factors():
     stored = 0.3 * torch.randn(2, 2048, generator=generator, device="cuda")
 
     def run_stored(function, x, dy, stored=stored):
-        factors = [factor.detach().requires_grad_() for factor in stored]
+        factors = [factor.requires_grad_() for factor in stored]
         y = function(x, *factors)
         return [y.detach(), *torch.autograd.grad(y, factors, dy)]
 

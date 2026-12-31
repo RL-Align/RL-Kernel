@@ -35,7 +35,7 @@ class _Broadcast(torch.autograd.Function):
         return _pair_sum(gradient), None
 
 
-def _repeat_stored(factor: Tensor, shape: torch.Size) -> Tensor:
+def _token_factor(factor: Tensor, shape: torch.Size) -> Tensor:
     """``[N]`` for each token. The gradient adds the tokens of a sample, then the samples."""
     if factor.ndim == 1:
         for size in shape[:-1]:
@@ -47,10 +47,11 @@ def rms_norm(x: Tensor, scale: Tensor, shift: Tensor | float = 0.0, eps: float =
     """``x / sqrt(mean(x**2) + eps) * (1 + scale) + shift`` over the last dimension.
 
     It runs in FP32 and rounds once to the dtype of ``x``. ``scale`` and ``shift`` are FP32, each
-    stored as ``[N]`` or with the shape of ``x``.
+    stored as ``[N]`` or with the shape of ``x``. ``shift`` can also be a number.
     """
-    scale = _repeat_stored(1.0 + scale, x.shape)
-    shift = _repeat_stored(torch.as_tensor(shift), x.shape)
+    scale = _token_factor(1.0 + scale, x.shape)
+    if isinstance(shift, Tensor):
+        shift = _token_factor(shift, x.shape)
     x_float = x.float()
     variance = _pair_sum(x_float.square()) / x.shape[-1]
     rstd = _Broadcast.apply(torch.rsqrt(variance + eps), x.shape[-1])
