@@ -846,3 +846,144 @@ def test_backward_flt_max_grad_out_no_nan(monkeypatch, causal):
     assert torch.equal(dq_cv.view(torch.uint16), dq_vec.view(torch.uint16))
     assert torch.equal(dk_cv.view(torch.uint16), dk_vec.view(torch.uint16))
     assert torch.equal(dv_cv.view(torch.uint16), dv_vec.view(torch.uint16))
+
+
+@requires_ascend
+@pytest.mark.parametrize("skv", [2, 4097])
+@pytest.mark.parametrize("causal", [False, True])
+def test_backward_unmasked_exp_underflow_inf_dov_no_nan(monkeypatch, skv, causal):
+    # Finite BF16 inputs yielding unmasked logits [0, -1024, ...] with dOV = 4 * BF16_MAX
+    # (+Inf in FP32) must zero dOV wherever exp/P underflows to 0.0f in both Pass 2 and
+    # Pass 3 (cached Skv<=4096 and uncached Skv>4096), avoiding 0 * Inf = NaN gradients.
+    op = _get_op()
+    bf16_max = torch.finfo(torch.bfloat16).max
+    q = torch.zeros(1, 1, 1, _D, dtype=torch.bfloat16, device="npu")
+    q[0, 0, 0, 0] = 32.0
+    k = torch.zeros(1, 1, skv, _D, dtype=torch.bfloat16, device="npu")
+    k[0, 0, 1:, 0] = -32.0
+    v = torch.zeros(1, 1, skv, _D, dtype=torch.bfloat16, device="npu")
+    v[0, 0, 0, 0] = 1.0
+    v[0, 0, 1, 0] = bf16_max
+    if skv > 2:
+        v[0, 0, skv - 1, 0] = bf16_max
+    grad_out = torch.zeros(1, 1, 1, _D, dtype=torch.bfloat16, device="npu")
+    grad_out[0, 0, 0, 0] = 4.0
+
+    def run(mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_BWD", mode)
+        qc = q.detach().clone().requires_grad_(True)
+        kc = k.detach().clone().requires_grad_(True)
+        vc = v.detach().clone().requires_grad_(True)
+        out = op(qc, kc, vc, causal=causal, scale=1.0)
+        out.backward(grad_out)
+        return qc.grad.detach().cpu(), kc.grad.detach().cpu(), vc.grad.detach().cpu()
+
+    dq_cv, dk_cv, dv_cv = run("cube")
+    dq_vec, dk_vec, dv_vec = run("vector")
+
+    for grad in (dq_cv, dk_cv, dv_cv):
+        assert torch.isfinite(grad).all()
+
+    expected_dv = torch.zeros_like(dv_cv)
+    expected_dv[0, 0, 0, 0] = 4.0
+    assert torch.equal(dq_cv.view(torch.uint16), torch.zeros_like(dq_cv).view(torch.uint16))
+    assert torch.equal(dk_cv.view(torch.uint16), torch.zeros_like(dk_cv).view(torch.uint16))
+    assert torch.equal(dv_cv.view(torch.uint16), expected_dv.view(torch.uint16))
+    assert torch.equal(dq_cv.view(torch.uint16), dq_vec.view(torch.uint16))
+    assert torch.equal(dk_cv.view(torch.uint16), dk_vec.view(torch.uint16))
+    assert torch.equal(dv_cv.view(torch.uint16), dv_vec.view(torch.uint16))
+
+
+@requires_ascend
+@pytest.mark.parametrize("skv", [3, 4097])
+@pytest.mark.parametrize("causal", [False, True])
+def test_backward_multi_live_high_dov_no_raw_rowsum_overflow(monkeypatch, skv, causal):
+    # Logits [0, 0, -1024, ...] with dOV = [BF16_MAX, BF16_MAX, +Inf, ...]:
+    # unnormalized sum(exp * dOV) overflows FP32 to +Inf even though the
+    # normalized rowSumNorm = 0.5*BF16_MAX + 0.5*BF16_MAX = BF16_MAX is finite.
+    # Both Cube and Vector backward must stay finite and match analytical grads.
+    op = _get_op()
+    bf16_max = torch.finfo(torch.bfloat16).max
+    q = torch.zeros(1, 1, 1, _D, dtype=torch.bfloat16, device="npu")
+    q[0, 0, 0, 0] = 32.0
+    k = torch.zeros(1, 1, skv, _D, dtype=torch.bfloat16, device="npu")
+    k[0, 0, 2:, 0] = -32.0
+    v = torch.zeros(1, 1, skv, _D, dtype=torch.bfloat16, device="npu")
+    v[0, 0, 0, 0] = bf16_max / 4.0
+    v[0, 0, 1, 0] = bf16_max / 4.0
+    v[0, 0, 2, 0] = bf16_max
+    if skv > 3:
+        v[0, 0, skv - 1, 0] = bf16_max
+    grad_out = torch.zeros(1, 1, 1, _D, dtype=torch.bfloat16, device="npu")
+    grad_out[0, 0, 0, 0] = 4.0
+
+    def run(mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_BWD", mode)
+        qc = q.detach().clone().requires_grad_(True)
+        kc = k.detach().clone().requires_grad_(True)
+        vc = v.detach().clone().requires_grad_(True)
+        out = op(qc, kc, vc, causal=causal, scale=1.0)
+        out.backward(grad_out)
+        return qc.grad.detach().cpu(), kc.grad.detach().cpu(), vc.grad.detach().cpu()
+
+    dq_cv, dk_cv, dv_cv = run("cube")
+    dq_vec, dk_vec, dv_vec = run("vector")
+
+    for grad in (dq_cv, dk_cv, dv_cv, dq_vec, dk_vec, dv_vec):
+        assert torch.isfinite(grad).all()
+
+    expected_dv = torch.zeros_like(dv_cv)
+    expected_dv[0, 0, :2, 0] = 2.0
+    assert torch.equal(dq_cv.view(torch.uint16), torch.zeros_like(dq_cv).view(torch.uint16))
+    assert torch.equal(dk_cv.view(torch.uint16), torch.zeros_like(dk_cv).view(torch.uint16))
+    assert torch.equal(dv_cv.view(torch.uint16), expected_dv.view(torch.uint16))
+    assert torch.equal(dq_cv.view(torch.uint16), dq_vec.view(torch.uint16))
+    assert torch.equal(dk_cv.view(torch.uint16), dk_vec.view(torch.uint16))
+    assert torch.equal(dv_cv.view(torch.uint16), dv_vec.view(torch.uint16))
+
+
+@requires_ascend
+@pytest.mark.parametrize("skv", [5, 4097])
+@pytest.mark.parametrize("causal", [False, True])
+def test_backward_normalization_only_underflow_inf_dov_no_nan(monkeypatch, skv, causal):
+    # Logits [0, 0, 0, 0, -103, ...] with dOV = [4, 4, 4, 4, +Inf, ...]:
+    # exp(-103) is subnormal (~1.4e-45) and underflows to 0.0f only after
+    # dividing by sumExp = 4. Guarding normalized P == 0.0f in both Cube and
+    # Vector prevents 0 * Inf = NaN in both cached and uncached paths.
+    op = _get_op()
+    bf16_max = torch.finfo(torch.bfloat16).max
+    q = torch.zeros(1, 1, 1, _D, dtype=torch.bfloat16, device="npu")
+    q[0, 0, 0, 0] = 1.0
+    k = torch.zeros(1, 1, skv, _D, dtype=torch.bfloat16, device="npu")
+    k[0, 0, 4:, 0] = -103.0
+    v = torch.zeros(1, 1, skv, _D, dtype=torch.bfloat16, device="npu")
+    v[0, 0, :4, 0] = 1.0
+    v[0, 0, 4, 0] = bf16_max
+    if skv > 5:
+        v[0, 0, skv - 1, 0] = bf16_max
+    grad_out = torch.zeros(1, 1, 1, _D, dtype=torch.bfloat16, device="npu")
+    grad_out[0, 0, 0, 0] = 4.0
+
+    def run(mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_BWD", mode)
+        qc = q.detach().clone().requires_grad_(True)
+        kc = k.detach().clone().requires_grad_(True)
+        vc = v.detach().clone().requires_grad_(True)
+        out = op(qc, kc, vc, causal=causal, scale=1.0)
+        out.backward(grad_out)
+        return qc.grad.detach().cpu(), kc.grad.detach().cpu(), vc.grad.detach().cpu()
+
+    dq_cv, dk_cv, dv_cv = run("cube")
+    dq_vec, dk_vec, dv_vec = run("vector")
+
+    for grad in (dq_cv, dk_cv, dv_cv, dq_vec, dk_vec, dv_vec):
+        assert torch.isfinite(grad).all()
+
+    expected_dv = torch.zeros_like(dv_cv)
+    expected_dv[0, 0, :4, 0] = 1.0
+    assert torch.equal(dq_cv.view(torch.uint16), torch.zeros_like(dq_cv).view(torch.uint16))
+    assert torch.equal(dk_cv.view(torch.uint16), torch.zeros_like(dk_cv).view(torch.uint16))
+    assert torch.equal(dv_cv.view(torch.uint16), expected_dv.view(torch.uint16))
+    assert torch.equal(dq_cv.view(torch.uint16), dq_vec.view(torch.uint16))
+    assert torch.equal(dk_cv.view(torch.uint16), dk_vec.view(torch.uint16))
+    assert torch.equal(dv_cv.view(torch.uint16), dv_vec.view(torch.uint16))

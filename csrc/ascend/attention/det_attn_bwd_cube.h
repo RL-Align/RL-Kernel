@@ -814,16 +814,14 @@ public:
                 continue;
             }
 
-            // Pass 2: exp(s - rowMax), sumExp, and rowSumRaw = sum(exp * dOV)
+            // Pass 2: exp(s - rowMax) and sumExp
             float sumExp = 0.0f;
-            float rowSumRaw = 0.0f;
             for (int64_t t = 0; t < liveTiles; ++t) {
                 const int64_t shStart = t * SOFTMAX_TILE;
                 const int64_t physStart = kb + shStart;
                 const uint32_t count = static_cast<uint32_t>(
                     (Skv - physStart < SOFTMAX_TILE) ? (Skv - physStart) : SOFTMAX_TILE);
                 auto sTile = useCache ? sAll[shStart] : sAll;
-                auto dovTile = useCache ? dovAll[shStart] : dovAll;
 
                 if (!useCache) {
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(evVMTE2_);
@@ -851,13 +849,6 @@ public:
                     AscendC::PipeBarrier<PIPE_V>();
                 }
 
-                // Load dOV tile
-                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(evVMTE2_);
-                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(evVMTE2_);
-                AscendC::DataCopy(dovTile, dovGm_[rowOff + shStart], SOFTMAX_TILE);
-                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(evMTE2V_);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(evMTE2V_);
-
                 AscendC::Adds(sTile, sTile, -rowMax, SOFTMAX_TILE);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Exp(sTile, sTile, SOFTMAX_TILE);
@@ -870,12 +861,10 @@ public:
                         const int64_t jGlobal = physStart + j;
                         if ((causal && jGlobal > causalKeep) || (hasMask && mLocal.GetValue(j) == 0)) {
                             sTile.SetValue(j, 0.0f);
-                            dovTile.SetValue(j, 0.0f);
                         }
                     }
                     for (uint32_t j = count; j < SOFTMAX_TILE; ++j) {
                         sTile.SetValue(j, 0.0f);
-                        dovTile.SetValue(j, 0.0f);
                     }
                     AscendC::SetFlag<AscendC::HardEvent::S_V>(evSV_);
                     AscendC::WaitFlag<AscendC::HardEvent::S_V>(evSV_);
@@ -885,15 +874,8 @@ public:
                 WaitVec();
                 sumExp += scalar.GetValue(0);
 
-                auto prod = tmpBuf_.Get<float>();
-                AscendC::Mul(prod, sTile, dovTile, SOFTMAX_TILE);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::ReduceSum<float, true>(scalar, prod, work, SOFTMAX_TILE);
-                WaitVec();
-                rowSumRaw += scalar.GetValue(0);
-
                 if (!useCache) {
-                    // Save unnormalized exp back into sGm_ for Pass 3
+                    // Save unnormalized exp back into sGm_ for Pass 2b and Pass 3
                     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(evVMTE3_);
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(evVMTE3_);
                     AscendC::DataCopy(sGm_[rowOff + shStart], sTile, SOFTMAX_TILE);
@@ -902,9 +884,51 @@ public:
                 }
             }
 
-            // Pass 3: P = exp * invDenom, dS = P * (dOV - rowSumNorm) * scale -> split BF16 hi/lo
+            // Pass 2b: normalize P = exp * invDenom and accumulate rowSumNorm = sum(P * dOV).
+            // Accumulating with normalized P avoids intermediate raw-sum overflow when multiple
+            // live keys have large dOV and catches normalization-only underflow (P == 0.0f)
+            // before multiplying by dOV.
             const float invDenom = (sumExp > 0.0f) ? (1.0f / sumExp) : 0.0f;
-            const float rowSumNorm = rowSumRaw * invDenom;
+            float rowSumNorm = 0.0f;
+            auto prod = tmpBuf_.Get<float>();
+            for (int64_t t = 0; t < liveTiles; ++t) {
+                const int64_t shStart = t * SOFTMAX_TILE;
+                auto sTile = useCache ? sAll[shStart] : sAll;
+                auto dovTile = useCache ? dovAll[shStart] : dovAll;
+
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(evVMTE2_);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(evVMTE2_);
+                if (!useCache) {
+                    AscendC::DataCopy(sTile, sGm_[rowOff + shStart], SOFTMAX_TILE);
+                }
+                AscendC::DataCopy(dovTile, dovGm_[rowOff + shStart], SOFTMAX_TILE);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(evMTE2V_);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(evMTE2V_);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(evMTE2S_);
+
+                // Normalize P = exp * invDenom (cached in sAll for Pass 3 when useCache)
+                AscendC::Muls(sTile, sTile, invDenom, SOFTMAX_TILE);
+                WaitVec();
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(evMTE2S_);
+                // Zero dOV wherever P == 0.0f (masked, tail, exp underflow, or
+                // normalization-only underflow) so 0 * Inf cannot produce NaN;
+                // exact == 0.0f preserves genuine NaN in sTile.
+                for (uint32_t j = 0; j < SOFTMAX_TILE; ++j) {
+                    if (sTile.GetValue(j) == 0.0f) {
+                        dovTile.SetValue(j, 0.0f);
+                    }
+                }
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(evSV_);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(evSV_);
+
+                AscendC::Mul(prod, sTile, dovTile, SOFTMAX_TILE);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::ReduceSum<float, true>(scalar, prod, work, SOFTMAX_TILE);
+                WaitVec();
+                rowSumNorm += scalar.GetValue(0);
+            }
+
+            // Pass 3: emit split BF16 (P_hi, P_lo) and dS = P * (dOV - rowSumNorm) * scale
             auto tmp = tmpBuf_.Get<float>();
             auto rem = remBuf_.Get<float>();
             auto bf = outBf16_.Get<bfloat16_t>();
@@ -923,40 +947,27 @@ public:
                     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(evVMTE2_);
                     AscendC::DataCopy(sTile, sGm_[rowOff + shStart], SOFTMAX_TILE);
                     AscendC::DataCopy(dovTile, dovGm_[rowOff + shStart], SOFTMAX_TILE);
-                    const int64_t physStart = kb + shStart;
-                    const uint32_t count = static_cast<uint32_t>(
-                        (Skv - physStart < SOFTMAX_TILE) ? (Skv - physStart) : SOFTMAX_TILE);
-                    const bool trim = hasMask || (causal && physStart + count > causalKeep + 1) ||
-                                      (count < SOFTMAX_TILE);
-                    if (trim) {
-                        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(evMTE2S_);
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(evMTE2S_);
-                        if (hasMask) LoadMask(b, physStart, count);
-                        auto mLocal = maskBuf_.Get<uint8_t>();
-                        for (uint32_t j = 0; j < count; ++j) {
-                            const int64_t jGlobal = physStart + j;
-                            if ((causal && jGlobal > causalKeep) ||
-                                (hasMask && mLocal.GetValue(j) == 0)) {
-                                dovTile.SetValue(j, 0.0f);
-                            }
-                        }
-                        for (uint32_t j = count; j < SOFTMAX_TILE; ++j) {
-                            dovTile.SetValue(j, 0.0f);
-                        }
-                        AscendC::SetFlag<AscendC::HardEvent::S_V>(evSV_);
-                        AscendC::WaitFlag<AscendC::HardEvent::S_V>(evSV_);
-                    }
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(evMTE2V_);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(evMTE2V_);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(evMTE2S_);
+
+                    // Recompute normalized P = exp * invDenom (bit-identical to Pass 2b)
+                    AscendC::Muls(sTile, sTile, invDenom, SOFTMAX_TILE);
+                    WaitVec();
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(evMTE2S_);
+                    for (uint32_t j = 0; j < SOFTMAX_TILE; ++j) {
+                        if (sTile.GetValue(j) == 0.0f) {
+                            dovTile.SetValue(j, 0.0f);
+                        }
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::S_V>(evSV_);
+                    AscendC::WaitFlag<AscendC::HardEvent::S_V>(evSV_);
                 }
 
                 // Wait previous MTE3 before overwriting bf staging
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(evMTE3V_);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(evMTE3V_);
 
-                // P = sTile * invDenom (already 0 on masked/tail lanes)
-                AscendC::Muls(sTile, sTile, invDenom, SOFTMAX_TILE);
-                AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Cast(pHiL, sTile, AscendC::RoundMode::CAST_RINT, SOFTMAX_TILE);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Cast(tmp, pHiL, AscendC::RoundMode::CAST_NONE, SOFTMAX_TILE);
@@ -969,7 +980,17 @@ public:
                 AscendC::Adds(dovTile, dovTile, -rowSumNorm, SOFTMAX_TILE);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Mul(dovTile, dovTile, sTile, SOFTMAX_TILE);
-                AscendC::PipeBarrier<PIPE_V>();
+                // Force exact 0.0f on every P == 0.0f lane AFTER Mul so even if
+                // rowSumNorm is genuinely +-Inf, 0 * (-Inf) = NaN cannot leak into dS;
+                // exact == 0.0f preserves genuine NaN in sTile.
+                WaitVec();
+                for (uint32_t j = 0; j < SOFTMAX_TILE; ++j) {
+                    if (sTile.GetValue(j) == 0.0f) {
+                        dovTile.SetValue(j, 0.0f);
+                    }
+                }
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(evSV_);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(evSV_);
                 AscendC::Muls(dovTile, dovTile, scale, SOFTMAX_TILE);
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Cast(dsHiL, dovTile, AscendC::RoundMode::CAST_RINT, SOFTMAX_TILE);
