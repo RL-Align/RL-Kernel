@@ -50,7 +50,8 @@ engine compiles its code predictor. The engine uses vLLM's V1 runner without pre
 - **Training step.** Forward and backward of the 32 samples of one update in micro-batches of one,
   with gradient checkpointing. The old and the reference log-probabilities are those of the starting
   weights, the reward is the length of the speech. Each of three rounds has 5 warm-up and 20 timed
-  steps.
+  steps. Unlike the script, which trains on each batch once, all steps repeat the same batch, and
+  the weights are not reset between rounds.
 - **Optimizer step.** Timed apart, with gradient clipping.
 
 Report medians with the 90th percentile and the GPU model, and compare arms only by the ratio of

@@ -327,20 +327,18 @@ async def run_engine(root: Path, folder: Path) -> tuple[dict[str, dict[str, list
     case = next(x for x in fixture("tts-recipe")["cases"] if x["text_ids"] == longest.text_ids)
     await call("read_replay")
     warmup, timed = DECODE_STEPS
-    rounds, prompts, peak = [], defaultdict(list), 0.0
-    for _ in range(ROUNDS):
+    rounds, peak = [], 0.0
+    prompts: dict[int, list[list[float]]] = defaultdict(lambda: [[] for _ in range(ROUNDS)])
+    for index in range(ROUNDS):
         steps: list[float] = []
-        round_prompts = defaultdict(list)
         while len(steps) < warmup + timed:
             await replay("tts-recipe", case, REQUESTS, longest)
             durations, prompt_passes, allocated = await call("read_replay")
             steps += durations
             peak = max(peak, allocated)
             for requests, elapsed in prompt_passes:
-                round_prompts[requests].append(elapsed)
+                prompts[requests][index].append(elapsed)
         rounds.append(steps[warmup : warmup + timed])
-        for requests, times in round_prompts.items():
-            prompts[requests].append(times)
     engine.shutdown()
     timing = {
         "decode_step": summarize(rounds) | {"tokens": len(longest.token_ids), "requests": REQUESTS},
@@ -358,7 +356,7 @@ def summarize(rounds: list[list[float]]) -> dict[str, Any]:
     return {
         "median_ms": median(everything),
         "p90_ms": everything[len(everything) * 9 // 10],
-        "round_medians_ms": [median(times) for times in rounds],
+        "round_medians_ms": [median(times) if times else None for times in rounds],
     }
 
 
@@ -486,19 +484,17 @@ def gaps(rollouts: list[Sample], scores: list[torch.Tensor]) -> dict[str, dict]:
 
 
 def run_differences(runs: list[list[Sample]]) -> list[dict[str, int]]:
-    """Two engine runs with equal seeds each. A token counts while all frames before it agree."""
+    """Each pair of engine runs. A token counts while all frames before it agree."""
     result = []
     for first, second in combinations(runs, 2):
         entry = {"samples": len(first), "equal_samples": 0, "common_tokens": 0, "different": 0}
         for left, right in zip(first, second):
-            pairs = zip(left.token_ids, right.token_ids)
-            rows = zip(left.audio_codes.tolist(), right.audio_codes.tolist())
-            for index, ((left_id, right_id), (row, other)) in enumerate(zip(pairs, rows)):
-                if left_id != right_id:
+            for index, (row, other) in enumerate(zip(left.audio_codes, right.audio_codes)):
+                if row[0] != other[0]:
                     break
                 entry["common_tokens"] += 1
                 entry["different"] += bool(left.log_probs[index] != right.log_probs[index])
-                if row != other:
+                if not torch.equal(row, other):
                     break
             else:
                 entry["equal_samples"] += 1
