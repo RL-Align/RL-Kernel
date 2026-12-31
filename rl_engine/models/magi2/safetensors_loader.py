@@ -1083,6 +1083,44 @@ def load_preview_weights(
     )
 
 
+def ep_rank_slice_bounds(dim_size: int, *, ep_rank: int, ep_size: int) -> tuple[int, int]:
+    """Return contiguous ``[start, stop)`` bounds for an expert-parallel rank share."""
+    if isinstance(ep_size, bool) or not isinstance(ep_size, int) or ep_size <= 0:
+        raise ValueError(f"ep_size must be a positive int, got {ep_size!r}")
+    if isinstance(ep_rank, bool) or not isinstance(ep_rank, int) or not (0 <= ep_rank < ep_size):
+        raise ValueError(f"ep_rank must be in [0, {ep_size}), got {ep_rank!r}")
+    if dim_size % ep_size != 0:
+        raise ValueError(f"dimension size {dim_size} is not evenly divisible by ep_size {ep_size}")
+    chunk = dim_size // ep_size
+    start = ep_rank * chunk
+    return start, start + chunk
+
+
+def read_ep_rank_slice(
+    reader: ShardedSafetensorsReader,
+    key: str,
+    *,
+    ep_rank: int,
+    ep_size: int,
+    device: str | torch.device = "cpu",
+) -> Tensor:
+    """Read only one expert-parallel rank's dim-0 slice without loading the full tensor."""
+    if key not in reader.weight_map:
+        raise WeightLoadError(
+            [ValidationIssue("missing_weight_key", key, f"tensor {key!r} is absent from index")]
+        )
+    # Use the existing header reader for shape lookup before slicing.
+    shard_name = reader.weight_map[key]
+    from .checkpoint_identity import read_safetensors_header
+
+    header = read_safetensors_header(reader.root / shard_name)
+    shape = tuple(header[key]["shape"])
+    if not shape:
+        raise ValueError(f"cannot EP-slice scalar tensor {key!r}")
+    start, stop = ep_rank_slice_bounds(shape[0], ep_rank=ep_rank, ep_size=ep_size)
+    return reader.read(key, rows=(start, stop), device=device)
+
+
 __all__ = [
     "INDEX_NAME",
     "ROUTER_BIAS_EMA_DERIVATION",
@@ -1095,6 +1133,8 @@ __all__ = [
     "ShardedSafetensorsReader",
     "WeightLoadError",
     "WeightSource",
+    "ep_rank_slice_bounds",
     "load_preview_weights",
+    "read_ep_rank_slice",
     "validate_preview_checkpoint",
 ]

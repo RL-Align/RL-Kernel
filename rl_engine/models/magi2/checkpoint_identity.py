@@ -2283,16 +2283,773 @@ def validate_local_checkpoint(
     return report
 
 
+# ---------------------------------------------------------------------------
+# MAGI-2 (482B) pinned identity, ownership map, digest tool & fixtures
+# (RFC #1654 row 01 — checkpoint_identity)
+# ---------------------------------------------------------------------------
+
+MAGI2_482B_MODEL_ID = "magi2-482b"
+MAGI2_482B_CODE_REPO = "https://github.com/SandAI-org/MAGI-2"
+MAGI2_482B_CODE_REVISION = "bb7cae9e853e"
+MAGI2_482B_WEIGHTS_REPO = "sand-ai/MAGI-2"
+MAGI2_482B_WEIGHTS_REVISION = "43a3c128df8df62625dde2742306ce401c3cef34"
+MAGI2_482B_EXPECTED_LICENSE_ID = "MAGI Model Community License Agreement v1.0"
+MAGI2_482B_COPYRIGHT_LINE = "Copyright © 2026 SANDAI PTE. LIMITED."
+
+MAGI2_482B_NUM_LAYERS = 40
+MAGI2_482B_MM_LAYERS: tuple[int, ...] = (0, 1, 38, 39)
+MAGI2_482B_MOE_LAYERS: tuple[int, ...] = tuple(range(2, 38))
+MAGI2_482B_NUM_SHARDS = 41
+MAGI2_482B_NUM_WEIGHT_KEYS = 856
+# Payload bytes reported by model.safetensors.index.json metadata.total_size (excludes headers).
+MAGI2_482B_TOTAL_SIZE_BYTES = 965086119424
+# Total on-disk bytes across all 41 safetensors shard files (payload + headers).
+MAGI2_482B_TOTAL_SHARD_FILE_BYTES = 965086216176
+
+# Locally computed SHA-256 and exact byte sizes of the small metadata files
+# fetched from sand-ai/MAGI-2 @ 43a3c128df8df62625dde2742306ce401c3cef34.
+MAGI2_482B_PUBLISHED_METADATA_FILES: Mapping[str, tuple[int, str]] = MappingProxyType(
+    {
+        "LICENSE": (25277, "c00b2ca0614dfd10165748d87413e9c9fabf2675a17f5ffdb4651f6beb459616"),
+        "NOTICE": (10186, "5393a1cec9500eb22ad139e1afaa8aa385286247438d76f1f43a0f87bf9d02c4"),
+        "README.md": (4473, "ff34837c33d83b1c290584f2a222475ed5dfb8b32eafa1eaecb23d2c9ae23381"),
+        "model.safetensors.index.json": (
+            70790,
+            "9a10c0bb5fc9893bfae40dce971632261c4e367a4c229ae6131db92abe13db7c",
+        ),
+    }
+)
+
+# Published (size_bytes, lfs_sha256) from HF API at revision 43a3c128.
+# Multi-GB shards remain published_only until hashed locally.
+MAGI2_482B_PUBLISHED_EXTRA_ARTIFACTS: Mapping[str, tuple[int, str]] = MappingProxyType(
+    {
+        "audio_latent_stats.safetensors": (
+            672,
+            "5a8b278f115f7dc8e4ef2a3a6b3e49037e380383d6c8f2d9e715eaa44098ff2d",
+        ),
+    }
+)
+
+MAGI2_482B_PUBLISHED_SHARDS: Mapping[str, tuple[int, str]] = MappingProxyType(
+    {
+        "model-00001-of-00041.safetensors": (
+            525632368,
+            "71c00972272b8f7b0265216e2f48e9947ca7a6f970ef94448f4fdb435c3a8286",
+        ),
+        "model-00002-of-00041.safetensors": (
+            2510443448,
+            "56e4450beb8f4b3e6557d8bd791945977d178065ef368b8be893febd6e49dd44",
+        ),
+        "model-00003-of-00041.safetensors": (
+            2510443448,
+            "ab03c6a54ce9eb0d812ff8899c60be8b12219daeeb2d82be00bcb0ce30c785d2",
+        ),
+        "model-00004-of-00041.safetensors": (
+            26514411376,
+            "04f2eaf18f97c4c8f2812b36354095e8fa98287ef6e96fdb206c07747e128709",
+        ),
+        "model-00005-of-00041.safetensors": (
+            26514411376,
+            "0a5f044267f808db5f14473050cf8f856d6c700cde36bbb0c3dbce2277149175",
+        ),
+        "model-00006-of-00041.safetensors": (
+            26514411376,
+            "7b43ba237ab4187a99dc86a5dabda735d11e0256388bf51088522c457b97934f",
+        ),
+        "model-00007-of-00041.safetensors": (
+            26514411376,
+            "9c04e9a0fdd57656f9d47529aa05c134e7896b55665a8ba36f4b346ddbc8aaa0",
+        ),
+        "model-00008-of-00041.safetensors": (
+            26514411376,
+            "d09839330c5fbab6847e19f74fa948dda2ad8596eff7c05b9a45af7b070f15bd",
+        ),
+        "model-00009-of-00041.safetensors": (
+            26514411376,
+            "34082e2f55554952edeff8e8549715be8bad502c456a405e8758140207fe4806",
+        ),
+        "model-00010-of-00041.safetensors": (
+            26514411376,
+            "0c29b43ab3ab784b322f96bcbaf8fb04be6a9dd92ba2a768dc7554af227c7d54",
+        ),
+        "model-00011-of-00041.safetensors": (
+            26514411376,
+            "cde35e53667d7efe4b6a958328beb6bb0661e234c53d873dd586b2be5c49144c",
+        ),
+        "model-00012-of-00041.safetensors": (
+            26514411392,
+            "629654ccef9d9107b43268e277e52f08415903d72db8f0dc929d4ae930655976",
+        ),
+        "model-00013-of-00041.safetensors": (
+            26514411392,
+            "1f4832f902685b11b845109c0856e438cd230f6b5264cb5fc7dde656310ab586",
+        ),
+        "model-00014-of-00041.safetensors": (
+            26514411392,
+            "2c2241b0468e85f2427a5bc2aabf23c8b6daac3118a5c1d3affd316f57f7ef67",
+        ),
+        "model-00015-of-00041.safetensors": (
+            26514411392,
+            "48c00ba3a4b4f77e1145813ca1573461d38539c56207093c58855d2c11b17690",
+        ),
+        "model-00016-of-00041.safetensors": (
+            26514411392,
+            "a808564fad90e83eec7d7103c4c16b468904c374f34df1576039a8296f549468",
+        ),
+        "model-00017-of-00041.safetensors": (
+            26514411392,
+            "98a5b20caf857903a7b1fd20e7bd28b30b0d33af8de3ab45140cf65616173f96",
+        ),
+        "model-00018-of-00041.safetensors": (
+            26514411392,
+            "6e4947d31e61bbfa9882243f03f69cde78bc75e33825b932a58f7d3b4d6add3a",
+        ),
+        "model-00019-of-00041.safetensors": (
+            26514411392,
+            "898e45d1a66284954d54ea61f69affadc95fe4d4e3ffb8aa71c88fa1befefa1b",
+        ),
+        "model-00020-of-00041.safetensors": (
+            26514411392,
+            "5771d09ee9f698542cc10bba91be0e9ab9e39e5147306fefa46784e44f857335",
+        ),
+        "model-00021-of-00041.safetensors": (
+            26514411392,
+            "b1d898892957d5fb2d41a98f66772f713afb34f7ef156d2392b9e1ff41a8cfa5",
+        ),
+        "model-00022-of-00041.safetensors": (
+            26514411392,
+            "99b7c099ba880f398b4f243425eefda00ba463722efa4ef76f02ac7abc57a260",
+        ),
+        "model-00023-of-00041.safetensors": (
+            26514411392,
+            "8b07f43d1b7b166004baec297066a7e811a709875f5944e7d9a941b29c6688d9",
+        ),
+        "model-00024-of-00041.safetensors": (
+            26514411392,
+            "a70085eda57673121a92edbb3bffde413a82aa2c628e309850311921ceaaaffb",
+        ),
+        "model-00025-of-00041.safetensors": (
+            26514411392,
+            "361aa59887556ffdb649e99ace15b57c09adc1bdf6d3a6e216b8128315c77c3a",
+        ),
+        "model-00026-of-00041.safetensors": (
+            26514411392,
+            "48ddd05b2fbf096b0bcc176ff95aab3728f09771e0e4941da8bc6eb69760f6b1",
+        ),
+        "model-00027-of-00041.safetensors": (
+            26514411392,
+            "527b4d12a632be01990194ca8c03e46b76474add159a93a4f768801b97c9407b",
+        ),
+        "model-00028-of-00041.safetensors": (
+            26514411392,
+            "767f682965e4067b2e8a515217c3b3a870a75ee35a751be4d2cb0e9eb9ded5f8",
+        ),
+        "model-00029-of-00041.safetensors": (
+            26514411392,
+            "d8d5dcd568d4411206dceb541becf106a4885d682e7aa12f4e8ab6ed9401fedc",
+        ),
+        "model-00030-of-00041.safetensors": (
+            26514411392,
+            "60364fcc30597132093d448cf7fc2429caf947e9f40af8563eda747f8a21407d",
+        ),
+        "model-00031-of-00041.safetensors": (
+            26514411392,
+            "3d44cdebac3e6212b205c613af28e5cf5805d5a3b6c92b87442304d3b91f6bd0",
+        ),
+        "model-00032-of-00041.safetensors": (
+            26514411392,
+            "b6bc2bc09909508e150d5e2d0735e384179c2be4db2a5afc257deef56372b1c0",
+        ),
+        "model-00033-of-00041.safetensors": (
+            26514411392,
+            "2d557bf8135deb47c95eac2e9a8e6b0565f1ddf586d7967ce5cf7b4c443aaf67",
+        ),
+        "model-00034-of-00041.safetensors": (
+            26514411392,
+            "a4342e8a80fdea9d70f7b2550d28e2231d54bed73d2e5b48d55c273c3b736b56",
+        ),
+        "model-00035-of-00041.safetensors": (
+            26514411392,
+            "91db5ad66821ee42644fb62b30c740194f564a9ab0b66386fe9cac142d2acbfe",
+        ),
+        "model-00036-of-00041.safetensors": (
+            26514411392,
+            "277cbe7d3608cb8fefd94181d2d9adf8a2c19a18b509a6b0ecb3571b4ed5bfdd",
+        ),
+        "model-00037-of-00041.safetensors": (
+            26514411392,
+            "96c2db6077dc33bec1ad78114843ccc357b7068d2b198e2b26d91d96eb6f3ee6",
+        ),
+        "model-00038-of-00041.safetensors": (
+            26514411392,
+            "39fd36d720abdf9a02aea2331736c9727eb9833d94ca9bf129d67dc76b21d17a",
+        ),
+        "model-00039-of-00041.safetensors": (
+            26514411392,
+            "582f63f0738be07971efbc7338d9945cdf0e8e0da9896dd60f567d00278e6422",
+        ),
+        "model-00040-of-00041.safetensors": (
+            2510443464,
+            "96dd022fc6e11f237ce0857c3b911c34f3fa194a71132631689aa30ae4aea076",
+        ),
+        "model-00041-of-00041.safetensors": (
+            2510443464,
+            "8c7d0943572c5342144c823095bfa9393d6b8f3f92b4a91c512c17cce64a1d31",
+        ),
+    }
+)
+
+# Canonical dtype and shape for all 856 tensors, verified via HTTP Range requests
+# against the safetensors JSON headers at revision 43a3c128.
+MAGI2_482B_ROOT_TENSOR_SPECS: Mapping[str, tuple[str, tuple[int, ...]]] = MappingProxyType(
+    {
+        "post_adapter.final_linear_audio.weight": ("F32", (64, 24576)),
+        "post_adapter.final_linear_video.weight": ("F32", (48, 24576)),
+        "pre_adapter.audio_embedder.bias": ("F32", (24576,)),
+        "pre_adapter.audio_embedder.weight": ("F32", (24576, 64)),
+        "pre_adapter.text_embedder.bias": ("F32", (24576,)),
+        "pre_adapter.text_embedder.weight": ("F32", (24576, 5120)),
+        "pre_adapter.video_embedder.bias": ("F32", (24576,)),
+        "pre_adapter.video_embedder.weight": ("F32", (24576, 48)),
+    }
+)
+
+MAGI2_482B_DENSE_LAYER_TENSOR_SPECS: Mapping[str, tuple[str, tuple[int, ...]]] = MappingProxyType(
+    {
+        "attention.k_norm.weight": ("F32", (384,)),
+        "attention.linear_g.weight": ("F32", (192, 6144)),
+        "attention.linear_proj.weight": ("BF16", (18432, 8192)),
+        "attention.linear_qkv.weight": ("BF16", (30720, 6144)),
+        "attention.pre_norm.weight": ("F32", (18432,)),
+        "attention.q_norm.weight": ("F32", (384,)),
+        "attention.sinks": ("F32", (64,)),
+        "mhc_attn.bias": ("F32", (24,)),
+        "mhc_attn.proj.weight": ("F32", (72, 24576)),
+        "mhc_mlp.bias": ("F32", (24,)),
+        "mhc_mlp.proj.weight": ("F32", (72, 24576)),
+        "mlp.down_proj.weight": ("BF16", (18432, 16384)),
+        "mlp.gate_up_proj.weight": ("BF16", (98304, 6144)),
+        "mlp.pre_norm.weight": ("F32", (18432,)),
+    }
+)
+
+MAGI2_482B_MOE_LAYER_TENSOR_SPECS: Mapping[str, tuple[str, tuple[int, ...]]] = MappingProxyType(
+    {
+        "attention.k_norm.weight": ("F32", (128,)),
+        "attention.linear_g.weight": ("F32", (64, 6144)),
+        "attention.linear_proj.weight": ("BF16", (6144, 8192)),
+        "attention.linear_qkv.weight": ("BF16", (10240, 6144)),
+        "attention.pre_norm.weight": ("F32", (6144,)),
+        "attention.q_norm.weight": ("F32", (128,)),
+        "attention.sinks": ("F32", (64,)),
+        "mhc_attn.bias": ("F32", (24,)),
+        "mhc_attn.proj.weight": ("F32", (24, 24576)),
+        "mhc_mlp.bias": ("F32", (24,)),
+        "mhc_mlp.proj.weight": ("F32", (24, 24576)),
+        "mlp.merge_linear.weight": ("BF16", (6144, 8192)),
+        "mlp.modality_down_proj.weight": ("BF16", (18432, 2048)),
+        "mlp.modality_gate_up_proj.weight": ("BF16", (12288, 6144)),
+        "mlp.moe_mlp.W_down": ("BF16", (4096, 512, 2048)),
+        "mlp.moe_mlp.W_gate_up": ("BF16", (4096, 4096, 512)),
+        "mlp.moe_mlp.router.expert_bias": ("F32", (4096,)),
+        "mlp.moe_mlp.router.weight": ("F32", (4096, 512)),
+        "mlp.pre_norm.weight": ("F32", (18432,)),
+        "mlp.shared_down_proj.weight": ("BF16", (6144, 2048)),
+        "mlp.shared_gate_up_proj.weight": ("BF16", (4096, 6144)),
+        "mlp.split_linear.weight": ("BF16", (8192, 6144)),
+    }
+)
+
+# Exact 1-to-1 owner row mapping from RFC #1654 §4.
+# Root tensors map by full key; layer tensors map by suffix after `block.layers.{i}.`.
+MAGI2_482B_ROOT_OWNER_ROWS: Mapping[str, int] = MappingProxyType(
+    {key: 7 for key in MAGI2_482B_ROOT_TENSOR_SPECS}
+)
+MAGI2_482B_LAYER_SUFFIX_OWNER_ROWS: Mapping[str, int] = MappingProxyType(
+    {
+        "attention.pre_norm.weight": 8,
+        "attention.q_norm.weight": 8,
+        "attention.k_norm.weight": 8,
+        "mlp.pre_norm.weight": 8,
+        "attention.linear_qkv.weight": 9,
+        "attention.linear_proj.weight": 9,
+        "mlp.gate_up_proj.weight": 9,
+        "mlp.down_proj.weight": 9,
+        "mlp.split_linear.weight": 9,
+        "mlp.merge_linear.weight": 9,
+        "mlp.shared_gate_up_proj.weight": 9,
+        "mlp.shared_down_proj.weight": 9,
+        "mlp.modality_gate_up_proj.weight": 9,
+        "mlp.modality_down_proj.weight": 9,
+        "mhc_attn.bias": 11,
+        "mhc_attn.proj.weight": 11,
+        "mhc_mlp.bias": 11,
+        "mhc_mlp.proj.weight": 11,
+        "attention.sinks": 12,
+        "attention.linear_g.weight": 13,
+        "mlp.moe_mlp.router.weight": 14,
+        "mlp.moe_mlp.router.expert_bias": 14,
+        "mlp.moe_mlp.W_gate_up": 15,
+        "mlp.moe_mlp.W_down": 15,
+    }
+)
+
+
+@dataclass(frozen=True)
+class Magi2FixtureSpec:
+    """Pinned contract for one RFC #1654 §2 fixture (no identifiable real person)."""
+
+    name: str
+    width: int
+    height: int
+    frames: int
+    fps: int
+    num_inference_steps: int
+    video_shift: float
+    audio_shift: float
+    seed: int
+    prompt: str
+    reference_image_count: int
+    includes_reference_video: bool
+    source_dataset: str
+    source_license: str
+    no_identifiable_real_person: bool
+    required_packed_fields: tuple[str, ...]
+    notes: str = ""
+
+
+_PACKED_SEQUENCE_FIELDS: tuple[str, ...] = (
+    "text",
+    "coordinates",
+    "modality",
+    "time_ids",
+    "static_tokens",
+    "valid_tokens",
+)
+
+MAGI2_482B_FIXTURES: Mapping[str, Magi2FixtureSpec] = MappingProxyType(
+    {
+        "magi2-recipe": Magi2FixtureSpec(
+            name="magi2-recipe",
+            width=448,
+            height=256,
+            frames=130,
+            fps=25,
+            num_inference_steps=10,
+            video_shift=7.0,
+            audio_shift=3.0,
+            seed=42,
+            prompt=(
+                "A stylized wooden sailing boat gliding across calm teal water "
+                "at sunrise with gentle waves and distant gulls."
+            ),
+            reference_image_count=1,
+            includes_reference_video=False,
+            source_dataset="zxhhhhhh/MultiRef-Compass",
+            source_license="CC BY 4.0",
+            no_identifiable_real_person=True,
+            required_packed_fields=_PACKED_SEQUENCE_FIELDS,
+            notes="Recipe geometry (448x256, 130 frames @ 25 fps, 1 non-person reference image).",
+        ),
+        "magi2-longest": Magi2FixtureSpec(
+            name="magi2-longest",
+            width=448,
+            height=256,
+            frames=130,
+            fps=25,
+            num_inference_steps=10,
+            video_shift=7.0,
+            audio_shift=3.0,
+            seed=43,
+            prompt=(
+                "A ceramic teacup beside a brass compass and vintage map on a "
+                "sunlit oak table while rain taps softly on a window."
+            ),
+            reference_image_count=3,
+            includes_reference_video=True,
+            source_dataset="zxhhhhhh/MultiRef-Compass",
+            source_license="CC BY 4.0",
+            no_identifiable_real_person=True,
+            required_packed_fields=_PACKED_SEQUENCE_FIELDS,
+            notes=(
+                "Longest packed sample profile (up to 3 non-person reference images "
+                "+ 1 reference video)."
+            ),
+        ),
+        "magi2-short": Magi2FixtureSpec(
+            name="magi2-short",
+            width=448,
+            height=256,
+            frames=17,
+            fps=25,
+            num_inference_steps=10,
+            video_shift=7.0,
+            audio_shift=3.0,
+            seed=44,
+            prompt=(
+                "A paper lantern gently swaying beneath pine branches in evening "
+                "breeze with crickets chirping."
+            ),
+            reference_image_count=1,
+            includes_reference_video=False,
+            source_dataset="zxhhhhhh/MultiRef-Compass",
+            source_license="CC BY 4.0",
+            no_identifiable_real_person=True,
+            required_packed_fields=_PACKED_SEQUENCE_FIELDS,
+            notes="Short clip profile to expose low tokens-per-expert rounding differences.",
+        ),
+    }
+)
+
+
+@dataclass(frozen=True)
+class CheckpointTensorDigest:
+    """Deterministic SHA-256 digest of raw tensor bytes in their checkpoint dtypes."""
+
+    overall_digest: str
+    per_tensor_digests: Mapping[str, str]
+    tensor_count: int
+    total_bytes: int
+
+
+def expected_magi2_482b_weight_keys() -> frozenset[str]:
+    """Return the exact canonical 856-key MAGI-2 (482B) safetensors manifest."""
+    keys: set[str] = set(MAGI2_482B_ROOT_TENSOR_SPECS)
+    mm_set = set(MAGI2_482B_MM_LAYERS)
+    for layer_idx in range(MAGI2_482B_NUM_LAYERS):
+        specs = (
+            MAGI2_482B_DENSE_LAYER_TENSOR_SPECS
+            if layer_idx in mm_set
+            else MAGI2_482B_MOE_LAYER_TENSOR_SPECS
+        )
+        prefix = f"block.layers.{layer_idx}."
+        keys.update(prefix + suffix for suffix in specs)
+    return frozenset(keys)
+
+
+def expected_magi2_482b_tensor_spec(key: str) -> tuple[str, tuple[int, ...]] | None:
+    """Return ``(dtype, shape)`` for a canonical 482B tensor key, or ``None``."""
+    if key in MAGI2_482B_ROOT_TENSOR_SPECS:
+        return MAGI2_482B_ROOT_TENSOR_SPECS[key]
+    m = _LAYER_KEY_RE.match(key)
+    if not m:
+        return None
+    layer_idx = int(m.group(1))
+    suffix = m.group(2)
+    if layer_idx in MAGI2_482B_MM_LAYERS:
+        return MAGI2_482B_DENSE_LAYER_TENSOR_SPECS.get(suffix)
+    if layer_idx in MAGI2_482B_MOE_LAYERS:
+        return MAGI2_482B_MOE_LAYER_TENSOR_SPECS.get(suffix)
+    return None
+
+
+def magi2_482b_tensor_owner_row(key: str) -> int | None:
+    """Return the single RFC #1654 owner row number for a 482B tensor key."""
+    if key in MAGI2_482B_ROOT_OWNER_ROWS:
+        return MAGI2_482B_ROOT_OWNER_ROWS[key]
+    m = _LAYER_KEY_RE.match(key)
+    if not m:
+        return None
+    return MAGI2_482B_LAYER_SUFFIX_OWNER_ROWS.get(m.group(2))
+
+
+def validate_magi2_482b_tensor_ownership(
+    keys: Sequence[str] | frozenset[str] | None = None,
+    *,
+    active_rows: Sequence[int] | frozenset[int] | None = None,
+) -> tuple[dict[str, int], tuple[str, ...]]:
+    """Map every key to exactly one active RFC #1654 owner row.
+
+    Returns ``(owner_map, unowned_keys)`` where ``unowned_keys`` is sorted.
+    When ``active_rows`` excludes a row (for example, omitting row ``11``), all of
+    that row's tensors are returned in ``unowned_keys``.
+    """
+    target_keys = sorted(expected_magi2_482b_weight_keys() if keys is None else keys)
+    allowed_rows = set(active_rows) if active_rows is not None else None
+    owner_map: dict[str, int] = {}
+    unowned: list[str] = []
+    for key in target_keys:
+        row = magi2_482b_tensor_owner_row(key)
+        if row is None or (allowed_rows is not None and row not in allowed_rows):
+            unowned.append(key)
+        else:
+            owner_map[key] = row
+    return owner_map, tuple(unowned)
+
+
+def detect_magi2_482b_license(text: str) -> bool:
+    """Return True if text identifies the MAGI Model Community License Agreement."""
+    normalized = " ".join(text.split()).lower()
+    return "magi model community license agreement" in normalized
+
+
+def compute_checkpoint_tensor_digest(
+    checkpoint_dir: str | Path,
+    *,
+    keys: Sequence[str] | None = None,
+    chunk_size: int = 1024 * 1024,
+) -> CheckpointTensorDigest:
+    """Stream-hash raw tensor bytes in checkpoint dtypes, one shard at a time.
+
+    Reads ``model.safetensors.index.json`` when present, otherwise ``model.safetensors``.
+    Computes a deterministic SHA-256 per tensor over its raw file bytes and combines
+    them in sorted key order into ``overall_digest``.
+    """
+    root = Path(checkpoint_dir)
+    index_path = root / "model.safetensors.index.json"
+    if index_path.is_file():
+        index_data = json.loads(index_path.read_text(encoding="utf-8"))
+        weight_map: dict[str, str] = dict(index_data["weight_map"])
+    else:
+        single_path = root / "model.safetensors"
+        header, _, _ = _read_safetensors_header_with_sizes(single_path)
+        weight_map = {k: "model.safetensors" for k in header if k != "__metadata__"}
+
+    selected = set(weight_map) if keys is None else set(keys)
+    by_shard: dict[str, list[str]] = {}
+    for key in sorted(selected):
+        if key not in weight_map:
+            raise KeyError(f"tensor key {key!r} not found in checkpoint index")
+        by_shard.setdefault(weight_map[key], []).append(key)
+
+    per_tensor: dict[str, str] = {}
+    total_bytes = 0
+    for shard_name in sorted(by_shard):
+        shard_path = root / shard_name
+        header, header_len, file_size = _read_safetensors_header_with_sizes(shard_path)
+        data_start = 8 + header_len
+        with shard_path.open("rb") as fh:
+            for key in sorted(by_shard[shard_name]):
+                entry = header[key]
+                start_off, end_off = entry["data_offsets"]
+                abs_start = data_start + start_off
+                abs_end = data_start + end_off
+                if start_off < 0 or end_off < start_off or abs_end > file_size:
+                    raise ValueError(
+                        f"invalid data_offsets [{start_off}, {end_off}] for {shard_name}[{key!r}]"
+                    )
+                fh.seek(abs_start)
+                remaining = abs_end - abs_start
+                total_bytes += remaining
+                hasher = hashlib.sha256()
+                while remaining > 0:
+                    chunk = fh.read(min(chunk_size, remaining))
+                    if not chunk:
+                        raise ValueError(f"unexpected EOF reading {shard_name}[{key!r}]")
+                    hasher.update(chunk)
+                    remaining -= len(chunk)
+                per_tensor[key] = hasher.hexdigest()
+
+    overall = hashlib.sha256()
+    for key in sorted(per_tensor):
+        overall.update(key.encode("utf-8"))
+        overall.update(b"\0")
+        overall.update(per_tensor[key].encode("ascii"))
+        overall.update(b"\n")
+
+    return CheckpointTensorDigest(
+        overall_digest=overall.hexdigest(),
+        per_tensor_digests=MappingProxyType(dict(sorted(per_tensor.items()))),
+        tensor_count=len(per_tensor),
+        total_bytes=total_bytes,
+    )
+
+
+def validate_magi2_482b_checkpoint(
+    weights_dir: str | Path,
+    *,
+    weights_revision: str = MAGI2_482B_WEIGHTS_REVISION,
+    active_rows: Sequence[int] | frozenset[int] | None = None,
+    inspect_shard_headers: bool = True,
+    hash_weights: bool = False,
+) -> tuple[bool, tuple[ValidationIssue, ...]]:
+    """Validate a local MAGI-2 (482B) checkpoint directory against RFC #1654 row 01.
+
+    Rejects Preview checkpoints, missing shards, size mismatches, missing/wrong
+    LICENSE or NOTICE files, unowned tensors, and tensor dtype/shape mismatches.
+    """
+    root = Path(weights_dir)
+    issues: list[ValidationIssue] = []
+
+    if weights_revision != MAGI2_482B_WEIGHTS_REVISION:
+        issues.append(
+            ValidationIssue(
+                code="weights_revision_mismatch",
+                field="weights_revision",
+                message=f"expected {MAGI2_482B_WEIGHTS_REVISION!r}, got {weights_revision!r}",
+            )
+        )
+
+    # Check LICENSE and NOTICE (required under MAGI Model Community License).
+    license_path = root / "LICENSE"
+    if not license_path.is_file():
+        issues.append(
+            ValidationIssue("missing_license", "LICENSE", f"LICENSE not found at {license_path}")
+        )
+    elif not detect_magi2_482b_license(license_path.read_text(encoding="utf-8", errors="replace")):
+        issues.append(
+            ValidationIssue(
+                "license_mismatch",
+                "LICENSE",
+                "LICENSE does not identify the MAGI Model Community License Agreement",
+            )
+        )
+
+    notice_path = root / "NOTICE"
+    if not notice_path.is_file():
+        issues.append(
+            ValidationIssue("missing_notice", "NOTICE", f"NOTICE not found at {notice_path}")
+        )
+
+    # Reject Preview checkpoints explicitly.
+    if (root / "preview" / "model.safetensors.index.json").is_file():
+        issues.append(
+            ValidationIssue(
+                "preview_checkpoint_rejected",
+                "preview/",
+                "MAGI-2 Preview checkpoint is not valid for the 482B contract",
+            )
+        )
+
+    index_path = root / "model.safetensors.index.json"
+    if not index_path.is_file():
+        issues.append(
+            ValidationIssue(
+                "missing_index_file",
+                "model.safetensors.index.json",
+                f"index not found at {index_path}",
+            )
+        )
+        return False, tuple(issues)
+
+    index_data = json.loads(index_path.read_text(encoding="utf-8"))
+    weight_map: Mapping[str, str] = index_data.get("weight_map") or {}
+    expected_keys = expected_magi2_482b_weight_keys()
+    actual_keys = frozenset(weight_map.keys())
+
+    missing_keys = sorted(expected_keys - actual_keys)
+    if missing_keys:
+        issues.append(
+            ValidationIssue(
+                "missing_weight_key",
+                "weight_map",
+                f"missing {len(missing_keys)} expected 482B tensor(s): {missing_keys[:5]}",
+            )
+        )
+    extra_keys = sorted(actual_keys - expected_keys)
+    if extra_keys:
+        issues.append(
+            ValidationIssue(
+                "unexpected_weight_key",
+                "weight_map",
+                f"found {len(extra_keys)} unexpected tensor(s): {extra_keys[:5]}",
+            )
+        )
+
+    _, unowned = validate_magi2_482b_tensor_ownership(
+        actual_keys & expected_keys, active_rows=active_rows
+    )
+    if unowned:
+        issues.append(
+            ValidationIssue(
+                "unowned_tensor",
+                "ownership",
+                f"{len(unowned)} tensor(s) have no active owner row: {list(unowned[:5])}",
+            )
+        )
+
+    referenced_shards = set(weight_map.values())
+    for shard_name, (expected_size, expected_sha) in sorted(MAGI2_482B_PUBLISHED_SHARDS.items()):
+        shard_path = root / shard_name
+        if shard_name not in referenced_shards or not shard_path.is_file():
+            issues.append(
+                ValidationIssue(
+                    "missing_shard",
+                    shard_name,
+                    f"expected shard {shard_name!r} is missing",
+                )
+            )
+            continue
+        actual_size = shard_path.stat().st_size
+        if actual_size != expected_size:
+            issues.append(
+                ValidationIssue(
+                    "file_size_mismatch",
+                    shard_name,
+                    f"size {actual_size} bytes does not match pinned {expected_size} bytes",
+                )
+            )
+        if hash_weights and sha256_file(shard_path) != expected_sha:
+            issues.append(
+                ValidationIssue(
+                    "sha256_mismatch",
+                    shard_name,
+                    f"SHA-256 mismatch for shard {shard_name!r}",
+                )
+            )
+
+    if inspect_shard_headers:
+        for shard_name in sorted(referenced_shards):
+            shard_path = root / shard_name
+            if not shard_path.is_file():
+                continue
+            header, _, _ = _read_safetensors_header_with_sizes(shard_path)
+            for key, entry in header.items():
+                if key == "__metadata__":
+                    continue
+                expected_spec = expected_magi2_482b_tensor_spec(key)
+                if expected_spec is None:
+                    continue
+                exp_dtype, exp_shape = expected_spec
+                if entry.get("dtype") != exp_dtype or tuple(entry.get("shape", ())) != exp_shape:
+                    issues.append(
+                        ValidationIssue(
+                            "incompatible_tensor",
+                            f"{shard_name}[{key!r}]",
+                            f"got {entry.get('dtype')}{entry.get('shape')}, "
+                            f"expected {exp_dtype}{list(exp_shape)}",
+                        )
+                    )
+
+    return len(issues) == 0, tuple(issues)
+
+
 __all__ = [
     "ALL_COMPONENTS",
     "CheckpointIdentityError",
     "CheckpointIdentityReport",
     "CheckpointIdentitySpec",
+    "CheckpointTensorDigest",
     "ComponentCheckRecord",
     "ComponentLicenseRecord",
     "EXPECTED_LICENSE_SPDX",
     "HashEntry",
     "LicenseCheckRecord",
+    "MAGI2_482B_CODE_REPO",
+    "MAGI2_482B_CODE_REVISION",
+    "MAGI2_482B_COPYRIGHT_LINE",
+    "MAGI2_482B_DENSE_LAYER_TENSOR_SPECS",
+    "MAGI2_482B_EXPECTED_LICENSE_ID",
+    "MAGI2_482B_FIXTURES",
+    "MAGI2_482B_LAYER_SUFFIX_OWNER_ROWS",
+    "MAGI2_482B_MM_LAYERS",
+    "MAGI2_482B_MODEL_ID",
+    "MAGI2_482B_MOE_LAYERS",
+    "MAGI2_482B_MOE_LAYER_TENSOR_SPECS",
+    "MAGI2_482B_NUM_LAYERS",
+    "MAGI2_482B_NUM_SHARDS",
+    "MAGI2_482B_NUM_WEIGHT_KEYS",
+    "MAGI2_482B_PUBLISHED_EXTRA_ARTIFACTS",
+    "MAGI2_482B_PUBLISHED_METADATA_FILES",
+    "MAGI2_482B_PUBLISHED_SHARDS",
+    "MAGI2_482B_ROOT_OWNER_ROWS",
+    "MAGI2_482B_ROOT_TENSOR_SPECS",
+    "MAGI2_482B_TOTAL_SHARD_FILE_BYTES",
+    "MAGI2_482B_TOTAL_SIZE_BYTES",
+    "MAGI2_482B_WEIGHTS_REPO",
+    "MAGI2_482B_WEIGHTS_REVISION",
+    "Magi2FixtureSpec",
     "MODEL_ID",
     "PREVIEW_ATTN_GATING_ENABLE",
     "PREVIEW_ATTN_SINK_TOKEN_NUM",
@@ -2324,11 +3081,18 @@ __all__ = [
     "SANDAI_WEIGHTS_REPO",
     "SANDAI_WEIGHTS_REVISION",
     "ValidationIssue",
+    "compute_checkpoint_tensor_digest",
     "default_component_licenses",
     "detect_license_spdx_from_text",
+    "detect_magi2_482b_license",
+    "expected_magi2_482b_tensor_spec",
+    "expected_magi2_482b_weight_keys",
     "expected_preview_weight_keys",
+    "magi2_482b_tensor_owner_row",
     "read_safetensors_header",
     "sha256_file",
     "validate_checkpoint_metadata",
     "validate_local_checkpoint",
+    "validate_magi2_482b_checkpoint",
+    "validate_magi2_482b_tensor_ownership",
 ]
