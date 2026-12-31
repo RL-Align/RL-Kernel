@@ -1,5 +1,6 @@
 """CPU evidence for the FLUX.3 Klein row 02 capture contract."""
 
+import hashlib
 import subprocess
 import sys
 from dataclasses import replace
@@ -171,6 +172,91 @@ def test_first_denoising_mismatch_keeps_original_step(record):
     later_latents[5, 0, 0] += 1
     other = replace(record, model_sigmas=model_sigmas, latents=later_latents)
     assert compare_trajectories(record, other) == TrajectoryMismatch("model_sigmas", 4)
+
+
+@pytest.mark.parametrize(
+    ("field", "index", "step"),
+    [
+        pytest.param("sigmas", (4,), 4, id="sigma"),
+        pytest.param("timesteps", (4,), 4, id="timestep"),
+        pytest.param("latents", (4, 0, 0), 4, id="latent"),
+        pytest.param("rollout_variance_noises", (2, 0, 0), 2, id="sde-noise"),
+        pytest.param("flux3_img_4d_rope_pos_ids", (0, 0), None, id="image-position"),
+    ],
+)
+def test_single_bit_mismatch_reports_field_and_step(record, field, index, step):
+    values = getattr(record, field).clone()
+    bits = values.view(torch.int32) if values.dtype == torch.float32 else values
+    bits[index] ^= 1
+
+    assert compare_trajectories(record, replace(record, **{field: values})) == (
+        TrajectoryMismatch(field, step)
+    )
+
+
+def test_sde_membership_mismatch_precedes_noise_comparison(record):
+    capture, kwargs = _capture(sde_steps=(3,))
+    changed = Flux3Trajectory.from_miles(*capture, **kwargs)
+
+    assert compare_trajectories(record, changed) == TrajectoryMismatch("sde_step_indices", 2)
+
+
+def test_shorter_schedule_is_reported_before_step_comparison(record):
+    shorter = replace(
+        record,
+        sigmas=record.sigmas[:-1],
+        timesteps=record.timesteps[:-1],
+        latents=record.latents[:-1],
+        model_sigmas=record.model_sigmas[:-1],
+        rollout_model_outputs=record.rollout_model_outputs[:-1],
+        rollout_variance_noises=record.rollout_variance_noises[:-1],
+        rollout_log_probs=record.rollout_log_probs[:-1],
+    )
+
+    assert compare_trajectories(record, shorter) == TrajectoryMismatch("sigmas")
+
+
+def test_rejects_nonfinite_latent(record):
+    latents = record.latents.clone()
+    latents[0, 0, 0] = float("nan")
+
+    with pytest.raises(ValueError, match="latents must be finite"):
+        replace(record, latents=latents)
+
+
+@pytest.mark.parametrize(
+    ("field", "dtype"),
+    [
+        pytest.param("latents", torch.bfloat16, id="latents-require-fp32"),
+        pytest.param("model_sigmas", torch.float32, id="model-sigmas-require-bf16"),
+    ],
+)
+def test_rejects_wrong_record_dtype(record, field, dtype):
+    values = getattr(record, field).to(dtype)
+
+    with pytest.raises(ValueError, match=f"{field} must have shape"):
+        replace(record, **{field: values})
+
+
+@pytest.mark.parametrize("indices", [(3, 2), (10,)], ids=("unsorted", "outside-schedule"))
+def test_rejects_invalid_sde_step_indices(record, indices):
+    with pytest.raises(ValueError, match="sde_step_indices must contain increasing indices"):
+        replace(record, sde_step_indices=torch.tensor(indices))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "shape", "header", "byte_count"),
+    [
+        pytest.param(torch.bfloat16, (2, 4), b"torch.bfloat16:(2, 4):", 16, id="bf16"),
+        pytest.param(torch.float32, (4, 1), b"torch.float32:(4, 1):", 16, id="fp32"),
+    ],
+)
+def test_embedding_digest_binds_dtype_and_shape(dtype, shape, header, byte_count):
+    embedding = torch.zeros(shape, dtype=dtype)
+    positions = torch.zeros((shape[0], 4), dtype=torch.long)
+
+    record = PromptRecord.from_embedding(embedding, positions)
+    assert record.embedding_digest == hashlib.sha256(header + bytes(byte_count)).hexdigest()
 
 
 def test_observed_model_sigma_is_copied_without_reconstruction():
