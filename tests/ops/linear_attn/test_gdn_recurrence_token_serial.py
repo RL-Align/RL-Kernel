@@ -7,8 +7,9 @@
 The CUDA kernel is held bitwise to an executable specification written here in plain PyTorch
 (token-serial, explicit FP32 operations in the pinned order). Output and state are bitwise
 invariant to chunk boundaries, to the prompt / response split, to batch composition, to packing
-and to the state slot. The Triton port is held to the specification within FP32 round-off drift and
-to its own invariances. Lines starting with ``[`` are report-only (run with ``-s``).
+and to the state slot. The Triton port equals the specification bitwise when the decay is
+exact (``g = 0``), tracks it within FP32 round-off drift otherwise, and is held to its own
+invariances. Lines starting with ``[`` are report-only (run with ``-s``).
 """
 
 import time
@@ -221,6 +222,31 @@ def test_training_and_rollout_entries_give_equal_bits(family):
     with torch.enable_grad():
         b = _rec(family, *args)
     assert _same(a[0], b[0]) and _same(a[1], b[1])
+
+
+@pytest.mark.parametrize("dim", [64, 128, 256])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_triton_bits_equal_the_executable_spec_for_an_exact_decay(state_dtype, dim):
+    """``exp(0) = 1`` in every library, so only the declared arithmetic and order are left."""
+    reason = _family_skip("triton")
+    if reason:
+        pytest.skip(reason)
+    g_ = torch.Generator().manual_seed(7)
+    n, bank = 48, 2
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=g_).to(DEV)
+
+    q, k = rand(n, H, dim) * dim**-0.5, rand(n, H, dim) * dim**-0.5
+    v, beta = rand(n, HV, dim).bfloat16(), torch.rand(n, HV, generator=g_).to(DEV)
+    state = (rand(bank, HV, dim, dim) * 0.2).to(state_dtype)
+    args = (q, k, v, torch.zeros_like(beta), beta, state, _cu(17, 31), torch.tensor([1, 0]).to(DEV))
+    out, new_state = gdn_recurrence_triton(*args, out_fp32=True)
+    want_out, want_state = _spec(*args, out_fp32=True)
+    assert _same(out, want_out) and _same(new_state, want_state)
+    if not _family_skip("cuda"):
+        cuda_out, cuda_state = gdn_recurrence_cuda(*args, out_fp32=True)
+        assert _same(out, cuda_out) and _same(new_state, cuda_state)
 
 
 def test_triton_tracks_the_spec_and_reports_bit_equality():

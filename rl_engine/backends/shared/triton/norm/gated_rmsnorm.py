@@ -6,9 +6,11 @@
 Implements the contract of ``rl_engine.backends.cuda.norm.gated_rmsnorm``:
 ``y = ((x * rstd) * w) * silu(gate)`` in FP32 with one cast at the store, per
 row, with row-local ``dx`` / ``dgate`` and FP32 per-row ``dweight`` contributions
-folded in ascending row order. Triton's ``tl.sum`` reduction tree and ``tl.exp``
-differ from the CUDA kernel, so the bits are not equal to the CUDA path; the
-port is held to the FP32 golden and to its own row-invariance tests.
+folded in ascending row order. The row reductions are explicit folds in the declared
+order of ``rmsnorm.cu`` (lane-strided left fold, then the halving tree). ``tl.exp`` and
+the divisions still differ from the CUDA kernel in the last bits, so the outputs are not
+equal to the CUDA path; the port is held to the FP32 golden and to its own row-invariance
+tests.
 """
 
 import torch
@@ -21,12 +23,14 @@ try:
 except ImportError:
     _TRITON_AVAILABLE = False
 
+from rl_engine.backends.shared.triton.norm.rmsnorm import reduction_lanes
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
 
 GATED_RMSNORM_BACKEND_ID = "rlkernel.gdn_gated_rmsnorm.triton.v1"
 
 if _TRITON_AVAILABLE:
+    from rl_engine.backends.shared.triton.norm.rmsnorm import halving_sum
 
     @triton.jit
     def _gated_rmsnorm_fwd_kernel(
@@ -38,6 +42,7 @@ if _TRITON_AVAILABLE:
         H: tl.constexpr,
         EPS: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        LANES: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         offs = tl.arange(0, BLOCK_H)
@@ -45,7 +50,13 @@ if _TRITON_AVAILABLE:
         x = tl.load(X + row * H + offs, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(W + offs, mask=mask, other=0.0).to(tl.float32)
         g = tl.load(G + row * H + offs, mask=mask, other=0.0).to(tl.float32)
-        rstd = tl.rsqrt(tl.sum(x * x, axis=0) / H + EPS)
+        # lane j left-folds columns j, j + LANES, ... (fused, as nvcc compiles the CUDA loop)
+        acc = tl.zeros([LANES], dtype=tl.float32)
+        for tile in tl.static_range(tl.cdiv(H, LANES)):
+            cols = tile * LANES + tl.arange(0, LANES)
+            part = tl.load(X + row * H + cols, mask=cols < H, other=0.0).to(tl.float32)
+            acc = tl.math.fma(part, part, acc)
+        rstd = tl.rsqrt(tl.math.div_rn(halving_sum(acc, LANES), H) + EPS)
         act = g / (1.0 + tl.exp(-g))
         y = x * rstd * w * act
         tl.store(Y + row * H + offs, y.to(Y.dtype.element_ty), mask=mask)
@@ -63,6 +74,7 @@ if _TRITON_AVAILABLE:
         DW_ROWS,
         H: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        LANES: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         offs = tl.arange(0, BLOCK_H)
@@ -76,7 +88,17 @@ if _TRITON_AVAILABLE:
         s = 1.0 / (1.0 + tl.exp(-g))
         act = g / (1.0 + tl.exp(-g))
         dyg = dy * act
-        dot = tl.sum(dyg * w * x, axis=0)
+        # same reduction as the forward, over ((dy * silu(g)) * w) * x
+        acc = tl.zeros([LANES], dtype=tl.float32)
+        for tile in tl.static_range(tl.cdiv(H, LANES)):
+            cols = tile * LANES + tl.arange(0, LANES)
+            m = cols < H
+            gp = tl.load(G + row * H + cols, mask=m, other=0.0).to(tl.float32)
+            dp = tl.load(DY + row * H + cols, mask=m, other=0.0).to(tl.float32)
+            wp = tl.load(W + cols, mask=m, other=0.0).to(tl.float32)
+            xp = tl.load(X + row * H + cols, mask=m, other=0.0).to(tl.float32)
+            acc = tl.math.fma(dp * (gp / (1.0 + tl.exp(-gp))) * wp, xp, acc)
+        dot = halving_sum(acc, LANES)
         coeff = dot * r * r * r / H
         dx = r * dyg * w - x * coeff
         dgate = dy * (x * r) * w * (s * (1.0 + g * (1.0 - s)))
@@ -121,6 +143,8 @@ class GatedRMSNormTriton(torch.autograd.Function):
                     hidden,
                     float(eps),
                     BLOCK_H=triton.next_power_of_2(hidden),
+                    LANES=reduction_lanes(hidden),
+                    num_warps=1,  # keeps the halving steps in registers and warp shuffles
                 )
         ctx.save_for_backward(x, weight, gate, rstd)
         return y
@@ -146,6 +170,8 @@ class GatedRMSNormTriton(torch.autograd.Function):
                     dw_rows,
                     hidden,
                     BLOCK_H=triton.next_power_of_2(hidden),
+                    LANES=reduction_lanes(hidden),
+                    num_warps=1,  # keeps the halving steps in registers and warp shuffles
                 )
         dw = reduce_rows_fp32(dw_rows).to(weight.dtype)
         record_backward(
