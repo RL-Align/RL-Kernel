@@ -121,6 +121,7 @@ def test_stored_scale():
     x = x.bfloat16()
     expected = run_stored(rms_norm, x.float(), dy)
     exact = run_stored(reference, x.double(), dy.double(), stored.double())
+    assert exact[1].dtype == torch.float64
     assert all(e <= 1 for e in errors(expected, exact))
     assert errors([rms_norm(x.float(), stored - 1)], exact[:1])[0] > 1  # without the one
     assert bits_equal(rms_norm(x, stored), expected[0].bfloat16())
@@ -129,9 +130,9 @@ def test_stored_scale():
     outputs, gradients = zip(*parts)
     total = _pair_sum(torch.stack(gradients, dim=-1))[:, 0]
     assert all_bits_equal([torch.cat(outputs), total], expected)
+    actual = run_stored(rms_norm, x[:, :557].float(), dy[:, :557])
     dy[:, 557:] = 0
     masked = run_stored(rms_norm, x.float(), dy)
-    actual = run_stored(rms_norm, x[:, :557].float(), dy[:, :557])
     assert all_bits_equal(actual, [masked[0][:, :557], masked[1]])
 
 

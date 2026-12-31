@@ -41,13 +41,14 @@ def rms_norm(x: Tensor, scale: Tensor, shift: Tensor | float = 0.0, eps: float =
     It runs in FP32 and rounds once to the dtype of ``x``. ``scale`` and ``shift`` are FP32. The
     gradient of a stored ``scale`` ``[N]`` adds the tokens of each sample, then the samples.
     """
+    scale = 1.0 + scale
     if scale.ndim == 1:
         for size in x.shape[:-1]:
             scale = _Broadcast.apply(scale[..., None], size).mT
     x_float = x.float()
     variance = _pair_sum(x_float.square()) / x.shape[-1]
     rstd = _Broadcast.apply(torch.rsqrt(variance + eps), x.shape[-1])
-    return (x_float * rstd * (1.0 + scale) + shift).to(x.dtype)
+    return (x_float * rstd * scale + shift).to(x.dtype)
 
 
 def adarms(x: Tensor, modulation: Tensor, eps: float = 1e-6) -> tuple[Tensor, Tensor]:
