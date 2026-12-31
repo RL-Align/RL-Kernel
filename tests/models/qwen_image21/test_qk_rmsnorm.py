@@ -64,7 +64,9 @@ def run(x, weight, grad, *, eps=EPS):
 @pytest.mark.parametrize("shape", [(2, 3, 4, HEAD_WIDTH), (5, HEAD_WIDTH)])
 def test_output_and_gradients(shape):
     x, weight = make_inputs(shape)
-    x *= torch.logspace(-3, 0, x.numel() // HEAD_WIDTH, device="cuda").view(*x.shape[:-1], 1)
+    x *= torch.logspace(-3, 0, x.numel() // HEAD_WIDTH, device="cuda", dtype=x.dtype).view(
+        *x.shape[:-1], 1
+    )
     grad = torch.randn_like(x)
     actual = run(x, weight, grad)
     expected = reference(x, weight)
