@@ -4,6 +4,7 @@
 """Token-linear reference adapted from @daii-0818's Wan operator (#1364)."""
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 
@@ -66,5 +67,13 @@ def token_linear_reference_fp32(x: Tensor, weight: Tensor, bias: Tensor | None =
 
 
 class TokenLinearReference:
+    @staticmethod
+    def forward(x: Tensor, weight: Tensor, bias: Tensor | None = None) -> Tensor:
+        """Use native PyTorch autograd and round to BF16 only after adding bias."""
+        validate_token_linear(x, weight, bias)
+        with torch.autocast(x.device.type, enabled=False):
+            bias_fp32 = None if bias is None else bias.float()
+            return F.linear(x.float(), weight.float(), bias_fp32).bfloat16()
+
+    __call__ = forward
     forward_fp32 = staticmethod(token_linear_reference_fp32)
-    __call__ = forward_fp32

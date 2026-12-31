@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 from rl_engine.backends.cuda.gemm.token_linear import _bf16_launcher, _gemm, token_linear
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
-from rl_engine.reference.gemm.token_linear import token_linear_reference_fp32
+from rl_engine.reference.gemm.token_linear import TokenLinearReference, token_linear_reference_fp32
 from rl_engine.validation.operators.operator_specs import OP_SPECS
 
 pytestmark = pytest.mark.ws1
@@ -44,10 +44,14 @@ def _check(actual, reference, judgment):
 def test_rounding_and_input_contract():
     x = torch.tensor([[1 + 1 / 128]], dtype=torch.bfloat16)
     bias = torch.tensor([1 / 256], dtype=torch.bfloat16)
-    ref = token_linear_reference_fp32(x, x, bias)
+    op = TokenLinearReference()
+    ref = op.forward_fp32(x, x, bias)
     assert ref.dtype == torch.float32
     assert ref.bfloat16().item() == 1.0234375
     assert (F.linear(x, x) + bias).item() == 1.015625
+    with patch("rl_engine.reference.gemm.token_linear._fp32_mm", side_effect=AssertionError):
+        _same_bits(op.forward(x, x, bias), ref.bfloat16())
+        _same_bits(op(x, x, bias.float()), ref.bfloat16())
     with pytest.raises(ValueError, match="bias"):
         token_linear(x, x, bias.expand(2))
     with pytest.raises(TypeError, match="bfloat16"):
