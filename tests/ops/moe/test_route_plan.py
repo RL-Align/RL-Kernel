@@ -420,15 +420,23 @@ def test_glm54_top8_real_sequence_length_4096_and_validation():
 
 
 @pytest.mark.skipif(not _ready() or not _plan_cuda_ready(), reason="moe_route_plan build")
-def test_moe_slot_sum_rejects_nonempty_tokens_with_empty_rows():
-    """Direct guard test: non-empty tokens with empty rows must raise RuntimeError."""
+def test_moe_slot_sum_rejects_nonempty_tokens_with_insufficient_rows():
+    """Direct guard test: empty or truncated rows (< T * K) must raise RuntimeError."""
     import rl_engine._C as ext
 
-    rows = torch.empty((0, 128), device="cuda", dtype=torch.float32)
-    inv = torch.zeros((2, 6), device="cuda", dtype=torch.int64)
-    out = torch.empty((2, 128), device="cuda", dtype=torch.float32)
-    with pytest.raises(RuntimeError, match="rows must be non-empty"):
-        ext.moe_slot_sum(rows, inv, None, None, out)
+    # Empty rows with T > 0
+    rows_empty = torch.empty((0, 128), device="cuda", dtype=torch.float32)
+    inv_k6 = torch.zeros((2, 6), device="cuda", dtype=torch.int64)
+    out_2 = torch.empty((2, 128), device="cuda", dtype=torch.float32)
+    with pytest.raises(RuntimeError, match=r"at least T \* K rows"):
+        ext.moe_slot_sum(rows_empty, inv_k6, None, None, out_2)
+
+    # Truncated rows (e.g. T * 6 rows paired with a K=8 plan) must also be rejected before launch
+    rows_trunc = torch.zeros((4 * 6, 128), device="cuda", dtype=torch.bfloat16)
+    inv_k8 = torch.zeros((4, 8), device="cuda", dtype=torch.int64)
+    out_4 = torch.empty((4, 128), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match=r"at least T \* K rows"):
+        ext.moe_slot_sum(rows_trunc, inv_k8, None, None, out_4)
 
 
 @pytest.mark.skipif(not _ready() or not _plan_cuda_ready(), reason="moe_route_plan build")

@@ -182,8 +182,8 @@ void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Te
   TORCH_CHECK(inv.device() == out.device(),
               "moe_slot_sum: inv and out must reside on the same CUDA device");
   const int64_t tokens = inv.size(0);
-  TORCH_CHECK(tokens == 0 || rows.size(0) > 0,
-              "moe_slot_sum: rows must be non-empty when tokens > 0");
+  TORCH_CHECK(tokens == 0 || rows.size(0) >= inv.numel(),
+              "moe_slot_sum: rows must contain at least T * K rows when tokens > 0");
   TORCH_CHECK(out.size(0) == tokens && out.size(1) == rows.size(1) && out.size(1) % kVec == 0 &&
                   out.size(1) <= kMaxHidden,
               "moe_slot_sum: out must be [T, H] with H % 8 == 0, H <= ", kMaxHidden,
