@@ -32,6 +32,7 @@ nav:
       - operators/pack-and-pad.md
       - operators/sampling.md
       - operators/det-gemm.md
+      - operators/mot-routed-gemm.md
       - operators/embedding.md
       - operators/final-logit-softcap.md
   - Developer Guide:
