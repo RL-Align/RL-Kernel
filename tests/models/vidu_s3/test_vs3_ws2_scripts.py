@@ -121,17 +121,63 @@ def test_missing_cell_is_an_error_not_zero_ms(tmp_path, monkeypatch):
         _run_plot(_load("plot_vidu_s3_ws2"), tmp_path, monkeypatch, cells)
 
 
+def _ep_cells(skip_autograd: bool = False) -> list[dict]:
+    """What the row 36 matrix adds."""
+    cells = [
+        {"cell": name.format(n), "layer": 1, "ms": 5.0 + rank, "equal": True}
+        for rank in (0, 1)
+        for n in (1, 2, 4, 8)
+        for name in ("block-tp{}-ep", "moe-grad-tp{}", "moe-grad-ep{}")
+    ]
+    rows = [{"name": f"rel_{n}", "rel": 1e-3} for n in ("x", "fc1", "fc2", "proj", "gate")]
+    auto: dict = {"cell": "strict-grad-vs-autograd", "layer": 1}
+    return [*cells, auto | ({"skipped": "out of memory"} if skip_autograd else {"rows": rows})]
+
+
+def test_ep_charts_and_a_skipped_autograd_cell(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    plot, tp = _load("plot_vidu_s3_ws2"), {"ws2_tp_accuracy.png", "ws2_tp_latency.png"}
+    for skip in (False, True):
+        root = tmp_path / str(skip)
+        root.mkdir()
+        cells = _tp_cells() + _ep_cells(skip)
+        names = _run_plot(plot, root, monkeypatch, cells, "--grad", "SRC")
+        assert names == tp | {"ws2_ep_latency.png"} | (set() if skip else {"ws2_grad_error.png"})
+
+
+def test_autograd_chart_is_dropped_when_any_rank_skipped(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    done, skipped = _ep_cells()[-1], _ep_cells(True)[-1]
+    for i, order in enumerate(([done, skipped], [skipped, done])):
+        root = tmp_path / str(i)
+        root.mkdir()
+        cells = _tp_cells() + _ep_cells()[:-1] + order
+        names = _run_plot(_load("plot_vidu_s3_ws2"), root, monkeypatch, cells, "--grad", "SRC")
+        assert "ws2_grad_error.png" not in names and "ws2_ep_latency.png" in names
+
+
+def test_ep_chart_is_refused_when_a_gradient_differs(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    cells = _tp_cells() + _ep_cells()
+    next(c for c in cells if c["cell"] == "moe-grad-ep4")["equal"] = False
+    with pytest.raises(ValueError, match="moe-grad-ep4"):
+        _run_plot(_load("plot_vidu_s3_ws2"), tmp_path, monkeypatch, cells, "--grad", "SRC")
+
+
 def test_optional_outputs_missing_on_one_side_are_mismatches():
     m = _load("vidu_s3_ws2_matrix")
-    k, heads = torch.ones(2, 4, 8), slice(0, 2)
+    k = torch.ones(2, 4, 8)
     routing = ops.Routing(torch.ones(4, 2), torch.zeros(4, 2, dtype=torch.int64), torch.ones(4, 8))
-    assert m.kv_rows(("k", "v"), None, None, heads) == m.routing_rows("r", None, None) == []
+    heads, half = slice(0, 2), lambda t: t[:2]
+    assert m.kv_rows(("k", "v"), None, None, heads) == []
+    assert m.routing_rows("r", None, None, half) == []
     assert all(r["equal"] for r in m.kv_rows(("k", "v"), (k[:, heads], k[:, heads]), (k, k), heads))
-    assert all(r["equal"] for r in m.routing_rows("r", routing, routing))
+    local = ops.Routing(*(half(t) for t in routing[:3]))
+    assert all(r["equal"] for r in m.routing_rows("r", local, routing, half))
     for rows in (
         m.kv_rows(("k", "v"), None, (k, k), heads),
         m.kv_rows(("k", "v"), (k, k), None, heads),
-        m.routing_rows("r", None, routing),
-        m.routing_rows("r", routing, None),
+        m.routing_rows("r", None, routing, half),
+        m.routing_rows("r", local, None, half),
     ):
         assert rows and not any(r["equal"] for r in rows)
