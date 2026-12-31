@@ -328,7 +328,12 @@ def glm54_canonical_embedding(
     if active_session() is None:
         raise RuntimeError("canonical embedding requires an active backward session")
     if forward_op is None:
-        forward_op = _default_embedding_op(token_ids.device).forward
+        default_op = _default_embedding_op(token_ids.device)
+
+        def _default_forward_op(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+            return _call_embedding_op(default_op, ids, table)
+
+        forward_op = _default_forward_op
     elif not callable(forward_op):
         raise TypeError("forward_op must be callable")
     if not torch.is_grad_enabled():
@@ -411,14 +416,14 @@ def glm54_rms_norm(
     x: torch.Tensor,
     weight: torch.Tensor,
     *,
-    eps: float = GLM54_RMS_NORM_EPS,
+    eps: float | None = None,
     spec: Glm54NormResidualSpec = GLM54_SPEC,
     op: Any | None = None,
 ) -> torch.Tensor:
     """GLM-5.4 RMSNorm over any leading shape ``[..., H]`` with eps ``1e-5``."""
 
     _validate_spec(spec)
-    eps_f = _validate_eps(eps, spec)
+    eps_f = _validate_eps(spec.rms_norm_eps if eps is None else eps, spec)
     _validate_rms_norm_x(x, weight, spec)
     hidden = int(x.shape[-1])
     x_2d = x.contiguous().view(-1, hidden)
@@ -505,7 +510,7 @@ def glm54_canonical_rms_norm(
     weight: torch.Tensor,
     logical_keys: torch.Tensor,
     *,
-    eps: float = GLM54_RMS_NORM_EPS,
+    eps: float | None = None,
     spec: Glm54NormResidualSpec = GLM54_SPEC,
     parameter_id: str,
 ) -> torch.Tensor:
@@ -516,7 +521,7 @@ def glm54_canonical_rms_norm(
     """
 
     _validate_spec(spec)
-    eps_f = _validate_eps(eps, spec)
+    eps_f = _validate_eps(spec.rms_norm_eps if eps is None else eps, spec)
     if not isinstance(x, torch.Tensor):
         raise TypeError(f"x must be a Tensor, got {type(x).__name__}")
     if x.ndim != 2:

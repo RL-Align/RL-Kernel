@@ -1251,6 +1251,38 @@ def test_glm54_canonical_embedding_padded_3d_shape() -> None:
     _assert_raw_equal(weight_leaf.grad, flat_grad)
 
 
+def test_glm54_canonical_embedding_default_op_callable_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _CallableOnlyOp:
+        def __call__(self, token_ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+            return NativeEmbeddingOp().forward(token_ids, table)
+
+    op = _CallableOnlyOp()
+    assert not hasattr(op, "forward")
+    monkeypatch.setattr(glm_mod, "_default_embedding_op", lambda device: op)
+    weight = _rand_bf16((_TINY_V, _TINY_H), seed=83)
+    ids = torch.tensor([0, 1, 2], dtype=torch.long)
+    keys = torch.tensor([[0, 0], [0, 1], [1, 0]], dtype=torch.long)
+    dy = _rand_bf16((3, _TINY_H), seed=84)
+    weight_leaf = weight.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        out = glm54_canonical_embedding(ids, weight_leaf, keys, spec=_TINY_SPEC)
+        _assert_raw_equal(out, weight[ids])
+        out.backward(dy)
+        session.validate_complete()
+    assert weight_leaf.grad is not None
+    expected_grad = _embedding_dweight_reference(
+        ids,
+        dy,
+        keys,
+        vocab_size=_TINY_V,
+        hidden_size=_TINY_H,
+        weight_dtype=torch.bfloat16,
+    )
+    _assert_raw_equal(weight_leaf.grad, expected_grad)
+
+
 def test_glm54_canonical_embedding_validation_negative() -> None:
     weight = _rand_bf16((_TINY_V, _TINY_H), seed=51)
     ids = torch.tensor([1, 2, 3], dtype=torch.long)
@@ -1616,7 +1648,7 @@ def test_glm54_rms_norm_negative_inputs() -> None:
     with pytest.raises(TypeError, match="eps"):
         glm54_rms_norm(x, weight, eps="1e-5", spec=_TINY_SPEC)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="eps"):
-        glm54_rms_norm(x, weight, eps=None, spec=_TINY_SPEC)  # type: ignore[arg-type]
+        glm54_rms_norm(x, weight, eps=True, spec=_TINY_SPEC)
     with pytest.raises(TypeError, match="BF16"):
         glm54_rms_norm(x.float(), weight, spec=_TINY_SPEC)
     with pytest.raises(TypeError, match="BF16"):
@@ -1667,6 +1699,73 @@ def test_glm54_rms_norm_negative_inputs() -> None:
     finally:
         glm_mod._EXT_AVAILABLE = original_ext
         glm_mod._C = original_c
+
+
+def test_glm54_rms_norm_default_eps_follows_spec() -> None:
+    spec = Glm54NormResidualSpec(hidden_size=_TINY_H, vocab_size=_TINY_V, rms_norm_eps=1e-6)
+    x = torch.full((3, _TINY_H), 1e-3, dtype=torch.bfloat16)
+    weight = _rand_bf16((_TINY_H,), seed=171)
+    expected = NativeRMSNormOp().forward(x, weight, eps=spec.rms_norm_eps)
+    out_omitted = glm54_rms_norm(x, weight, spec=spec)
+    out_none = glm54_rms_norm(x, weight, eps=None, spec=spec)
+    out_explicit = glm54_rms_norm(x, weight, eps=spec.rms_norm_eps, spec=spec)
+    _assert_raw_equal(out_omitted, expected)
+    _assert_raw_equal(out_none, expected)
+    _assert_raw_equal(out_explicit, expected)
+    wrong_eps = NativeRMSNormOp().forward(x, weight, eps=GLM54_RMS_NORM_EPS)
+    assert not _raw_equal(out_omitted, wrong_eps)
+    # Default-spec behavior is unchanged: omitted eps resolves to GLM-5.4 1e-5.
+    _assert_raw_equal(
+        glm54_rms_norm(x, weight, spec=_TINY_SPEC),
+        glm54_rms_norm(x, weight, eps=GLM54_RMS_NORM_EPS, spec=_TINY_SPEC),
+    )
+
+
+def test_glm54_canonical_rms_norm_default_eps_follows_spec() -> None:
+    spec = Glm54NormResidualSpec(hidden_size=_TINY_H, vocab_size=_TINY_V, rms_norm_eps=1e-6)
+    x = torch.full((3, _TINY_H), 1e-3, dtype=torch.bfloat16)
+    weight = _rand_bf16((_TINY_H,), seed=173)
+    dy = _rand_bf16((3, _TINY_H), seed=174)
+    keys = torch.tensor([[0, 0], [0, 1], [1, 0]], dtype=torch.long)
+
+    def run(eps_kwargs: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x_leaf = x.clone().requires_grad_(True)
+        weight_leaf = weight.clone().requires_grad_(True)
+        with canonical_backward_session() as session:
+            out = glm54_canonical_rms_norm(
+                x_leaf,
+                weight_leaf,
+                keys,
+                spec=spec,
+                parameter_id="layer0.input_layernorm",
+                **eps_kwargs,
+            )
+            out.backward(dy)
+            session.validate_complete()
+        assert x_leaf.grad is not None and weight_leaf.grad is not None
+        return out.detach(), x_leaf.grad, weight_leaf.grad
+
+    out_omitted, dx_omitted, dw_omitted = run({})
+    out_none, dx_none, dw_none = run({"eps": None})
+    out_explicit, dx_explicit, dw_explicit = run({"eps": spec.rms_norm_eps})
+    for out, dx, dw in ((out_none, dx_none, dw_none), (out_explicit, dx_explicit, dw_explicit)):
+        _assert_raw_equal(out, out_omitted)
+        _assert_raw_equal(dx, dx_omitted)
+        _assert_raw_equal(dw, dw_omitted)
+    gold = NativeRMSNormOp().forward(x, weight, eps=spec.rms_norm_eps)
+    _assert_raw_equal(out_omitted, gold)
+    expected_dw = _rmsnorm_dw_reference(x, weight, dy, keys, eps=spec.rms_norm_eps)
+    _assert_raw_equal(dw_omitted, expected_dw)
+    assert not _raw_equal(out_omitted, NativeRMSNormOp().forward(x, weight, eps=GLM54_RMS_NORM_EPS))
+    with pytest.raises(ValueError, match="eps"):
+        glm54_canonical_rms_norm(
+            x,
+            weight,
+            keys,
+            eps=GLM54_RMS_NORM_EPS,
+            spec=spec,
+            parameter_id="layer0.input_layernorm",
+        )
 
 
 def test_glm54_rms_norm_gradients_layout_bitwise_and_accuracy() -> None:
