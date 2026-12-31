@@ -42,7 +42,8 @@ def make_inputs(samples):
     generator = torch.Generator("cuda").manual_seed(2)
     randn = partial(torch.randn, generator=generator, device="cuda")
     prefix_out = randn(samples, 1, 2560) + 0.5 * randn(samples, TOKENS, 2560)
-    end, camera = torch.tensor(SPANS, device="cuda").repeat(samples, 1)[:samples, :, None].unbind(1)
+    spans = torch.tensor(SPANS, device="cuda")[torch.arange(samples) % len(SPANS)]
+    end, camera = spans.mT[..., None]
     index = torch.arange(TOKENS, device="cuda")
     mask = (index < end) & ((index < 64) | (index >= camera))
     return prefix_out.bfloat16(), mask, randn(samples, 55).bfloat16()
@@ -84,27 +85,25 @@ def compute_mismatch_mask(actual, expected, dtype=torch.bfloat16, judgment="grad
 
 def test_reference(weights):
     prefix_out, mask, state = make_inputs(4)
-    assert mask[0].sum() == 283
+    count = mask.sum(1, keepdim=True)
+    assert count[0] == 283
     # FP64 to BF16 without the first rounding to FP32 of a cast.
     significand, exponent = torch.frexp((prefix_out.double() * mask[..., None]).sum(1))
     total = (significand * 256).round() * torch.exp2((exponent - 8).double())
-    count = mask.sum(1, keepdim=True)
     mean = (total / count.bfloat16()).bfloat16()
     assert bits_equal(prefix_mean(prefix_out, mask), mean)
-    for divisor in (TOKENS, count):
-        assert not bits_equal((total / divisor).bfloat16()[:1], mean[:1])
+    for divisor in (TOKENS, count[0]):
+        assert not bits_equal((total[0] / divisor).bfloat16(), mean[0])
 
     grad = torch.randn(4, 1, generator=torch.Generator("cuda").manual_seed(1), device="cuda")
     actual = run(partial(value_head, prefix_out, mask, state), weights, grad)
     expected = run(partial(reference, mean, state), weights, grad)
     assert actual[0].dtype == torch.float32
     assert not compute_mismatch_mask(actual[0], expected[0], judgment="forward_accuracy").any()
-    assert not any(compute_mismatch_mask(*pair).any() for pair in zip(actual[1:], expected[1:]))
-    # In FP32 only the few gradients differ that follow another BF16 rounding.
-    fine = [
-        compute_mismatch_mask(*pair, torch.float32).ravel()
-        for pair in zip(actual[1:], expected[1:])
-    ]
+    fine = []  # In FP32 only the few gradients differ that follow another BF16 rounding.
+    for pair in zip(actual[1:], expected[1:]):
+        assert not compute_mismatch_mask(*pair).any()
+        fine.append(compute_mismatch_mask(*pair, torch.float32).ravel())
     assert torch.cat(fine).double().mean() < 1e-3
 
 
