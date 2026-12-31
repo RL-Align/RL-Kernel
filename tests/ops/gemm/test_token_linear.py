@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from rl_engine.backends.cuda.gemm.token_linear import _bf16_launcher, _gemm, token_linear
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.reference.gemm.token_linear import token_linear_reference_fp32
+from rl_engine.validation.operators.operator_specs import OP_SPECS
 
 pytestmark = pytest.mark.ws1
 CONTRACT = load_contract()
@@ -34,7 +35,9 @@ def _same_bits(a, b):
 
 
 def _check(actual, reference, judgment):
-    limit = resolve_tolerance(CONTRACT, judgment=judgment, op_class="reduction", dtype=actual.dtype)
+    limit = resolve_tolerance(
+        CONTRACT, judgment=judgment, op_class=OP_SPECS["token_linear"].op_class, dtype=actual.dtype
+    )
     torch.testing.assert_close(actual.double(), reference, atol=limit.atol, rtol=limit.rtol)
 
 

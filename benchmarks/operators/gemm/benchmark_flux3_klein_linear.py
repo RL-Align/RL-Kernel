@@ -3,8 +3,6 @@
 
 """Benchmark token linear for FLUX.3 Image Klein (#1477, row 08) against cuBLAS."""
 
-from benchmarks.operators.gemm.token_linear_benchmark import run
-
 # The stacked text input has 20,480 features. mlp_in packs gate and up.
 IMAGE_ROWS = (576, 4096)
 SHAPES = (
@@ -18,4 +16,12 @@ SHAPES = (
 )
 
 if __name__ == "__main__":
-    run(SHAPES)
+    if not __package__:
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+    from benchmarks.operators.gemm.token_linear_benchmark import run_cli
+
+    run_cli(SHAPES)
