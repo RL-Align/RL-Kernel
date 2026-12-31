@@ -3,9 +3,10 @@
 
 """Deterministic Triton kernels for Hy4.1-flash Engram lookup & 4-stream injection (RFC #1408 #18).
 
-All kernels use pinned tile schedules, fixed ascending-chunk ``BLOCK_D = 1024``
-FP32 reductions, precise ``libdevice.exp`` / ``libdevice.sqrt`` / ``libdevice.rsqrt``,
-zero atomics, and ``enable_fp_fusion=False``.
+All kernels use pinned tile schedules, precise ``libdevice.exp`` / ``libdevice.sqrt`` /
+``libdevice.rsqrt``, zero atomics, and ``enable_fp_fusion=False`` — with fixed
+ascending-chunk ``BLOCK_D = 1024`` FP32 reductions for hidden-dim injection kernels and
+single-tile ``next_power_of_2(head_dim)`` FP32 reductions for per-head lookup RMSNorm.
 
 Every forward and token-gradient kernel is strictly row-local over tokens ``T``,
 guaranteeing 0-bit batch and permutation invariance and exact zero update / zero
@@ -679,7 +680,7 @@ def engram_inject_forward_triton(
         rstd_k = torch.empty((t_size, hc_mult), device=hc.device, dtype=torch.float32)
         rstd_q = torch.empty((t_size, hc_mult), device=hc.device, dtype=torch.float32)
         dot = torch.empty((t_size, hc_mult), device=hc.device, dtype=torch.float32)
-        if t_size == 0:
+        if t_size == 0 or hc_mult == 0:
             return out, gates, rstd_v, rstd_k, rstd_q, dot
 
         with torch.cuda.device(hc.device):
