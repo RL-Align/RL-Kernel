@@ -23,7 +23,7 @@ from time import perf_counter
 from typing import Any
 from unittest.mock import patch
 
-import lingbotvla.models.vla.lingbot_vla.modeling_lingbot_vla_v2 as flow_model
+import lingbotvla.models.vla.lingbot_vla.modeling_lingbot_vla as flow_model
 import lingbotvla.models.vla.lingbot_vla.qwen3vl_in_vla as vision_model
 import torch
 from omegaconf import DictConfig, OmegaConf
@@ -182,7 +182,7 @@ def watch_model(model: LingbotVLAV2ActionModel) -> Iterator[dict[str, list]]:
         yield seen
 
 
-def stack_routes(seen: dict[str, list], chunk_size: int) -> Record:
+def route_stack(seen: dict[str, list], chunk_size: int) -> Record:
     """Velocity calls, layers, samples, tokens, four experts."""
     calls = len(seen["velocity"])
     return {
@@ -202,7 +202,7 @@ def roll_out(model: LingbotVLAV2ActionModel, batch: Batch, noise: tuple, chunk_s
                 _, result = model._sample_actions(chunk, "train")
             steps = result["forward_inputs"]["sde_steps"]
             samples = torch.arange(chunk_size)
-            routes = stack_routes(seen, chunk_size)
+            routes = route_stack(seen, chunk_size)
             parts.append(
                 {
                     "sde_states": result["forward_inputs"]["sde_states"],
@@ -223,7 +223,7 @@ def replay(model: LingbotVLAV2ActionModel, batch: Batch, record: Record, chunk_s
     transitions = {name: record[name] for name in ("sde_states", "sde_steps")}
     with torch.no_grad(), watch_model(model) as seen:
         result = model(forward_inputs=batch | transitions)
-    routes = stack_routes(seen, chunk_size)
+    routes = route_stack(seen, chunk_size)
     return {
         "log_probs": result["logprobs"].cpu(),
         "values": result["values"].cpu(),
@@ -268,7 +268,7 @@ def route_changes(rollout: Record, scores: Record) -> dict[str, Any]:
     }
 
 
-def compare_repeat(first: Record, second: Record) -> dict[str, dict[str, Any]]:
+def repeat_differences(first: Record, second: Record) -> dict[str, dict[str, Any]]:
     return {
         name: {
             "equal_bits": bits_equal(x, second[name]),
@@ -282,8 +282,8 @@ def compare_repeat(first: Record, second: Record) -> dict[str, dict[str, Any]]:
 def tap_operators(model: LingbotVLAV2ActionModel, tap: Callable[[str, Any], Any]) -> Iterator[None]:
     """Pass the output of every operator through ``tap``, under its path.
 
-    Embeddings are lookups and stay out. The product of the gated units and the routes are taken
-    where the next operator reads them, the attention there and in FP32 before.
+    Embeddings are lookups and stay out. The product of the gated units, the routes and the vision
+    attention are taken where the next operator reads them.
     """
     towers: Any = model.vla_model.model.qwenvl_with_expert
 
@@ -302,7 +302,7 @@ def tap_operators(model: LingbotVLAV2ActionModel, tap: Callable[[str, Any], Any]
         parts = zip(("expert_sum", "router_logits"), output)
         return tuple(tap(f"{name}.{part}", x) for part, x in parts)
 
-    def name_tower(queries: torch.Tensor) -> str:
+    def tower_name(queries: torch.Tensor) -> str:
         # The expert has one state token and 50 action tokens.
         return "qwen_expert" if queries.shape[1] == 51 else "qwenvl"
 
@@ -311,16 +311,16 @@ def tap_operators(model: LingbotVLAV2ActionModel, tap: Callable[[str, Any], Any]
     embed_time = flow_model.create_sinusoidal_pos_embedding
     rotate_vision = vision_model.apply_rotary_pos_emb_vision
 
-    def tap_mrope(*args: Any) -> tuple[torch.Tensor, ...]:
+    def tap_text_rotation(*args: Any) -> tuple[torch.Tensor, ...]:
         parts = zip(("query", "key"), rotate(*args))
-        return tuple(tap(f"{name_tower(args[0])}.mrope.{part}", x) for part, x in parts)
+        return tuple(tap(f"{tower_name(args[0])}.mrope.{part}", x) for part, x in parts)
 
-    def tap_rope(*args: Any) -> tuple[torch.Tensor, ...]:
+    def tap_vision_rotation(*args: Any) -> tuple[torch.Tensor, ...]:
         parts = zip(("query", "key"), rotate_vision(*args))
         return tuple(tap(f"qwenvl.model.visual.rope.{part}", x) for part, x in parts)
 
     def tap_attention(*args: Any) -> torch.Tensor:
-        return tap(f"{name_tower(args[0])}.attention", attend(*args))
+        return tap(f"{tower_name(args[0])}.attention", attend(*args))
 
     def tap_positions(*args: Any) -> torch.Tensor:
         return tap("qwenvl.model.visual.positions", interpolate(*args))
@@ -329,8 +329,8 @@ def tap_operators(model: LingbotVLAV2ActionModel, tap: Callable[[str, Any], Any]
         return tap("time_features", embed_time(*args, **kwargs))
 
     with (
-        patch.object(towers, "apply_mrope", tap_mrope),
-        patch.object(vision_model, "apply_rotary_pos_emb_vision", tap_rope),
+        patch.object(towers, "apply_mrope", tap_text_rotation),
+        patch.object(vision_model, "apply_rotary_pos_emb_vision", tap_vision_rotation),
         patch.object(towers, "attention_interface", tap_attention),
         patch.object(towers.qwenvl.model.visual, "fast_pos_embed_interpolate", tap_positions),
         patch.object(flow_model, "create_sinusoidal_pos_embedding", tap_time),
@@ -340,7 +340,7 @@ def tap_operators(model: LingbotVLAV2ActionModel, tap: Callable[[str, Any], Any]
             name = path.removeprefix("vla_model.model.").removeprefix("qwenvl_with_expert.")
             parent = name.rpartition(".")[0]
             taken = None
-            if path.endswith(("self_attn.o_proj", "attn.proj")):
+            if path.endswith("attn.proj"):
                 taken = f"{parent}.attention"
             elif path.endswith(("mlp.down_proj", "shared_expert.down_proj")):
                 taken = f"{parent}.gated_product"
@@ -378,45 +378,41 @@ def compare_operators(
         return value
 
     model.forward_micro_batch_size = 1
-    for index in range(SAMPLES):
-        recorded.append([])
-        rows = {name: x[index : index + 1] for name, x in inputs.items()}
-        with torch.no_grad(), tap_operators(model, store):
-            model(forward_inputs=rows)
+    with torch.no_grad(), tap_operators(model, store):
+        for index in range(SAMPLES):
+            recorded.append([])
+            model(forward_inputs={name: x[index : index + 1] for name, x in inputs.items()})
     names = [name for name, _ in recorded[0]]
 
     def measure_chunks(chunk_size: int) -> dict[str, Any]:
         found: dict[str, list] = defaultdict(lambda: [0, 0, 0.0])
         first = None
+        start = call = 0
 
-        def make_tap(start: int) -> Callable:
-            calls = iter(range(len(names)))
-
-            def compare(operator: str, value: torch.Tensor) -> torch.Tensor:
-                nonlocal first
-                call = next(calls)
-                if names[call] != operator:
-                    raise RuntimeError(f"call {call} is {operator}, not {names[call]}")
-                parts = [recorded[start + row][call][1] for row in range(chunk_size)]
-                # The queries of the depth streams are computed once for the whole chunk.
-                shared = value.numel() == parts[0].numel()
-                expected = (parts[0] if shared else torch.cat(parts)).cuda().view_as(value)
-                entry = found[re.sub(r"\.\d+(?=\.|$)", "", operator)]
-                entry[0] += 1
-                if not bits_equal(value, expected):
-                    entry[1] += 1
-                    if value.is_floating_point():
-                        entry[2] = max(entry[2], relative_l2(value, expected))
-                    first = first or operator
-                return expected
-
-            return compare
+        def compare(operator: str, value: torch.Tensor) -> torch.Tensor:
+            nonlocal first, call
+            if names[call] != operator:
+                raise RuntimeError(f"call {call} is {operator}, not {names[call]}")
+            parts = [recorded[start + row][call][1] for row in range(chunk_size)]
+            # The queries of the depth streams are computed once for the whole chunk.
+            shared = value.numel() == parts[0].numel()
+            expected = (parts[0] if shared else torch.cat(parts)).cuda().view_as(value)
+            entry = found[re.sub(r"\.\d+(?=\.|$)", "", operator)]
+            entry[0] += 1
+            if not bits_equal(value, expected):
+                entry[1] += 1
+                if value.is_floating_point():
+                    entry[2] = max(entry[2], relative_l2(value, expected))
+                first = first or operator
+            call += 1
+            return expected
 
         model.forward_micro_batch_size = chunk_size
-        for start in range(0, SAMPLES, chunk_size):
-            rows = {name: x[start : start + chunk_size] for name, x in inputs.items()}
-            with torch.no_grad(), tap_operators(model, make_tap(start)):
-                model(forward_inputs=rows)
+        with torch.no_grad(), tap_operators(model, compare):
+            for start in range(0, SAMPLES, chunk_size):
+                call = 0
+                rows = slice(start, start + chunk_size)
+                model(forward_inputs={name: x[rows] for name, x in inputs.items()})
         operators = {
             name: {"calls": calls, "different": different, "relative_l2": error}
             for name, (calls, different, error) in found.items()
@@ -507,9 +503,13 @@ def make_optimizer_step(model: torch.nn.Module, config: DictConfig) -> Callable[
     return optimizer_step
 
 
-def predict(model: LingbotVLAV2ActionModel, inputs: Batch, noise: tuple) -> object:
-    """RLinf's rollout of one chunk without the transfers and the decoding of the actions."""
-    initial, _, steps = noise
+def predict(
+    model: LingbotVLAV2ActionModel, inputs: Batch, initial: torch.Tensor, steps: torch.Tensor
+) -> object:
+    """RLinf's rollout of one chunk without the transfers and the decoding of the actions.
+
+    It draws the noise of every step, as RLinf does.
+    """
     context = model._prefix(inputs)
     _, states, log_probs = sample_with_one_sde_step(
         initial,
@@ -581,19 +581,21 @@ def run_rollout_side(
     }
     rollouts = {chunk_size: pair[0] for chunk_size, pair in pairs.items()}
     report: dict[str, Any] = {
-        "rollout_repeat": {chunk_size: compare_repeat(*pair) for chunk_size, pair in pairs.items()},
+        "rollout_repeat": {
+            chunk_size: repeat_differences(*pair) for chunk_size, pair in pairs.items()
+        },
         "operators": compare_operators(model, batch, rollouts[1]),
     }
 
     def measure_prediction(chunk_size: int) -> dict[str, Any]:
         model.forward_micro_batch_size = chunk_size
         chunks = list(model._micro_batches(model._device_inputs(batch)))
-        draws = list(zip(*(x.split(chunk_size) for x in noise)))
+        initial, _, steps = (x.split(chunk_size) for x in noise)
 
         @torch.no_grad()
         def predict_chunks() -> None:
-            for inputs, part in zip(chunks, draws):
-                predict(model, inputs, part)
+            for draws in zip(chunks, initial, steps):
+                predict(model, *draws)
 
         return measure_calls(predict_chunks)
 
@@ -610,13 +612,13 @@ def run_trainer_side(
     """Scores, gradients and times of the FP32 weights under FSDP2."""
     report: dict[str, Any] = {"gaps": {}, "score_repeat": {}, "gradient_repeat": {}}
     model.train()
-    for rollout_size, record in rollouts.items():
-        report["gaps"][rollout_size] = {}
+    for rollout_chunk_size, record in rollouts.items():
+        report["gaps"][rollout_chunk_size] = {}
         for chunk_size in CHUNK_SIZES:
             first, second = (replay(model, batch, record, chunk_size) for _ in range(2))
-            report["gaps"][rollout_size][chunk_size] = gaps(record, first)
-            pair = f"{rollout_size}, {chunk_size}"
-            report["score_repeat"][pair] = compare_repeat(first, second)
+            report["gaps"][rollout_chunk_size][chunk_size] = gaps(record, first)
+            pair = f"{rollout_chunk_size}, {chunk_size}"
+            report["score_repeat"][pair] = repeat_differences(first, second)
 
     def make_train_step(chunk_size: int) -> Callable[[], None]:
         micro_batch = make_micro_batch(model, batch, rollouts[chunk_size], slice(chunk_size))
@@ -634,8 +636,8 @@ def run_trainer_side(
 
     def restore_gradients() -> None:
         # Clipping changes them in place.
-        for x, gradient in zip(trained, gradients):
-            x.grad.to_local().copy_(gradient)
+        for parameter, gradient in zip(trained, gradients):
+            parameter.grad.to_local().copy_(gradient)
 
     timed = measure_calls(make_optimizer_step(model, recipe.actor.optim), restore_gradients)
     report["optimizer_step"] = {"median_ms": median(timed["ms"]), "peak_gib": timed["peak_gib"]}
