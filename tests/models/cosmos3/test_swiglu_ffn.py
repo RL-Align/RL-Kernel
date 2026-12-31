@@ -21,10 +21,7 @@ HIDDEN, INTERMEDIATE = 4096, 12288
 
 
 def make_inputs(tokens):
-    """Input, gate and up in one matrix, down, and output gradient.
-
-    The scales give the output and all gradients an RMS near 1.
-    """
+    """The scales give the output and all gradients an RMS near 1."""
     generator = torch.Generator("cuda").manual_seed(tokens)
 
     def draw(rows, cols, scale):
@@ -48,12 +45,14 @@ def run(function, x, *weights, dy):
 
 def reference(x, gate_weight, up_weight, down_weight):
     """FP64 with the BF16 roundings of the FFN, forward and backward."""
-    gate, up = (F.linear(x.bfloat16().double(), w).bfloat16() for w in (gate_weight, up_weight))
+    gate, up = (
+        F.linear(x.bfloat16().double(), weight).bfloat16() for weight in (gate_weight, up_weight)
+    )
     product = F.silu(gate.double()).bfloat16().double() * up.double()
     return F.linear(product.bfloat16().double(), down_weight)
 
 
-def round_once(x, gate_weight, up_weight, down_weight):
+def single_rounding(x, gate_weight, up_weight, down_weight):
     """The product in FP32, as in SGLang."""
     gate, up = (token_linear(x, weight).float() for weight in (gate_weight, up_weight))
     return token_linear((F.silu(gate) * up).bfloat16(), down_weight)
@@ -64,29 +63,33 @@ def test_reference(tokens):
     x, gate_up, down, dy = make_inputs(tokens)
     weights = *gate_up.chunk(2), down
     actual = run(swiglu_ffn, x, *weights, dy=dy)
-    expected = run(reference, x.double(), *(w.double() for w in weights), dy=dy.double())
+    expected = run(reference, x.double(), *(weight.double() for weight in weights), dy=dy.double())
     for index, pair in enumerate(zip(actual, expected, strict=True)):
         _check(*pair, "gradient_accuracy" if index else "forward_accuracy")
 
     # The limits above also accept one rounding, but half of its outputs have other bits.
     rounded = expected[0].bfloat16()
     assert (actual[0] != rounded).double().mean() < 0.2
-    assert (round_once(x, *weights) != rounded).double().mean() > 0.5
+    assert (single_rounding(x, *weights) != rounded).double().mean() > 0.5
 
 
 def test_one_matrix():
     """The same bits as with two matrices, which one product for both would not give."""
     x, gate_up, down, dy = make_inputs(390)
-    output, dx, dgate, dup, ddown = run(swiglu_ffn, x, *gate_up.chunk(2), down, dy=dy)
-    two = output, dx, torch.cat([dgate, dup]), ddown
-    one = run(lambda x, w, down: swiglu_ffn(x, *w.chunk(2), down), x, gate_up, down, dy=dy)
+    output, dx, *grad_gate_up, grad_down = run(swiglu_ffn, x, *gate_up.chunk(2), down, dy=dy)
+    two = output, dx, torch.cat(grad_gate_up), grad_down
+
+    def split_matrix(x, gate_up, down):
+        return swiglu_ffn(x, *gate_up.chunk(2), down)
+
+    one = run(split_matrix, x, gate_up, down, dy=dy)
     assert all(map(bits_equal, one, two))
 
-    def merge(x, gate_up, down):
+    def merged_product(x, gate_up, down):
         gate, up = token_linear(x, gate_up).chunk(2, dim=-1)
         return token_linear(swiglu_two_roundings(gate, up), down)
 
-    merged = run(merge, x, gate_up, down, dy=dy)
+    merged = run(merged_product, x, gate_up, down, dy=dy)
     assert [bits_equal(*pair) for pair in zip(merged, two)] == [True, False, True, True]
 
 
@@ -94,6 +97,7 @@ def test_token_alone():
     x, gate_up, down, dy = make_inputs(390)
     weights = *gate_up.chunk(2), down
     alone, batch = (
-        run(swiglu_ffn, x[rows], *weights, dy=dy[rows]) for rows in (slice(5, 6), slice(None))
+        run(lambda x: swiglu_ffn(x, *weights), x[rows], dy=dy[rows])
+        for rows in (slice(5, 6), slice(None))
     )
-    assert all(bits_equal(a, b[5:6]) for a, b in zip(alone[:2], batch))
+    assert all(bits_equal(a, b[5:6]) for a, b in zip(alone, batch))
