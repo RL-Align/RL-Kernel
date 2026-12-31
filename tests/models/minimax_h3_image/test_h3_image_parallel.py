@@ -316,7 +316,7 @@ def test_the_collective_holds_the_largest_tp_reduction():
 def _small_collective_target(collective, dummy):
     del collective, dummy
     strict = _strict(_weights())
-    grid = h3_tp.make_grid(2, 1, attention="h3_full", cp_mode="ring", max_size_bytes=1 << 20)
+    grid = h3_tp.make_grid(2, 1, attention="h3_full", cp_mode="ring", collective_bytes=1 << 20)
     observed = hp.ParallelImageTransformer(strict, grid)
     try:
         observed(_inputs("edit"))  # 150 rows x 5376 x FP32 = 3.1 MiB per reduction
@@ -342,7 +342,7 @@ def _hierarchical_small_target(collective, dummy):
 
     strict = _strict(_weights())
     grid = h3_tp.make_grid(
-        4, 1, local_size=2, attention="h3_full", cp_mode="ring", max_size_bytes=1 << 20
+        4, 1, local_size=2, attention="h3_full", cp_mode="ring", collective_bytes=1 << 20
     )
     hierarchical = isinstance(grid.tp_collective, HierarchicalCollective)
     observed = hp.ParallelImageTransformer(strict, grid)

@@ -7,6 +7,7 @@ The bitwise training step against the single-GPU run is G5 (``h3_grid_train_step
 
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -144,6 +145,86 @@ class TestParameters:
             _actor(model)
 
 
+class TestLoRASnapshot:
+    def test_restore_puts_back_every_block_and_refiner_lora(self):
+        model = _model(seed=0)
+        before = h3_lora.lora_digests(model)
+        restore = h3_lora.lora_snapshot(model)
+        shards = [
+            h3_lora.shard_block_lora(h3_lora.make_block_lora(i, rank=R, seed=1), 4, 1)
+            for i in range(2)
+        ]
+        loras = [h3_lora.make_refiner_lora(i, rank=R, seed=1) for i in range(2)]
+        h3_lora.install_lora_shards(model, shards, 4, 1, scale=2.0, device="cpu", refiner=loras)
+        assert h3_lora.lora_digests(model) != before
+        restore()
+        assert h3_lora.lora_digests(model) == before
+
+    def test_restore_removes_a_lora_the_blocks_did_not_hold(self):
+        model = _Model()
+        restore = h3_lora.lora_snapshot(model)
+        shards = [
+            h3_lora.shard_block_lora(h3_lora.make_block_lora(i, rank=R, seed=1), 4, 1)
+            for i in range(2)
+        ]
+        loras = [h3_lora.make_refiner_lora(i, rank=R, seed=1) for i in range(2)]
+        h3_lora.install_lora_shards(model, shards, 4, 1, scale=2.0, device="cpu", refiner=loras)
+        restore()
+        assert not any(pm.LORA_ATTR in b.__dict__ for b in model.transformer_blocks)
+        assert not h3_lora.has_refiner_lora(model)
+
+    def test_a_refused_install_leaves_the_previous_lora(self):
+        model = _model(seed=0)
+        before = h3_lora.lora_digests(model)
+        shards = [
+            h3_lora.shard_block_lora(h3_lora.make_block_lora(i, rank=R, seed=1), 4, 1)
+            for i in range(2)
+        ]
+        with pytest.raises(RuntimeError, match="digest mismatch"):
+            h3_lora.install_lora_shards(
+                model, shards, 4, 1, scale=2.0, device="cpu", expected={"x": "y"}
+            )
+        assert h3_lora.lora_digests(model) == before
+
+
+class TestSequenceParallelChoice:
+    """``sp="auto"``: the actor hands the per-sequence choice to the grid (``pm.sp_divides``)."""
+
+    def test_auto_reaches_the_grid_execution_and_the_readback(self, monkeypatch):
+        seen = {}
+
+        def execution(model, grid, *, sp, **kw):
+            seen["sp"] = sp
+            return contextlib.nullcontext()
+
+        monkeypatch.setattr(ga.pm, "parallel_model_execution", execution)
+        actor = ga.H3GridActor(_model(), _grid(), sp="auto", strict_boundaries=False)
+        with actor._execution():
+            pass
+        assert seen == {"sp": "auto"}
+        ops = SimpleNamespace(backends=dict)
+        assert pm.grid_readback(actor.grid, sp=actor.sp, ops=ops)["sp"] == "auto"
+
+    @pytest.mark.parametrize("sp", ["on", 1, None])
+    def test_other_values_are_refused(self, sp):
+        with pytest.raises(ValueError, match="sp must be True, False or 'auto'"):
+            ga.H3GridActor(_model(), _grid(), sp=sp, strict_boundaries=False)
+
+    def test_auto_is_refused_with_a_pipeline(self):
+        layout = _stage_layout(0)
+        with pytest.raises(ValueError, match="sp='auto' is not supported with a pipeline"):
+            ga.H3GridActor(
+                _model(), layout.grid, sp="auto", strict_boundaries=False, pipeline=layout
+            )
+
+    @pytest.mark.parametrize(
+        ("length", "split"), [(4296, True), (3980, False), (3983, False), (3984, True)]
+    )
+    def test_g6_lengths(self, length, split):
+        """TP4 x CP2: the recipe size splits; the G6 packs of 3,980 / 3,983 rows do not."""
+        assert pm.sp_divides(4, 2, length) is split
+
+
 class TestGradients:
     def test_each_pass_is_added_in_order_and_base_grads_are_dropped(self):
         actor = _actor()
@@ -161,6 +242,18 @@ class TestGradients:
             actor._sink(0, name, g1.float())
         actor.zero_grad()
         assert all(q.grad is None for q in actor.parameters())
+
+    def test_only_the_lora_shards_are_gradient_leaves(self):
+        """The frozen base's shards are not made gradient leaves, so their ``dW`` (and the CP
+        row gathers for it) are not computed; the LoRA shards are, and sink as before."""
+
+        actor = _actor()
+        state = pm.ParallelState(_grid(), True)
+        actor._configure(state)
+        assert state.grad_sink == actor._sink
+        assert state.trainable(0, "lora.attn.to_q.A") and state.trainable(1, "lora.ff.net.2.B")
+        assert not state.trainable(0, "attn.to_q.weight")
+        assert not state.trainable(0, "ff.net.2.weight")
 
 
 class TestState:
@@ -389,6 +482,60 @@ class TestRefinerLoRA:
         h3_lora._set_refiner(model, None, 2.0, "cpu")
         assert block(1)["flash"] == torch.backends.cuda.flash_sdp_enabled()  # no LoRA: as before
 
+    def test_a_pinned_refiner_runs_attention_on_the_math_backend_without_a_lora(self):
+        """The model-row tool's provider refiner has no LoRA; pinning puts it on math SDPA."""
+
+        flash = torch.backends.cuda.flash_sdp_enabled()
+        model = _Model()
+        assert h3_lora.pin_refiner_math_sdpa(model) == 2
+        assert h3_lora.pin_refiner_math_sdpa(model) == 2  # again: still wrapped once
+        for block in model.token_refiner.refiner_blocks:
+            assert block.__dict__["_rlk_refiner_block_forward"].__func__ is _RefinerBlock.forward
+            seen = block(1)
+            assert seen["math"] and not seen["flash"] and seen["x"] == 1
+        block = model.token_refiner.refiner_blocks[0]
+        h3_lora._set_refiner(  # a LoRA attached and removed again keeps the pin
+            model, [h3_lora.make_refiner_lora(i, rank=R) for i in range(2)], 2.0, "cpu"
+        )
+        h3_lora._set_refiner(model, None, 2.0, "cpu")
+        assert not block(1)["flash"]
+        assert torch.backends.cuda.flash_sdp_enabled() == flash  # restored after each call
+
+    def test_the_scoped_pin_holds_inside_and_restores_on_exit(self):
+        model = _Model()
+        blocks = model.token_refiner.refiner_blocks
+        with h3_lora.refiner_math_sdpa(model):
+            for block in blocks:
+                seen = block(1)
+                assert seen["math"] and not seen["flash"]
+        assert all(h3_lora.REFINER_MATH_ATTR not in b.__dict__ for b in blocks)
+        assert blocks[0](1)["flash"] == torch.backends.cuda.flash_sdp_enabled()  # unpinned again
+        h3_lora.pin_refiner_math_sdpa(model)
+        with h3_lora.refiner_math_sdpa(model):
+            pass
+        assert all(b.__dict__[h3_lora.REFINER_MATH_ATTR] for b in blocks)  # a prior pin is kept
+
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_the_provider_path_pins_the_refiner_without_a_lora(self, monkeypatch, strict):
+        """S2 on H100 (refiner_lora=False, Diffusers boundaries): actor and rollout both enter
+        ``parallel_model_execution``; the refiner must run math SDPA there, LoRA or not."""
+
+        monkeypatch.setattr(pm, "full_model_execution", lambda *a, **k: contextlib.nullcontext())
+        model = _Model()
+        blocks = model.token_refiner.refiner_blocks
+        with pm.parallel_model_execution(
+            model, _grid(), sp=False, trace=None, ops=object(), strict_boundaries=strict
+        ):
+            pinned = [bool(b.__dict__.get(h3_lora.REFINER_MATH_ATTR)) for b in blocks]
+            seen = blocks[0](1)
+        assert pinned == [not strict] * 2
+        if not strict:
+            assert seen["math"] and not seen["flash"]
+        assert all(h3_lora.REFINER_MATH_ATTR not in b.__dict__ for b in blocks)
+
+    def test_pinning_a_model_without_a_token_refiner_does_nothing(self):
+        assert h3_lora.pin_refiner_math_sdpa(nn.Module()) == 0
+
     def test_the_gate_up_base_runs_the_rows_fixed_kernel(self, monkeypatch):
         """As in the blocks (h3-parallel-lora-v2): gate/up on the fixed kernel, Q/K/V not."""
 
@@ -498,9 +645,9 @@ class TestG5InjectTarget:
                 t.zero_()
 
         monkeypatch.setattr(g5.dist, "all_reduce", all_reduce)
-        actor = SimpleNamespace(
-            rank=rank, names=["30.attn.to_v.A"] if rank >= 4 else ["3.attn.to_v.A"]
-        )
+        # The injected rank is global: a DP actor's own rank is its replica's.
+        monkeypatch.setattr(g5.dist, "get_rank", lambda group=None: rank)
+        actor = SimpleNamespace(names=["30.attn.to_v.A"] if rank >= 4 else ["3.attn.to_v.A"])
         return g5._inject_target(actor, spec, "cpu")
 
     def test_a_rank_of_another_stage_accepts_a_tensor_it_does_not_hold(self, monkeypatch):
@@ -873,3 +1020,371 @@ class TestG5Pipeline:
         for bad in ("30.attn.to_v.A:1", "3.attn.to_v.A:2", "3.attn.to_v.A:4"):
             with pytest.raises(SystemExit):
                 _check_args(argparse.ArgumentParser(), argparse.Namespace(**args, inject=bad))
+
+
+# --- data parallelism: replicas split the passes, the gradients are one replica's ---------------
+
+
+class _FakeDP:
+    """The collectives of the DP exchange over ``dp`` threads, one per replica."""
+
+    def __init__(self, dp):
+        import threading
+
+        self.dp, self.local = dp, threading.local()
+        self.slots: list = [None] * dp
+        self.barrier = threading.Barrier(dp)
+
+    def _gather(self, value):
+        self.slots[self.local.rank] = value
+        self.barrier.wait()
+        got = list(self.slots)
+        self.barrier.wait()
+        return got
+
+    def all_gather_object(self, out, obj, group=None):
+        out[:] = self._gather(obj)
+
+    def all_gather_into_tensor(self, out, tensor, group=None):
+        out.copy_(torch.cat(self._gather(tensor.clone())))
+
+    def all_to_all_single(
+        self, out, tensor, output_split_sizes=None, input_split_sizes=None, group=None
+    ):
+        me = self.local.rank
+        sent = self._gather(list(tensor.clone().split(input_split_sizes)))
+        mine = [pieces[me] for pieces in sent]  # what every replica sent this one
+        assert [t.numel() for t in mine] == list(output_split_sizes)
+        out.copy_(torch.cat(mine))
+
+    def patch(self, monkeypatch):
+        for name in ("all_gather_object", "all_gather_into_tensor", "all_to_all_single"):
+            monkeypatch.setattr(ga.dist, name, getattr(self, name))
+        return self
+
+    def run(self, fns):
+        import threading
+
+        errors = []
+
+        def go(rank, fn):
+            self.local.rank = rank
+            try:
+                fn()
+            except BaseException as exc:  # reported by the main thread
+                errors.append(exc)
+                self.barrier.abort()
+
+        threads = [threading.Thread(target=go, args=(r, f)) for r, f in enumerate(fns)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors:
+            raise errors[0]
+
+
+def _dp_actor(dp_rank, dp=2, **grid):
+    g = _grid(**grid)
+    g.dp, g.dp_rank, g.dp_group, g.group = dp, dp_rank, f"column{g.rank}", "replica"
+    return ga.H3GridActor(_model(g.tp, g.tp_rank), g, sp=True, strict_boundaries=False)
+
+
+def _bf16(value, like):
+    return torch.full_like(like, value, dtype=torch.bfloat16)
+
+
+# Pass n's contribution to every block shard and refiner tensor. BF16 addition does not associate:
+# 2^-8 + 2^-8 + 1 in this order is 1 + 2^-7, while adding each replica's own sum (passes 0 and 2:
+# 2^-8 + 1 = 1; pass 1: 2^-8) gives 1. Only the pass order reproduces the one-replica bytes.
+PASS_VALUES = (2.0**-8, 2.0**-8, 1.0)
+
+
+def _deferred_pass(actor, n):
+    """What a deferred pass records: each block shard's sink, then each refiner contribution."""
+
+    actor._capture = []
+    for (index, name), p in actor._by_leaf.items():
+        actor._sink(index, name, _bf16(PASS_VALUES[n], p))
+    for i, p in enumerate(actor._refiner):
+        actor._refiner_hook(i, _bf16(PASS_VALUES[n], p))
+    actor._pending.append((n, actor._capture))
+    actor._capture = None
+
+
+class TestDataParallel:
+    def test_the_replicas_add_every_pass_in_pass_order(self, monkeypatch):
+        fake = _FakeDP(2).patch(monkeypatch)
+        reference = _actor()
+        for value in PASS_VALUES:  # one replica, every pass in order
+            for (index, name), p in reference._by_leaf.items():
+                reference._sink(index, name, _bf16(value, p).to(p.dtype))
+            for p in reference._refiner:
+                reference._accumulate(p, _bf16(value, p).to(p.dtype))
+        replicas = [_dp_actor(0), _dp_actor(1)]
+        for a in replicas:
+            for p in a.parameters():
+                p.data = p.data.to(torch.bfloat16)
+        for p in reference.parameters():
+            p.grad = p.grad.to(torch.bfloat16)
+
+        def replica(r):
+            def run():
+                a = replicas[r]
+                for first in range(0, len(PASS_VALUES), 2):
+                    if first + r < len(PASS_VALUES):
+                        _deferred_pass(a, first + r)
+                    assert a.exchange() == min(2, len(PASS_VALUES) - first)
+                    assert all(p.grad is None for p in a.parameters())  # until gather_grads
+                a.finish_grads()
+
+            return run
+
+        fake.run([replica(0), replica(1)])
+        one_replica_sum = torch.tensor(2.0**-8, dtype=torch.bfloat16) + 1.0
+        for a in replicas:
+            assert a._pending == [] and a._acc is None
+            for name, p, q in zip(a.names, a.parameters(), reference.parameters()):
+                assert torch.equal(p.grad, q.grad), name
+                assert float(p.grad.flatten()[0]) == 1.0 + 2.0**-7
+                assert float(p.grad.flatten()[0]) != float(one_replica_sum + 2.0**-8)
+
+    @pytest.mark.parametrize(
+        ("tp", "dp", "passes", "per_round"),
+        [(1, 8, 24, 1), (2, 4, 11, 1), (1, 8, 3, 1), (4, 2, 8, 2), (1, 4, 12, 3)],
+    )
+    def test_any_layout_gives_the_one_replica_bytes(self, monkeypatch, tp, dp, passes, per_round):
+        """Random BF16 gradients, replicas of TP1 / TP2 / TP4, a last round some replicas have no
+        pass in, several passes per exchange: the gradients are the one-replica sums in pass
+        order, on every replica."""
+
+        fake = _FakeDP(dp).patch(monkeypatch)
+
+        def bf16_actor(dp_rank=None):
+            g = _grid(tp=tp, cp=1, tp_rank=0, cp_rank=0)
+            if dp_rank is not None:
+                g.dp, g.dp_rank, g.dp_group, g.group = dp, dp_rank, "column", "replica"
+            actor = ga.H3GridActor(_model(tp=tp, tp_rank=0), g, sp=True, strict_boundaries=False)
+            for p in actor.parameters():
+                p.data = p.data.to(torch.bfloat16)
+            return actor
+
+        reference = bf16_actor()
+
+        def grad(n, i, like):  # pass n's gradient of parameter i, with signed zeros
+            gen = torch.Generator().manual_seed(1000 * n + i)
+            values = torch.randn(like.shape, generator=gen) * 2.0 ** float(n % 5)
+            values[torch.rand(like.shape, generator=gen) < 0.2] = -0.0
+            return values.to(torch.bfloat16)
+
+        def record(actor, n):
+            actor._capture = []
+            for i, p in enumerate(actor._refiner):  # arrival order is not parameter order
+                actor._refiner_hook(i, grad(n, actor._where[id(p)], p))
+            for (index, name), p in reversed(actor._by_leaf.items()):
+                actor._sink(index, name, grad(n, actor._where[id(p)], p))
+            actor._pending.append((n, actor._capture))
+
+        for n in range(passes):
+            for i, p in enumerate(reference.parameters()):
+                reference._accumulate(p, grad(n, i, p))
+        replicas = [bf16_actor(r) for r in range(dp)]
+        span = dp * per_round
+
+        def replica(r):
+            def run():
+                a = replicas[r]
+                for first in range(0, passes, span):
+                    for n in range(first + r, min(first + span, passes), dp):
+                        record(a, n)
+                    assert a.exchange() == min(span, passes - first)
+                a.finish_grads()
+                a.finish_grads()  # nothing left to gather
+
+            return run
+
+        fake.run([replica(r) for r in range(dp)])
+        for a in replicas:
+            for name, p, q in zip(a.names, a.parameters(), reference.parameters()):
+                assert p.grad.dtype == torch.bfloat16 and p.grad.shape == p.shape
+                assert torch.equal(p.grad.view(torch.int16), q.grad.view(torch.int16)), name
+        replicas[0].zero_grad()
+        assert all(p.grad is None for p in replicas[0].parameters())
+
+    @pytest.mark.parametrize(
+        ("fault", "message"),
+        [
+            ("twice", "more than one gradient"),
+            ("fewer", "reached different LoRA tensors"),
+            ("stale", "zero_grad before"),
+            ("dtype", "of one dtype"),
+        ],
+    )
+    def test_what_the_flat_exchange_cannot_add_is_refused_on_every_replica(
+        self, monkeypatch, fault, message
+    ):
+        fake = _FakeDP(2).patch(monkeypatch)
+        replicas = [_dp_actor(0), _dp_actor(1)]
+        for a in replicas:
+            for p in a.parameters():
+                p.data = p.data.to(torch.bfloat16)
+        bad = replicas[1]
+        raised = []
+
+        def replica(r):
+            def run():
+                a = replicas[r]
+                _deferred_pass(a, r)
+                if a is bad and fault == "twice":
+                    a._pending[0][1].append(a._pending[0][1][0])
+                if a is bad and fault == "fewer":
+                    a._pending[0][1].pop()
+                if a is bad and fault == "stale":
+                    a.parameters()[0].grad = torch.zeros_like(a.parameters()[0])
+                if a is bad and fault == "dtype":
+                    a.parameters()[0].data = a.parameters()[0].data.float()
+                try:
+                    a.exchange()
+                except RuntimeError as exc:
+                    raised.append(str(exc))
+
+            return run
+
+        fake.run([replica(0), replica(1)])
+        assert len(raised) == 2 and all(message in text for text in raised), raised
+        assert all(a._acc is None for a in replicas)
+
+    def test_a_pass_that_ran_twice_is_refused(self, monkeypatch):
+        fake = _FakeDP(2).patch(monkeypatch)
+        replicas = [_dp_actor(0), _dp_actor(1)]
+        for a in replicas:
+            for p in a.parameters():
+                p.data = p.data.to(torch.bfloat16)
+
+        def both_run_pass_0(a):
+            def run():
+                _deferred_pass(a, 0)
+                a.exchange()
+
+            return run
+
+        with pytest.raises(RuntimeError, match="more than one replica"):
+            fake.run([both_run_pass_0(a) for a in replicas])
+
+    def test_a_dp_actor_defers_every_pass(self):
+        actor = _dp_actor(0)
+        with pytest.raises(RuntimeError, match="deferred"):
+            actor.forward_backward({}, lambda v, a: v.sum())
+
+    def test_a_deferred_pass_keeps_the_refiner_gradients_it_found(self, monkeypatch):
+        actor = _dp_actor(1)
+        before = [torch.full_like(p, 3.0) for p in actor._refiner]
+        for p, g in zip(actor._refiner, before):
+            p.grad = g
+
+        def fake_pass(inputs, loss_fn):
+            for i, p in enumerate(actor._refiner):
+                actor._refiner_hook(i, torch.ones_like(p))
+                p.grad = torch.ones_like(p)  # what autograd would accumulate
+            return torch.tensor(0.0), (torch.zeros(1), torch.zeros(1))
+
+        monkeypatch.setattr(actor, "_pass", fake_pass)
+        actor.forward_backward({}, None, defer=1)
+        assert all(p.grad is g for p, g in zip(actor._refiner, before))
+        ((n, entries),) = actor._pending
+        assert n == 1 and [k for k, _ in entries] == [("refiner", i) for i in range(len(before))]
+        with pytest.raises(ValueError, match="already pending"):
+            actor.forward_backward({}, None, defer=1)
+
+    def test_each_replica_exports_to_its_own_rollout_folder(self):
+        """Rollout replica ``dp_rank * cp + cp_rank`` loads ``cp<that>/``."""
+        assert _dp_actor(1, cp=2, cp_rank=1).replica == 3
+        assert _dp_actor(0, cp=2, cp_rank=1).replica == 1
+        assert _actor(cp=2, cp_rank=1).replica == 1
+
+    @pytest.mark.parametrize("tp", [2, 4])
+    def test_a_tp1_rank_holds_every_cut_of_the_lora(self, tp):
+        """Cutting what a ``tp=1`` rank holds gives the tensors a TP rank of the full LoRA gets."""
+        lora = h3_lora.make_block_lora(0, rank=R, seed=3)
+        whole = h3_lora.shard_block_lora(lora, 1, 0)
+        for rank in range(tp):
+            want = h3_lora.shard_block_lora(lora, tp, rank)
+            for target, parts in whole.items():
+                got = ga.pl.reshard_lora(target, parts, tp, rank)
+                assert list(got) == list(want[target])
+                for part, t in got.items():
+                    assert t.is_contiguous() and torch.equal(t, want[target][part])
+
+    @pytest.mark.parametrize("rollout_tp", [2, 4])
+    def test_tp1_replicas_feed_rollout_replicas_of_a_larger_tp(
+        self, tmp_path, monkeypatch, rollout_tp
+    ):
+        """Actor replica ``d`` of TP1 x DP8 writes the cut of rollout TP rank ``d % T`` to
+        ``cp<d // T>/``: the file a rollout rank of that TP size installs, digests included."""
+        files = []
+        for d in range(8):
+            actor = _dp_actor(d, dp=8, tp=1, tp_rank=0, cp=1)
+            assert actor.rollout_position() == (1, d, 0)
+            assert actor.rollout_position(rollout_tp) == (
+                rollout_tp,
+                d // rollout_tp,
+                d % rollout_tp,
+            )
+            files.append(actor)
+        world = []
+
+        def all_gather_object(out, mine, group=None):
+            assert group is None
+            out[:] = world
+
+        monkeypatch.setattr(ga.dist, "get_world_size", lambda: 8)
+        monkeypatch.setattr(ga.dist, "all_gather_object", all_gather_object)
+        states = [a.lora_state(a.rollout_position(rollout_tp)[::2]) for a in files]
+        world[:] = [(s["tp_rank"], s["digests"], None) for s in states]
+        for d, actor in enumerate(files):
+            rank = d % rollout_tp
+            out = actor.export(str(tmp_path), rollout_tp=rollout_tp)
+            assert out["path"] == str(tmp_path / f"cp{d // rollout_tp}" / f"rank{rank}.pt")
+            sent = torch.load(out["path"], weights_only=True)
+            assert (sent["tp"], sent["tp_rank"]) == (rollout_tp, rank)
+            got = h3_lora.install_lora_shards(
+                _Model(),
+                sent["shards"],
+                rollout_tp,
+                rank,
+                scale=sent["scale"],
+                expected=sent["digests"],
+                device="cpu",
+                refiner=sent.get("refiner"),
+            )
+            # what a rollout rank of that TP size holds when it is cut from the full LoRA
+            assert got == out["digests"] == h3_lora.lora_digests(_model(rollout_tp, rank))
+        assert actor.digests() == h3_lora.lora_digests(_model(1, 0))  # the actor's own are kept
+
+    def test_a_rollout_tp_the_actor_cannot_feed_is_refused(self, tmp_path):
+        with pytest.raises(ValueError, match="only DP replicas of a tp=1, cp=1 grid"):
+            _dp_actor(0, dp=2).export(str(tmp_path), rollout_tp=2)
+        with pytest.raises(ValueError, match="only DP replicas of a tp=1, cp=1 grid"):
+            _dp_actor(0, dp=4, tp=1, tp_rank=0, cp=2).rollout_position(2)
+        with pytest.raises(
+            ValueError, match="8 actor replicas do not fill rollout replicas of TP 3"
+        ):
+            _dp_actor(0, dp=8, tp=1, tp_rank=0, cp=1).rollout_position(3)
+        with pytest.raises(ValueError, match="only a tp=1 actor"):
+            _actor().lora_state((2, 0))
+
+    def test_dp_and_a_pipeline_or_a_foreign_group_are_refused(self):
+        g = _grid()
+        g.dp, g.dp_rank, g.group = 2, 0, "replica"
+        with pytest.raises(ValueError, match="replica group"):
+            ga.H3GridActor(_model(), g, sp=True, strict_boundaries=False, group="world")
+
+    def test_the_g5_tool_refuses_dp_with_pp(self):
+        import argparse
+
+        from tools.validation.models.h3_grid_train_step import _check_args
+
+        args = dict(optimizer_steps=2, passes=3, tp=2, cp=1, inject=None)
+        _check_args(argparse.ArgumentParser(), argparse.Namespace(**args, pp=1, dp=2))
+        with pytest.raises(SystemExit):
+            _check_args(argparse.ArgumentParser(), argparse.Namespace(**args, pp=2, dp=2))

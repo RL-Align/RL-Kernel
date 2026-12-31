@@ -183,9 +183,22 @@ def packed_parts(variant: str, pack, *, select=None) -> PackedParts:
     return PackedParts(embed, metadata, head)
 
 
-def run_blocks(self, blocks, hidden_states, temb, adaln_indices, rotary_emb):
-    """The provider's block loop over ``blocks`` (checkpointed as the model is)."""
+# Attribute of the model while its blocks keep this rank's rows between them
+# (``h3_parallel_model.parallel_model_execution(rows_through=True)``): the object whose
+# ``enter_rows`` / ``leave_rows`` bracket the block loop.
+ROWS_ATTR = "_rlk_rows_through"
 
+
+def run_blocks(self, blocks, hidden_states, temb, adaln_indices, rotary_emb):
+    """The provider's block loop over ``blocks`` (checkpointed as the model is).
+
+    With a rows carrier on the model the loop runs on this rank's rows: they are sliced out
+    before the first block and gathered back after the last, instead of around every block."""
+
+    carrier = getattr(self, ROWS_ATTR, None)
+    length = hidden_states.shape[1]
+    if carrier is not None:
+        hidden_states = carrier.enter_rows(hidden_states)
     for block in blocks:
         if torch.is_grad_enabled() and self.gradient_checkpointing:
             hidden_states = self._gradient_checkpointing_func(
@@ -193,6 +206,8 @@ def run_blocks(self, blocks, hidden_states, temb, adaln_indices, rotary_emb):
             )
         else:
             hidden_states = block(hidden_states, temb, adaln_indices, rotary_emb)
+    if carrier is not None:
+        hidden_states = carrier.leave_rows(hidden_states, length)
     return hidden_states
 
 

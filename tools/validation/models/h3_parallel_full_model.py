@@ -43,6 +43,11 @@ that runs through every stage (TP only: under CP / SP each rank holds a partial 
 ``--provider-boundaries`` this also turns on PyTorch's deterministic kernels in both runs: the
 provider's final AdaLN gathers rows, and that gather's default CUDA backward does not repeat, so
 the single-GPU run would differ from itself.
+
+With ``--provider-boundaries`` both runs' token refiner (replicated, not on the grid) runs its
+attention on PyTorch's math SDPA backend (``h3_lora.pin_refiner_math_sdpa``, as a refiner LoRA
+does in G5 / G6): on H100 the default backends' forward gave one of two results from process to
+process, so the single-GPU run did not repeat (report field ``refiner_sdpa``).
 """
 
 from __future__ import annotations
@@ -231,13 +236,16 @@ def shard_gradient_verdict(expected: dict, observed: dict, blocks: int, *, lora:
     }
 
 
-def _prepare(model, *, time_embedder: bool = False) -> None:
-    """Checkpoint the blocks and freeze the parameters: the shard leaves carry the gradients."""
+def _prepare(model, *, time_embedder: bool = False, refiner_math: bool = False) -> None:
+    """Checkpoint the blocks and freeze the parameters: the shard leaves carry the gradients.
+    ``refiner_math``: the provider refiner's attention on the math SDPA backend (module doc)."""
     model.enable_gradient_checkpointing()
     for p in model.parameters():
         p.requires_grad_(False)
     for p in model.time_embedder.parameters():
         p.requires_grad_(time_embedder)
+    if refiner_math:
+        h3_lora.pin_refiner_math_sdpa(model)
 
 
 def _resident_bytes(model) -> int:
@@ -250,8 +258,19 @@ def _resident_bytes(model) -> int:
     return total
 
 
-def main() -> None:
-    """Run the canonical model and the grid on this rank, compare them, write the report."""
+def resolve_cp_mode(attention: str, cp_mode: str | None) -> str:
+    """``--cp-mode``: by default ring for ``h3_full`` (it continues the H3 kernels' dK/dV
+    chain) and Ulysses for every other attention; an explicit ring with another attention is
+    refused here, before any rank loads the checkpoint (``h3_tp.make_grid`` refuses it too)."""
+
+    if cp_mode is None:
+        return "ring" if attention == "h3_full" else "ulysses"
+    if cp_mode == "ring" and attention != "h3_full":
+        raise ValueError(f"--cp-mode ring needs --attention h3_full, got {attention!r}")
+    return cp_mode
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--tp", type=int, required=True)
@@ -265,8 +284,18 @@ def main() -> None:
     parser.add_argument(
         "--train-time-embedder", action="store_true", help="compare its gradients too (TP only)"
     )
-    parser.add_argument("--attention", choices=("interim", "h3_full"), default="h3_full")
-    parser.add_argument("--cp-mode", choices=("ulysses", "ring"), default="ring")
+    parser.add_argument("--attention", choices=("interim", "h3_full", "fa4"), default="h3_full")
+    parser.add_argument(
+        "--cp-mode",
+        choices=("ulysses", "ring"),
+        help="default: ring for --attention h3_full, ulysses otherwise",
+    )
+    parser.add_argument(
+        "--lora-gemm",
+        choices=("ieee", "fast"),
+        default="ieee",
+        help="LoRA products: ieee (h3-parallel-lora-v2) or fast (BF16 tensor cores, opt-in)",
+    )
     parser.add_argument("--size", choices=tuple(SIZES), default="40")
     parser.add_argument("--local-size", type=int, default=8, help="GPUs per node")
     parser.add_argument("--inject", default="", help="BLOCK:ROW:RANK negative control")
@@ -283,7 +312,17 @@ def main() -> None:
     parser.add_argument("--lora-seed", type=int, default=0)
     parser.add_argument("--lora-b-zero", action="store_true", help="B = 0, the recipe's init")
     parser.add_argument("--out", type=Path, required=True)
+    return parser
+
+
+def main() -> None:
+    """Run the canonical model and the grid on this rank, compare them, write the report."""
+    parser = build_parser()
     args = parser.parse_args()
+    try:
+        args.cp_mode = resolve_cp_mode(args.attention, args.cp_mode)
+    except ValueError as e:
+        parser.error(str(e))
 
     rank = int(os.environ["SLURM_PROCID"])
     world = int(os.environ["SLURM_NTASKS"])
@@ -319,7 +358,11 @@ def main() -> None:
         .to("cuda")
         .eval()
     )
-    _prepare(model, time_embedder=args.train_time_embedder)
+    _prepare(
+        model,
+        time_embedder=args.train_time_embedder,
+        refiner_math=args.provider_boundaries,
+    )
     load_seconds = time.perf_counter() - started
     strict = not args.provider_boundaries
     deterministic = args.train_time_embedder and not strict
@@ -352,6 +395,7 @@ def main() -> None:
         local_size=args.local_size if args.tp > args.local_size else None,
         attention=args.attention,
         cp_mode=args.cp_mode,
+        lora_gemm=args.lora_gemm,
     )
     sizes = [int(s) for s in args.pp_sizes.split(",")] if args.pp_sizes else None
     layout = corrupt = None
@@ -363,7 +407,7 @@ def main() -> None:
             corrupt = parse_handoff(args.inject_handoff, starts, length)
     else:
         grid = h3_tp.make_grid(args.tp, args.cp, **grid_kw)
-    canonical = h3_tp.Grid(1, 1, 0, 0, attention=args.attention)
+    canonical = h3_tp.Grid(1, 1, 0, 0, attention=args.attention, lora_gemm=args.lora_gemm)
     # The canonical run reduces each unsharded gradient to the digest of this rank's shard of it.
     reference = _run(
         model,
@@ -396,7 +440,11 @@ def main() -> None:
             "cuda",
             stage=None if layout is None else layout.stage,
         ).eval()
-        _prepare(model, time_embedder=args.train_time_embedder)
+        _prepare(
+            model,
+            time_embedder=args.train_time_embedder,
+            refiner_math=args.provider_boundaries,
+        )
         if args.lora_rank:  # the sharded model starts without a LoRA; give it the grid's
             h3_lora.attach_lora(model, grid.tp, grid.tp_rank, **lora_kw)
         sharded = {
@@ -570,10 +618,12 @@ def main() -> None:
             inject_handoff=args.inject_handoff or None,
             train_time_embedder=args.train_time_embedder,
             torch_deterministic_algorithms=deterministic,
+            refiner_sdpa="math" if args.provider_boundaries else None,
             **merged,
             sp=args.sp,
             cp_mode=args.cp_mode,
             attention=args.attention,
+            lora_gemm=args.lora_gemm,
             size=args.size,
             packed_rows=length,
             inject=args.inject or None,

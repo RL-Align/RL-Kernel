@@ -163,6 +163,128 @@ class TestCanonicalReduction:
 
 
 @needs_gpu
+def _eager_unit_sum(units):
+    sums = []
+    for unit in units:
+        acc = unit[0]
+        for piece in unit[1:]:
+            acc = acc + piece
+        sums.append(acc)
+    return tree_add(sums)
+
+
+def _fp32_values(shape, generator, device):
+    """FP32 values over a wide exponent range (so sums and casts round), with special values."""
+
+    exponent = torch.randint(-30, 30, shape, generator=generator, device=device).float()
+    t = torch.randn(shape, generator=generator, device=device) * torch.exp2(exponent)
+    flat = t.view(-1)
+    if flat.numel() >= 64:
+        special = torch.tensor(
+            [0.0, -0.0, float("inf"), -float("inf"), float("nan"), 1e-45, 3.4028235e38]
+            + [-3.4028235e38, 1.1754942e-38, 1.0039062, 1.0117188, 3.3895314e38, 65504.0],
+            device=device,
+        )
+        at = torch.randint(0, flat.numel(), (special.numel(),), generator=generator, device=device)
+        flat[at] = special
+    return t
+
+
+def _same_bits(a, b):
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    if a.dtype == torch.float32:  # an FP32 NaN's payload is not part of the contract
+        return torch.equal(a.isnan(), b.isnan()) and torch.equal(
+            a.nan_to_num(nan=0.0).view(torch.int32), b.nan_to_num(nan=0.0).view(torch.int32)
+        )
+    return torch.equal(a.view(torch.int16), b.view(torch.int16))
+
+
+class TestFusedFP32:
+    """``unit_sum`` / ``scaled_add_cast`` are the eager expressions bit for bit, on the kernel and
+    on the fallback."""
+
+    @needs_gpu
+    @pytest.mark.parametrize("shape", [(1,), (3,), (5, 7), (257, 129), (1031, 64)])
+    @pytest.mark.parametrize("groups", [1, 2, 4, 8])
+    @pytest.mark.parametrize("width", [1, 2, 3, 4])
+    def test_unit_sum_is_the_eager_sum_bitwise(self, shape, groups, width):
+        gen = torch.Generator(device="cuda").manual_seed(groups * 10 + width)
+        units = [[_fp32_values(shape, gen, "cuda") for _ in range(width)] for _ in range(groups)]
+        got = par.unit_sum(units)
+        if groups * width == 1:
+            assert got is units[0][0]
+        else:
+            assert _same_bits(got, _eager_unit_sum(units))
+
+    @needs_gpu
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("scale", [2.0, 1.0, 0.3, -1.7, 1e-3])
+    @pytest.mark.parametrize("offset", [0, 1])  # 1: not 16-byte aligned, the scalar path
+    def test_scaled_add_cast_is_the_eager_expression_bitwise(self, dtype, scale, offset):
+        gen = torch.Generator(device="cuda").manual_seed(7)
+        n = 257 * 129
+        base = _fp32_values((n + 1,), gen, "cuda")[offset : offset + n]
+        low = _fp32_values((n + 1,), gen, "cuda")[offset : offset + n]
+        eager = (base + low).to(dtype) if scale == 1.0 else (base + scale * low).to(dtype)
+        assert _same_bits(par.scaled_add_cast(base, low, scale, dtype), eager)
+
+    @needs_gpu
+    @pytest.mark.parametrize(
+        "rows,columns,blocks,block_rows,first,stride",
+        [
+            (10, 8, 4, 3, 0, 3),  # an even split's first chunk
+            (10, 8, 4, 2, 1, 3),  # a later chunk: rows 1-2 of every share, row 10+ is padding
+            (13, 5, 4, 4, 0, 4),  # 5 columns: the scalar path; rows 13-15 are padding
+            (37, 64, 2, 19, 0, 19),  # one chunk of a 2-rank split
+            (6, 4, 4, 0, 0, 2),  # empty blocks
+        ],
+    )
+    @pytest.mark.parametrize("groups,width", [(1, 1), (2, 1), (4, 1), (2, 3), (8, 2)])
+    def test_unit_sum_blocks_are_the_rows_of_the_sum(
+        self, rows, columns, blocks, block_rows, first, stride, groups, width
+    ):
+        from rl_engine.backends.extension import _C
+
+        if not hasattr(_C, "h3_fp32_unit_sum_blocks"):
+            pytest.skip("extension without h3_fp32_unit_sum_blocks")
+        gen = torch.Generator(device="cuda").manual_seed(rows * 7 + groups + width)
+        units = [
+            [_fp32_values((rows, columns), gen, "cuda") for _ in range(width)]
+            for _ in range(groups)
+        ]
+        flat = [p for unit in units for p in unit]
+        total = _eager_unit_sum(units) if len(flat) > 1 else flat[0]
+        padded = torch.cat([total, total.new_zeros((blocks * stride + first, columns))])
+        want = torch.cat(
+            [padded[b * stride + first : b * stride + first + block_rows] for b in range(blocks)]
+        )
+        got = torch.full((blocks * block_rows, columns), 7.0, device="cuda")
+        _C.h3_fp32_unit_sum_blocks(flat, groups, got, blocks, block_rows, first, stride, rows)
+        assert _same_bits(got, want)
+
+    def test_the_fallback_is_the_eager_expression(self):
+        gen = torch.Generator().manual_seed(3)
+        units = [[_fp32_values((33, 5), gen, "cpu") for _ in range(3)] for _ in range(4)]
+        assert _same_bits(par.unit_sum(units), _eager_unit_sum(units))
+        base, low = units[0][0], units[0][1]
+        got = par.scaled_add_cast(base, low, 2.0, torch.bfloat16)
+        assert _same_bits(got, (base + 2.0 * low).to(torch.bfloat16))
+        # FP64 pieces (a reference run) and other part counts stay on the eager path
+        double = [[t.double() for t in unit] for unit in units]
+        got, want = par.unit_sum(double), _eager_unit_sum(double)
+        assert got.dtype == torch.float64 and torch.equal(got.nan_to_num(), want.nan_to_num())
+
+    def test_unit_sum_refuses_ragged_or_non_power_of_two_units(self):
+        t = torch.zeros(4)
+        with pytest.raises(ValueError):
+            par.unit_sum([[t, t], [t]])
+        with pytest.raises(ValueError):
+            par.unit_sum([[t], [t], [t]])
+        with pytest.raises(ValueError):
+            par.unit_sum([])
+
+
 class TestPackedIO:
     @pytest.mark.parametrize("length", [1, 5, 261])
     def test_scatter_then_gather_is_identity_single_rank(self, length):
@@ -248,6 +370,31 @@ def test_parallel_block_equals_single_gpu_bitwise(tp, cp, sp, length, h3_block_w
 
 
 @needs_gpu
+@pytest.mark.parametrize("tp", [pytest.param(2, marks=gpus(2)), pytest.param(4, marks=gpus(4))])
+def test_tp_adaln_gives_every_rank_the_single_gpu_temb_gradient(tp, h3_block_weights_cuda):
+    """With ``tp > 1`` the block's AdaLN table is ``tp_adaln_3mod`` on the rank's rows; a trained
+    time embedder's input gradient is still the single-GPU one, bitwise, on every rank."""
+
+    _triton()
+    ranks = run_world(
+        tp,
+        h3_tp.block_target,
+        {"dummy": torch.zeros(1)},
+        tp=tp,
+        cp=1,
+        backward=True,
+        temb_grad=True,
+    )
+    ref = h3_tp.block_case(
+        h3_block_weights_cuda, h3_tp.Grid(1, 1, 0, 0), backward=True, temb_grad=True
+    )
+    out, _ = _assemble(ranks, tp, 1)
+    assert torch.equal(out.cpu(), ref["out"].cpu())
+    for r in ranks:
+        assert torch.equal(r["dtemb"].cpu(), ref["dtemb"].cpu()), f"rank {int(r['rank'])} d_temb"
+
+
+@needs_gpu
 @gpus(2)
 def test_ulysses_matches_unsharded_attention_for_ragged_lengths():
     _triton()
@@ -276,6 +423,80 @@ def _ulysses_target(collective, dummy, *, length):
     local = [par.scatter_packed(t, shard, dim=1) for t in (q, k, v)]
     out = par.ulysses_attention(*local, attend, shard, dist.group.WORLD)
     return {"out": out, "ref": attend(q, k, v)}
+
+
+# --- Reductions of a unit sum through the staging payload ----------------------------------
+
+# (rows, columns, groups, width): uneven and even row counts, 4-wide and 2-wide rows (the scalar
+# path), the units of TP8 / TP4 / TP2 forwards and of a Q/K/V column dX
+_UNIT_CASES = [
+    (4099, 512, 2, 1),
+    (4096, 512, 1, 1),
+    (4097, 130, 4, 1),
+    (2050, 256, 2, 3),
+    (100, 512, 2, 1),  # below the reserve size: one plain chunk
+]
+
+
+def _scatter_units_target(collective, dummy, *, capacity):
+    import torch.distributed as dist
+
+    from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import sp_scatter
+    from rl_engine.distributed.algorithms.collectives import DeterministicCollective
+
+    del dummy
+    small = DeterministicCollective(device=torch.cuda.current_device(), max_size_bytes=capacity)
+    world, rank = dist.get_world_size(), dist.get_rank()
+    out: dict[str, object] = {"rank": rank}
+    for coll_name, coll in (("big", collective), ("small", small)):
+        reserved = []
+        reserve = coll.reserve_staging
+
+        def counted(*args, _reserve=reserve, _seen=reserved, **kwargs):
+            _seen.append(1)
+            return _reserve(*args, **kwargs)
+
+        coll.reserve_staging = counted
+        for i, (rows, columns, groups, width) in enumerate(_UNIT_CASES):
+            gen = torch.Generator(device="cuda").manual_seed(1000 * i + rank)
+            units = [
+                [_fp32_values((rows, columns), gen, "cuda") for _ in range(width)]
+                for _ in range(groups)
+            ]
+            key = f"{coll_name}.{i}"
+            out[f"{key}.staged"] = par.scatter_units(coll, units)
+            out[f"{key}.plain"] = sp_scatter(coll, par.unit_sum(units))
+            if rows % world == 0:
+                out[f"{key}.ar_staged"] = par.all_reduce_units(coll, units)
+                out[f"{key}.ar_plain"] = par.all_reduce(coll, par.unit_sum(units))
+        out[f"{coll_name}.reserved"] = len(reserved)
+        coll.reserve_staging = reserve
+    torch.cuda.synchronize()
+    small.close()
+    return out
+
+
+@needs_gpu
+@pytest.mark.parametrize("world", [pytest.param(2, marks=gpus(2)), pytest.param(4, marks=gpus(4))])
+def test_unit_sums_reduced_through_the_staging_payload_are_the_plain_ones_bitwise(world):
+    """``scatter_units`` / ``all_reduce_units`` against ``sp_scatter`` / ``all_reduce`` of the
+    materialized ``unit_sum``, on every rank: one chunk (256 MiB capacity) and many (1 MiB)."""
+
+    from rl_engine.backends.extension import _C
+
+    if not hasattr(_C, "deterministic_collective_reduce_scatter_reserved"):
+        pytest.skip("extension without reserved staging")
+    ranks = run_world(world, _scatter_units_target, {"dummy": torch.zeros(1)}, capacity=1 << 20)
+    for r in ranks:
+        for coll_name in ("big", "small"):
+            for i, (rows, *_rest) in enumerate(_UNIT_CASES):
+                key = f"{coll_name}.{i}"
+                assert _same_bits(r[f"{key}.staged"], r[f"{key}.plain"]), (int(r["rank"]), key)
+                if rows % world == 0:
+                    assert _same_bits(r[f"{key}.ar_staged"], r[f"{key}.ar_plain"]), key
+        # the large cases went through the payload: one chunk each at 256 MiB, several at 1 MiB
+        assert r["big.reserved"] >= len(_UNIT_CASES) - 1
+        assert r["small.reserved"] > r["big.reserved"]
 
 
 # --- Hierarchical (cross-node design) collective, exercised inside one node ----------------
@@ -471,3 +692,257 @@ def test_the_rotation_reference_check_sees_code_not_comments():
         "note = 'provider_apply_rotary'\n"
     )
     assert "provider_apply_rotary" not in _references(after)
+
+
+class _ProjectionOps:
+    """``ops`` stand-in: records the WS1 projection call."""
+
+    def __init__(self):
+        self.calls = []
+
+    def projection(self, temb, weight, bias):
+        self.calls.append((temb, weight, bias))
+        return ("ws1",)
+
+
+def test_adaln_table_runs_the_ws1_row_on_one_tp_rank():
+    ops = _ProjectionOps()
+    temb, weight, bias = torch.zeros(1, 4), torch.zeros(18 * 64, 4), torch.zeros(18 * 64)
+    assert h3_tp.adaln_table(temb, weight, bias, ops, h3_tp.Grid(1, 2, 0, 1)) == ("ws1",)
+    assert ops.calls == [(temb, weight, bias)]
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_adaln_table_runs_tp_adaln_on_the_rank_rows(monkeypatch, tp):
+    """``tp > 1``: ``tp_adaln_3mod`` on the TP collective, sized by the whole table."""
+
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import tp_adaln_projection as tpa
+
+    made = []
+
+    class FakeOp:
+        def __init__(self, collective, n_total):
+            made.append((collective, n_total))
+
+        def __call__(self, temb, weight, bias):
+            return ("tp", weight.shape[0])
+
+    monkeypatch.setattr(tpa, "H3TPAdaLNProjectionCudaOp", FakeOp)
+    coll = object()
+    grid = h3_tp.Grid(tp, 1, tp - 1, 0, tp_collective=coll)
+    weight, bias = torch.zeros(18 * 64 * 4 // tp, 4), torch.zeros(18 * 64 * 4 // tp)
+    ops = _ProjectionOps()
+    assert h3_tp.adaln_table(torch.zeros(1, 4), weight, bias, ops, grid) == ("tp", weight.shape[0])
+    assert made == [(coll, 18 * 64 * 4)] and not ops.calls
+
+
+def test_adaln_table_refuses_a_trainable_projection_under_tp():
+    """``tp_adaln_3mod`` on the grid computes no weight gradient: refused, not dropped."""
+
+    grid = h3_tp.Grid(2, 1, 0, 0)
+    weight = torch.zeros(18 * 64, 4, requires_grad=True)
+    with pytest.raises(ValueError, match="frozen"):
+        h3_tp.adaln_table(torch.zeros(1, 4), weight, torch.zeros(18 * 64), None, grid)
+    with torch.no_grad(), pytest.raises(Exception) as info:  # no gradient: not refused for that
+        h3_tp.adaln_table(torch.zeros(1, 4), weight, torch.zeros(18 * 64), None, grid)
+    assert "frozen" not in str(info.value)
+
+
+class _CappedCollective:
+    """Dimension-0 collectives of ``world`` ranks that all hold this rank's tensor, with a
+    capacity: every call's input is recorded and refused above it."""
+
+    def __init__(self, world, max_size_bytes=None):
+        self.world_size, self.calls = world, []
+        if max_size_bytes is not None:
+            self.max_size_bytes = max_size_bytes
+
+    def _take(self, t):
+        size = t.numel() * t.element_size()
+        assert t.is_contiguous()
+        assert size <= getattr(self, "max_size_bytes", size), "above the collective's capacity"
+        self.calls.append(size)
+
+    def all_gather(self, t):
+        self._take(t)
+        return torch.cat([t + r for r in range(self.world_size)])
+
+    def all_reduce(self, t):
+        self._take(t)
+        return t * self.world_size
+
+    def reduce_scatter(self, t):
+        self._take(t)
+        return (t * self.world_size)[: t.shape[0] // self.world_size]
+
+
+class TestCollectiveCapacity:
+    """A tensor above the collective's capacity goes through it in column slices: the same
+    result, every call within the capacity."""
+
+    @pytest.mark.parametrize("op", ["all_gather", "reduce_scatter", "all_reduce"])
+    @pytest.mark.parametrize("shape", [(8, 37), (8, 5, 37), (4, 1)])
+    def test_an_oversized_tensor_is_split_by_columns(self, op, shape):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        t = torch.randn(shape)
+        whole, capped = _CappedCollective(4), _CappedCollective(4, max_size_bytes=t.numel() + 12)
+        call = {"all_gather": ws2_comm.all_gather, "reduce_scatter": ws2_comm.reduce_scatter}.get(
+            op, par.all_reduce
+        )
+        got = call(capped, t)
+        assert torch.equal(got, getattr(whole, op)(t))
+        if shape[-1] > 1:
+            assert len(capped.calls) > 1 and sum(capped.calls) == t.numel() * 4
+        assert call(_CappedCollective(4, max_size_bytes=1 << 20), t).shape == got.shape
+
+    def test_within_the_capacity_is_one_call_and_one_column_too_many_is_refused(self):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        t = torch.randn(8, 16)
+        fits = _CappedCollective(2, max_size_bytes=t.numel() * 4)
+        ws2_comm.all_gather(fits, t)
+        assert fits.calls == [t.numel() * 4]
+        with pytest.raises(ValueError, match="one column"):
+            ws2_comm.all_gather(_CappedCollective(2, max_size_bytes=8), t)
+
+    def test_gather_rows_splits_a_shard_above_the_capacity(self):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        shard = torch.randn(4096, 64)  # 1 MiB: above the padding range
+        capped = _CappedCollective(2, max_size_bytes=shard.numel() * 4 // 3)
+        got = ws2_comm.gather_rows(capped, shard)
+        assert torch.equal(got, _CappedCollective(2).all_gather(shard))
+        assert len(capped.calls) == 4
+
+
+class _World:
+    """``world`` ranks on threads: rank ``r``'s collective sees every rank's input of the same
+    call. ``reduce_scatter`` and ``all_reduce`` add the ranks' tensors in rank order."""
+
+    def __init__(self, world):
+        import threading
+
+        self.world, self.inputs, self.barrier = world, [None] * world, threading.Barrier(world)
+
+    def collective(self, rank, max_size_bytes=None):
+        world = self
+
+        class _Rank(_CappedCollective):
+            def __init__(self):
+                super().__init__(world.world, max_size_bytes)
+                self.rank = rank
+
+            def _exchange(self, t):
+                self._take(t)
+                world.barrier.wait()
+                world.inputs[rank] = t.clone()
+                world.barrier.wait()
+                got = list(world.inputs)
+                world.barrier.wait()
+                return got
+
+            def all_gather(self, t):
+                return torch.cat(self._exchange(t))
+
+            def reduce_scatter(self, t):
+                parts = self._exchange(t)
+                total = parts[0].clone()
+                for p in parts[1:]:
+                    total = total + p
+                n = t.shape[0] // world.world
+                return total[rank * n : (rank + 1) * n].contiguous()
+
+        return _Rank()
+
+    def run(self, fn):
+        import threading
+
+        out, errors = [None] * self.world, []
+
+        def body(r):
+            try:
+                out[r] = fn(r)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+                self.barrier.abort()
+
+        threads = [threading.Thread(target=body, args=(r,)) for r in range(self.world)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        if errors:
+            raise errors[0]
+        return out
+
+
+class TestUnevenSequenceParallel:
+    """``ws2_comm.sp_span`` / ``sp_gather`` / ``sp_scatter``: rows that do not split evenly."""
+
+    @pytest.mark.parametrize(("rows", "world"), [(8, 4), (9, 4), (11, 4), (263, 4), (7, 2), (5, 8)])
+    def test_spans_tile_the_rows_in_rank_order(self, rows, world):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        spans = [ws2_comm.sp_span(rows, world, r) for r in range(world)]
+        assert spans[0][0] == 0 and spans[-1][1] == rows
+        assert all(a[1] == b[0] for a, b in zip(spans, spans[1:]))
+        share = -(-rows // world)
+        assert all(hi - lo <= share for lo, hi in spans)
+        assert ws2_comm.sp_fits(rows, world) == all(hi > lo for lo, hi in spans)
+        if rows % world == 0:
+            assert spans == [(r * share, (r + 1) * share) for r in range(world)]
+
+    @pytest.mark.parametrize("rows", [8, 9, 11, 13])
+    @pytest.mark.parametrize("cap", [None, 64], ids=["one_call", "column_slices"])
+    def test_gather_returns_every_row_exactly(self, rows, cap):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        world, full = 4, torch.randn(rows, 6)
+        w = _World(world)
+
+        def rank_fn(r):
+            lo, hi = ws2_comm.sp_span(rows, world, r)
+            coll = w.collective(r, cap)
+            got = ws2_comm.sp_gather(coll, full[lo:hi].contiguous(), rows)
+            assert all(size <= (cap or size) for size in coll.calls)
+            return got
+
+        for got in w.run(rank_fn):
+            assert torch.equal(got, full)
+
+    @pytest.mark.parametrize("rows", [8, 9, 11, 13])
+    @pytest.mark.parametrize("cap", [None, 64], ids=["one_call", "column_slices"])
+    def test_scatter_gives_each_rank_its_rows_of_the_sum(self, rows, cap):
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        world = 4
+        parts = [torch.randn(rows, 6) for _ in range(world)]
+        total = parts[0].clone()
+        for p in parts[1:]:
+            total = total + p
+        w = _World(world)
+
+        def rank_fn(r):
+            coll = w.collective(r, cap)
+            return ws2_comm.sp_scatter(coll, parts[r])
+
+        for r, got in enumerate(w.run(rank_fn)):
+            lo, hi = ws2_comm.sp_span(rows, world, r)
+            assert torch.equal(got, total[lo:hi])
+
+    def test_an_even_split_calls_the_collective_unpadded(self):
+        """Rows that split evenly reach the collective as they are (today's calls)."""
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import ws2_comm
+
+        w = _World(2)
+        t = torch.randn(8, 3)
+
+        def rank_fn(r):
+            coll = w.collective(r)
+            ws2_comm.sp_scatter(coll, t)
+            ws2_comm.sp_gather(coll, t[:4].contiguous(), 8)
+            return coll.calls
+
+        for calls in w.run(rank_fn):
+            assert calls == [t.numel() * 4, t[:4].numel() * 4]

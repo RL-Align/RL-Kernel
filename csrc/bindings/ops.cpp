@@ -188,6 +188,8 @@ void deterministic_collective_all_reduce_staged(
 void deterministic_collective_all_reduce_fused(
     int64_t handle, torch::Tensor& input, torch::Tensor& output);
 void deterministic_collective_reduce_scatter(int64_t handle, torch::Tensor& output);
+void deterministic_collective_reserve(int64_t handle, int64_t bytes, torch::Tensor& like);
+void deterministic_collective_reduce_scatter_reserved(int64_t handle, torch::Tensor& output);
 void deterministic_collective_all_gather(int64_t handle, torch::Tensor& output);
 void deterministic_collective_all_gather_fused(
     int64_t handle, torch::Tensor& input, torch::Tensor& output);
@@ -594,6 +596,12 @@ torch::Tensor h3_rmsnorm_backward_dx(torch::Tensor grad, torch::Tensor x, torch:
                                      c10::optional<torch::Tensor> index);
 torch::Tensor h3_gate_residual_backward_dy(torch::Tensor grad, torch::Tensor gate,
                                            torch::Tensor index);
+torch::Tensor h3_fp32_unit_sum(std::vector<torch::Tensor> parts, int64_t groups);
+void h3_fp32_unit_sum_blocks(std::vector<torch::Tensor> parts, int64_t groups,
+                             torch::Tensor out, int64_t blocks, int64_t block_rows,
+                             int64_t first_row, int64_t stride_rows, int64_t rows);
+torch::Tensor h3_fp32_scaled_add_cast(torch::Tensor base, torch::Tensor low, double scale,
+                                      c10::ScalarType dtype);
 #endif
 
 // PyBind11 Module Registration
@@ -737,6 +745,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_collective_reduce_scatter",
         &deterministic_collective_reduce_scatter,
         "Run the TP=8 deterministic fixed-tree reduce-scatter kernel");
+    m.def(
+        "deterministic_collective_reserve",
+        &deterministic_collective_reserve,
+        "Wait until the peers have read this rank's staging payload, for the caller to fill it");
+    m.def(
+        "deterministic_collective_reduce_scatter_reserved",
+        &deterministic_collective_reduce_scatter_reserved,
+        "Publish the payload filled after reserve() and run the fixed-tree reduce-scatter");
     m.def(
         "deterministic_collective_all_gather",
         &deterministic_collective_all_gather,
@@ -956,5 +972,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("h3_gate_residual_backward_dy", &h3_gate_residual_backward_dy,
           "Row-local d_y = grad * gate[index] of the WS1 gated-residual backward",
           py::arg("grad"), py::arg("gate"), py::arg("index"));
+    m.def("h3_fp32_unit_sum", &h3_fp32_unit_sum,
+          "FP32 canonical-unit sum: pieces of a unit in order, units by the balanced tree",
+          py::arg("parts"), py::arg("groups"));
+    m.def("h3_fp32_unit_sum_blocks", &h3_fp32_unit_sum_blocks,
+          "h3_fp32_unit_sum of rank-ordered row blocks into `out`, zero past `rows`",
+          py::arg("parts"), py::arg("groups"), py::arg("out"), py::arg("blocks"),
+          py::arg("block_rows"), py::arg("first_row"), py::arg("stride_rows"), py::arg("rows"));
+    m.def("h3_fp32_scaled_add_cast", &h3_fp32_scaled_add_cast,
+          "cast(base + scale * low) for FP32 base and low, one kernel", py::arg("base"),
+          py::arg("low"), py::arg("scale"), py::arg("dtype"));
 #endif
 }

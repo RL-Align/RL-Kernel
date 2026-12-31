@@ -11,6 +11,11 @@ rank owns (CP rows, or their TP share with sequence parallelism), runs the paral
 all-gathers the rows back, so the next block and the heads see the same packed tensor on every rank.
 Slicing and gathering are exact data movement with exact adjoints (a gather's backward is a slice,
 a slice's backward is a gather of disjoint rows), so no rounding is introduced between blocks.
+A gather followed by the next block's slice hands a rank its own rows back (and their gradients
+in the backward), so ``rows_through=True`` drops both between blocks: the rows are sliced once
+before the first block and gathered once after the last (``h3_packed_forward.run_blocks``). The
+bytes are the same; a block's output is then this rank's rows, so runs that snapshot every block
+(the first-drift report) keep the default.
 
 The canonical reference is the same model with ``Grid(1, 1, 0, 0)``: every other layout must equal
 it bit for bit, block by block. :func:`first_drift` names the first block and logical row that
@@ -19,14 +24,16 @@ first-drift tooling across rank boundaries.
 
 By default every rank keeps the full weights of the model and slices the shards of the
 projections out of them on each call. A model loaded by ``h3_sharded_load.load_sharded_model``
-holds only this rank's shards of those projections (the full weights stay on the ``meta`` device),
-and each block then uses the stored shards: the same bytes, so the same results.
+holds only this rank's shards of those projections and its rows of each AdaLN projection (the full
+weights stay on the ``meta`` device), and each block then uses the stored shards: the same bytes,
+so the same results. With ``tp > 1`` the AdaLN table is ``tp_adaln_3mod`` either way
+(``h3_tp.adaln_table``), byte-equal to the single-GPU projection.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import MethodType
 from typing import Any
 
@@ -34,7 +41,9 @@ import torch
 import torch.distributed as dist
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
+from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import sp_fits, sp_span
 from rl_engine.validation.models import h3_block as hb
+from rl_engine.validation.models import h3_packed_forward as hpf
 from rl_engine.validation.models import h3_tp
 from rl_engine.validation.models.h3_full_model import full_model_execution
 
@@ -56,11 +65,16 @@ SHARDED_WEIGHTS = {
 }
 
 
-def rank_spans(tp: int, cp: int, length: int, sp: bool) -> list[tuple[int, int]]:
+def rank_spans(
+    tp: int, cp: int, length: int, sp: bool, uneven: bool = False
+) -> list[tuple[int, int]]:
     """Per global rank, the packed rows it holds between blocks.
 
     Rank ``r`` is ``(cp_rank, tp_rank) = divmod(r, tp)``: its CP rows, or with ``sp`` its TP share
-    of them. TP ranks of one CP rank hold the same rows when ``sp`` is off.
+    of them (``ws2_comm.sp_span``). TP ranks of one CP rank hold the same rows when ``sp`` is off.
+    A CP rank's rows must split evenly over the TP ranks unless ``uneven``; then each TP rank
+    takes ``ceil(rows / tp)`` of them in rank order (the last holding fewer), and every TP rank
+    must hold at least one (``ws2_comm.sp_fits``).
     """
 
     spans = []
@@ -70,15 +84,36 @@ def rank_spans(tp: int, cp: int, length: int, sp: bool) -> list[tuple[int, int]]
         lo, hi = shard.lo, shard.hi
         if sp:
             rows = hi - lo
-            if rows % tp:
+            if rows % tp and not (uneven and sp_fits(rows, tp)):
                 raise ValueError(
                     f"sequence parallelism needs the {rows} rows of CP rank {cp_rank} "
                     f"divisible by tp={tp} (length {length}, cp={cp})"
+                    + (", or uneven with a row for every TP rank" if uneven else "")
                 )
-            share = rows // tp
-            lo, hi = lo + tp_rank * share, lo + (tp_rank + 1) * share
+            a, b = sp_span(rows, tp, tp_rank)
+            lo, hi = lo + a, lo + b
         spans.append((lo, hi))
     return spans
+
+
+def sp_divides(tp: int, cp: int, length: int) -> bool:
+    """Whether sequence parallelism applies to ``length`` packed rows: every CP rank's rows split
+    evenly over the TP ranks (``rank_spans`` refuses SP otherwise)."""
+
+    return tp > 1 and all(
+        (par.SeqShard(length, cp, c).hi - par.SeqShard(length, cp, c).lo) % tp == 0
+        for c in range(cp)
+    )
+
+
+def sp_fits_unevenly(tp: int, cp: int, length: int) -> bool:
+    """Whether uneven sequence parallelism applies to ``length`` packed rows: every CP rank's rows
+    give every TP rank at least one under ``ws2_comm.sp_span``."""
+
+    return tp > 1 and all(
+        sp_fits(par.SeqShard(length, cp, c).hi - par.SeqShard(length, cp, c).lo, tp)
+        for c in range(cp)
+    )
 
 
 def check_injection(spans: list[tuple[int, int]], row: int, rank: int) -> None:
@@ -149,7 +184,7 @@ class _RowsSlice(torch.autograd.Function):
 class ParallelState:
     """What a parallel run leaves behind: per-block weight-shard leaves (for their gradients)."""
 
-    def __init__(self, grid: h3_tp.Grid, sp: bool):
+    def __init__(self, grid: h3_tp.Grid, sp: bool | str):
         self.grid, self.sp = grid, sp
         self.leaves: dict[int, dict[str, torch.Tensor]] = {}
         self.calls = 0
@@ -165,6 +200,70 @@ class ParallelState:
         # ``grad_sink(block, name, grad)`` once it is accumulated and then freed; it takes
         # precedence over ``digest_leaf``. The sink owns ``grad`` (it may keep it).
         self.grad_sink: Callable[[int, str, torch.Tensor], None] | None = None
+        # With ``trainable`` set (training), only the shards ``trainable(block, name)`` accepts
+        # are gradient leaves; the others (a frozen base) get no gradient, not even computed.
+        self.trainable: Callable[[int, str], bool] | None = None
+        # Keep this rank's rows between blocks (``parallel_model_execution(rows_through=True)``).
+        self.rows_through = False
+        # The AdaLN index tensor last range-checked, and the table rows it was checked against.
+        self._checked_index: tuple[torch.Tensor, int] | None = None
+
+    def index_in_range(self, index: torch.Tensor, table_rows: int) -> bool:
+        """Range-check a pass's AdaLN index against a table of ``table_rows`` rows, once.
+
+        Every block of a pass (and its checkpoint recomputation) gets the same index tensor, and
+        the check is a host sync, so it runs for the first block only: ``IndexError`` as the
+        operators raise it, on every rank alike (each checks the whole index), else ``True``.
+        The tensor is kept, so another one can never pass for it."""
+
+        seen = self._checked_index
+        if seen is None or seen[0] is not index or seen[1] != table_rows:
+            if bool(((index < 0) | (index >= table_rows)).any()):
+                raise IndexError(f"index must lie in [0, {table_rows})")
+            self._checked_index = (index, table_rows)
+        return True
+
+    def through(self) -> bool:
+        """Whether the blocks hand this rank's rows to each other. A negative control perturbs
+        one rank's copy of a block's output, which only the per-block gather spreads, so a run
+        with ``inject`` set gathers after every block."""
+
+        return self.rows_through and self.inject is None
+
+    def spans(self, length: int) -> tuple[bool, list[tuple[int, int]]]:
+        """``(sp, rank_spans)`` of a packed sequence of ``length`` rows on this run's grid.
+
+        ``sp="auto"``: SP when the rows split evenly, and in a pass without gradients (a rollout
+        call, a forward-only pass) also when they do not, with the last TP ranks holding fewer
+        rows (``rank_spans(uneven=True)``). It is a call's choice: SP, uneven SP and no SP give
+        the same bytes by h3-parallel-v2 (each row's operations do not depend on the others, the
+        pad rows a collective adds are zeros and dropped). A pass with gradients keeps the even
+        split (its SP backward is not run unevenly)."""
+
+        grid = self.grid
+        if self.sp != "auto":
+            sp = bool(self.sp)
+            return sp, rank_spans(grid.tp, grid.cp, length, sp)
+        if sp_divides(grid.tp, grid.cp, length):
+            return True, rank_spans(grid.tp, grid.cp, length, True)
+        uneven = not torch.is_grad_enabled() and sp_fits_unevenly(grid.tp, grid.cp, length)
+        return uneven, rank_spans(grid.tp, grid.cp, length, uneven, uneven=uneven)
+
+    def enter_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Before the first block: this rank's rows of the packed sequence."""
+
+        if not self.through():
+            return hidden_states
+        _, spans = self.spans(hidden_states.shape[1])
+        return _RowsSlice.apply(hidden_states, spans, self.grid.rank, self.grid.group)
+
+    def leave_rows(self, rows: torch.Tensor, length: int) -> torch.Tensor:
+        """After the last block: the packed sequence of ``length`` rows on every rank."""
+
+        if not self.through():
+            return rows
+        _, spans = self.spans(length)
+        return _RowsGather.apply(rows, spans, self.grid.rank, length, self.grid.group)
 
 
 def _digest_on_grad(state: ParallelState, key: str, name: str, leaf: torch.Tensor) -> None:
@@ -199,21 +298,32 @@ def _sink_on_grad(state: ParallelState, index: int, name: str, leaf: torch.Tenso
     leaf.register_post_accumulate_grad_hook(hook)
 
 
-def _block_forward(index: int, grid: h3_tp.Grid, sp: bool, ops, state: ParallelState):
+def _block_forward(index: int, grid: h3_tp.Grid, sp: bool | str, ops, state: ParallelState):
     def forward(self, hidden_states, temb, adaln_indices, rotary_emb, attention_mask=None):
-        """Block ``index`` on the grid for this rank's rows; the full rows are gathered back."""
+        """Block ``index`` on the grid for this rank's rows; the full rows are gathered back
+        (with ``state.through()`` the block takes and returns this rank's rows)."""
         if attention_mask is not None:
             raise ValueError("the parallel H3 block requires an unmasked packed sequence")
         if hidden_states.shape[0] != 1:
             raise ValueError("the parallel block takes one packed sequence (batch 1)")
-        length = hidden_states.shape[1]
+        through = state.through()
+        # the AdaLN index has one entry per packed row on every rank
+        length = adaln_indices.shape[0] if through else hidden_states.shape[1]
         rank = grid.rank
-        spans = rank_spans(grid.tp, grid.cp, length, sp)
+        block_sp, spans = state.spans(length)
         shard = grid.seq_shard(length)
         lo, hi = spans[rank]
         if state.inject is not None and state.inject[0] == index:
             check_injection(spans, state.inject[1], state.inject[2])  # before any collective
-        h_res = _RowsSlice.apply(hidden_states, spans, rank, grid.group)
+        if through:
+            if hidden_states.shape[1] != hi - lo:
+                raise ValueError(
+                    f"block {index} got {hidden_states.shape[1]} rows, rank {rank} holds "
+                    f"{hi - lo} of the {length} packed rows"
+                )
+            h_res = hidden_states
+        else:
+            h_res = _RowsSlice.apply(hidden_states, spans, rank, grid.group)
         cos, sin = par.coshard(shard, rotary_emb[0], rotary_emb[1], dim=0)
         idx = par.coshard(shard, adaln_indices, dim=0)[0]
         idx_res = idx[lo - shard.lo : hi - shard.lo].contiguous()
@@ -240,12 +350,18 @@ def _block_forward(index: int, grid: h3_tp.Grid, sp: bool, ops, state: ParallelS
             temb,
             ops,
             grid,
-            sp=sp,
+            sp=block_sp,
             shard=shard,
             leaves=leaves,
             shards=None if stored is None else stored["tensors"],
             lora=None if lora is None else lora["tensors"],
             lora_scale=2.0 if lora is None else lora["scale"],
+            trainable=(
+                None
+                if state.trainable is None
+                else (lambda name, _t=state.trainable: _t(index, name))
+            ),
+            index_checked=lambda table_rows: state.index_in_range(adaln_indices, table_rows),
         )
         if state.inject is not None and state.inject[0] == index and state.inject[2] == rank:
             row = state.inject[1]  # this rank holds it (check_injection)
@@ -261,33 +377,56 @@ def _block_forward(index: int, grid: h3_tp.Grid, sp: bool, ops, state: ParallelS
         elif leaves is not None:
             state.leaves[index] = leaves  # a recomputation (checkpointing) replaces the entry
         state.calls += 1
-        return _RowsGather.apply(out, spans, rank, length, grid.group)
+        return out if through else _RowsGather.apply(out, spans, rank, length, grid.group)
 
     return forward
 
 
 @contextmanager
 def parallel_model_execution(
-    model, grid: h3_tp.Grid, *, sp: bool, trace, ops=None, strict_boundaries: bool = True
+    model,
+    grid: h3_tp.Grid,
+    *,
+    sp: bool | str,
+    trace,
+    ops=None,
+    strict_boundaries: bool = True,
+    rows_through: bool = False,
 ):
     """Run the full model with every block on ``grid`` (``Grid(1, 1, 0, 0)`` is canonical).
 
+    ``rows_through=True`` keeps each rank's rows between the blocks (module doc): the same bytes
+    without the gather and slice around every block. A block's output is then this rank's rows.
+
     ``strict_boundaries=False`` leaves the boundary modules (patch and audio projections, heads,
     time embedder, final norm) on the provider. That is for hardware the strict boundary rows do
-    not support (the video projections need SM90); the blocks run on ``grid`` either way.
+    not support (the video projections need SM90); the blocks run on ``grid`` either way. The
+    provider's token refiner then runs its attention on math SDPA (``h3_lora.refiner_math_sdpa``).
     """
+
+    from rl_engine.validation.models import h3_lora
 
     ops = ops or hb.CandidateOps()
     state = ParallelState(grid, sp)
-    with full_model_execution(
-        model, candidate=True, trace=trace, ops=ops, strict_boundaries=strict_boundaries
+    state.rows_through = rows_through
+    with (
+        full_model_execution(
+            model, candidate=True, trace=trace, ops=ops, strict_boundaries=strict_boundaries
+        ),
+        h3_lora.refiner_lora_gemm(model, grid.lora_gemm),
+        # the provider refiner on math SDPA with or without its LoRA (h3_lora.refiner_math_sdpa)
+        h3_lora.refiner_math_sdpa(model) if not strict_boundaries else nullcontext(),
     ):
         saved = [(block, block.forward) for block in model.transformer_blocks]
         try:
             for i, block in enumerate(model.transformer_blocks):
                 block.forward = MethodType(_block_forward(i, grid, sp, ops, state), block)
+            if rows_through:
+                setattr(model, hpf.ROWS_ATTR, state)
             yield state
         finally:
+            if rows_through:
+                delattr(model, hpf.ROWS_ATTR)
             for block, forward in saved:
                 block.forward = forward
 
@@ -413,7 +552,45 @@ def first_drift(
     return None
 
 
-def grid_readback(grid: h3_tp.Grid, *, sp: bool, ops) -> dict[str, Any]:
+def _attention_readback(attention: str) -> dict[str, Any] | None:
+    """The FA4 build ``attention="fa4"`` runs (source, version, fixed knobs); ``None`` otherwise."""
+
+    if attention != "fa4":
+        return None
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
+
+    return fa4_attention.readback()
+
+
+def _adaln_readback(grid: h3_tp.Grid) -> dict[str, Any]:
+    """Which binding computes the blocks' AdaLN table (``h3_tp.adaln_table``): the WS1 row on one
+    TP rank, ``tp_adaln_3mod`` (this rank's rows, rank-ordered all-gather) on more."""
+
+    if grid.tp == 1:
+        return {"op": "adaln_projection_3mod", "columns": "all"}
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import tp_adaln_projection as tpa
+
+    own = tpa.adaln_column_shard(18 * hb.HIDDEN, grid.tp, grid.tp_rank)
+    return {
+        "op": "tp_adaln_3mod",
+        "kernel_id": tpa.KERNEL_ID,
+        "backward_kernel_id": tpa.BACKWARD_KERNEL_ID,
+        "collective_ops": ["all_gather"],
+        "columns": [own.begin, own.end],
+    }
+
+
+def _base_gemm_readback() -> dict[str, Any] | None:
+    """The backend of the grid's base GEMMs (``base_gemm``: quack or Triton, the same bytes)."""
+
+    if not torch.cuda.is_available():
+        return None
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import base_gemm
+
+    return base_gemm.readback()
+
+
+def grid_readback(grid: h3_tp.Grid, *, sp: bool | str, ops) -> dict[str, Any]:
     """Runtime identity of this rank's layout: topology, rank order, collectives, kernels.
 
     It has no fallback field, because nothing here measures one. What the grid itself runs
@@ -432,6 +609,7 @@ def grid_readback(grid: h3_tp.Grid, *, sp: bool, ops) -> dict[str, Any]:
         "tp": grid.tp,
         "cp": grid.cp,
         "sp": sp,
+        "lora_gemm": grid.lora_gemm,
         "tp_rank": grid.tp_rank,
         "cp_rank": grid.cp_rank,
         "first_rank": grid.first_rank,
@@ -458,5 +636,8 @@ def grid_readback(grid: h3_tp.Grid, *, sp: bool, ops) -> dict[str, Any]:
             None if grid.cp == 1 else "h3-ring-cp-v1" if grid.cp_mode == "ring" else "ulysses"
         ),
         "attention": grid.attention,
+        "attention_readback": _attention_readback(grid.attention),
+        "adaln_projection": _adaln_readback(grid),
+        "base_gemm": _base_gemm_readback(),
         "kernels": ops.backends(),
     }

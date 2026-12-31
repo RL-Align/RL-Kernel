@@ -789,6 +789,29 @@ class TestHandoffArgument:
             self._parse(text)
 
 
+class TestAttentionArguments:
+    """``--cp-mode`` follows ``--attention`` unless given; ring with another attention is refused
+    at parse time, before any rank loads the checkpoint."""
+
+    def _cp_mode(self, *extra):
+        from tools.validation.models import h3_parallel_full_model as tool
+
+        argv = ["--checkpoint", "c", "--tp", "8", "--out", "o", *extra]
+        args = tool.build_parser().parse_args(argv)
+        return tool.resolve_cp_mode(args.attention, args.cp_mode)
+
+    def test_the_default_follows_the_attention(self):
+        assert self._cp_mode() == "ring"
+        assert self._cp_mode("--attention", "h3_full") == "ring"
+        assert self._cp_mode("--attention", "fa4") == "ulysses"
+        assert self._cp_mode("--attention", "interim") == "ulysses"
+        assert self._cp_mode("--attention", "h3_full", "--cp-mode", "ulysses") == "ulysses"
+
+    def test_ring_with_another_attention_is_refused(self):
+        with pytest.raises(ValueError, match="needs --attention h3_full"):
+            self._cp_mode("--attention", "fa4", "--cp-mode", "ring")
+
+
 def test_digest_tensor_is_exact_digest():
     """The tensor form gives the same two checksums."""
     x = torch.randn(33, 7, generator=torch.Generator().manual_seed(2)).bfloat16()
