@@ -118,7 +118,8 @@ __global__ void swiglu_packed_backward_kernel(
     scalar_t* __restrict__ d_gate,
     scalar_t* __restrict__ d_up,
     const int64_t n,
-    const int64_t width) {
+    const int64_t width,
+    const int64_t output_stride) {
   const int64_t idx = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
   if (idx >= n) {
     return;
@@ -130,8 +131,9 @@ __global__ void swiglu_packed_backward_kernel(
   const float gv = static_cast<float>(gate_up[gate_index]);
   const float uv = static_cast<float>(gate_up[gate_index + width]);
   const float s = silu_f32(gv);
-  d_up[idx] = static_cast<scalar_t>(dyv * s);
-  d_gate[idx] = static_cast<scalar_t>(dyv * uv * silu_grad_f32(gv));
+  const int64_t out = row * output_stride + column;
+  d_up[out] = static_cast<scalar_t>(dyv * s);
+  d_gate[out] = static_cast<scalar_t>(dyv * uv * silu_grad_f32(gv));
 }
 
 static void launch_1d(int64_t n, int& threads, int64_t& blocks) {
@@ -322,9 +324,9 @@ torch::Tensor swiglu_packed_forward_cuda(torch::Tensor gate_up) {
   return y;
 }
 
-std::vector<torch::Tensor> swiglu_packed_backward_cuda(
-    torch::Tensor dy,
-    torch::Tensor gate_up) {
+static void check_swiglu_packed_backward(
+    const torch::Tensor& dy,
+    const torch::Tensor& gate_up) {
   check_cuda_contig(dy, "dy");
   check_cuda_contig(gate_up, "gate_up");
   check_same_device(dy, gate_up, "dy", "gate_up");
@@ -335,12 +337,17 @@ std::vector<torch::Tensor> swiglu_packed_backward_cuda(
       dy.size(0) == gate_up.size(0) && dy.size(1) * 2 == gate_up.size(1),
       "dy shape must match the packed gate/up halves");
   TORCH_CHECK(dy.scalar_type() == gate_up.scalar_type(), "dy and gate_up must share dtype");
+}
+
+static void launch_swiglu_packed_backward(
+    const torch::Tensor& dy,
+    const torch::Tensor& gate_up,
+    const torch::Tensor& d_gate,
+    const torch::Tensor& d_up) {
   const at::cuda::OptionalCUDAGuard device_guard(device_of(gate_up));
-  auto d_gate = torch::empty_like(dy);
-  auto d_up = torch::empty_like(dy);
   const int64_t n = dy.numel();
   if (n == 0) {
-    return {d_gate, d_up};
+    return;
   }
   int threads = 0;
   int64_t blocks = 0;
@@ -359,8 +366,27 @@ std::vector<torch::Tensor> swiglu_packed_backward_cuda(
             d_gate.data_ptr<scalar_t>(),
             d_up.data_ptr<scalar_t>(),
             n,
-            dy.size(1));
+            dy.size(1),
+            d_gate.stride(0));
       });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+std::vector<torch::Tensor> swiglu_packed_backward_cuda(
+    torch::Tensor dy,
+    torch::Tensor gate_up) {
+  check_swiglu_packed_backward(dy, gate_up);
+  auto d_gate = torch::empty_like(dy);
+  auto d_up = torch::empty_like(dy);
+  launch_swiglu_packed_backward(dy, gate_up, d_gate, d_up);
   return {d_gate, d_up};
+}
+
+torch::Tensor swiglu_packed_backward_concat_cuda(torch::Tensor dy, torch::Tensor gate_up) {
+  check_swiglu_packed_backward(dy, gate_up);
+  auto grad = torch::empty_like(gate_up);
+  const int64_t width = dy.size(1);
+  launch_swiglu_packed_backward(
+      dy, gate_up, grad.narrow(1, 0, width), grad.narrow(1, width, width));
+  return grad;
 }
