@@ -313,6 +313,7 @@ def test_host_inputs_and_zero_heads_are_rejected(family):
                 cu.to(torch.int32),
                 slots.to(torch.int64),
                 False,
+                0,
             )
 
 
@@ -325,7 +326,7 @@ def test_zero_value_heads_and_tokens_without_a_sequence_are_rejected(family):
         bounds = torch.zeros(1, dtype=torch.int32, device=DEV)
         with pytest.raises(RuntimeError, match="at least one sequence"):
             _C.gdn_recurrence_token_serial(
-                q, k, v, g, beta, state, bounds, slots[:0].to(torch.int64), False
+                q, k, v, g, beta, state, bounds, slots[:0].to(torch.int64), False, 0
             )
 
 
@@ -339,8 +340,9 @@ BAD_PACKING = [
 ]
 
 
+@pytest.mark.parametrize("interval", [0, 16])  # 16: the checkpoints are sized from the bounds
 @pytest.mark.parametrize(("bounds", "slots", "message"), BAD_PACKING)
-def test_binding_checks_bounds_and_slots_before_the_launch(bounds, slots, message):
+def test_binding_checks_bounds_and_slots_before_the_launch(bounds, slots, message, interval):
     reason = _family_skip("cuda")
     if reason:
         pytest.skip(reason)
@@ -348,7 +350,7 @@ def test_binding_checks_bounds_and_slots_before_the_launch(bounds, slots, messag
     cu = torch.tensor(bounds, dtype=torch.int32, device=DEV)
     slot = torch.tensor(slots, dtype=torch.int64, device=DEV)
     with pytest.raises(RuntimeError, match=message):
-        _C.gdn_recurrence_token_serial(q, k, v, g, beta, state, cu, slot, False)
+        _C.gdn_recurrence_token_serial(q, k, v, g, beta, state, cu, slot, False, interval)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
