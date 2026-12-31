@@ -66,11 +66,18 @@ def load_checkpoint_profile(checkpoint_id: str) -> dict[str, Any]:
 
 
 def expected_transformer_schema(config: Mapping[str, Any]) -> dict[str, TensorSpec]:
+    """Return the tensors that the released transformer files of ``config`` hold.
+
+    ``vace_layers`` counts only by its length here: other positions give the same tensors.
+    ``verify_config_and_weights`` rejects them, because it compares the config with the pin.
+    """
     hidden = config["num_attention_heads"] * config["attention_head_dim"]
     schema: dict[str, TensorSpec] = {}
 
     def add(name: str, *shape: int) -> None:
-        schema[name] = TensorSpec("F32", tuple(shape))
+        # The released VACE files store the control branch in BF16 and all other tensors in FP32.
+        dtype = "BF16" if name.startswith("vace_") else "F32"
+        schema[name] = TensorSpec(dtype, tuple(shape))
 
     def pair(name: str, out_dim: int, *in_dims: int) -> None:
         add(name + ".weight", out_dim, *in_dims)
@@ -84,8 +91,13 @@ def expected_transformer_schema(config: Mapping[str, Any]) -> dict[str, TensorSp
     pair("condition_embedder.time_proj", 6 * hidden, hidden)
     pair("condition_embedder.text_embedder.linear_1", hidden, config["text_dim"])
     pair("condition_embedder.text_embedder.linear_2", hidden, hidden)
-    for layer in range(config["num_layers"]):
-        p = f"blocks.{layer}"
+    control = [f"vace_blocks.{i}" for i in range(len(config.get("vace_layers", ())))]
+    if control:
+        pair("vace_patch_embedding", hidden, config["vace_in_channels"], *patch)
+        pair("vace_blocks.0.proj_in", hidden, hidden)
+    for p in control:
+        pair(f"{p}.proj_out", hidden, hidden)
+    for p in [f"blocks.{i}" for i in range(config["num_layers"])] + control:
         for attn in ("attn1", "attn2"):
             for proj in ("to_q", "to_k", "to_v"):
                 pair(f"{p}.{attn}.{proj}", hidden, hidden)

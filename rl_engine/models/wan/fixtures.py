@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from rl_engine.models.wan import checkpoint_identity as identity
 
 FIXTURES_PATH = Path(__file__).with_name("phase_a_fixtures.json")
@@ -18,7 +20,12 @@ _FIXTURES = {
     "wan13-short": "wan2.1-t2v-1.3b",
     "wan13-long": "wan2.1-t2v-1.3b",
     "wan5-recipe": "wan2.2-ti2v-5b",
+    "vace-recipe": "wan2.1-vace-1.3b",
+    "vace-noref": "wan2.1-vace-1.3b",
+    "vace-long": "wan2.1-vace-1.3b",
 }
+# A selection of the recipe's settings; the values are those after ``dgx.py`` changed ``base.py``.
+IDENTITY_GRPO = json.loads(Path(__file__).with_name("identity_grpo.json").read_bytes())
 
 
 def _load_fixtures() -> dict[str, Any]:
@@ -61,3 +68,28 @@ def fixture_fingerprint(fixture: dict[str, Any]) -> str:
         fixture, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def reference_images(fixture: dict[str, Any]) -> list[np.ndarray]:
+    """Return the reference images of a VACE fixture as ``uint8`` RGB, ``[height, width, 3]``.
+
+    They have the size of the video, so the pipelines neither resize nor pad them. The pipelines
+    put each image before the ones already there: the last image is latent frame 0.
+
+    Convert each image with ``PIL.Image.fromarray``, and pass ``None`` instead of an empty list.
+    Diffusers rejects arrays and empty lists; vLLM-Omni takes arrays, but does not scale
+    them to [-1, 1].
+
+    They serve numerical tests only: a row that measures a reward needs real images.
+    """
+    pixels = fixture["pixels"]
+    height, width = pixels["height"], pixels["width"]
+    y, x = np.ogrid[:height, :width]
+    planes = (x * 255 // (width - 1), y * 255 // (height - 1), (x // 16 + y // 16) % 2 * 255)
+    image = np.stack(np.broadcast_arrays(*planes), axis=-1).astype(np.uint8)
+    count = fixture["latent"]["frames"] - (pixels["frames"] + 3) // 4
+    images = [np.roll(image, i, axis=-1) for i in range(count)]
+    digests = [hashlib.sha256(image.tobytes()).hexdigest() for image in images]
+    if digests != fixture.get("reference_images"):
+        raise identity.CheckpointIdentityError(f"{fixture['fixture_id']}: reference images differ")
+    return images

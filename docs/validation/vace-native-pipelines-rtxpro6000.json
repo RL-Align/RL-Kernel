@@ -1,0 +1,1081 @@
+{
+  "schema_version": "vace-native-pipelines-report-v1",
+  "verdict": {
+    "valid": true,
+    "runs": 12
+  },
+  "profile_id": "cuda-sm120-torch2.14.0",
+  "machine": {
+    "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "gpu_count": 1,
+    "sm": [
+      12,
+      0
+    ],
+    "driver": "580.105.08",
+    "cuda": "13.0"
+  },
+  "torch": "2.14.0",
+  "job": "1798389473",
+  "inputs": {
+    "fixture": "vace-recipe",
+    "fixture_sha256": "1784822c64dc5cf1e641e66a253f5db272750ca0d5f9bc719aede50f0966d796",
+    "reference_image_sha256": [
+      "be87b223b739e0c5cb6650898db7c8ee990d18d43186b0a6f8f24e84bf5e7756",
+      "8337713660f9f7044eb5951560c11ab3ef389fe1e7bd8943b983b3b7a1e4a868"
+    ],
+    "initial_latents_sha256": "24afc713626c34a82f0db455d3e5ac8fa979ffb59c018f455a6427c48e90599d",
+    "checkpoint": "wan2.1-vace-1.3b",
+    "checkpoint_revision": "ec4d2cb062b548996b179d493fdd05340de702a1",
+    "runner_sha256": "3bc2371eceee6f14cfb634ac277a2ba4c3878940b460e58bdaaf07564944c73f"
+  },
+  "arms": {
+    "recipe": {
+      "sources": {
+        "identity-grpo": {
+          "revision": "c46b2c09dd4d54f5aebc31d7f04a95251a648707",
+          "clean": true,
+          "files": {
+            "flow_grpo/diffusers_patch/wan_prompt_embedding.py": "83ed2398d8a2fd7e65ce798140d892037a813d9ca5b7541f66867d84b1c6310a",
+            "LICENSE": "bb5934b02ed3c9518bc9654721a1317604938c5befdd46b08254102bdcbb7c87",
+            "config/base.py": "03b4f054c5a2b7784282783994f30fd86f18201d6c5a74239fd44a56ec5cf87c",
+            "config/dgx.py": "eefe864a54ac9fc8cd22639c75391dd112313ef9e21200c4cce7d64dcbdaa7cb",
+            "train_wan2_1_vace.py": "2cd3ca14fa32550100e1dacc94cfce24c9a8648781e3dd9674d1d482cfba31e0",
+            "flow_grpo/diffusers_patch/wan_vace_pipeline_with_logprob.py": "045c86901e104ac5b42a3d4cd65b4850478ceb562779522309dbacba61ee6efc",
+            "flow_grpo/stat_tracking.py": "00a15e78252fa5fc80cd3c8e7a8b125c9861e892548b2a2d3d5319b09b7f8b57",
+            "dataset/generated_img/train.csv": "523292eb5b755de279b0b521eed9fa7370852b052d70a9c589bb079d08e27169"
+          }
+        },
+        "diffusers==0.35.0": {
+          "version": "0.35.0",
+          "clean": true,
+          "files": {
+            "diffusers/pipelines/wan/pipeline_wan_vace.py": "cc88bb991d1ac337cff7620f3fdfef2520d5cb1a227c4124bb8893d58db33b83",
+            "diffusers/models/transformers/transformer_wan_vace.py": "28848b38ba1819194fbacc8b3891338d875c905c459bf69dbfb6fb260ea3a983",
+            "diffusers/models/transformers/transformer_wan.py": "6377bf8f60946747dc7bdcab90beeb6260dd01ace282e964a9e60464463531e7",
+            "diffusers/models/autoencoders/autoencoder_kl_wan.py": "2b4ab9e71a221ecc538d196b8dd3bf312972cc2affee5cc3ae1c09b24ffec571",
+            "diffusers/schedulers/scheduling_unipc_multistep.py": "f0d335d3f3fcb56a54bd71c02401586c3b5c1afb9973463dcb80c1c77950ad24"
+          }
+        }
+      },
+      "settings": {
+        "unset_variables": [
+          "NVIDIA_TF32_OVERRIDE",
+          "TORCH_CUDNN_SDPA_DEPRIORITIZED",
+          "DIFFUSION_ATTENTION_BACKEND",
+          "DIFFUSERS_ATTN_BACKEND",
+          "CUBLAS_WORKSPACE_CONFIG"
+        ],
+        "matmul_allow_tf32": true,
+        "cudnn_allow_tf32": true,
+        "transformer_dtypes": {
+          "torch.float32": 1264
+        },
+        "vae_dtype": "torch.float32",
+        "text_encoder_dtype": "torch.bfloat16",
+        "modules_on_card_bytes": {
+          "transformer": 8615888128,
+          "text_encoder": 11361820672,
+          "vae": 507570124
+        },
+        "condition_dtype": "torch.float32",
+        "hint_scale_dtype": "torch.float32",
+        "hint_scale": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "timestep_dtype": "torch.int64",
+        "timesteps": [
+          999,
+          985,
+          971,
+          956,
+          939,
+          922,
+          904,
+          884,
+          864,
+          841,
+          817,
+          792,
+          764,
+          734,
+          701,
+          666,
+          627,
+          585,
+          538,
+          486,
+          428,
+          363,
+          290,
+          206,
+          111
+        ]
+      },
+      "attention": {
+        "backend": "flash",
+        "query_dtype": "c10::BFloat16",
+        "calls": 180,
+        "compiled_regions": 0
+      },
+      "versions": {
+        "torch": "2.14.0",
+        "diffusers": "0.35.0",
+        "transformers": "4.51.3",
+        "accelerate": "1.8.1"
+      },
+      "commands": [
+        "python -m tools.validation.models.vace_native_pipelines run --arm recipe --round 0 --job $JOB --model $MODEL --out $OUT --recipe $IDENTITY_GRPO",
+        "python -m tools.validation.models.vace_native_pipelines run --arm recipe --round 1 --job $JOB --model $MODEL --out $OUT --recipe $IDENTITY_GRPO",
+        "python -m tools.validation.models.vace_native_pipelines run --arm recipe --round 2 --job $JOB --model $MODEL --out $OUT --recipe $IDENTITY_GRPO"
+      ],
+      "run_ids": [
+        "2982354864574a7d9507d33cbb93713b",
+        "e83d62ac62b347dc9443b6bc2db12e9d",
+        "04339c94a37f4a90b23bfeb2e450e673"
+      ],
+      "memory": {
+        "denoise_peak_allocated_bytes": 21092476928,
+        "denoise_peak_reserved_bytes": 23368564736,
+        "encode_peak_allocated_bytes": 22340291584,
+        "encode_peak_reserved_bytes": 23368564736
+      }
+    },
+    "diffusers": {
+      "sources": {
+        "diffusers==0.43.0": {
+          "version": "0.43.0",
+          "clean": true,
+          "files": {
+            "diffusers/pipelines/wan/pipeline_wan_vace.py": "47f04850214872de3001d6aa4990cc24b784590761471d89836f0ccd69ec3c05",
+            "diffusers/models/transformers/transformer_wan_vace.py": "5819f17abe326ed0857fa983b153aae273befbc0d22e8c70cd78da801ba2e3e9",
+            "diffusers/models/transformers/transformer_wan.py": "4f2fe84590a7a959f62e11292d5dab38307e2ecc3e7154a7b1f1b124b004cf2a",
+            "diffusers/models/autoencoders/autoencoder_kl_wan.py": "c769a689d47deed33b07bc19727185b238f31a978aec5f8301abcc3236222fb7",
+            "diffusers/schedulers/scheduling_unipc_multistep.py": "5bfe1dcf55ebea6dbbf624d3af676b2529b81fbcaf493150d562ec9e1aba3872"
+          }
+        }
+      },
+      "settings": {
+        "unset_variables": [
+          "NVIDIA_TF32_OVERRIDE",
+          "TORCH_CUDNN_SDPA_DEPRIORITIZED",
+          "DIFFUSION_ATTENTION_BACKEND",
+          "DIFFUSERS_ATTN_BACKEND",
+          "CUBLAS_WORKSPACE_CONFIG"
+        ],
+        "matmul_allow_tf32": false,
+        "cudnn_allow_tf32": true,
+        "transformer_dtypes": {
+          "torch.float32": 140,
+          "torch.bfloat16": 1124
+        },
+        "vae_dtype": "torch.float32",
+        "text_encoder_dtype": "torch.bfloat16",
+        "modules_on_card_bytes": {
+          "transformer": 4314567296,
+          "text_encoder": 11361820672,
+          "vae": 507570124
+        },
+        "condition_dtype": "torch.bfloat16",
+        "hint_scale_dtype": "torch.bfloat16",
+        "hint_scale": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "timestep_dtype": "torch.int64",
+        "timesteps": [
+          999,
+          986,
+          971,
+          956,
+          940,
+          923,
+          904,
+          885,
+          864,
+          842,
+          818,
+          792,
+          765,
+          735,
+          702,
+          667,
+          628,
+          586,
+          539,
+          487,
+          429,
+          365,
+          292,
+          208,
+          113
+        ]
+      },
+      "attention": {
+        "backend": "flash",
+        "query_dtype": "c10::BFloat16",
+        "calls": 180,
+        "compiled_regions": 0
+      },
+      "versions": {
+        "torch": "2.14.0",
+        "diffusers": "0.43.0",
+        "transformers": "5.18.0",
+        "accelerate": "1.16.0"
+      },
+      "commands": [
+        "python -m tools.validation.models.vace_native_pipelines run --arm diffusers --round 0 --job $JOB --model $MODEL --out $OUT",
+        "python -m tools.validation.models.vace_native_pipelines run --arm diffusers --round 1 --job $JOB --model $MODEL --out $OUT",
+        "python -m tools.validation.models.vace_native_pipelines run --arm diffusers --round 2 --job $JOB --model $MODEL --out $OUT"
+      ],
+      "run_ids": [
+        "38c1b67e1bef46ff8f1b6b8612a06ed0",
+        "66c6331311cb4a4eaaa7801e45c39e9e",
+        "9d62056831264118b75ffce4562954f6"
+      ],
+      "memory": {
+        "denoise_peak_allocated_bytes": 16740668416,
+        "denoise_peak_reserved_bytes": 18817744896,
+        "encode_peak_allocated_bytes": 18023895552,
+        "encode_peak_reserved_bytes": 18817744896
+      }
+    },
+    "omni": {
+      "sources": {
+        "vllm_omni": {
+          "version": "0.0.0+6039984e",
+          "clean": true,
+          "files": {
+            "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_vace.py": "667418ebb1d417720a4c2e301bae0a3c387c5f250160202235ee5ef424258eae",
+            "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py": "1f7097741598dbec8cf74440befc9a281e1fc9580e0ed74aa4dfb1cf9e345827",
+            "vllm_omni/diffusion/models/wan2_2/wan2_2_vace_transformer.py": "bad3ee2f077e7956bc1f0c85d75336bca2d34569a5467b260f2ac8c98b112b79",
+            "vllm_omni/diffusion/models/wan2_2/wan2_2_transformer.py": "40bee093e1290e90f589a4dc7857d26b34236863b603fde032868f89e5efcfae"
+          }
+        },
+        "diffusers==0.43.0": {
+          "version": "0.43.0",
+          "clean": true,
+          "files": {
+            "diffusers/pipelines/wan/pipeline_wan_vace.py": "47f04850214872de3001d6aa4990cc24b784590761471d89836f0ccd69ec3c05",
+            "diffusers/models/transformers/transformer_wan_vace.py": "5819f17abe326ed0857fa983b153aae273befbc0d22e8c70cd78da801ba2e3e9",
+            "diffusers/models/transformers/transformer_wan.py": "4f2fe84590a7a959f62e11292d5dab38307e2ecc3e7154a7b1f1b124b004cf2a",
+            "diffusers/models/autoencoders/autoencoder_kl_wan.py": "c769a689d47deed33b07bc19727185b238f31a978aec5f8301abcc3236222fb7",
+            "diffusers/schedulers/scheduling_unipc_multistep.py": "5bfe1dcf55ebea6dbbf624d3af676b2529b81fbcaf493150d562ec9e1aba3872"
+          }
+        }
+      },
+      "settings": {
+        "unset_variables": [
+          "NVIDIA_TF32_OVERRIDE",
+          "TORCH_CUDNN_SDPA_DEPRIORITIZED",
+          "DIFFUSION_ATTENTION_BACKEND",
+          "DIFFUSERS_ATTN_BACKEND",
+          "CUBLAS_WORKSPACE_CONFIG"
+        ],
+        "matmul_allow_tf32": false,
+        "cudnn_allow_tf32": true,
+        "transformer_dtypes": {
+          "torch.bfloat16": 1084
+        },
+        "vae_dtype": "torch.bfloat16",
+        "text_encoder_dtype": "torch.bfloat16",
+        "modules_on_card_bytes": {
+          "transformer": 4307944064,
+          "text_encoder": 11361820672,
+          "vae": 253785062
+        },
+        "condition_dtype": "torch.bfloat16",
+        "hint_scale_dtype": "float",
+        "hint_scale": 1.0,
+        "timestep_dtype": "torch.int64",
+        "timesteps": [
+          999,
+          985,
+          971,
+          956,
+          939,
+          922,
+          904,
+          884,
+          864,
+          841,
+          817,
+          792,
+          764,
+          734,
+          701,
+          666,
+          627,
+          585,
+          538,
+          486,
+          428,
+          363,
+          290,
+          206,
+          111
+        ]
+      },
+      "attention": {
+        "backend": "flash",
+        "query_dtype": "c10::BFloat16",
+        "calls": 180,
+        "compiled_regions": 0
+      },
+      "versions": {
+        "torch": "2.14.0",
+        "diffusers": "0.43.0",
+        "transformers": "5.18.0",
+        "accelerate": "1.16.0"
+      },
+      "commands": [
+        "python -m tools.validation.models.vace_native_pipelines run --arm omni --round 0 --job $JOB --model $MODEL --out $OUT",
+        "python -m tools.validation.models.vace_native_pipelines run --arm omni --round 1 --job $JOB --model $MODEL --out $OUT",
+        "python -m tools.validation.models.vace_native_pipelines run --arm omni --round 2 --job $JOB --model $MODEL --out $OUT"
+      ],
+      "run_ids": [
+        "4db6355c65ba425fb30dc1e1b1a07e9e",
+        "6462a2c552b44fbd8921e0303f0871bc",
+        "a21e1169041c44f695be3001cfe5181d"
+      ],
+      "memory": {
+        "denoise_peak_allocated_bytes": 16472694272,
+        "denoise_peak_reserved_bytes": 17639145472,
+        "encode_peak_allocated_bytes": 16946573312,
+        "encode_peak_reserved_bytes": 17639145472
+      }
+    },
+    "omni-compiled": {
+      "sources": {
+        "vllm_omni": {
+          "version": "0.0.0+6039984e",
+          "clean": true,
+          "files": {
+            "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_vace.py": "667418ebb1d417720a4c2e301bae0a3c387c5f250160202235ee5ef424258eae",
+            "vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py": "1f7097741598dbec8cf74440befc9a281e1fc9580e0ed74aa4dfb1cf9e345827",
+            "vllm_omni/diffusion/models/wan2_2/wan2_2_vace_transformer.py": "bad3ee2f077e7956bc1f0c85d75336bca2d34569a5467b260f2ac8c98b112b79",
+            "vllm_omni/diffusion/models/wan2_2/wan2_2_transformer.py": "40bee093e1290e90f589a4dc7857d26b34236863b603fde032868f89e5efcfae"
+          }
+        },
+        "diffusers==0.43.0": {
+          "version": "0.43.0",
+          "clean": true,
+          "files": {
+            "diffusers/pipelines/wan/pipeline_wan_vace.py": "47f04850214872de3001d6aa4990cc24b784590761471d89836f0ccd69ec3c05",
+            "diffusers/models/transformers/transformer_wan_vace.py": "5819f17abe326ed0857fa983b153aae273befbc0d22e8c70cd78da801ba2e3e9",
+            "diffusers/models/transformers/transformer_wan.py": "4f2fe84590a7a959f62e11292d5dab38307e2ecc3e7154a7b1f1b124b004cf2a",
+            "diffusers/models/autoencoders/autoencoder_kl_wan.py": "c769a689d47deed33b07bc19727185b238f31a978aec5f8301abcc3236222fb7",
+            "diffusers/schedulers/scheduling_unipc_multistep.py": "5bfe1dcf55ebea6dbbf624d3af676b2529b81fbcaf493150d562ec9e1aba3872"
+          }
+        }
+      },
+      "settings": {
+        "unset_variables": [
+          "NVIDIA_TF32_OVERRIDE",
+          "TORCH_CUDNN_SDPA_DEPRIORITIZED",
+          "DIFFUSION_ATTENTION_BACKEND",
+          "DIFFUSERS_ATTN_BACKEND",
+          "CUBLAS_WORKSPACE_CONFIG"
+        ],
+        "matmul_allow_tf32": false,
+        "cudnn_allow_tf32": true,
+        "transformer_dtypes": {
+          "torch.bfloat16": 1084
+        },
+        "vae_dtype": "torch.bfloat16",
+        "text_encoder_dtype": "torch.bfloat16",
+        "modules_on_card_bytes": {
+          "transformer": 4307944064,
+          "text_encoder": 11361820672,
+          "vae": 253785062
+        },
+        "condition_dtype": "torch.bfloat16",
+        "hint_scale_dtype": "float",
+        "hint_scale": 1.0,
+        "timestep_dtype": "torch.int64",
+        "timesteps": [
+          999,
+          985,
+          971,
+          956,
+          939,
+          922,
+          904,
+          884,
+          864,
+          841,
+          817,
+          792,
+          764,
+          734,
+          701,
+          666,
+          627,
+          585,
+          538,
+          486,
+          428,
+          363,
+          290,
+          206,
+          111
+        ]
+      },
+      "attention": {
+        "backend": "flash",
+        "query_dtype": "c10::BFloat16",
+        "calls": 180,
+        "compiled_regions": 90
+      },
+      "versions": {
+        "torch": "2.14.0",
+        "diffusers": "0.43.0",
+        "transformers": "5.18.0",
+        "accelerate": "1.16.0"
+      },
+      "commands": [
+        "python -m tools.validation.models.vace_native_pipelines run --arm omni-compiled --round 0 --job $JOB --model $MODEL --out $OUT",
+        "python -m tools.validation.models.vace_native_pipelines run --arm omni-compiled --round 1 --job $JOB --model $MODEL --out $OUT",
+        "python -m tools.validation.models.vace_native_pipelines run --arm omni-compiled --round 2 --job $JOB --model $MODEL --out $OUT"
+      ],
+      "run_ids": [
+        "f344c1613a9a4dc99a8fa36869064b88",
+        "6825de151c9241338b9d3bab8c77e3ad",
+        "9c4c22b96fc24d2cb022a3607ec96f93"
+      ],
+      "memory": {
+        "denoise_peak_allocated_bytes": 16457570816,
+        "denoise_peak_reserved_bytes": 17639145472,
+        "encode_peak_allocated_bytes": 16946573312,
+        "encode_peak_reserved_bytes": 17639145472
+      }
+    }
+  },
+  "timing": {
+    "step": "one CFG pair, wall time in ms, without the scheduler step",
+    "warmup": 5,
+    "repeats": 20,
+    "rounds": 3,
+    "order": [
+      [
+        "recipe",
+        "diffusers",
+        "omni",
+        "omni-compiled"
+      ],
+      [
+        "diffusers",
+        "omni",
+        "omni-compiled",
+        "recipe"
+      ],
+      [
+        "omni",
+        "omni-compiled",
+        "recipe",
+        "diffusers"
+      ]
+    ],
+    "median_ms": {
+      "recipe": 263.79647571593523,
+      "diffusers": 232.65000991523266,
+      "omni": 174.13269076496363,
+      "omni-compiled": 165.96040688455105
+    },
+    "round_median_ms": {
+      "recipe": [
+        263.84540647268295,
+        263.83158238604665,
+        263.61104240641
+      ],
+      "diffusers": [
+        238.73483389616013,
+        232.6526390388608,
+        232.4766949750483
+      ],
+      "omni": [
+        196.0870628245175,
+        174.15021918714046,
+        174.0308441221714
+      ],
+      "omni-compiled": [
+        165.9750286489725,
+        165.91702494770288,
+        165.97612341865897
+      ]
+    },
+    "ratio_to_diffusers_by_round": {
+      "recipe": [
+        1.1051818545568632,
+        1.1340149996836182,
+        1.1339245959028423
+      ],
+      "diffusers": [
+        1.0,
+        1.0,
+        1.0
+      ],
+      "omni": [
+        0.8213592445826625,
+        0.7485417741513413,
+        0.7485947963121642
+      ],
+      "omni-compiled": [
+        0.69522752897118,
+        0.7131534189044345,
+        0.7139473633538759
+      ]
+    },
+    "pair_ms": {
+      "recipe": [
+        [
+          301.08245834708214,
+          278.17655727267265,
+          270.7353560253978,
+          269.5117872208357,
+          269.65818740427494,
+          269.6457551792264,
+          269.85445618629456,
+          264.8766338825226,
+          263.7872314080596,
+          263.84024508297443,
+          263.7157700955868,
+          263.79723008722067,
+          263.78884818404913,
+          263.8773759827018,
+          263.97592667490244,
+          263.84295616298914,
+          263.85554298758507,
+          263.74708116054535,
+          263.7957213446498,
+          263.93912453204393,
+          263.7936109676957,
+          263.92128970474005,
+          263.84785678237677,
+          263.90100084245205,
+          263.79279512912035
+        ],
+        [
+          300.2789728343487,
+          277.7341837063432,
+          272.4948674440384,
+          266.24093670397997,
+          269.7051456198096,
+          269.70513723790646,
+          267.62334257364273,
+          263.77022452652454,
+          263.76422587782145,
+          263.8535862788558,
+          263.86150997132063,
+          263.85653391480446,
+          263.75424582511187,
+          263.7452036142349,
+          263.81459552794695,
+          263.8649456202984,
+          263.76661844551563,
+          263.8473752886057,
+          263.84598203003407,
+          263.83222453296185,
+          263.7722594663501,
+          263.85091431438923,
+          263.7813715264201,
+          263.76133505254984,
+          263.83094023913145
+        ],
+        [
+          301.89082585275173,
+          272.7998588234186,
+          269.7311816737056,
+          270.2881172299385,
+          269.73301637917757,
+          269.6794467046857,
+          269.693817012012,
+          269.61108203977346,
+          269.6176264435053,
+          264.14894592016935,
+          263.58915492892265,
+          263.5664753615856,
+          263.6072551831603,
+          263.6307841166854,
+          263.6046074330807,
+          263.633506372571,
+          263.61182890832424,
+          263.59904650598764,
+          263.60963843762875,
+          263.6944493278861,
+          263.5722020640969,
+          263.64834886044264,
+          263.5294049978256,
+          263.6102559044957,
+          263.5678593069315
+        ]
+      ],
+      "diffusers": [
+        [
+          257.88373593240976,
+          275.44225938618183,
+          331.78193867206573,
+          248.85043688118458,
+          398.83220195770264,
+          350.4536049440503,
+          237.10583988577127,
+          232.63100441545248,
+          232.6929559931159,
+          292.0567113906145,
+          300.6997061893344,
+          295.9864716976881,
+          232.74008836597204,
+          232.6491568237543,
+          232.68384207040071,
+          395.513447932899,
+          398.12637493014336,
+          235.1165935397148,
+          232.742577791214,
+          232.6579336076975,
+          292.8579105064273,
+          267.7523149177432,
+          240.36382790654898,
+          339.6033067256212,
+          233.85042697191238
+        ],
+        [
+          262.34804559499025,
+          242.0529993250966,
+          238.04170452058315,
+          238.76522947102785,
+          237.35495004802942,
+          237.34856210649014,
+          233.3604982122779,
+          232.55958408117294,
+          236.626367084682,
+          232.65665862709284,
+          232.65432193875313,
+          232.58722946047783,
+          233.07170439511538,
+          232.5603859499097,
+          232.6282048597932,
+          232.60778654366732,
+          232.650863006711,
+          232.67743736505508,
+          232.6438231393695,
+          232.6352223753929,
+          232.65095613896847,
+          232.68421180546284,
+          232.64334816485643,
+          232.6756687834859,
+          232.6785670593381
+        ],
+        [
+          257.6484698802233,
+          238.75507153570652,
+          237.25042212754488,
+          234.03028212487698,
+          232.44577832520008,
+          232.42676816880703,
+          232.5129108503461,
+          232.43320919573307,
+          232.48102888464928,
+          232.50685818493366,
+          232.42141492664814,
+          232.4673319235444,
+          232.47342091053724,
+          232.49597940593958,
+          232.4346024543047,
+          232.47996903955936,
+          232.45526663959026,
+          232.49834775924683,
+          232.46547114104033,
+          232.4937991797924,
+          232.42850042879581,
+          232.481281273067,
+          232.4862852692604,
+          232.47340321540833,
+          232.57687594741583
+        ]
+      ],
+      "omni": [
+        [
+          418.2620979845524,
+          255.90145774185658,
+          175.08577276021242,
+          179.08635642379522,
+          263.7100676074624,
+          175.30180979520082,
+          174.1643212735653,
+          234.0877903625369,
+          207.99069665372372,
+          174.13883935660124,
+          213.52035831660032,
+          347.30608481913805,
+          174.3086352944374,
+          174.33494422584772,
+          199.38741344958544,
+          333.8067699223757,
+          174.12807140499353,
+          174.1625741124153,
+          261.33973244577646,
+          228.91110554337502,
+          174.10756088793278,
+          192.78671219944954,
+          413.27098570764065,
+          312.73030303418636,
+          174.13291800767183
+        ],
+        [
+          401.2337550520897,
+          177.20934003591537,
+          174.82922412455082,
+          176.17589328438044,
+          174.10665564239025,
+          174.1083124652505,
+          174.30040147155523,
+          174.11642894148827,
+          174.12187904119492,
+          174.15234073996544,
+          174.17704686522484,
+          174.12940692156553,
+          174.13246352225542,
+          174.17921498417854,
+          174.18746184557676,
+          174.1765271872282,
+          174.12623018026352,
+          174.1480976343155,
+          174.13021437823772,
+          174.16705656796694,
+          174.14027824997902,
+          174.11255463957787,
+          174.1753537207842,
+          174.16457924991846,
+          174.1792606189847
+        ],
+        [
+          407.3014911264181,
+          178.4431803971529,
+          175.36513227969408,
+          177.13376600295305,
+          174.03562646359205,
+          173.99832606315613,
+          174.07257575541735,
+          174.08144567161798,
+          174.05303288251162,
+          174.0277875214815,
+          174.00411143898964,
+          174.00065530091524,
+          174.07576646655798,
+          174.0709338337183,
+          174.05274417251348,
+          174.02096558362246,
+          174.03316125273705,
+          173.9893201738596,
+          174.01719093322754,
+          174.0483194589615,
+          174.02852699160576,
+          174.02719240635633,
+          174.0710875019431,
+          174.06558245420456,
+          173.98588173091412
+        ]
+      ],
+      "omni-compiled": [
+        [
+          13318.017692305148,
+          169.42891106009483,
+          165.97362607717514,
+          168.84238831698895,
+          165.97504448145628,
+          166.0824492573738,
+          165.92035442590714,
+          165.94046261161566,
+          165.98821990191936,
+          165.93747772276402,
+          165.96100386232138,
+          165.92306643724442,
+          165.9269817173481,
+          166.00231733173132,
+          165.94936791807413,
+          165.95228388905525,
+          165.96250794827938,
+          165.97216948866844,
+          166.0887999460101,
+          166.00234434008598,
+          165.99714569747448,
+          165.99031165242195,
+          165.97788780927658,
+          165.97930528223515,
+          165.983896702528
+        ],
+        [
+          12259.053204208612,
+          170.06825283169746,
+          165.89759569615126,
+          167.3075258731842,
+          165.85988458245993,
+          165.86109064519405,
+          165.86392652243376,
+          165.8935546875,
+          165.89304897934198,
+          165.92679638415575,
+          165.87403416633606,
+          165.93363415449858,
+          165.8593164756894,
+          165.91637209057808,
+          165.90898483991623,
+          165.9176778048277,
+          165.93930311501026,
+          165.93078523874283,
+          165.88180977851152,
+          165.9299759194255,
+          165.9689899533987,
+          165.93620274215937,
+          165.94935208559036,
+          165.92845041304827,
+          165.89258797466755
+        ],
+        [
+          12942.141490988433,
+          169.5557264611125,
+          193.31982359290123,
+          170.31757161021233,
+          166.00078158080578,
+          165.96849542111158,
+          165.94823263585567,
+          165.94157181680202,
+          165.9814463928342,
+          165.9686667844653,
+          165.97692389041185,
+          165.96453450620174,
+          165.95543641597033,
+          165.97384307533503,
+          165.9703440964222,
+          165.95980990678072,
+          165.9753229469061,
+          166.06588382273912,
+          166.00783448666334,
+          166.044763289392,
+          165.9933626651764,
+          166.00154154002666,
+          166.01415164768696,
+          165.98673444241285,
+          166.0094540566206
+        ]
+      ]
+    },
+    "load_average": {
+      "recipe": [
+        [
+          25.84033203125,
+          23.86572265625
+        ],
+        [
+          16.0888671875,
+          14.6845703125
+        ],
+        [
+          43.19091796875,
+          40.61279296875
+        ]
+      ],
+      "diffusers": [
+        [
+          19.26220703125,
+          18.19970703125
+        ],
+        [
+          8.41357421875,
+          8.0419921875
+        ],
+        [
+          24.92919921875,
+          23.5732421875
+        ]
+      ],
+      "omni": [
+        [
+          13.16064453125,
+          25.3564453125
+        ],
+        [
+          7.822265625,
+          7.91064453125
+        ],
+        [
+          36.33935546875,
+          38.07421875
+        ]
+      ],
+      "omni-compiled": [
+        [
+          19.90234375,
+          18.74169921875
+        ],
+        [
+          42.5126953125,
+          34.89208984375
+        ],
+        [
+          24.0,
+          28.8564453125
+        ]
+      ]
+    }
+  },
+  "condition_difference": {
+    "diffusers_vs_recipe": {
+      "kept": {
+        "max_abs": 0.0,
+        "relative_l2": 0.0,
+        "unequal_values": 0,
+        "values": 274560
+      },
+      "changed": {
+        "max_abs": 0.0,
+        "relative_l2": 0.0,
+        "unequal_values": 0,
+        "values": 274560
+      },
+      "mask": {
+        "max_abs": 0.0,
+        "relative_l2": 0.0,
+        "unequal_values": 0,
+        "values": 1098240
+      },
+      "kept_reference_frame_0": {
+        "max_abs": 0.0,
+        "relative_l2": 0.0,
+        "unequal_values": 0,
+        "values": 24960
+      },
+      "kept_reference_frame_1": {
+        "max_abs": 0.0,
+        "relative_l2": 0.0,
+        "unequal_values": 0,
+        "values": 24960
+      }
+    },
+    "omni_vs_recipe": {
+      "kept": {
+        "max_abs": 0.0390625,
+        "relative_l2": 0.007048048101452933,
+        "unequal_values": 205476,
+        "values": 274560
+      },
+      "changed": {
+        "max_abs": 0.0390625,
+        "relative_l2": 0.007219604140048338,
+        "unequal_values": 173368,
+        "values": 274560
+      },
+      "mask": {
+        "max_abs": 0.0,
+        "relative_l2": 0.0,
+        "unequal_values": 0,
+        "values": 1098240
+      },
+      "kept_reference_frame_0": {
+        "max_abs": 0.0234375,
+        "relative_l2": 0.004866837841256794,
+        "unequal_values": 15983,
+        "values": 24960
+      },
+      "kept_reference_frame_1": {
+        "max_abs": 0.03125,
+        "relative_l2": 0.005026628230911223,
+        "unequal_values": 16125,
+        "values": 24960
+      }
+    },
+    "omni-compiled_vs_recipe": {
+      "kept": {
+        "max_abs": 0.0390625,
+        "relative_l2": 0.007048048101452933,
+        "unequal_values": 205476,
+        "values": 274560
+      },
+      "changed": {
+        "max_abs": 0.0390625,
+        "relative_l2": 0.007219604140048338,
+        "unequal_values": 173368,
+        "values": 274560
+      },
+      "mask": {
+        "max_abs": 0.0,
+        "relative_l2": 0.0,
+        "unequal_values": 0,
+        "values": 1098240
+      },
+      "kept_reference_frame_0": {
+        "max_abs": 0.0234375,
+        "relative_l2": 0.004866837841256794,
+        "unequal_values": 15983,
+        "values": 24960
+      },
+      "kept_reference_frame_1": {
+        "max_abs": 0.03125,
+        "relative_l2": 0.005026628230911223,
+        "unequal_values": 16125,
+        "values": 24960
+      }
+    }
+  },
+  "condition_repeat": {
+    "recipe": {
+      "sha256": [
+        "05ec4cca738df9982e29def85e748a17ba038ea9130b4ccee1126adf45c98fe0",
+        "05ec4cca738df9982e29def85e748a17ba038ea9130b4ccee1126adf45c98fe0",
+        "05ec4cca738df9982e29def85e748a17ba038ea9130b4ccee1126adf45c98fe0"
+      ],
+      "max_abs": 0.0
+    },
+    "diffusers": {
+      "sha256": [
+        "1829d1d038358888427b8d0d69dc298ad4b2216e1542f641e52d247981ec9a17",
+        "1829d1d038358888427b8d0d69dc298ad4b2216e1542f641e52d247981ec9a17",
+        "1829d1d038358888427b8d0d69dc298ad4b2216e1542f641e52d247981ec9a17"
+      ],
+      "max_abs": 0.0
+    },
+    "omni": {
+      "sha256": [
+        "f3c49e9d584972d480ad35545a1db85c422ad317543fdb6d24a6ad037deaff93",
+        "f3c49e9d584972d480ad35545a1db85c422ad317543fdb6d24a6ad037deaff93",
+        "f3c49e9d584972d480ad35545a1db85c422ad317543fdb6d24a6ad037deaff93"
+      ],
+      "max_abs": 0.0
+    },
+    "omni-compiled": {
+      "sha256": [
+        "f3c49e9d584972d480ad35545a1db85c422ad317543fdb6d24a6ad037deaff93",
+        "f3c49e9d584972d480ad35545a1db85c422ad317543fdb6d24a6ad037deaff93",
+        "f3c49e9d584972d480ad35545a1db85c422ad317543fdb6d24a6ad037deaff93"
+      ],
+      "max_abs": 0.0
+    }
+  }
+}
