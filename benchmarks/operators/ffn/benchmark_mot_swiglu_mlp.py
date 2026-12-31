@@ -4,8 +4,10 @@
 
 import argparse
 import statistics
+import sys
 import time
 from collections.abc import Callable
+from contextlib import redirect_stdout
 
 import torch
 from torch import Tensor
@@ -76,7 +78,9 @@ def _benchmark(
             torch.autograd.grad(y, (operands[0], *weights[2:]), dy)
 
         for phase, step in (("forward", forward), ("forward+backward", train)):
-            ms, mib = _measure(step, warmup, repeats)
+            # det_gemm prints its first-use route. Keep it out of the CSV rows.
+            with redirect_stdout(sys.stderr):
+                ms, mib = _measure(step, warmup, repeats)
             print(
                 f"{label},{workload},{t_und},{t_gen},{phase},{ms:.4f},{mib:.2f}",
                 flush=True,
