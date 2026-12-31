@@ -17,7 +17,7 @@
 /rl_engine/runtime/registry.py @Flink-ddd @inaniloquentee @KJLdefeated @ryankert01
 /rl_engine/ops/sampling/api.py @Flink-ddd @inaniloquentee @KJLdefeated @ryankert01
 /rl_engine/kernels/ops/cuda/ @Flink-ddd @inaniloquentee @KJLdefeated @ryankert01
-/rl_engine/backends/cuda/ @Flink-ddd @inaniloquentee @KJLdefeated @ryankert01
+/rl_engine/backends/cuda/ @Flink-ddd @inaniloquentee @KJLdefeated @ryankert01 @Jungle430
 /rl_engine/kernels/ops/cuda/attention/ @Flink-ddd @EthanZero2Hero @KJLdefeated @ryankert01
 /rl_engine/backends/cuda/attention/ @Flink-ddd @EthanZero2Hero @KJLdefeated @ryankert01
 /rl_engine/kernels/ops/cuda/loss/ @Flink-ddd @inaniloquentee @KJLdefeated @ryankert01
@@ -40,7 +40,8 @@
 /csrc/cuda/utils/ @Flink-ddd @bitborne @KJLdefeated @ryankert01
 
 # Rollout, training, and RL examples.
-/rl_engine/models/wrappers.py @inaniloquentee @Flink-ddd
+/rl_engine/models/ @Flink-ddd @inaniloquentee @Jungle430
+/rl_engine/models/wrappers.py @inaniloquentee @Flink-ddd @Jungle430
 /examples/ @inaniloquentee @Flink-ddd
 /examples/post_training/grpo_single_gpu.py @inaniloquentee @Flink-ddd
 
