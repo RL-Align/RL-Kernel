@@ -2,18 +2,25 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Deterministic Engram host-table ownership and sharding for Hy4.1-flash (RFC #1408 row 30b).
 
-Complements row 30a (EP2..32 routed MoE experts, PR #1474) by defining:
+Complements row 30a (EP2..32 routed MoE experts, PR #1474) and builds on row 18a
+(prime-hash bucket IDs matching Transformers #50903 / PR #1503) by defining:
 - ``EngramOwnershipPlan`` supporting both ``table_sharded`` (cleanly handling
   ``world_size`` in ``{1, 2, 4, 8, 16, 32}`` including empty ranks when
   ``world_size > 16``) and ``vocab_row_sharded`` (disjoint contiguous
   ``[row_start, row_end)`` spans across all ranks).
 - Fail-closed plan validation rejecting missing owners, row gaps, duplicate
-  or overlapping slots, invalid 1-based layer IDs, and non-prime moduli.
+  or overlapping slots, invalid 1-based layer IDs, non-prime moduli, and
+  mismatched ``prime_vocab_sizes`` lengths.
+- Cross-rank canonical plan digest validation (``validate_engram_ownership_group``)
+  executed once at setup so conflicting plans across ranks fail closed together.
 - ``FrozenHostEngramStore`` enforcing frozen CPU-offloaded tables (pinned host
-  memory + non-blocking H2D transfer when CUDA is available) and SHA-256 digests.
-- Deterministic prime-hash bigram/trigram lookup with packed-sequence boundary
-  reset, chunked lookback preservation, strict canonical ``(token, order, head)``
-  fan-in, and ``ple_mask`` zeroing via ``hy41_engram_canonical_fanin_triton``.
+  memory + compact H2D transfer when CUDA is available) and uniform OOB-to-zero
+  bucket ID handling (``id < 0`` or ``id >= prime_vocab_size``) across both
+  ``table_sharded`` and ``vocab_row_sharded`` modes.
+- Compact owned-row collective communication (``dist.all_to_all_single``) and
+  unique-owner direct scatter fan-in (``hy41_engram_canonical_fanin``) with zero
+  shard summation (preserving ``-0.0`` bit-for-bit) and strict ``ple_mask``
+  zeroing.
 """
 
 from __future__ import annotations
@@ -28,8 +35,7 @@ from torch import Tensor
 
 from rl_engine.backends.shared.triton.hy41_flash.engram_owner import (
     _TRITON_AVAILABLE,
-    hy41_engram_canonical_fanin_triton,
-    hy41_engram_canonical_shard_sum_triton,
+    hy41_engram_canonical_scatter_fanin_triton,
 )
 
 CONTRACT = "hy41-engram-host-table-owner-v1"
@@ -39,6 +45,12 @@ HY41_ENGRAM_HEADS_PER_ORDER = 8
 HY41_ENGRAM_HEAD_DIM = 96
 HY41_ENGRAM_ORDER_DIM = 768
 SUPPORTED_OWNERSHIP_MODES: tuple[str, ...] = ("table_sharded", "vocab_row_sharded")
+_INTEGER_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+
+
+def _require_int_tensor(t: Tensor, name: str) -> None:
+    if t.dtype not in _INTEGER_DTYPES:
+        raise TypeError(f"{name} must have an integer dtype, got {t.dtype}.")
 
 
 def _is_prime(n: int) -> bool:
@@ -86,8 +98,40 @@ class EngramOwnershipPlan:
     num_orders: int = len(HY41_ENGRAM_ORDERS)
     heads_per_order: int = HY41_ENGRAM_HEADS_PER_ORDER
 
+    @property
+    def num_slots(self) -> int:
+        return self.num_orders * self.heads_per_order
+
     def shards_for_rank(self, rank: int) -> tuple[EngramShardSpec, ...]:
         return tuple(s for s in self.shards if s.owner_rank == rank)
+
+    def plan_digest(self) -> str:
+        """Return a canonical SHA-256 hex digest identifying this ownership plan."""
+        h = hashlib.sha256()
+        h.update(
+            f"{CONTRACT}|L={self.layer_id_1based}|ws={self.world_size}|mode={self.mode}|"
+            f"orders={self.num_orders}|hpo={self.heads_per_order}|"
+            f"primes={self.prime_vocab_sizes}".encode()
+        )
+        canonical_shards = sorted(
+            self.shards,
+            key=lambda s: (
+                s.layer_id_1based,
+                s.ngram_order,
+                s.head_id,
+                s.shard_id,
+                s.owner_rank,
+                s.row_start,
+                s.row_end,
+                s.prime_vocab_size,
+            ),
+        )
+        for s in canonical_shards:
+            h.update(
+                f"|{s.layer_id_1based},{s.ngram_order},{s.head_id},{s.shard_id},"
+                f"{s.owner_rank},{s.row_start},{s.row_end},{s.prime_vocab_size}".encode()
+            )
+        return h.hexdigest()
 
 
 def build_engram_ownership_plan(
@@ -103,9 +147,14 @@ def build_engram_ownership_plan(
         raise ValueError(f"Unsupported mode {mode!r}; expected {SUPPORTED_OWNERSHIP_MODES}.")
     if world_size <= 0:
         raise ValueError(f"world_size must be positive, got {world_size}.")
+    if heads_per_order <= 0:
+        raise ValueError(f"heads_per_order must be positive, got {heads_per_order}.")
     num_tables = len(HY41_ENGRAM_ORDERS) * heads_per_order
     if len(prime_vocab_sizes) != num_tables:
-        raise ValueError(f"Expected {num_tables} prime_vocab_sizes, got {len(prime_vocab_sizes)}.")
+        raise ValueError(
+            f"[invalid_prime_vocab_sizes] Expected {num_tables} prime_vocab_sizes, "
+            f"got {len(prime_vocab_sizes)}."
+        )
     primes = tuple(int(p) for p in prime_vocab_sizes)
     shards: list[EngramShardSpec] = []
     idx = 0
@@ -173,12 +222,27 @@ def validate_engram_ownership_plan(plan: EngramOwnershipPlan) -> None:
         )
     if plan.world_size <= 0:
         raise ValueError(f"[invalid_world_size] world_size={plan.world_size} must be positive.")
+    if plan.num_orders != len(HY41_ENGRAM_ORDERS):
+        raise ValueError(
+            f"[invalid_num_orders] num_orders={plan.num_orders} != expected "
+            f"{len(HY41_ENGRAM_ORDERS)}."
+        )
+    if plan.heads_per_order <= 0:
+        raise ValueError(
+            f"[invalid_heads_per_order] heads_per_order={plan.heads_per_order} must be positive."
+        )
+    expected_num_tables = plan.num_orders * plan.heads_per_order
+    if len(plan.prime_vocab_sizes) != expected_num_tables:
+        raise ValueError(
+            f"[invalid_prime_vocab_sizes] Expected {expected_num_tables} prime_vocab_sizes, "
+            f"got {len(plan.prime_vocab_sizes)}."
+        )
 
     expected_tables: dict[tuple[int, int, int], int] = {}
     idx = 0
     for order in HY41_ENGRAM_ORDERS:
         for head_id in range(plan.heads_per_order):
-            vocab = plan.prime_vocab_sizes[idx]
+            vocab = int(plan.prime_vocab_sizes[idx])
             if not _is_prime(vocab):
                 raise ValueError(
                     f"[invalid_engram_prime] Table (L{plan.layer_id_1based}, n={order}, "
@@ -240,91 +304,87 @@ def validate_engram_ownership_plan(plan: EngramOwnershipPlan) -> None:
             )
 
 
-def compute_hy41_ngram_hash_ids(
-    input_ids: Tensor,
+def validate_engram_ownership_group(
+    store_or_plan: FrozenHostEngramStore | EngramOwnershipPlan,
+    group: dist.ProcessGroup,
     *,
-    layer_id_1based: int,
-    prime_vocab_sizes: Sequence[int],
-    cu_seqlens: Tensor | None = None,
-    lookback_tokens: Tensor | None = None,
-    pad_token_id: int = 0,
-    heads_per_order: int = HY41_ENGRAM_HEADS_PER_ORDER,
-) -> Tensor:
-    """Compute deterministic 8-head bigram/trigram multiplicative-XOR prime hashes.
+    rank: int | None = None,
+) -> str:
+    """Compare the canonical plan digest across all ranks in ``group`` once at setup.
 
-    Returns int64 hash IDs of shape ``[T, 2 * heads_per_order]`` on CPU.
-    History resets strictly at each packed sequence boundary in ``cu_seqlens``,
-    and preserves ``lookback_tokens`` (up to 2 preceding tokens) across chunks.
+    Every rank gathers every peer's digest and metadata before checking, so either
+    all ranks return the agreed digest or all ranks raise the exact same
+    ``ValueError`` (preventing silent missing-owner / duplicate-slot corruption
+    and collective hangs).
     """
-    if layer_id_1based not in HY41_ENGRAM_LAYER_IDS_1BASED:
-        raise ValueError(
-            f"[invalid_engram_layer] layer_id_1based={layer_id_1based} must be in "
-            f"{HY41_ENGRAM_LAYER_IDS_1BASED}."
-        )
-    num_tables = len(HY41_ENGRAM_ORDERS) * heads_per_order
-    if len(prime_vocab_sizes) != num_tables:
-        raise ValueError(f"Expected {num_tables} prime_vocab_sizes, got {len(prime_vocab_sizes)}.")
-    ids = input_ids.detach().to(device="cpu", dtype=torch.int64).contiguous()
-    if ids.ndim != 1:
-        raise ValueError(f"input_ids must be 1D [T], got {tuple(ids.shape)}.")
-    T = ids.shape[0]
-    out = torch.empty((T, num_tables), dtype=torch.int64, device="cpu")
-    if T == 0:
-        return out
-
-    # Build previous-1 and previous-2 token arrays with boundary resets.
-    prev1 = torch.full((T,), int(pad_token_id), dtype=torch.int64)
-    prev2 = torch.full((T,), int(pad_token_id), dtype=torch.int64)
-
-    if cu_seqlens is not None:
-        if lookback_tokens is not None:
-            raise ValueError("lookback_tokens is only supported for single-sequence chunks.")
-        bounds = cu_seqlens.detach().to(device="cpu", dtype=torch.int64).tolist()
-        if len(bounds) < 2 or bounds[0] != 0 or bounds[-1] != T:
-            raise ValueError(f"Invalid cu_seqlens {bounds} for T={T}.")
-        for s0, s1 in zip(bounds[:-1], bounds[1:], strict=False):
-            if s1 < s0:
-                raise ValueError(f"Non-monotonic cu_seqlens {bounds}.")
-            if s1 - s0 >= 2:
-                prev1[s0 + 1 : s1] = ids[s0 : s1 - 1]
-            if s1 - s0 >= 3:
-                prev2[s0 + 2 : s1] = ids[s0 : s1 - 2]
+    if isinstance(store_or_plan, FrozenHostEngramStore):
+        plan = store_or_plan.plan
+        declared_rank: int | None = store_or_plan.rank
     else:
-        lb = (
-            lookback_tokens.detach().to(device="cpu", dtype=torch.int64).tolist()
-            if lookback_tokens is not None
-            else []
+        plan = store_or_plan
+        declared_rank = rank
+
+    ws = dist.get_world_size(group)
+    actual_rank = dist.get_rank(group)
+    local_err: str | None = None
+    try:
+        validate_engram_ownership_plan(plan)
+        digest = plan.plan_digest()
+    except ValueError as exc:
+        local_err = str(exc)
+        digest = ""
+
+    payload = {
+        "actual_rank": actual_rank,
+        "declared_rank": declared_rank,
+        "plan_world_size": plan.world_size,
+        "mode": plan.mode,
+        "layer_id_1based": plan.layer_id_1based,
+        "digest": digest,
+        "local_err": local_err,
+    }
+    gathered: list[dict[str, object] | None] = [None] * ws
+    dist.all_gather_object(gathered, payload, group=group)
+
+    entries = [entry for entry in gathered if entry is not None]
+    for entry in entries:
+        if entry["local_err"] is not None:
+            raise ValueError(
+                f"[plan_mismatch] Rank {entry['actual_rank']} has invalid plan: "
+                f"{entry['local_err']}"
+            )
+    bad_ws = [
+        (entry["actual_rank"], entry["plan_world_size"])
+        for entry in entries
+        if entry["plan_world_size"] != ws
+    ]
+    if bad_ws:
+        raise ValueError(
+            f"[invalid_world_size] Ranks have plan world_size != group size {ws}: {bad_ws}."
         )
-        if len(lb) > 2:
-            raise ValueError(f"lookback_tokens must have length <= 2, got {len(lb)}.")
-        p1_init = lb[-1] if len(lb) >= 1 else int(pad_token_id)
-        p2_init = lb[-2] if len(lb) >= 2 else int(pad_token_id)
-        prev1[0] = p1_init
-        prev2[0] = p2_init
-        if T >= 2:
-            prev1[1:] = ids[:-1]
-            prev2[1] = p1_init
-        if T >= 3:
-            prev2[2:] = ids[:-2]
-
-    # Deterministic odd multiplicative-XOR constants seeded by 1-based layer ID.
-    m0 = 1315423911 + layer_id_1based * 2654435761
-    m1 = 2246822519 + layer_id_1based * 3266489917
-    m2 = 668265263 + layer_id_1based * 1597334677
-    mask63 = (1 << 63) - 1
-
-    col = 0
-    for order in HY41_ENGRAM_ORDERS:
-        for h in range(heads_per_order):
-            prime = int(prime_vocab_sizes[col])
-            hm = 1000003 * (h + 1) + 97 * order
-            if order == 2:
-                raw = ((ids * (m0 + hm)) ^ (prev1 * (m1 + hm))) & mask63
-            else:
-                raw = ((ids * (m0 + hm)) ^ (prev1 * (m1 + hm)) ^ (prev2 * (m2 + hm))) & mask63
-            out[:, col] = raw % prime
-            col += 1
-    return out
+    bad_rank = [
+        (entry["actual_rank"], entry["declared_rank"])
+        for entry in entries
+        if entry["declared_rank"] is not None and entry["declared_rank"] != entry["actual_rank"]
+    ]
+    if bad_rank:
+        raise ValueError(
+            f"[rank_mismatch] Store rank does not match process-group rank: {bad_rank}."
+        )
+    ref_digest = str(entries[0]["digest"])
+    if any(str(entry["digest"]) != ref_digest for entry in entries[1:]):
+        summary = [
+            (
+                f"r{entry['actual_rank']}(mode={entry['mode']},"
+                f"L={entry['layer_id_1based']},digest={str(entry['digest'])[:12]})"
+            )
+            for entry in entries
+        ]
+        raise ValueError(
+            "[plan_mismatch] Conflicting EngramOwnershipPlan across ranks in group "
+            f"(missing-owner / duplicate-slot conflict): {', '.join(summary)}."
+        )
+    return ref_digest
 
 
 class FrozenHostEngramStore:
@@ -337,6 +397,7 @@ class FrozenHostEngramStore:
         local_tables: Mapping[tuple[tuple[int, int, int], int], Tensor],
         *,
         pin_memory: bool = False,
+        group: dist.ProcessGroup | None = None,
     ) -> None:
         validate_engram_ownership_plan(plan)
         if rank < 0 or rank >= plan.world_size:
@@ -346,6 +407,7 @@ class FrozenHostEngramStore:
         self.owned_shards = plan.shards_for_rank(rank)
         self.pin_memory = bool(pin_memory and torch.cuda.is_available())
         self._tables: dict[tuple[tuple[int, int, int], int], Tensor] = {}
+        self._verified_groups: list[dist.ProcessGroup] = []
 
         expected_keys = {(s.table_key, s.shard_id): s for s in self.owned_shards}
         if set(local_tables.keys()) != set(expected_keys.keys()):
@@ -375,9 +437,20 @@ class FrozenHostEngramStore:
                 stored = stored.pin_memory()
             self._tables[sk] = stored
 
+        if group is not None:
+            self.verify_group_plan(group)
+
     @property
     def is_empty(self) -> bool:
         return len(self.owned_shards) == 0
+
+    def verify_group_plan(self, group: dist.ProcessGroup) -> str:
+        """Validate this store's plan digest across ``group`` (cached per group)."""
+        if any(g is group for g in self._verified_groups):
+            return self.plan.plan_digest()
+        digest = validate_engram_ownership_group(self, group)
+        self._verified_groups.append(group)
+        return digest
 
     def head_dim(self) -> int | None:
         if not self._tables:
@@ -392,6 +465,83 @@ class FrozenHostEngramStore:
             h.update(t.contiguous().view(torch.uint8).numpy().tobytes())
         return h.hexdigest()
 
+    def lookup_local_compact(
+        self,
+        hash_ids: Tensor,
+        *,
+        device: torch.device | str = "cpu",
+        head_dim: int = HY41_ENGRAM_HEAD_DIM,
+        dtype: torch.dtype = torch.float32,
+    ) -> tuple[Tensor, Tensor]:
+        """Lookup only this rank's owned ``(token, slot)`` rows as compact ``(flat_idx, vals)``.
+
+        Out-of-range bucket IDs (``id < 0`` such as the vLLM ``-1`` sentinel, or
+        ``id >= prime_vocab_size``) are uniformly ignored in both ``table_sharded``
+        and ``vocab_row_sharded`` modes so they resolve deterministically to zeros
+        without raising ``IndexError``.
+
+        Returns ``(flat_indices, values)`` on ``device`` with shapes ``[M]``
+        (``int64``) and ``[M, head_dim]`` (``dtype``), where ``flat_idx = tok * num_slots + slot``
+        and ``M <= T * num_slots``.
+        """
+        _require_int_tensor(hash_ids, "hash_ids")
+        num_slots = self.plan.num_slots
+        if hash_ids.ndim != 2 or hash_ids.shape[1] != num_slots:
+            raise ValueError(f"hash_ids must be 2-D [T, {num_slots}], got {tuple(hash_ids.shape)}.")
+        num_tokens = int(hash_ids.shape[0])
+        target_dev = torch.device(device)
+        if num_tokens == 0 or not self.owned_shards:
+            return (
+                torch.empty((0,), dtype=torch.int64, device=target_dev),
+                torch.empty((0, head_dim), dtype=dtype, device=target_dev),
+            )
+
+        ids_cpu = hash_ids.detach().to(device="cpu", dtype=torch.int64)
+        idx_chunks: list[Tensor] = []
+        val_chunks: list[Tensor] = []
+        for spec in self.owned_shards:
+            slot_idx = (spec.ngram_order - HY41_ENGRAM_ORDERS[0]) * self.plan.heads_per_order + (
+                spec.head_id
+            )
+            tbl = self._tables[(spec.table_key, spec.shard_id)]
+            if tbl.shape[1] != head_dim:
+                raise ValueError(
+                    f"[engram_shape_mismatch] Table {spec.table_key}#{spec.shard_id} has "
+                    f"head_dim={tbl.shape[1]} != requested {head_dim}."
+                )
+            slot_ids = ids_cpu[:, slot_idx]
+            owned_mask = (slot_ids >= spec.row_start) & (slot_ids < spec.row_end)
+            if bool(owned_mask.all()):
+                tok_indices = torch.arange(num_tokens, dtype=torch.int64)
+                local_ids = (slot_ids - spec.row_start).contiguous()
+                idx_chunks.append(tok_indices * num_slots + slot_idx)
+                val_chunks.append(tbl.index_select(0, local_ids).to(dtype))
+            elif bool(owned_mask.any()):
+                tok_indices = torch.nonzero(owned_mask, as_tuple=False).reshape(-1)
+                local_ids = (slot_ids[tok_indices] - spec.row_start).contiguous()
+                idx_chunks.append(tok_indices * num_slots + slot_idx)
+                val_chunks.append(tbl.index_select(0, local_ids).to(dtype))
+
+        if not idx_chunks:
+            return (
+                torch.empty((0,), dtype=torch.int64, device=target_dev),
+                torch.empty((0, head_dim), dtype=dtype, device=target_dev),
+            )
+
+        flat_idx_cpu = torch.cat(idx_chunks, dim=0).contiguous()
+        vals_cpu = torch.cat(val_chunks, dim=0).contiguous()
+        if target_dev.type == "cpu":
+            return flat_idx_cpu, vals_cpu
+        if self.pin_memory:
+            return (
+                flat_idx_cpu.pin_memory().to(device=target_dev, non_blocking=True),
+                vals_cpu.pin_memory().to(device=target_dev, non_blocking=True),
+            )
+        return (
+            flat_idx_cpu.to(device=target_dev, non_blocking=False),
+            vals_cpu.to(device=target_dev, non_blocking=False),
+        )
+
     def lookup_local(
         self,
         hash_ids: Tensor,
@@ -400,41 +550,20 @@ class FrozenHostEngramStore:
         head_dim: int = HY41_ENGRAM_HEAD_DIM,
         dtype: torch.dtype = torch.float32,
     ) -> Tensor:
-        """Lookup all locally owned table contributions on host and transfer to ``device``.
+        """Lookup locally owned contributions into dense ``[T, num_slots, head_dim]``.
 
-        Returns ``[T, num_slots, head_dim]`` in ``dtype`` on ``device`` containing
-        only this rank's owned slots/rows (zeros elsewhere).
+        Zeros appear wherever this rank is not the owner or ``hash_ids`` is
+        out-of-range (``< 0`` or ``>= prime_vocab_size``). Preserves ``-0.0``
+        bit-for-bit on owned rows.
         """
+        flat_idx, vals = self.lookup_local_compact(
+            hash_ids, device=device, head_dim=head_dim, dtype=dtype
+        )
         num_tokens, num_slots = hash_ids.shape
-        target_dev = torch.device(device)
-        out_cpu = torch.zeros((num_tokens, num_slots, head_dim), dtype=dtype, device="cpu")
-        if num_tokens == 0 or not self.owned_shards:
-            if target_dev.type == "cpu":
-                return out_cpu
-            return out_cpu.to(device=target_dev, non_blocking=False)
-
-        ids_cpu = hash_ids.detach().to(device="cpu", dtype=torch.int64)
-        for spec in self.owned_shards:
-            slot_idx = (spec.ngram_order - HY41_ENGRAM_ORDERS[0]) * self.plan.heads_per_order + (
-                spec.head_id
-            )
-            tbl = self._tables[(spec.table_key, spec.shard_id)]
-            slot_ids = ids_cpu[:, slot_idx]
-            if self.plan.mode == "table_sharded":
-                gathered = tbl.index_select(0, slot_ids).to(dtype)
-                out_cpu[:, slot_idx, :] = gathered
-            else:
-                owned_mask = (slot_ids >= spec.row_start) & (slot_ids < spec.row_end)
-                if owned_mask.any():
-                    local_ids = (slot_ids[owned_mask] - spec.row_start).contiguous()
-                    out_cpu[owned_mask, slot_idx, :] = tbl.index_select(0, local_ids).to(dtype)
-
-        if target_dev.type == "cpu":
-            return out_cpu
-        if self.pin_memory:
-            pinned = out_cpu.pin_memory()
-            return pinned.to(device=target_dev, non_blocking=True)
-        return out_cpu.to(device=target_dev, non_blocking=False)
+        out = torch.zeros((num_tokens, num_slots, head_dim), dtype=dtype, device=vals.device)
+        if flat_idx.numel() > 0:
+            out.view(num_tokens * num_slots, head_dim)[flat_idx] = vals
+        return out
 
 
 def build_rank_stores_from_full_tables(
@@ -445,7 +574,7 @@ def build_rank_stores_from_full_tables(
 ) -> list[FrozenHostEngramStore]:
     """Partition full host tables across all ranks according to ``plan``."""
     validate_engram_ownership_plan(plan)
-    num_tables = plan.num_orders * plan.heads_per_order
+    num_tables = plan.num_slots
     if len(full_tables) != num_tables:
         raise ValueError(f"Expected {num_tables} full_tables, got {len(full_tables)}.")
     per_rank: list[dict[tuple[tuple[int, int, int], int], Tensor]] = [
@@ -469,20 +598,171 @@ def build_rank_stores_from_full_tables(
     ]
 
 
-def _apply_canonical_fanin(slots: Tensor, ple_mask: Tensor) -> Tensor:
-    if slots.is_cuda and _TRITON_AVAILABLE:
-        return hy41_engram_canonical_fanin_triton(slots, ple_mask)
-    mask = ple_mask.bool().view(-1, 1, 1)
-    return torch.where(mask, slots, torch.zeros_like(slots))
+def _validate_slot_order(
+    num_slots: int,
+    fanin_slot_order: Sequence[int] | None,
+    *,
+    enforce_canonical_order: bool,
+) -> tuple[int, ...]:
+    canonical = tuple(range(num_slots))
+    if fanin_slot_order is None:
+        return canonical
+    order = tuple(int(v) for v in fanin_slot_order)
+    if len(order) != num_slots or sorted(order) != list(canonical):
+        raise ValueError(
+            f"[reordered_fanin] fanin_slot_order {order} is not a permutation of "
+            f"0..{num_slots - 1}."
+        )
+    if enforce_canonical_order and order != canonical:
+        raise ValueError(f"[reordered_fanin] Fan-in slot order {order} != canonical {canonical}.")
+    return order
 
 
-def _canonical_shard_sum(partials: Tensor) -> Tensor:
-    if partials.is_cuda and _TRITON_AVAILABLE:
-        return hy41_engram_canonical_shard_sum_triton(partials)
-    acc = torch.zeros(partials.shape[1:], device=partials.device, dtype=torch.float32)
-    for r in range(partials.shape[0]):
-        acc = acc + partials[r].float()
-    return acc
+def hy41_engram_canonical_fanin(
+    flat_indices: Tensor,
+    values: Tensor,
+    ple_mask: Tensor,
+    *,
+    num_tokens: int,
+    num_slots: int,
+    head_dim: int,
+    fanin_slot_order: Sequence[int] | None = None,
+    enforce_canonical_order: bool = True,
+) -> Tensor:
+    """Assemble unique-owner compact rows into ``[T, num_slots, head_dim]`` with mask zeroing.
+
+    Each ``(token, slot)`` may appear at most once in ``flat_indices`` (duplicates
+    raise ``ValueError("[duplicate_slot] ...")``). Values are scattered directly
+    without summation so ``-0.0`` is preserved bit-for-bit, and ``slot_map``
+    controls the actual output slot placement (rejecting non-canonical slot
+    orders when ``enforce_canonical_order=True``).
+    """
+    if ple_mask.shape != (num_tokens,):
+        raise ValueError(f"ple_mask shape {tuple(ple_mask.shape)} != {(num_tokens,)}.")
+    slot_order = _validate_slot_order(
+        num_slots, fanin_slot_order, enforce_canonical_order=enforce_canonical_order
+    )
+    if flat_indices.ndim != 1 or values.ndim != 2:
+        raise ValueError(
+            f"Expected flat_indices [M] and values [M, D], got {tuple(flat_indices.shape)} and "
+            f"{tuple(values.shape)}."
+        )
+    if flat_indices.shape[0] != values.shape[0] or values.shape[1] != head_dim:
+        raise ValueError(
+            f"Compact payload shape mismatch: flat_indices={tuple(flat_indices.shape)}, "
+            f"values={tuple(values.shape)}, head_dim={head_dim}."
+        )
+
+    dev = values.device
+    if num_tokens == 0:
+        return torch.empty((0, num_slots, head_dim), device=dev, dtype=values.dtype)
+
+    if flat_indices.numel() > 0:
+        idx_i64 = flat_indices.to(device=dev, dtype=torch.int64)
+        sorted_idx = torch.sort(idx_i64).values
+        max_flat = num_tokens * num_slots
+        if int(sorted_idx[0].item()) < 0 or int(sorted_idx[-1].item()) >= max_flat:
+            raise ValueError(f"[invalid_slot_index] flat_indices outside [0, {max_flat}).")
+        if sorted_idx.numel() > 1 and bool((sorted_idx[1:] == sorted_idx[:-1]).any()):
+            raise ValueError(
+                "[duplicate_slot] Multiple ranks or shards supplied the same (token, slot)."
+            )
+    else:
+        idx_i64 = flat_indices.to(device=dev, dtype=torch.int64)
+
+    mask_dev = ple_mask.to(device=dev, dtype=torch.bool)
+    slot_map = torch.tensor(slot_order, dtype=torch.int64, device=dev)
+
+    if values.is_cuda and _TRITON_AVAILABLE:
+        return hy41_engram_canonical_scatter_fanin_triton(
+            idx_i64,
+            values,
+            mask_dev,
+            slot_map,
+            num_tokens=num_tokens,
+            num_slots=num_slots,
+            head_dim=head_dim,
+        )
+
+    out = torch.zeros((num_tokens, num_slots, head_dim), device=dev, dtype=values.dtype)
+    if idx_i64.numel() > 0:
+        toks = torch.div(idx_i64, num_slots, rounding_mode="floor")
+        slots = idx_i64 - toks * num_slots
+        active = mask_dev[toks]
+        if bool(active.any()):
+            out[toks[active], slot_map[slots[active]]] = values[active]
+    return out
+
+
+def _gather_compact_across_group(
+    local_idx: Tensor,
+    local_vals: Tensor,
+    *,
+    group: dist.ProcessGroup,
+    target_dev: torch.device,
+) -> tuple[Tensor, Tensor]:
+    """Exchange only each rank's owned compact rows via ``all_to_all_single``.
+
+    Total received rows across all ranks is ``sum(M_r) <= T * num_slots`` rather
+    than ``world_size * T * num_slots``.
+    """
+    ws = dist.get_world_size(group)
+    backend = str(dist.get_backend(group)).lower()
+    if backend == "gloo":
+        comm_dev = torch.device("cpu")
+    elif backend == "nccl":
+        if target_dev.type != "cuda":
+            raise ValueError(f"NCCL group requires a CUDA target device, got {target_dev}.")
+        comm_dev = target_dev
+    else:
+        comm_dev = target_dev
+
+    local_idx_c = local_idx.to(device=comm_dev, dtype=torch.int64).contiguous()
+    local_vals_c = local_vals.to(device=comm_dev).contiguous()
+    m_local = int(local_idx_c.shape[0])
+    head_dim = int(local_vals_c.shape[1])
+
+    cnt_in = torch.tensor([m_local], dtype=torch.int64, device=comm_dev)
+    cnt_list = [torch.empty((1,), dtype=torch.int64, device=comm_dev) for _ in range(ws)]
+    dist.all_gather(cnt_list, cnt_in, group=group)
+    counts = [int(c.item()) for c in cnt_list]
+    total_rows = sum(counts)
+
+    if total_rows == 0:
+        return (
+            torch.empty((0,), dtype=torch.int64, device=target_dev),
+            torch.empty((0, head_dim), dtype=local_vals.dtype, device=target_dev),
+        )
+
+    in_splits = [m_local] * ws
+    send_idx = local_idx_c.unsqueeze(0).expand(ws, m_local).reshape(ws * m_local).contiguous()
+    recv_idx = torch.empty((total_rows,), dtype=torch.int64, device=comm_dev)
+    dist.all_to_all_single(
+        recv_idx,
+        send_idx,
+        output_split_sizes=counts,
+        input_split_sizes=in_splits,
+        group=group,
+    )
+
+    send_vals = (
+        local_vals_c.unsqueeze(0)
+        .expand(ws, m_local, head_dim)
+        .reshape(ws * m_local, head_dim)
+        .contiguous()
+    )
+    recv_vals = torch.empty((total_rows, head_dim), dtype=local_vals.dtype, device=comm_dev)
+    dist.all_to_all_single(
+        recv_vals,
+        send_vals,
+        output_split_sizes=counts,
+        input_split_sizes=in_splits,
+        group=group,
+    )
+
+    if comm_dev != target_dev:
+        return recv_idx.to(device=target_dev), recv_vals.to(device=target_dev)
+    return recv_idx, recv_vals
 
 
 def hy41_distributed_engram_lookup(
@@ -496,73 +776,95 @@ def hy41_distributed_engram_lookup(
     group: dist.ProcessGroup | None = None,
     fanin_slot_order: Sequence[int] | None = None,
 ) -> Tensor:
-    """Deterministic Engram lookup with canonical ``(token, order, head)`` fan-in & mask zeroing.
+    """Deterministic Engram lookup with compact communication & canonical fan-in.
+
+    Takes precomputed ``hash_ids`` of shape ``[T, num_slots]`` (from row 18a /
+    Transformers #50903). Out-of-range bucket IDs (``< 0`` or ``>= prime``)
+    deterministically yield zeros in both ``table_sharded`` and
+    ``vocab_row_sharded`` modes. Every valid ``(token, slot)`` is supplied by
+    its unique owner without summation (preserving ``-0.0`` bit-for-bit).
 
     Supports both:
     - Real distributed execution (pass one ``FrozenHostEngramStore`` + ``group``),
-      gathering rank contributions in ascending rank order via ``all_gather``.
+      validating the canonical plan digest once per ``group`` and exchanging
+      only owned compact rows via ``dist.all_to_all_single``.
     - Local multi-rank simulation (pass ``Sequence[FrozenHostEngramStore]`` for
       ``world_size = 1, 2, 4, 8, 16, 32`` including empty ranks).
     """
-    num_tokens, num_slots = hash_ids.shape
+    _require_int_tensor(hash_ids, "hash_ids")
+    if hash_ids.ndim != 2:
+        raise ValueError(f"hash_ids must be 2-D [T, num_slots], got {tuple(hash_ids.shape)}.")
+    num_tokens, num_slots = int(hash_ids.shape[0]), int(hash_ids.shape[1])
     if ple_mask.shape != (num_tokens,):
         raise ValueError(f"ple_mask shape {tuple(ple_mask.shape)} != {(num_tokens,)}.")
-    expected_order = tuple(range(num_slots))
-    if fanin_slot_order is not None and tuple(fanin_slot_order) != expected_order:
-        raise ValueError(
-            f"[reordered_fanin] Fan-in slot order {tuple(fanin_slot_order)} != canonical "
-            f"{expected_order}."
-        )
+    _validate_slot_order(num_slots, fanin_slot_order, enforce_canonical_order=True)
 
     if isinstance(store_or_stores, FrozenHostEngramStore):
         store = store_or_stores
-        target_dev = (
-            torch.device(device)
-            if device is not None
-            else (
+        if group is not None:
+            store.verify_group_plan(group)
+            backend = str(dist.get_backend(group)).lower()
+            default_dev = (
                 torch.device("cuda", torch.cuda.current_device())
-                if group is not None
+                if backend == "nccl"
                 else torch.device("cpu")
             )
-        )
-        local_contrib = store.lookup_local(
-            hash_ids, device=target_dev, head_dim=head_dim, dtype=dtype
-        )
-        if group is not None:
-            ws = dist.get_world_size(group)
-            if ws != store.plan.world_size:
-                raise ValueError(
-                    f"[invalid_world_size] group size {ws} != plan world_size "
-                    f"{store.plan.world_size}."
-                )
-            gathered = [torch.empty_like(local_contrib) for _ in range(ws)]
-            dist.all_gather(gathered, local_contrib.contiguous(), group=group)
-            partials = torch.stack(gathered, dim=0)
+            target_dev = torch.device(device) if device is not None else default_dev
+            local_idx, local_vals = store.lookup_local_compact(
+                hash_ids, device=target_dev, head_dim=head_dim, dtype=dtype
+            )
+            all_idx, all_vals = _gather_compact_across_group(
+                local_idx, local_vals, group=group, target_dev=target_dev
+            )
         else:
-            partials = local_contrib.unsqueeze(0)
+            if store.plan.world_size != 1:
+                raise ValueError(
+                    f"[invalid_world_size] Single store without process group requires "
+                    f"world_size=1, got {store.plan.world_size}."
+                )
+            target_dev = torch.device(device) if device is not None else torch.device("cpu")
+            all_idx, all_vals = store.lookup_local_compact(
+                hash_ids, device=target_dev, head_dim=head_dim, dtype=dtype
+            )
     else:
         stores = list(store_or_stores)
         if not stores:
             raise ValueError("stores must be non-empty.")
         plan = stores[0].plan
-        if len(stores) != plan.world_size or any(s.plan != plan for s in stores):
-            raise ValueError("[ownership_mismatch] Stores do not match a single consistent plan.")
+        ref_digest = plan.plan_digest()
+        if len(stores) != plan.world_size or any(
+            s.plan.plan_digest() != ref_digest for s in stores
+        ):
+            raise ValueError("[plan_mismatch] Stores do not match a single consistent plan.")
+        if sorted(s.rank for s in stores) != list(range(plan.world_size)):
+            raise ValueError("[rank_mismatch] Stores must cover ranks 0..world_size-1 uniquely.")
         target_dev = torch.device(device) if device is not None else torch.device("cpu")
-        parts = [
-            s.lookup_local(hash_ids, device=target_dev, head_dim=head_dim, dtype=dtype)
-            for s in stores
-        ]
-        partials = torch.stack(parts, dim=0)
+        idx_parts: list[Tensor] = []
+        val_parts: list[Tensor] = []
+        for s in stores:
+            f_idx, f_vals = s.lookup_local_compact(
+                hash_ids, device=target_dev, head_dim=head_dim, dtype=dtype
+            )
+            if f_idx.numel() > 0:
+                idx_parts.append(f_idx)
+                val_parts.append(f_vals)
+        if idx_parts:
+            all_idx = torch.cat(idx_parts, dim=0)
+            all_vals = torch.cat(val_parts, dim=0)
+        else:
+            all_idx = torch.empty((0,), dtype=torch.int64, device=target_dev)
+            all_vals = torch.empty((0, head_dim), dtype=dtype, device=target_dev)
 
-    mask_dev = ple_mask.to(device=partials.device)
-    if num_tokens == 0:
-        return torch.empty((0, num_slots, head_dim), device=partials.device, dtype=dtype)
-
-    if dtype == torch.float32:
-        combined = _canonical_shard_sum(partials)
-    else:
-        combined = _canonical_shard_sum(partials).to(dtype)
-    return _apply_canonical_fanin(combined, mask_dev)
+    return hy41_engram_canonical_fanin(
+        all_idx,
+        all_vals,
+        ple_mask,
+        num_tokens=num_tokens,
+        num_slots=num_slots,
+        head_dim=head_dim,
+        fanin_slot_order=fanin_slot_order,
+        enforce_canonical_order=True,
+    )
 
 
 __all__ = [
@@ -578,7 +880,8 @@ __all__ = [
     "FrozenHostEngramStore",
     "build_engram_ownership_plan",
     "build_rank_stores_from_full_tables",
-    "compute_hy41_ngram_hash_ids",
     "hy41_distributed_engram_lookup",
+    "hy41_engram_canonical_fanin",
+    "validate_engram_ownership_group",
     "validate_engram_ownership_plan",
 ]
