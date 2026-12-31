@@ -201,6 +201,33 @@ def test_cuda_replay_and_backward_equal_golden():
 
 
 @needs_router
+def test_cuda_router_honours_the_row_stride():
+    """A column slice and every other row are passed to the kernels without a copy."""
+    from rl_engine.kernels.ops.cuda.moe.vidu_moe import (
+        route_backward_cuda,
+        route_cuda,
+        route_replay_cuda,
+    )
+
+    wide = torch.full((130, E + 32), float("nan"), device="cuda")
+    wide[:, :E] = _logits(130, 14, "cuda")
+    bias, gw = _bias(14, "cuda"), torch.randn(130, K, device="cuda")
+    rows = wide[:, :E].contiguous().clone()
+    rows[1::2] = float("nan")
+    for view, dw in ((wide[:, :E], gw), (rows[::2], gw[::2])):
+        assert view.stride(-1) == 1 and view.stride(0) > E
+        dense = view.clone(memory_format=torch.contiguous_format)
+        got, ref = route_cuda(view, bias, K), route_cuda(dense, bias, K)
+        assert torch.equal(got.indices, ref.indices)
+        assert torch.equal(got.weights, ref.weights) and torch.equal(got.margin, ref.margin)
+        assert torch.equal(got.weights, ops.route_from_logits(dense, bias, K).weights)
+        assert torch.equal(route_replay_cuda(view, ref.indices).weights, ref.weights)
+        assert torch.equal(
+            route_backward_cuda(view, ref.indices, dw), route_backward_cuda(dense, ref.indices, dw)
+        )
+
+
+@needs_router
 def test_cuda_replay_fails_closed_on_bad_ids():
     from rl_engine.kernels.ops.cuda.moe.vidu_moe import route_replay_cuda
 

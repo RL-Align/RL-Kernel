@@ -123,25 +123,26 @@ def _pro_norm_kernel(X, OUT, RSTD, T, H, eps, inv_h, ROWS: tl.constexpr, STRIP: 
 def pro_norm(x: Tensor) -> tuple[Tensor, Tensor]:
     """``(bf16(x32 * rstd), rstd [rows, 1])`` of the Pro norm; every row on its own."""
     hidden = x.shape[-1]
-    if hidden % _STRIP or hidden & (hidden - 1):
+    if hidden < _STRIP or hidden & (hidden - 1):
         raise ValueError(f"the strict Pro norm takes a power-of-two width >= 128, got {hidden}")
     x2 = x.contiguous().view(-1, hidden)
     out = torch.empty_like(x2)
     rstd = torch.empty((x2.shape[0], 1), device=x.device, dtype=torch.float32)
     if x2.shape[0]:
-        _pro_norm_kernel[(triton.cdiv(x2.shape[0], _ROWS),)](
-            x2,
-            out,
-            rstd,
-            x2.shape[0],
-            hidden,
-            EPS,
-            1.0 / hidden,
-            ROWS=_ROWS,
-            STRIP=_STRIP,
-            num_warps=4,
-            enable_fp_fusion=False,
-        )
+        with torch.cuda.device(x.device):
+            _pro_norm_kernel[(triton.cdiv(x2.shape[0], _ROWS),)](
+                x2,
+                out,
+                rstd,
+                x2.shape[0],
+                hidden,
+                EPS,
+                1.0 / hidden,
+                ROWS=_ROWS,
+                STRIP=_STRIP,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
     return out.view(x.shape), rstd.view(*x.shape[:-1], 1)
 
 
@@ -184,6 +185,10 @@ class _ProNormFn(torch.autograd.Function):
     def backward(ctx, grad):
         x, rstd = ctx.saved_tensors
         hidden = x.shape[-1]
+        if not x.is_cuda:  # the same formula, one row at a time; the forward was eager too
+            g32, x32 = grad.float(), x.float()
+            coef = rstd**3 * (g32 * x32).sum(dim=-1, keepdim=True) / hidden
+            return (rstd * g32 - x32 * coef).to(x.dtype)
         x2 = x.contiguous().view(-1, hidden)
         g2 = grad.contiguous().view(-1, hidden)
         dx = torch.empty_like(x2)
