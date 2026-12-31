@@ -33,6 +33,7 @@ from rl_engine.models.lingbot_vla2.checkpoint_identity import (
 from rl_engine.validation.common.native_limits import calibrate
 from tools.validation.models.lingbot_native_runs import (
     ROUNDS,
+    ROUTES,
     environment,
     load_config,
     load_model,
@@ -67,7 +68,7 @@ def record_input(
     layers = tower_blocks(model)
     towers: Any = model.vla_model.model.qwenvl_with_expert
     recorded: Tensors = {}
-    outputs: Tensors = {}
+    outputs: list[torch.Tensor] = []
     forward = towers.forward
 
     def on_vision(module: torch.nn.Module, args: tuple, kwargs: dict) -> None:
@@ -81,7 +82,7 @@ def record_input(
     ) -> None:
         if kwargs.get("output_atten"):
             recorded[f"{tower}.hidden"] = args[0]
-            outputs[tower] = output[0]
+            outputs.append(output[0])
 
     def store_call(**kwargs: Any) -> Any:
         tower = "prefix" if kwargs["past_key_values"] is None else "expert"
@@ -99,14 +100,10 @@ def record_input(
         layers["prefix"].register_forward_hook(partial(on_language, "prefix"), with_kwargs=True),
         layers["expert"].register_forward_hook(partial(on_language, "expert"), with_kwargs=True),
     ):
-        rows = slice(index, index + 1)
-        loss = score_loss(model, make_micro_batch(model, batch, rollout, rows), algorithm)
-    recorded["expert.grad"] = torch.autograd.grad(loss, outputs["expert"])[0]
-    names = "sde_states", "sde_steps"
-    recorded |= {
-        f"model.{name}": x[rows]
-        for name, x in (batch | {key: rollout[key] for key in names}).items()
-    }
+        micro_batch = make_micro_batch(model, batch, rollout, slice(index, index + 1))
+        loss = score_loss(model, micro_batch, algorithm)
+    recorded["expert.grad"] = torch.autograd.grad(loss, outputs[-1])[0]
+    recorded |= {f"model.{name}": x for name, x in micro_batch["forward_inputs"].items()}
     return {name: x.detach().cpu().contiguous() for name, x in recorded.items()}
 
 
@@ -140,12 +137,10 @@ def run_block(model: LingbotVLAV2ActionModel, tower: str, inputs: Tensors) -> Te
     given |= {name: given[name].to(dtype) for name in converted if name in given}
     if tower == "vision":
         with torch.no_grad():
-            tables = given["cos"], given["sin"]
-            offsets = given["offsets"]
             output = layer(
                 given["hidden"],
-                cu_seqlens=offsets,
-                position_embeddings=tables,
+                cu_seqlens=given["offsets"],
+                position_embeddings=(given["cos"], given["sin"]),
                 max_seqlen=int(given["length"]),
             )
         return {"vision.output": output}
@@ -161,19 +156,7 @@ def run_block(model: LingbotVLAV2ActionModel, tower: str, inputs: Tensors) -> Te
     }
 
 
-@contextmanager
-def fix_experts(choices: Iterable[torch.Tensor]) -> Iterator[None]:
-    """The routers take these experts in turn. Their scores still come from the running model."""
-    remaining = iter(choices)
-
-    def choose(scores: torch.Tensor, count: int, dim: int) -> tuple[None, torch.Tensor]:
-        return None, next(remaining).to(scores.device)
-
-    with patch.object(torch, "topk", choose):
-        yield
-
-
-def mix_experts(
+def expert_output(
     *,
     routing_weights: torch.Tensor,
     selected_experts: torch.Tensor,
@@ -183,24 +166,39 @@ def mix_experts(
     fc2_weight: torch.Tensor,
     **_: Any,
 ) -> torch.Tensor:
-    """``fused_moe_forward`` without its casts to BF16. The order of operations is the same."""
-    gate, up = (
-        torch.einsum("th,tkeh->tke", hidden_states, weight[selected_experts])
-        for weight in (fc1_1_weight, fc1_2_weight)
-    )
-    product = torch.nn.functional.silu(gate) * up * routing_weights[..., None]
-    outputs = torch.einsum("tke,tkhe->tkh", product, fc2_weight[selected_experts])
+    """``fused_moe_forward`` without its casts to BF16.
+
+    As there, every expert computes its rows in one product, and the four routes of a token are
+    added last, forward and backward.
+    """
+    linear = torch.nn.functional.linear
+    routed = torch.stack([hidden_states] * 4, 1).flatten(0, 1)
+    weights = routing_weights.reshape(-1, 1)
+    experts = selected_experts.flatten()
+    rows, parts = [], []
+    for expert in experts.unique().tolist():
+        rows.append((experts == expert).nonzero()[:, 0])
+        inputs = routed[rows[-1]]
+        gate = torch.nn.functional.silu(linear(inputs, fc1_1_weight[expert]))
+        product = gate * linear(inputs, fc1_2_weight[expert]) * weights[rows[-1]]
+        parts.append(linear(product, fc2_weight[expert]))
+    outputs = torch.cat(parts)[torch.cat(rows).argsort()].unflatten(0, (-1, 4))
     first, second, third, fourth = outputs.unbind(1)
     return first + second + third + fourth
 
 
 @contextmanager
 def run_in_fp32(choices: Iterable[torch.Tensor]) -> Iterator[None]:
-    """The places where RLinf names BF16, and the experts of the BF16 run."""
+    """The places where RLinf names BF16, and routers that take the experts of the BF16 run."""
+    remaining = iter(choices)
+
+    def choose(scores: torch.Tensor, count: int, dim: int) -> tuple[None, torch.Tensor]:
+        return None, next(remaining).to(scores.device)
+
     with (
         patch.object(rlinf_model, "_COMPUTE_DTYPE", torch.float32),
-        patch.object(fused_moe, "fused_moe_forward", mix_experts),
-        fix_experts(choices),
+        patch.object(fused_moe, "fused_moe_forward", expert_output),
+        patch.object(torch, "topk", choose),
     ):
         yield
 
@@ -231,17 +229,16 @@ def run_input(model: LingbotVLAV2ActionModel, inputs: Tensors) -> Tensors:
             found |= run_block(model, tower, inputs)
     prefix = "model."
     batch = {name.removeprefix(prefix): x for name, x in inputs.items() if name.startswith(prefix)}
-    # RLinf rounds these inputs to BF16, so FP32 gets the rounded values too.
-    batch |= {name: batch[name].bfloat16().float() for name in ("images", "state")}
-    velocity = model._velocity
+    velocity_fn = model._velocity
 
     def round_latent(latent: torch.Tensor, *args: Any) -> torch.Tensor:
-        return velocity(latent.bfloat16().float(), *args)
+        # RLinf rounds the latent to BF16, so FP32 gets the rounded values too.
+        return velocity_fn(latent.bfloat16(), *args)
 
     with patch.object(model, "_velocity", round_latent):
         scores = replay(model, batch, batch, 1)
     found |= {name: scores[name] for name in ("velocity", "values")}
-    found["experts"] = scores["selected_experts"][0]
+    found["experts"], found["routing_weights"] = (scores[name][0] for name in ROUTES)
     return {name: x.cpu().contiguous() for name, x in found.items()}
 
 
@@ -264,8 +261,8 @@ def record_inputs(model: LingbotVLAV2ActionModel, folder: Path, algorithm: Any) 
 def run_inputs(model: LingbotVLAV2ActionModel, folder: Path) -> None:
     """The same weight values in both precisions, and in FP32 the experts that BF16 chose.
 
-    FP32 runs without TF32. FlashAttention takes no FP32, so there the vision attention is
-    PyTorch's.
+    FP32 runs without TF32. RLinf casts to BF16 for FlashAttention, so there the vision attention
+    is PyTorch's.
     """
     results: list[list[Tensors]] = [[], []]
     native = environment()
