@@ -29,6 +29,12 @@ from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
 
 GATED_RMSNORM_BACKEND_ID = "rlkernel.gdn_gated_rmsnorm.triton.v1"
 
+
+def _num_warps(hidden: int) -> int:
+    """Speed only: one warp keeps the halving steps in registers, but wide rows spill there."""
+    return 1 if hidden <= 1024 else 4
+
+
 if _TRITON_AVAILABLE:
     from rl_engine.backends.shared.triton.norm.rmsnorm import halving_sum
 
@@ -144,7 +150,7 @@ class GatedRMSNormTriton(torch.autograd.Function):
                     float(eps),
                     BLOCK_H=triton.next_power_of_2(hidden),
                     LANES=reduction_lanes(hidden),
-                    num_warps=1,  # keeps the halving steps in registers and warp shuffles
+                    num_warps=_num_warps(hidden),
                 )
         ctx.save_for_backward(x, weight, gate, rstd)
         return y
@@ -171,7 +177,7 @@ class GatedRMSNormTriton(torch.autograd.Function):
                     hidden,
                     BLOCK_H=triton.next_power_of_2(hidden),
                     LANES=reduction_lanes(hidden),
-                    num_warps=1,  # keeps the halving steps in registers and warp shuffles
+                    num_warps=_num_warps(hidden),
                 )
         dw = reduce_rows_fp32(dw_rows).to(weight.dtype)
         record_backward(
