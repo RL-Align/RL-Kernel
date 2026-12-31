@@ -15,6 +15,7 @@ from tests.ops.gemm.test_token_linear import _check
 
 pytestmark = [
     pytest.mark.ws1,
+    pytest.mark.cuda_only,
     pytest.mark.skipif(not torch.cuda.is_available(), reason="requires NVIDIA CUDA"),
 ]
 HIDDEN, INTERMEDIATE = 4096, 12288
