@@ -12,8 +12,9 @@ Given BF16 ``x [..., in]``, frozen BF16 ``base_weight [out, in]`` (or precompute
 ``scale = alpha / r``:
 
 Forward (autocast disabled):
-    1. ``y_base = det_base_linear(x, base_weight)``  (SM90 ``det_gemm`` when compiled,
-       else canonical K-tree ``_triton_tree_gemm``; never cuBLAS)
+    1. ``y_base = det_base_linear(x, base_weight)``  (SM90 ``det_gemm`` — CUTLASS or
+       deterministic no-split-K cuBLASLt when configured via ``det_gemm_backend()`` —
+       else canonical K-tree ``_triton_tree_gemm``; never non-deterministic split-K cuBLAS)
     2. ``h = BF16(lora_ieee_matmul(x, A^T))``        (FP32 IEEE accum, single BF16 round)
     3. ``d = FP32(lora_ieee_matmul(h, B^T))``        (FP32 unrounded delta)
     4. ``y = out_dtype(FP32(y_base) + scale * d [+ FP32(residual)])``

@@ -225,16 +225,16 @@ def test_hy41_unmerged_lora_fwd_bwd_vs_fp64_and_frozen_base(shape_name, n_in, n_
     )
     base_digest_before = tensor_sha256(w_base)
 
-    # 1. Zero-B identity: zero lora_b MUST preserve base output bit-for-bit.
+    # 1. Zero-B identity: zero lora_b MUST preserve base output bit-for-bit against
+    #    the independent unadapted base linear computation (not a self-comparison).
+    from rl_engine.models.hy41_flash.lora import _det_base_fwd, _sm90_det_gemm_ready
+
     ad_zero = Hy41LoraAdapter(n_in, n_out, rank, alpha=32.0, device="cuda", seed=7, zero_b=True)
     y_zero_bf = hy41_unmerged_lora_linear(
         x, ad_zero.lora_a, ad_zero.lora_b, alpha=ad_zero.alpha, base_weight=w_base
     )
-    # Compare with deterministic base output (zero A also gives 0 delta).
-    y_base_only = hy41_unmerged_lora_linear(
-        x, torch.zeros_like(ad_zero.lora_a), ad_zero.lora_b, alpha=ad_zero.alpha, base_weight=w_base
-    )
-    _assert_bytes(y_zero_bf, y_base_only)
+    y_base_independent = _det_base_fwd(x, w_base, _sm90_det_gemm_ready(x.device))
+    _assert_bytes(y_zero_bf, y_base_independent)
 
     # 2. Nonzero A/B forward + backward vs FP64 golden, with O(1) grad RMS & negative controls.
     ad = Hy41LoraAdapter(n_in, n_out, rank, alpha=32.0, device="cuda", seed=19, zero_b=False)
