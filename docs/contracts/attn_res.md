@@ -138,9 +138,9 @@ values.
 
 `benchmarks/benchmark_kimi_k31_attnres.py` writes `docs/assets/validation/kimi-k31-attnres/`
 (`summary.md`, `perf.json`, `ablation.json`, `attnres-consistency.png`, `attnres-accuracy.png`,
-`attnres-perf.png`). The op is memory bound
-(about 2 FLOP/byte); the benchmark also draws roofline charts, which place the strict kernel, NeMo eager, `torch.compile` and
-NeMo's own Triton kernel against the HBM roof. See `summary.md` for the numbers.
+`attnres-perf.png`). The op is memory bound (about 2 FLOP/byte). The benchmark also draws roofline
+charts, which place the strict kernel, NeMo eager, `torch.compile` and NeMo's own Triton kernel
+against the HBM roof. See `summary.md` for the numbers.
 
 Kernel optimization history (H100, T = 32768, BF16; GB/s of compulsory traffic; first version =
 256-thread blocks re-reading from L2 and the repo left-fold reduction):

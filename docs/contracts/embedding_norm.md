@@ -215,8 +215,6 @@ Ablations (strict `k31` `fp32_epilogue` in the trainer, one factor changed in th
 | A4 | rollout uses the row-tree kernel (profile mismatch) | 0.00 % / 3.49 % / 1 | 0.00 % / 1.17 % / 1 | 0.00 % / 0.32 % / 1 | 0.00 % / 2.25 % / 1 |
 | A5 | embedding dW without `padding_idx` | 1 dW row differs (the pad row) | | | |
 
-![ablation](../assets/validation/kimi-k31-embedding-norm/embedding-norm-ablation.png)
-
 Every ablation is detected. A3 depends on the activation scale: whether `1e-6` vs `1e-5` matters
 for the real `q_a_proj` / `kv_a_proj` outputs needs checkpoint activations (item 07).
 

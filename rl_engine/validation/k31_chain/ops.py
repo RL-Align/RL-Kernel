@@ -36,7 +36,7 @@ def tree_sum(x: Tensor, dim: int) -> Tensor:
     """Sum over ``dim`` with a fixed pairwise tree (zero padded to a power of two).
 
     Elementwise IEEE adds only: the result depends on the element ORDER along ``dim`` but never
-    on batch size, chunking or launch shape. (From #961 ``dsa_topk_ablation.tree_sum``.)
+    on batch size, chunking or launch shape. (From #961.)
     """
     n = x.shape[dim]
     m = 1 << max(0, (n - 1).bit_length())
