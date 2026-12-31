@@ -15,9 +15,9 @@ import torch
 
 from rl_engine.ops.norm.rms_norm import _pair_sum, adarms, rms_norm
 from rl_engine.validation.common.batch_invariance import bits_equal
-from tests.ops.gemm.test_fp32_linear import all_bits_equal, errors, needs_gpu, reversed_strides
+from tests.ops.gemm.test_fp32_linear import all_bits_equal, errors, reversed_strides
 
-pytestmark = needs_gpu
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 SAMPLES, TOKENS, WIDTH = 64, 10, 1024
 
 
