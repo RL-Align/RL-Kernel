@@ -207,15 +207,14 @@ class MultiAxisRoPEMetadata:
                 if not fallback
                 else f"requested backend {requested!r} does not match {self.backend_alias!r}"
             )
-        actual_architecture = (
-            self.default_architecture if architecture is None else str(architecture)
-        )
+        actual_architecture = str(self.default_architecture)
+        requested_architecture = actual_architecture if architecture is None else str(architecture)
         payload = {
             "operator": "rope",
             "contract": CONTRACT,
             "requested_backend": requested,
             "actual_backend": self.backend_id,
-            "requested_architecture": actual_architecture,
+            "requested_architecture": requested_architecture,
             "actual_architecture": actual_architecture,
             "architecture": actual_architecture,
             "kernel": self.kernel_id,

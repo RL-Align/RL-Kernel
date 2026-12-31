@@ -90,11 +90,20 @@ def test_positions_text_condition_target_sequence():
     assert positions[23].tolist() == [11, 11, 11]
 
 
+def diffusers_grid_coords(height, width):
+    """Independent grid from QwenImage21Rope.forward at 423ab90580b2."""
+    h_coords = torch.arange(height) - (height - height // 2)
+    w_coords = torch.arange(width) - (width - width // 2)
+    return [(int(h), int(w)) for h in h_coords for w in w_coords]
+
+
 def test_odd_image_dimensions_match_diffusers_negative_side():
     single = rope_positions([("image", 1, 1)])
     assert single.tolist() == [[0, -1, -1]]
+    assert [tuple(row) for row in single[:, 1:].tolist()] == diffusers_grid_coords(1, 1)
     positions = rope_positions([("image", 3, 5)])
     assert positions[:, 0].tolist() == [0] * 15
+    assert [tuple(row) for row in positions[:, 1:].tolist()] == diffusers_grid_coords(3, 5)
     assert positions[:, 1].tolist() == [-2] * 5 + [-1] * 5 + [0] * 5
     assert positions[:, 2].tolist() == [-3, -2, -1, 0, 1] * 3
 
