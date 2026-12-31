@@ -886,3 +886,140 @@ def test_hy41_cp_validation_empty_telemetry_and_grid_y_guard():
     o_s.sum().backward()
     snap = snapshot_backward_runtime()
     assert "_hy41_cp_sparse_bwd_dkv_canonical_kernel" not in str(snap)
+
+    # Chunked cp_indexpool_select_global must be 0-bit identical across chunk sizes and guard < 1.
+    plan_ch = Hy41CPShardPlan.even(64, 0, 1, cu_seqlens=[0, 29, 64])
+    k_ch = torch.randn(64, 32, device=dev, dtype=torch.bfloat16)
+    q_ch = torch.randn(64, 4, 32, device=dev, dtype=torch.bfloat16)
+    qw_ch = torch.rand(64, 4, device=dev, dtype=torch.float32) + 0.1
+    gk_ch = cp_indexpool_compress_fp32(k_ch, vp_ip, gp_ip, pb_ip, nw_ip, plan=plan_ch)
+    sel_full = cp_indexpool_select_global(
+        q_ch, qw_ch, gk_ch, plan=plan_ch, prior_group_budget=6, q_chunk_size=64
+    )
+    sel_chunked = cp_indexpool_select_global(
+        q_ch, qw_ch, gk_ch, plan=plan_ch, prior_group_budget=6, q_chunk_size=13
+    )
+    assert torch.equal(sel_full, sel_chunked)
+    with pytest.raises(ValueError, match="q_chunk_size"):
+        cp_indexpool_select_global(q_ch, qw_ch, gk_ch, plan=plan_ch, q_chunk_size=0)
+
+
+class _DropGradOnFlagFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, drop_grad: bool) -> torch.Tensor:
+        ctx.drop_grad = bool(drop_grad)
+        ctx.set_materialize_grads(False)
+        return x.clone()
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor | None):
+        if ctx.drop_grad:
+            return None, None
+        return grad_out, None
+
+
+def _cp2_none_grad_worker(rank: int, world_size: int, init_method: str, q_out):
+    """Verify CP=2 backward does not deadlock & preserves cross-rank dK/dV/dsink when
+    rank 0 receives grad_out_local=None (set_materialize_grads(False)) while rank 1 backprops."""
+    try:
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
+        torch.cuda.set_device(rank)
+        dev = torch.device(f"cuda:{rank}")
+        dist.init_process_group(
+            backend="nccl", init_method=init_method, world_size=world_size, rank=rank
+        )
+        torch.manual_seed(3199)
+        total_len, num_heads, d_qk, d_v = 640, 4, 64, 64
+        q_full = torch.randn(total_len, num_heads, d_qk, device=dev, dtype=torch.bfloat16)
+        k_full = torch.randn(total_len, num_heads, d_qk, device=dev, dtype=torch.bfloat16)
+        v_full = torch.randn(total_len, num_heads, d_v, device=dev, dtype=torch.bfloat16)
+        sinks = torch.linspace(0.3, 1.2, num_heads, device=dev, dtype=torch.float32)
+        dy_r1 = torch.randn(total_len // 2, num_heads, d_v, device=dev, dtype=torch.bfloat16)
+        dy_full = torch.cat([torch.zeros_like(dy_r1), dy_r1], dim=0)
+
+        plan_cp = Hy41CPShardPlan.even(total_len, rank, world_size)
+        plan_1 = Hy41CPShardPlan.even(total_len, 0, 1)
+        s0, s1 = plan_cp.local_start, plan_cp.local_end
+
+        # 1) SWA Halo CP=2 with rank 0 passing grad_out_local=None into _Hy41CPSwaHaloFn.backward
+        q_l = q_full[s0:s1].detach().clone().requires_grad_(True)
+        k_l = k_full[s0:s1].detach().clone().requires_grad_(True)
+        v_l = v_full[s0:s1].detach().clone().requires_grad_(True)
+        s_l = sinks.detach().clone().requires_grad_(True)
+        out_l = hy41_cp_swa_attention(q_l, k_l, v_l, s_l, plan=plan_cp, cp_group=dist.group.WORLD)
+        gated_l = _DropGradOnFlagFn.apply(out_l, rank == 0)
+        (gated_l * dy_full[s0:s1]).sum().backward()
+
+        q_1 = q_full.detach().clone().requires_grad_(True)
+        k_1 = k_full.detach().clone().requires_grad_(True)
+        v_1 = v_full.detach().clone().requires_grad_(True)
+        s_1 = sinks.detach().clone().requires_grad_(True)
+        out_1 = hy41_cp_swa_attention(q_1, k_1, v_1, s_1, plan=plan_1)
+        (out_1 * dy_full).sum().backward()
+
+        swa_ok = (
+            (
+                q_l.grad is None
+                if rank == 0
+                else torch.equal(_bits(q_l.grad), _bits(q_1.grad[s0:s1]))
+            )
+            and torch.equal(_bits(k_l.grad), _bits(k_1.grad[s0:s1]))
+            and torch.equal(_bits(v_l.grad), _bits(v_1.grad[s0:s1]))
+            and torch.equal(_bits(s_l.grad), _bits(s_1.grad))
+            and float(k_l.grad.float().abs().max().item()) > 0.0
+        )
+
+        # 2) Sparse MLA CP=2 with rank 0 passing grad_out_local=None into backward
+        # Rank 1 queries attend to BOTH rank-0 keys (0..7) and their own local key (qi),
+        # so both ranks receive non-zero dK/dV matching CP=1 bitwise with zero deadlock!
+        idx_full = torch.full((total_len, 16), -1, device=dev, dtype=torch.int32)
+        for qi in range(total_len):
+            n_att = min(8, qi + 1)
+            idx_full[qi, :n_att] = torch.arange(n_att, device=dev, dtype=torch.int32)
+            if qi >= 8:
+                idx_full[qi, 8] = qi
+
+        q_ls = q_full[s0:s1].detach().clone().requires_grad_(True)
+        k_ls = k_full[s0:s1].detach().clone().requires_grad_(True)
+        v_ls = v_full[s0:s1].detach().clone().requires_grad_(True)
+        s_ls = sinks.detach().clone().requires_grad_(True)
+        out_ls = hy41_cp_sparse_attention(
+            q_ls, k_ls, v_ls, s_ls, idx_full[s0:s1], plan=plan_cp, cp_group=dist.group.WORLD
+        )
+        gated_ls = _DropGradOnFlagFn.apply(out_ls, rank == 0)
+        (gated_ls * dy_full[s0:s1]).sum().backward()
+
+        q_1s = q_full.detach().clone().requires_grad_(True)
+        k_1s = k_full.detach().clone().requires_grad_(True)
+        v_1s = v_full.detach().clone().requires_grad_(True)
+        s_1s = sinks.detach().clone().requires_grad_(True)
+        out_1s = hy41_cp_sparse_attention(q_1s, k_1s, v_1s, s_1s, idx_full, plan=plan_1)
+        (out_1s * dy_full).sum().backward()
+
+        sparse_ok = (
+            (
+                q_ls.grad is None
+                if rank == 0
+                else torch.equal(_bits(q_ls.grad), _bits(q_1s.grad[s0:s1]))
+            )
+            and torch.equal(_bits(k_ls.grad), _bits(k_1s.grad[s0:s1]))
+            and torch.equal(_bits(v_ls.grad), _bits(v_1s.grad[s0:s1]))
+            and torch.equal(_bits(s_ls.grad), _bits(s_1s.grad))
+            and float(k_ls.grad.float().abs().max().item()) > 0.0
+        )
+
+        dist.destroy_process_group()
+        q_out.put({"rank": rank, "ok": True, "swa_ok": swa_ok, "sparse_ok": sparse_ok})
+    except Exception:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        q_out.put({"rank": rank, "ok": False, "traceback": traceback.format_exc()})
+
+
+@_requires_gpus(2)
+def test_hy41_cp2_backward_none_grad_rank_no_deadlock_and_exact_cross_rank_dkv():
+    """CP=2 backward must not deadlock and must match CP=1 bitwise when rank 0 has grad_out=None."""
+    results = _run_mp(_cp2_none_grad_worker, 2, ())
+    for r in results:
+        assert r["ok"], r.get("traceback")
+        assert r["swa_ok"] and r["sparse_ok"]

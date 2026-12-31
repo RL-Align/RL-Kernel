@@ -351,18 +351,31 @@ class _Hy41CPSwaHaloFn(torch.autograd.Function):
         need_dk = ctx.needs_input_grad[1]
         need_dv = ctx.needs_input_grad[2]
         need_dsink = ctx.needs_input_grad[3]
-        if grad_out_local is None or not (need_dq or need_dk or need_dv or need_dsink):
+        if not (need_dq or need_dk or need_dv or need_dsink):
             return None, None, None, None, None, None, None, None
+        local_has_grad = grad_out_local is not None
+        if not local_has_grad:
+            if plan.cp_world_size == 1 or not (need_dk or need_dv or need_dsink):
+                return None, None, None, None, None, None, None, None
+            grad_out_local = torch.zeros_like(out_local)
 
-        delta_local, dsink_tok_local = cp_bwd_prep_triton(
-            out_local, grad_out_local, lse_local, sinks
-        )
         s_q_local, h_size = q_local.shape[:2]
         s_k_local = k_local.shape[0]
+        if local_has_grad:
+            delta_local, dsink_tok_local = cp_bwd_prep_triton(
+                out_local, grad_out_local, lse_local, sinks
+            )
+        else:
+            delta_local = torch.zeros(
+                (s_q_local, h_size), device=out_local.device, dtype=torch.float32
+            )
+            dsink_tok_local = torch.zeros(
+                (s_q_local, h_size), device=out_local.device, dtype=torch.float32
+            )
         dq = dk = dv = dsink = None
         launched = []
 
-        if need_dq:
+        if need_dq and local_has_grad:
             dq = cp_swa_bwd_dq_triton(
                 q_local,
                 k_ext,
@@ -630,6 +643,7 @@ def cp_indexpool_select_global(
     plan: Hy41CPShardPlan,
     group_size: int = HY41_INDEX_KPOOL,
     prior_group_budget: int = HY41_INDEX_PRIOR_GROUPS,
+    q_chunk_size: int = 1024,
     buggy_rank_local_only: bool = False,
 ) -> Tensor:
     """Select global Top-511 strictly earlier within-sample groups + causal own group (2,048 slots).
@@ -644,12 +658,19 @@ def cp_indexpool_select_global(
     canonical expansion ``[t0, t0+1, t0+2, t0+3]``, followed by own-group causal
     tokens padded to 4 with ``-1`` sentinels.
 
+    Queries are scored and selected in chunks of ``q_chunk_size`` with in-place
+    masking to bound peak memory to ``O(q_chunk_size * num_groups)`` on long
+    sequences while remaining 0-bit identical to unchunked selection.
+
     ``buggy_rank_local_only=True`` is ONLY for negative-control testing.
     """
     if group_size != HY41_INDEX_KPOOL:
         raise ValueError(f"Hy4.1-flash IndexPool uses group_size=4, got {group_size}")
     if int(prior_group_budget) < 0:
         raise ValueError(f"prior_group_budget must be >= 0, got {prior_group_budget}")
+    if isinstance(q_chunk_size, bool) or int(q_chunk_size) < 1:
+        raise ValueError(f"q_chunk_size must be a positive int, got {q_chunk_size}")
+    q_chunk = int(q_chunk_size)
     if q_idx_local.ndim != 3 or q_idx_local.shape[0] != plan.local_len:
         raise ValueError(
             f"q_idx_local must have shape ({plan.local_len}, H_idx, D_idx), "
@@ -687,50 +708,53 @@ def cp_indexpool_select_global(
     own_local_group = local_pos // group_size
     own_gid = q_sample_g0 + own_local_group
 
-    if num_groups > 0 and s_q > 0:
-        if q_idx_local.is_cuda:
-            scores = cp_indexpool_score_triton(
-                q_idx_local.detach(), q_weights_local.detach(), group_keys_global.detach()
-            )
-        else:
-            with torch.no_grad(), torch.amp.autocast(device_type=dev.type, enabled=False):
-                q_f = q_idx_local.float()
-                gk_f = group_keys_global.float()
-                head_scores = torch.einsum("qhd,gd->qhg", q_f, gk_f)
-                scores = (torch.relu(head_scores) * q_weights_local.float().unsqueeze(-1)).sum(
-                    dim=1
-                )
-    else:
-        scores = torch.empty((s_q, num_groups), device=dev, dtype=torch.float32)
-
     prior_slots = prior_group_budget * group_size
     if num_groups > 0 and s_q > 0 and prior_group_budget > 0:
         cand = torch.arange(num_groups, device=dev, dtype=torch.int64)[None, :]
-        valid_g = (cand >= q_sample_g0[:, None]) & (cand < own_gid[:, None])
-        if buggy_rank_local_only:
-            valid_g = valid_g & (group_starts[None, :] >= int(plan.local_start))
-        masked_scores = scores.masked_fill(~valid_g, float("-inf"))
         k_sel = min(prior_group_budget, num_groups)
-        _, top_g = torch.sort(masked_scores, dim=-1, descending=True, stable=True)
-        top_g = top_g[:, :k_sel]
-        sel_valid = valid_g.gather(1, top_g)
-        top_g = top_g.masked_fill(~sel_valid, -1)
         offs = torch.arange(group_size, device=dev, dtype=torch.int64)[None, None, :]
-        safe_top_g = top_g.clamp(min=0)
-        base_tok = group_starts[safe_top_g]
-        cand_toks = base_tok[:, :, None] + offs
-        tok_valid = (
-            (top_g[:, :, None] >= 0)
-            & (cand_toks >= s_start[:, None, None])
-            & (cand_toks <= g_pos[:, None, None])
-        )
-        expanded = torch.where(
-            tok_valid,
-            cand_toks,
-            torch.full((s_q, k_sel, group_size), -1, device=dev, dtype=torch.int64),
-        ).reshape(s_q, k_sel * group_size)
-        if expanded.shape[1] < prior_slots:
-            expanded = F.pad(expanded, (0, prior_slots - expanded.shape[1]), value=-1)
+        expanded = torch.full((s_q, prior_slots), -1, device=dev, dtype=torch.int64)
+        for q0 in range(0, s_q, q_chunk):
+            q1 = min(q0 + q_chunk, s_q)
+            q_sl = slice(q0, q1)
+            q_cnt = q1 - q0
+            if q_idx_local.is_cuda:
+                scores = cp_indexpool_score_triton(
+                    q_idx_local[q_sl].detach().contiguous(),
+                    q_weights_local[q_sl].detach().contiguous(),
+                    group_keys_global.detach(),
+                )
+            else:
+                with torch.no_grad(), torch.amp.autocast(device_type=dev.type, enabled=False):
+                    q_f = q_idx_local[q_sl].float()
+                    gk_f = group_keys_global.float()
+                    head_scores = torch.einsum("qhd,gd->qhg", q_f, gk_f)
+                    scores = (
+                        torch.relu(head_scores) * q_weights_local[q_sl].float().unsqueeze(-1)
+                    ).sum(dim=1)
+            valid_g = (cand >= q_sample_g0[q_sl, None]) & (cand < own_gid[q_sl, None])
+            if buggy_rank_local_only:
+                valid_g = valid_g & (group_starts[None, :] >= int(plan.local_start))
+            scores.masked_fill_(~valid_g, float("-inf"))
+            _, top_g = torch.sort(scores, dim=-1, descending=True, stable=True)
+            top_g = top_g[:, :k_sel]
+            sel_valid = valid_g.gather(1, top_g)
+            top_g = top_g.masked_fill(~sel_valid, -1)
+            safe_top_g = top_g.clamp(min=0)
+            base_tok = group_starts[safe_top_g]
+            cand_toks = base_tok[:, :, None] + offs
+            tok_valid = (
+                (top_g[:, :, None] >= 0)
+                & (cand_toks >= s_start[q_sl, None, None])
+                & (cand_toks <= g_pos[q_sl, None, None])
+            )
+            chunk_exp = torch.where(
+                tok_valid,
+                cand_toks,
+                torch.full((q_cnt, k_sel, group_size), -1, device=dev, dtype=torch.int64),
+            ).reshape(q_cnt, k_sel * group_size)
+            expanded[q_sl, : k_sel * group_size] = chunk_exp
+            del scores, valid_g, top_g
     else:
         expanded = torch.full((s_q, prior_slots), -1, device=dev, dtype=torch.int64)
 
@@ -801,18 +825,31 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
         need_dk = ctx.needs_input_grad[1]
         need_dv = ctx.needs_input_grad[2]
         need_dsink = ctx.needs_input_grad[3]
-        if grad_out_local is None or not (need_dq or need_dk or need_dv or need_dsink):
+        if not (need_dq or need_dk or need_dv or need_dsink):
             return None, None, None, None, None, None, None, None
+        local_has_grad = grad_out_local is not None
+        if not local_has_grad:
+            if plan.cp_world_size == 1 or not (need_dk or need_dv or need_dsink):
+                return None, None, None, None, None, None, None, None
+            grad_out_local = torch.zeros_like(out_local)
 
-        delta_local, dsink_tok_local = cp_bwd_prep_triton(
-            out_local, grad_out_local, lse_local, sinks
-        )
         s_q_local, h_size = q_local.shape[:2]
         s_k_local = k_local.shape[0]
+        if local_has_grad:
+            delta_local, dsink_tok_local = cp_bwd_prep_triton(
+                out_local, grad_out_local, lse_local, sinks
+            )
+        else:
+            delta_local = torch.zeros(
+                (s_q_local, h_size), device=out_local.device, dtype=torch.float32
+            )
+            dsink_tok_local = torch.zeros(
+                (s_q_local, h_size), device=out_local.device, dtype=torch.float32
+            )
         dq = dk = dv = dsink = None
         launched = []
 
-        if need_dq:
+        if need_dq and local_has_grad:
             dq = cp_sparse_bwd_dq_triton(
                 q_local,
                 k_global,
