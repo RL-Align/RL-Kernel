@@ -650,7 +650,7 @@ class TestAscendRegistryDispatch:
 @pytest.mark.parametrize("poison_k", [False, True])
 def test_masked_nonfinite_v_does_not_propagate_nan(poison_k):
     op = _get_op()
-    q = torch.zeros(1, 1, 1, _D, dtype=torch.bfloat16, device="npu", requires_grad=True)
+    q = torch.full((1, 1, 1, _D), 0.25, dtype=torch.bfloat16, device="npu", requires_grad=True)
     k = torch.zeros(1, 1, 2, _D, dtype=torch.bfloat16, device="npu")
     if poison_k:
         k[0, 0, 1, :] = float("nan")
@@ -668,6 +668,7 @@ def test_masked_nonfinite_v_does_not_propagate_nan(poison_k):
     out.backward(grad_out)
     for grad in (q.grad, k.grad, v.grad):
         assert grad is not None and torch.isfinite(grad).all()
+    assert q.grad.cpu().view(torch.uint16).eq(0).all()
     assert torch.equal(
         v.grad[0, 0, 0].cpu().view(torch.uint16),
         torch.full((_D,), 0.5, dtype=torch.bfloat16).view(torch.uint16),
@@ -680,16 +681,17 @@ def test_masked_nonfinite_v_does_not_propagate_nan(poison_k):
 @pytest.mark.parametrize("poison_k", [False, True])
 @pytest.mark.parametrize("use_all_true_mask", [False, True])
 def test_causal_same_tile_nonfinite_v_or_k_matches_vector(monkeypatch, poison_k, use_all_true_mask):
-    # Same-tile causal-masked non-finite V or K must not contaminate row 0 in forward.
+    # Same-tile causal-masked non-finite V or K must not contaminate earlier finite rows.
     op = _get_op()
-    q = torch.zeros(1, 1, 2, _D, dtype=torch.bfloat16, device="npu")
-    k = torch.zeros(1, 1, 2, _D, dtype=torch.bfloat16, device="npu")
+    q = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    k = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
     if poison_k:
-        k[0, 0, 1, :] = float("nan")
-    v = torch.ones(1, 1, 2, _D, dtype=torch.bfloat16, device="npu")
+        k[0, 0, 2, :] = float("nan")
+    v = torch.ones(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    v[0, 0, 1, :] = 2.0
     if not poison_k:
-        v[0, 0, 1, :] = float("nan")
-    mask = torch.ones(1, 2, dtype=torch.bool, device="npu") if use_all_true_mask else None
+        v[0, 0, 2, :] = float("nan")
+    mask = torch.ones(1, 3, dtype=torch.bool, device="npu") if use_all_true_mask else None
 
     def run(mode):
         monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_FWD", mode)
@@ -699,9 +701,12 @@ def test_causal_same_tile_nonfinite_v_or_k_matches_vector(monkeypatch, poison_k,
     out_cv = run("cube")
     out_vec = run("vector")
     expected_row0 = torch.ones((_D,), dtype=torch.bfloat16)
+    expected_row1 = torch.full((_D,), 1.5, dtype=torch.bfloat16)
     assert torch.equal(out_cv[0, 0, 0].view(torch.uint16), expected_row0.view(torch.uint16))
+    assert torch.equal(out_cv[0, 0, 1].view(torch.uint16), expected_row1.view(torch.uint16))
     assert torch.equal(torch.isnan(out_cv), torch.isnan(out_vec))
     valid = ~torch.isnan(out_vec)
+    assert valid.any()
     assert torch.equal(out_cv[valid].view(torch.uint16), out_vec[valid].view(torch.uint16))
 
 
@@ -754,25 +759,136 @@ def test_mixed_batch_nonfinite_preserves_clean_request_bitwise(monkeypatch, orde
 
 
 @requires_ascend
-def test_causal_dense_aclgraph_finite_nonfinite_finite_replay(monkeypatch):
-    # Replaying finite -> non-finite -> finite through one captured dense causal ACLGraph
-    # must cleanly toggle the per-(b, hkv) flag 0 -> 1 -> 0 with zero stale state.
+@pytest.mark.parametrize("poison_target", ["v", "k", "q"])
+@pytest.mark.parametrize("use_all_true_mask", [False, True])
+def test_causal_future_nonfinite_preserves_prefix_cube_bitwise(
+    monkeypatch, poison_target, use_all_true_mask
+):
+    # Appending a 4th token with NaN in V[3], K[3], or Q[3] to V=[129, 260, 388]/256 must keep
+    # tokens 0..2 bitwise identical to the 3-token Cube run (not switching to Vector by 1 ULP),
+    # while token 3 matches Vector.
     op = _get_op()
-    q = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
-    k = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
-    v_clean = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
-    v_clean[0, 0, :, 0] = (
+    q3 = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    k3 = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    v3 = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    v3[0, 0, :, 0] = (
         torch.tensor([129, 260, 388], dtype=torch.float32, device="npu").to(torch.bfloat16) / 256.0
     )
+    mask3 = torch.ones(1, 3, dtype=torch.bool, device="npu") if use_all_true_mask else None
+
+    q4 = torch.zeros(1, 1, 4, _D, dtype=torch.bfloat16, device="npu")
+    k4 = torch.zeros(1, 1, 4, _D, dtype=torch.bfloat16, device="npu")
+    v4 = torch.zeros(1, 1, 4, _D, dtype=torch.bfloat16, device="npu")
+    v4[:, :, :3, :] = v3
+    if poison_target == "v":
+        v4[0, 0, 3, 0] = float("nan")
+    elif poison_target == "k":
+        k4[0, 0, 3, 0] = float("nan")
+    else:
+        q4[0, 0, 3, 0] = float("nan")
+    mask4 = torch.ones(1, 4, dtype=torch.bool, device="npu") if use_all_true_mask else None
+
+    def run(q_in, k_in, v_in, mask_in, mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_FWD", mode)
+        with torch.no_grad():
+            return op(q_in, k_in, v_in, causal=True, key_padding_mask=mask_in).detach().cpu()
+
+    ref3_cube = run(q3, k3, v3, mask3, "cube")
+    ref3_vec = run(q3, k3, v3, mask3, "vector")
+    assert not torch.equal(ref3_cube.view(torch.uint16), ref3_vec.view(torch.uint16))
+
+    out4_cube = run(q4, k4, v4, mask4, "cube")
+    out4_vec = run(q4, k4, v4, mask4, "vector")
+
+    assert torch.equal(out4_cube[:, :, :3, :].view(torch.uint16), ref3_cube.view(torch.uint16))
+    got3 = out4_cube[:, :, 3:, :]
+    exp3 = out4_vec[:, :, 3:, :]
+    assert torch.equal(torch.isnan(got3), torch.isnan(exp3))
+    valid = ~torch.isnan(exp3)
+    assert torch.equal(got3[valid].view(torch.uint16), exp3[valid].view(torch.uint16))
+
+
+@requires_ascend
+@pytest.mark.parametrize("prefix_len", [64, 67])
+@pytest.mark.parametrize("poison_target", ["v", "k", "q"])
+def test_causal_future_nonfinite_cross_tile_boundary_preserves_prefix_cube_bitwise(
+    monkeypatch, prefix_len, poison_target
+):
+    # Cross-tile Skv > 64 boundary (exact BK=64 tile edge and partial tile 1 validRows=3):
+    # prefix tokens 0..prefix_len-1 must remain bitwise identical to prefix-only Cube.
+    op = _get_op()
+    q_pre = torch.zeros(1, 1, prefix_len, _D, dtype=torch.bfloat16, device="npu")
+    k_pre = torch.zeros(1, 1, prefix_len, _D, dtype=torch.bfloat16, device="npu")
+    v_pre = torch.zeros(1, 1, prefix_len, _D, dtype=torch.bfloat16, device="npu")
+    tri = (
+        torch.tensor([129, 260, 388], dtype=torch.float32, device="npu").to(torch.bfloat16) / 256.0
+    )
+    v_pre[0, 0, :3, 0] = tri
+    if prefix_len >= 67:
+        v_pre[0, 0, 64:67, 0] = tri
+
+    total_len = prefix_len + 1
+    q_full = torch.zeros(1, 1, total_len, _D, dtype=torch.bfloat16, device="npu")
+    k_full = torch.zeros(1, 1, total_len, _D, dtype=torch.bfloat16, device="npu")
+    v_full = torch.zeros(1, 1, total_len, _D, dtype=torch.bfloat16, device="npu")
+    v_full[:, :, :prefix_len, :] = v_pre
+    if poison_target == "v":
+        v_full[0, 0, prefix_len, 0] = float("nan")
+    elif poison_target == "k":
+        k_full[0, 0, prefix_len, 0] = float("nan")
+    else:
+        q_full[0, 0, prefix_len, 0] = float("nan")
+
+    def run(q_in, k_in, v_in, mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_FWD", mode)
+        with torch.no_grad():
+            return op(q_in, k_in, v_in, causal=True).detach().cpu()
+
+    ref_cube = run(q_pre, k_pre, v_pre, "cube")
+    ref_vec = run(q_pre, k_pre, v_pre, "vector")
+    assert not torch.equal(ref_cube.view(torch.uint16), ref_vec.view(torch.uint16))
+
+    out_cube = run(q_full, k_full, v_full, "cube")
+    out_vec = run(q_full, k_full, v_full, "vector")
+
+    assert torch.equal(
+        out_cube[:, :, :prefix_len, :].view(torch.uint16), ref_cube.view(torch.uint16)
+    )
+    got_last = out_cube[:, :, prefix_len:, :]
+    exp_last = out_vec[:, :, prefix_len:, :]
+    assert torch.equal(torch.isnan(got_last), torch.isnan(exp_last))
+    valid = ~torch.isnan(exp_last)
+    assert torch.equal(got_last[valid].view(torch.uint16), exp_last[valid].view(torch.uint16))
+
+
+@requires_ascend
+def test_causal_dense_aclgraph_finite_nonfinite_finite_replay(monkeypatch):
+    # Replaying finite -> future-NaN -> finite through one captured dense causal ACLGraph
+    # must keep prefix tokens 0..2 bitwise on Cube on round 2 (token 3 on Vector) and return
+    # all 4 tokens to Cube on round 3 with zero stale state.
+    op = _get_op()
+    q3 = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    k3 = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    v3 = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    v3[0, 0, :, 0] = (
+        torch.tensor([129, 260, 388], dtype=torch.float32, device="npu").to(torch.bfloat16) / 256.0
+    )
+
+    q = torch.zeros(1, 1, 4, _D, dtype=torch.bfloat16, device="npu")
+    k = torch.zeros(1, 1, 4, _D, dtype=torch.bfloat16, device="npu")
+    v_clean = torch.zeros(1, 1, 4, _D, dtype=torch.bfloat16, device="npu")
+    v_clean[:, :, :3, :] = v3
+    v_clean[0, 0, 3, 0] = 0.5
     v_nan = v_clean.clone()
-    v_nan[0, 0, 2, 0] = float("nan")
+    v_nan[0, 0, 3, 0] = float("nan")
 
     monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_FWD", "cube")
+    eager3_cube = op(q3, k3, v3, causal=True).detach().cpu()
     eager_clean = op(q, k, v_clean, causal=True).detach().cpu()
     monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_FWD", "vector")
+    eager3_vec = op(q3, k3, v3, causal=True).detach().cpu()
     eager_nan_vec = op(q, k, v_nan, causal=True).detach().cpu()
-    eager_clean_vec = op(q, k, v_clean, causal=True).detach().cpu()
-    assert not torch.equal(eager_clean.view(torch.uint16), eager_clean_vec.view(torch.uint16))
+    assert not torch.equal(eager3_cube.view(torch.uint16), eager3_vec.view(torch.uint16))
 
     monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_FWD", "cube")
     v_buf = v_clean.clone()
@@ -793,17 +909,245 @@ def test_causal_dense_aclgraph_finite_nonfinite_finite_replay(monkeypatch):
     torch.npu.synchronize()
     assert torch.equal(out_g.detach().cpu().view(torch.uint16), eager_clean.view(torch.uint16))
 
-    # Round 2: non-finite V -> Vector fallback exact (rows 0..1 finite, row 2 matches Vector)
+    # Round 2: future NaN at token 3 -> tokens 0..2 stay Cube exact, token 3 matches Vector
     v_buf.copy_(v_nan)
     graph.replay()
     torch.npu.synchronize()
     r2 = out_g.detach().cpu()
-    assert torch.equal(torch.isnan(r2), torch.isnan(eager_nan_vec))
-    valid = ~torch.isnan(eager_nan_vec)
-    assert torch.equal(r2[valid].view(torch.uint16), eager_nan_vec[valid].view(torch.uint16))
+    assert torch.equal(r2[:, :, :3, :].view(torch.uint16), eager3_cube.view(torch.uint16))
+    got3 = r2[:, :, 3:, :]
+    exp3 = eager_nan_vec[:, :, 3:, :]
+    assert torch.equal(torch.isnan(got3), torch.isnan(exp3))
+    valid = ~torch.isnan(exp3)
+    assert torch.equal(got3[valid].view(torch.uint16), exp3[valid].view(torch.uint16))
 
-    # Round 3: clean finite again -> returns to Cube bit-view exact (no stale flag)
+    # Round 3: clean finite again -> returns to Cube bit-view exact (no stale state)
     v_buf.copy_(v_clean)
     graph.replay()
     torch.npu.synchronize()
     assert torch.equal(out_g.detach().cpu().view(torch.uint16), eager_clean.view(torch.uint16))
+
+
+@requires_ascend
+def test_causal_leading_and_interior_masked_nonfinite_stays_cube_bitwise(monkeypatch):
+    # kb > 0 (leading False) plus an interior masked-out NaN in K and V must be zeroed by
+    # KernelFwdShiftKV before scanning so the entire head stays bitwise on Cube.
+    op = _get_op()
+    q = torch.zeros(1, 1, 6, _D, dtype=torch.bfloat16, device="npu")
+    k_clean = torch.zeros(1, 1, 6, _D, dtype=torch.bfloat16, device="npu")
+    v_clean = torch.zeros(1, 1, 6, _D, dtype=torch.bfloat16, device="npu")
+    tri = (
+        torch.tensor([129, 260, 388], dtype=torch.float32, device="npu").to(torch.bfloat16) / 256.0
+    )
+    v_clean[0, 0, 2, 0] = tri[0]
+    v_clean[0, 0, 4, 0] = tri[1]
+    v_clean[0, 0, 5, 0] = tri[2]
+    mask = torch.tensor([[False, False, True, False, True, True]], dtype=torch.bool, device="npu")
+
+    k_poison = k_clean.clone()
+    v_poison = v_clean.clone()
+    k_poison[0, 0, 0, 0] = float("nan")
+    k_poison[0, 0, 3, 0] = float("nan")
+    v_poison[0, 0, 0, 0] = float("nan")
+    v_poison[0, 0, 3, 0] = float("nan")
+
+    def run(k_in, v_in, mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_FWD", mode)
+        with torch.no_grad():
+            out, lse = op.forward_with_lse(q, k_in, v_in, causal=True, key_padding_mask=mask)
+            return out.detach().cpu(), lse.detach().cpu()
+
+    clean_cube, clean_lse = run(k_clean, v_clean, "cube")
+    clean_vec, _ = run(k_clean, v_clean, "vector")
+    assert not torch.equal(clean_cube.view(torch.uint16), clean_vec.view(torch.uint16))
+
+    got_cube, got_lse = run(k_poison, v_poison, "cube")
+    assert torch.equal(got_cube.view(torch.uint16), clean_cube.view(torch.uint16))
+    assert torch.equal(got_lse.view(torch.int32), clean_lse.view(torch.int32))
+    assert got_cube[0, 0, :2].view(torch.uint16).eq(0).all()
+    assert torch.isneginf(got_lse[0, 0, :2]).all()
+
+
+@requires_ascend
+@pytest.mark.parametrize("leading_pad", [0, 2])
+@pytest.mark.parametrize("poison_target", ["v", "k"])
+def test_causal_first_live_key_nonfinite_zero_prefix_and_fallback(
+    monkeypatch, leading_pad, poison_target
+):
+    # firstNfSh == 0: token at kb is poisoned. With kb > 0, prefix rows (c < kb) have zero
+    # live keys and must produce exact 0.0 / -inf LSE via the kLimit == 0 dummy Mmad path,
+    # while all rows with c >= kb fall back to Vector.
+    op = _get_op()
+    seq_len = leading_pad + 3
+    q = torch.zeros(1, 1, seq_len, _D, dtype=torch.bfloat16, device="npu")
+    k = torch.zeros(1, 1, seq_len, _D, dtype=torch.bfloat16, device="npu")
+    v = torch.ones(1, 1, seq_len, _D, dtype=torch.bfloat16, device="npu")
+    if poison_target == "v":
+        v[0, 0, leading_pad, 0] = float("nan")
+    else:
+        k[0, 0, leading_pad, 0] = float("nan")
+    mask = None
+    if leading_pad > 0:
+        mask = torch.ones(1, seq_len, dtype=torch.bool, device="npu")
+        mask[:, :leading_pad] = False
+
+    def run(mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_FWD", mode)
+        with torch.no_grad():
+            out, lse = op.forward_with_lse(q, k, v, causal=True, key_padding_mask=mask)
+            return out.detach().cpu(), lse.detach().cpu()
+
+    out_cube, lse_cube = run("cube")
+    out_vec, lse_vec = run("vector")
+
+    if leading_pad > 0:
+        assert out_cube[:, :, :leading_pad, :].view(torch.uint16).eq(0).all()
+        assert torch.isneginf(lse_cube[:, :, :leading_pad]).all()
+    assert torch.equal(torch.isnan(out_cube), torch.isnan(out_vec))
+    valid = ~torch.isnan(out_vec)
+    assert torch.equal(out_cube[valid].view(torch.uint16), out_vec[valid].view(torch.uint16))
+    assert torch.equal(torch.isnan(lse_cube), torch.isnan(lse_vec))
+    valid_lse = ~torch.isnan(lse_vec)
+    assert torch.equal(lse_cube[valid_lse].view(torch.int32), lse_vec[valid_lse].view(torch.int32))
+
+
+@requires_ascend
+@pytest.mark.parametrize("prefix_len", [1, 17])
+@pytest.mark.parametrize("poison_target", ["v", "k"])
+def test_causal_odd_partial_prefix_nonfinite_preserves_cube_bitwise(
+    monkeypatch, prefix_len, poison_target
+):
+    # Odd validRows (1 and 17) in CopyNdToL1Nz boundary tile clamping: prefix rows 0..prefix_len-1
+    # must stay bitwise identical to prefix-only Cube while the poisoned tail row matches Vector.
+    op = _get_op()
+    q_pre = torch.zeros(1, 1, prefix_len, _D, dtype=torch.bfloat16, device="npu")
+    k_pre = torch.zeros(1, 1, prefix_len, _D, dtype=torch.bfloat16, device="npu")
+    v_pre = torch.zeros(1, 1, prefix_len, _D, dtype=torch.bfloat16, device="npu")
+    if prefix_len == 1:
+        v_pre[0, 0, 0, :] = 1.5
+    else:
+        v_pre[0, 0, :3, 0] = (
+            torch.tensor([129, 260, 388], dtype=torch.float32, device="npu").to(torch.bfloat16)
+            / 256.0
+        )
+
+    total_len = prefix_len + 1
+    q_full = torch.zeros(1, 1, total_len, _D, dtype=torch.bfloat16, device="npu")
+    k_full = torch.zeros(1, 1, total_len, _D, dtype=torch.bfloat16, device="npu")
+    v_full = torch.zeros(1, 1, total_len, _D, dtype=torch.bfloat16, device="npu")
+    v_full[:, :, :prefix_len, :] = v_pre
+    if poison_target == "v":
+        v_full[0, 0, prefix_len, 0] = float("nan")
+    else:
+        k_full[0, 0, prefix_len, 0] = float("nan")
+
+    def run(q_in, k_in, v_in, mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_FWD", mode)
+        with torch.no_grad():
+            return op(q_in, k_in, v_in, causal=True).detach().cpu()
+
+    ref_cube = run(q_pre, k_pre, v_pre, "cube")
+    if prefix_len >= 3:
+        ref_vec = run(q_pre, k_pre, v_pre, "vector")
+        assert not torch.equal(ref_cube.view(torch.uint16), ref_vec.view(torch.uint16))
+
+    out_cube = run(q_full, k_full, v_full, "cube")
+    out_vec = run(q_full, k_full, v_full, "vector")
+
+    assert torch.equal(
+        out_cube[:, :, :prefix_len, :].view(torch.uint16), ref_cube.view(torch.uint16)
+    )
+    got_last = out_cube[:, :, prefix_len:, :]
+    exp_last = out_vec[:, :, prefix_len:, :]
+    assert torch.equal(torch.isnan(got_last), torch.isnan(exp_last))
+    valid = ~torch.isnan(exp_last)
+    assert torch.equal(got_last[valid].view(torch.uint16), exp_last[valid].view(torch.uint16))
+
+
+@requires_ascend
+def test_causal_poisoned_q_row_preserves_later_clean_q_cube_bitwise(monkeypatch):
+    # A non-finite Q at row 1 must fall back only row 1; row 2 (clean Q in the same M-tile)
+    # must stay bitwise identical to Cube (distinguished from Vector by 1 BF16 ULP).
+    op = _get_op()
+    q_clean = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    k = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    v = torch.zeros(1, 1, 3, _D, dtype=torch.bfloat16, device="npu")
+    v[0, 0, :, 0] = (
+        torch.tensor([129, 260, 388], dtype=torch.float32, device="npu").to(torch.bfloat16) / 256.0
+    )
+    q_poison = q_clean.clone()
+    q_poison[0, 0, 1, 0] = float("nan")
+
+    def run(q_in, mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_FWD", mode)
+        with torch.no_grad():
+            return op(q_in, k, v, causal=True).detach().cpu()
+
+    clean_cube = run(q_clean, "cube")
+    clean_vec = run(q_clean, "vector")
+    assert not torch.equal(
+        clean_cube[:, :, 2:, :].view(torch.uint16), clean_vec[:, :, 2:, :].view(torch.uint16)
+    )
+
+    out_cube = run(q_poison, "cube")
+    out_vec = run(q_poison, "vector")
+
+    assert torch.equal(
+        out_cube[:, :, 0:1, :].view(torch.uint16), clean_cube[:, :, 0:1, :].view(torch.uint16)
+    )
+    assert torch.equal(
+        out_cube[:, :, 2:3, :].view(torch.uint16), clean_cube[:, :, 2:3, :].view(torch.uint16)
+    )
+    got1 = out_cube[:, :, 1:2, :]
+    exp1 = out_vec[:, :, 1:2, :]
+    assert torch.equal(torch.isnan(got1), torch.isnan(exp1))
+    valid = ~torch.isnan(exp1)
+    assert torch.equal(got1[valid].view(torch.uint16), exp1[valid].view(torch.uint16))
+
+
+@requires_ascend
+@pytest.mark.parametrize("sq,skv", [(4, 6), (6, 4)])
+@pytest.mark.parametrize("poison_target", ["v", "k", "q"])
+def test_causal_sq_ne_skv_future_nonfinite_preserves_prefix_cube_bitwise(
+    monkeypatch, sq, skv, poison_target
+):
+    # Sq != Skv (both decode window Sq < Skv and Sq > Skv with negative causalKeep rows):
+    # poisoning the last token must preserve all earlier rows bitwise on Cube.
+    op = _get_op()
+    tri = (
+        torch.tensor([129, 260, 388], dtype=torch.float32, device="npu").to(torch.bfloat16) / 256.0
+    )
+    q_pre = torch.zeros(1, 1, sq - 1, _D, dtype=torch.bfloat16, device="npu")
+    k_pre = torch.zeros(1, 1, skv - 1, _D, dtype=torch.bfloat16, device="npu")
+    v_pre = torch.zeros(1, 1, skv - 1, _D, dtype=torch.bfloat16, device="npu")
+    v_pre[0, 0, :3, 0] = tri
+
+    q_full = torch.zeros(1, 1, sq, _D, dtype=torch.bfloat16, device="npu")
+    k_full = torch.zeros(1, 1, skv, _D, dtype=torch.bfloat16, device="npu")
+    v_full = torch.zeros(1, 1, skv, _D, dtype=torch.bfloat16, device="npu")
+    v_full[:, :, : skv - 1, :] = v_pre
+    if poison_target == "v":
+        v_full[0, 0, skv - 1, 0] = float("nan")
+    elif poison_target == "k":
+        k_full[0, 0, skv - 1, 0] = float("nan")
+    else:
+        q_full[0, 0, sq - 1, 0] = float("nan")
+
+    def run(q_in, k_in, v_in, mode):
+        monkeypatch.setenv("RL_KERNEL_ASCEND_DETATTN_FWD", mode)
+        with torch.no_grad():
+            return op(q_in, k_in, v_in, causal=True).detach().cpu()
+
+    ref_cube = run(q_pre, k_pre, v_pre, "cube")
+    ref_vec = run(q_pre, k_pre, v_pre, "vector")
+    assert not torch.equal(ref_cube.view(torch.uint16), ref_vec.view(torch.uint16))
+
+    out_cube = run(q_full, k_full, v_full, "cube")
+    out_vec = run(q_full, k_full, v_full, "vector")
+
+    assert torch.equal(out_cube[:, :, : sq - 1, :].view(torch.uint16), ref_cube.view(torch.uint16))
+    got_last = out_cube[:, :, sq - 1 :, :]
+    exp_last = out_vec[:, :, sq - 1 :, :]
+    assert torch.equal(torch.isnan(got_last), torch.isnan(exp_last))
+    valid = ~torch.isnan(exp_last)
+    assert torch.equal(got_last[valid].view(torch.uint16), exp_last[valid].view(torch.uint16))

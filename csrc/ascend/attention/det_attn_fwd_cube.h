@@ -34,33 +34,49 @@ constexpr uint32_t UB_CACHE_MAX_KEYS = 4096;
 constexpr float NEG_INF_F = -3.402823466e+38f;
 constexpr float LSE_INVALID_F = -std::numeric_limits<float>::infinity();
 constexpr float INVALID_DECODE_F = std::numeric_limits<float>::quiet_NaN();
-constexpr uint32_t NF_FLAG_STRIDE = 16;  // 16 int32 = 64B cacheline per (b, hkv)
-constexpr uint32_t NF_SCAN_CHUNK = 4096;
+constexpr uint32_t KV_NF_STRIDE = 8;  // 8 int64 = 64B cacheline per (b, hkv)
+constexpr uint32_t NF_SCAN_ROWS = 16;
 
-__aicore__ inline bool HasNonFiniteGroupAIC(GM_ADDR nfFlags, int64_t groupIdx)
+__aicore__ inline int64_t ReadFirstNfShAIC(GM_ADDR kvFirstNf, int64_t groupIdx, int64_t defaultVal)
 {
-    if (nfFlags == nullptr) {
-        return false;
+    if (kvFirstNf == nullptr) {
+        return defaultVal;
     }
-    AscendC::GlobalTensor<int32_t> fg;
-    fg.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(nfFlags));
-    const int64_t off = groupIdx * NF_FLAG_STRIDE;
-    AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+    AscendC::GlobalTensor<int64_t> fg;
+    fg.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(kvFirstNf));
+    const int64_t off = groupIdx * KV_NF_STRIDE;
+    AscendC::DataCacheCleanAndInvalid<int64_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
                                       AscendC::DcciDst::CACHELINE_OUT>(fg[off]);
-    return fg.GetValue(off) != 0;
+    return fg.GetValue(off);
 }
 
-__aicore__ inline void CopyNdToL1Nz(const AscendC::LocalTensor<bfloat16_t>& dstL1,
+__aicore__ inline void CopyNdToL1Nz(AscendC::LocalTensor<bfloat16_t> dstL1,
                                     const AscendC::GlobalTensor<bfloat16_t>& srcGm,
                                     int64_t baseOffset,
                                     uint32_t rows,
                                     uint32_t cols,
-                                    int64_t srcRowStride)
+                                    int64_t srcRowStride,
+                                    uint32_t validRows = 0xFFFFFFFFu)
 {
+    if (validRows > rows) {
+        validRows = rows;
+    }
+    if (validRows < rows) {
+        AscendC::InitConstValueParams<uint16_t> initParams;
+        initParams.repeatTimes = 1;
+        initParams.blockNum = static_cast<uint16_t>((rows * cols * sizeof(bfloat16_t)) / 32);
+        initParams.dstGap = 0;
+        initParams.initValue = 0;
+        AscendC::InitConstValue(dstL1.ReinterpretCast<uint16_t>(), initParams);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        if (validRows == 0) {
+            return;
+        }
+    }
     if (srcRowStride <= 65535) {
         AscendC::Nd2NzParams params;
         params.ndNum = 1;
-        params.nValue = static_cast<uint16_t>(rows);
+        params.nValue = static_cast<uint16_t>(validRows);
         params.dValue = static_cast<uint16_t>(cols);
         params.srcNdMatrixStride = 0;
         params.srcDValue = static_cast<uint16_t>(srcRowStride);
@@ -78,7 +94,7 @@ __aicore__ inline void CopyNdToL1Nz(const AscendC::LocalTensor<bfloat16_t>& dstL
         rowParams.dstNzC0Stride = static_cast<uint16_t>(rows);
         rowParams.dstNzNStride = 1;
         rowParams.dstNzMatrixStride = 0;
-        for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t r = 0; r < validRows; ++r) {
             AscendC::DataCopy(
                 dstL1[r * FRAC], srcGm[baseOffset + r * srcRowStride], rowParams);
         }
@@ -273,7 +289,7 @@ public:
                                int64_t B, int64_t Hq, int64_t Hkv,
                                int64_t Sq, int64_t SqPad, int64_t qStart, int64_t qChunk,
                                int64_t Skv, int64_t SkvPad, uint32_t D,
-                               int32_t causal, int32_t hasMask, GM_ADDR nfFlags)
+                               int32_t causal, int32_t hasMask, GM_ADDR kvFirstNf)
     {
         qGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(qPad));
         kGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(kSh));
@@ -291,7 +307,7 @@ public:
         const int64_t totalItems = B * Hq * mTiles * nTiles;
         const bool skipCausal = (causal != 0) && (hasMask == 0);
         int64_t lastGroup = -1;
-        bool lastNf = false;
+        int64_t lastFirstNfSh = SkvPad;
 
         for (int64_t item = AscendC::GetBlockIdx(); item < totalItems; item += AscendC::GetBlockNum()) {
             const int64_t nt = item % nTiles;
@@ -301,19 +317,21 @@ public:
             const int64_t b = bh / Hq;
             const int64_t qh = bh - b * Hq;
             const int64_t kvh = qh / gSize;
-            if (nfFlags != nullptr) {
+            int64_t firstNfSh = SkvPad;
+            if (kvFirstNf != nullptr) {
                 const int64_t group = b * Hkv + kvh;
                 if (group != lastGroup) {
-                    lastNf = HasNonFiniteGroupAIC(nfFlags, group);
+                    lastFirstNfSh = ReadFirstNfShAIC(kvFirstNf, group, SkvPad);
                     lastGroup = group;
                 }
-                if (lastNf) continue;
+                firstNfSh = lastFirstNfSh;
             }
 
             const int64_t mLocal = mt * BM;
             const int64_t mGlobal = qStart + mLocal;
             const int64_t n0 = nt * BN;
             if (mGlobal >= Sq) continue;
+            if (n0 >= firstNfSh) continue;
 
             if (skipCausal) {
                 const int64_t lastRow = (mGlobal + BM - 1 < Sq) ? (mGlobal + BM - 1) : (Sq - 1);
@@ -323,6 +341,8 @@ public:
 
             const uint32_t nTile = static_cast<uint32_t>(
                 (SkvPad - n0 < BN) ? (SkvPad - n0) : BN);
+            const uint32_t validRows = static_cast<uint32_t>(
+                (firstNfSh - n0 < nTile) ? (firstNfSh - n0) : nTile);
             const uint32_t mBlocks = BM / FRAC;
             const uint32_t nBlocks = nTile / FRAC;
             const uint32_t kBlocks = BK / FRAC;
@@ -336,7 +356,7 @@ public:
                 auto a1 = inA1_.AllocTensor<bfloat16_t>();
                 auto b1 = inB1_.AllocTensor<bfloat16_t>();
                 CopyNdToL1Nz(a1, qGm_, aBase + mGlobal * D + k0, BM, BK, D);
-                CopyNdToL1Nz(b1, kGm_, bBase + n0 * D + k0, nTile, BK, D);
+                CopyNdToL1Nz(b1, kGm_, bBase + n0 * D + k0, nTile, BK, D, validRows);
                 inA1_.EnQue(a1);
                 inB1_.EnQue(b1);
 
@@ -403,10 +423,11 @@ public:
     __aicore__ inline void Run(AscendC::TPipe& pipe,
                                GM_ADDR sIn, GM_ADDR mask, GM_ADDR keyBegin,
                                GM_ADDR lseOut, GM_ADDR pHiOut, GM_ADDR pLoOut,
-                               int64_t B, int64_t Hq, int64_t Hkv, int64_t Sq,
+                               int64_t B, int64_t Hq, int64_t Hkv, int64_t Sq, int64_t SqPad,
                                int64_t qStart, int64_t qChunk,
                                int64_t Skv, int64_t SkvPad, float scale,
-                               int32_t causal, int32_t hasMask, GM_ADDR nfFlags)
+                               int32_t causal, int32_t hasMask,
+                               GM_ADDR kvFirstNf, GM_ADDR qRowNf)
     {
         Skv_ = Skv;
         sGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(sIn));
@@ -415,9 +436,13 @@ public:
         lseGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(lseOut));
         pHiGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(pHiOut));
         pLoGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(pLoOut));
-        AscendC::GlobalTensor<int32_t> nfGm;
-        if (nfFlags != nullptr) {
-            nfGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(nfFlags));
+        AscendC::GlobalTensor<int64_t> kvNfGm;
+        AscendC::GlobalTensor<uint8_t> qNfGm;
+        if (kvFirstNf != nullptr) {
+            kvNfGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(kvFirstNf));
+        }
+        if (qRowNf != nullptr) {
+            qNfGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(qRowNf));
         }
 
         const bool useCache = (SkvPad <= UB_CACHE_MAX_KEYS);
@@ -431,7 +456,8 @@ public:
         pipe.InitBuffer(maskBuf_, 128);
         pipe.InitBuffer(scalarBuf_, 64);
         pipe.InitBuffer(kbBuf_, 32);
-        pipe.InitBuffer(nfBuf_, NF_FLAG_STRIDE * sizeof(int32_t));
+        pipe.InitBuffer(kvNfBuf_, KV_NF_STRIDE * sizeof(int64_t));
+        pipe.InitBuffer(qNfBuf_, 32);
 
         evVS_ = pipe.FetchEventID(AscendC::HardEvent::V_S);
         evSV_ = pipe.FetchEventID(AscendC::HardEvent::S_V);
@@ -456,32 +482,33 @@ public:
         const int64_t gSize = Hq / Hkv;
         const int64_t totalRows = B * Hq * qChunk;
         int64_t lastGroup = -1;
-        bool lastNf = false;
+        int64_t lastFirstNfSh = SkvPad;
         for (int64_t item = AscendC::GetBlockIdx(); item < totalRows; item += AscendC::GetBlockNum()) {
             const int64_t rLocal = item % qChunk;
             const int64_t bh = item / qChunk;
             const int64_t b = bh / Hq;
             const int64_t qh = bh - b * Hq;
-            if (nfFlags != nullptr) {
+            int64_t firstNfSh = SkvPad;
+            if (kvFirstNf != nullptr) {
                 const int64_t group = b * Hkv + qh / gSize;
                 if (group != lastGroup) {
-                    auto nfL = nfBuf_.Get<int32_t>();
+                    auto nfL = kvNfBuf_.Get<int64_t>();
                     AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(evSMTE2_);
                     AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(evSMTE2_);
-                    AscendC::DataCopy(nfL, nfGm[group * NF_FLAG_STRIDE], NF_FLAG_STRIDE);
+                    AscendC::DataCopy(nfL, kvNfGm[group * KV_NF_STRIDE], KV_NF_STRIDE);
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(evMTE2S_);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(evMTE2S_);
-                    lastNf = (nfL.GetValue(0) != 0);
+                    lastFirstNfSh = nfL.GetValue(0);
                     lastGroup = group;
                 }
-                if (lastNf) continue;
+                firstNfSh = lastFirstNfSh;
             }
             const int64_t row = qStart + rLocal;
             const int64_t rowOff = item * SkvPad;
-            const int64_t totalTiles = SkvPad / SOFTMAX_TILE;
+            const int64_t kLimitTiles = (firstNfSh + SOFTMAX_TILE - 1) / SOFTMAX_TILE;
 
             if (row >= Sq) {
-                ZeroTailTiles(rowOff, 0, totalTiles);
+                ZeroTailTiles(rowOff, 0, kLimitTiles);
                 continue;
             }
 
@@ -498,14 +525,33 @@ public:
                 kb = kbT.GetValue(0);
             }
 
-            const int64_t keyEnd = causal ? (row + Skv - Sq + 1) : Skv;
+            const int64_t causalKeep = row + Skv - Sq;
+            if (causal) {
+                bool rowAffected = (causalKeep >= kb + firstNfSh);
+                if (!rowAffected && qRowNf != nullptr) {
+                    auto qNfL = qNfBuf_.Get<uint8_t>();
+                    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(evSMTE2_);
+                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(evSMTE2_);
+                    AscendC::DataCopyExtParams cp1{1, 1, 0, 0, 0};
+                    AscendC::DataCopyPadExtParams<uint8_t> pp1{false, 0, 0, 0};
+                    AscendC::DataCopyPad(qNfL, qNfGm[bh * SqPad + row], cp1, pp1);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(evMTE2S_);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(evMTE2S_);
+                    rowAffected = (qNfL.GetValue(0) != 0);
+                }
+                if (rowAffected) {
+                    ZeroTailTiles(rowOff, 0, kLimitTiles);
+                    continue;
+                }
+            }
+
+            const int64_t keyEnd = causal ? (causalKeep + 1) : Skv;
             const int64_t live = (keyEnd > kb) ? (keyEnd - kb) : 0;
             const int64_t liveTiles = (live + SOFTMAX_TILE - 1) / SOFTMAX_TILE;
-            const int64_t causalKeep = row + Skv - Sq;
 
             if (liveTiles == 0) {
                 WriteLse(bh * Sq + row, LSE_INVALID_F);
-                ZeroTailTiles(rowOff, 0, totalTiles);
+                ZeroTailTiles(rowOff, 0, kLimitTiles);
                 continue;
             }
 
@@ -557,7 +603,7 @@ public:
 
             if (!anyValid) {
                 WriteLse(bh * Sq + row, LSE_INVALID_F);
-                ZeroTailTiles(rowOff, 0, totalTiles);
+                ZeroTailTiles(rowOff, 0, kLimitTiles);
                 continue;
             }
 
@@ -678,7 +724,7 @@ public:
                 AscendC::DataCopy(pLoGm_[rowOff + shStart], pLoL, SOFTMAX_TILE);
             }
 
-            ZeroTailTiles(rowOff, liveTiles, totalTiles);
+            ZeroTailTiles(rowOff, liveTiles, kLimitTiles);
         }
     }
 
@@ -729,7 +775,7 @@ private:
     AscendC::GlobalTensor<int64_t> kbGm_;
     AscendC::GlobalTensor<bfloat16_t> pHiGm_, pLoGm_;
     AscendC::TBuf<AscendC::TPosition::VECCALC> sBuf_, workBuf_, tmpBuf_, remBuf_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> outBf16_, zeroBf16_, maskBuf_, scalarBuf_, kbBuf_, nfBuf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> outBf16_, zeroBf16_, maskBuf_, scalarBuf_, kbBuf_, kvNfBuf_, qNfBuf_;
     AscendC::TEventID evVS_, evSV_, evMTE2S_, evSMTE2_, evMTE2V_, evVMTE2_, evVMTE3_, evSMTE3_, evMTE3V_, evMTE3S_, evMTE3MTE2_;
 };
 
@@ -744,7 +790,7 @@ public:
                                int64_t B, int64_t Hq, int64_t Hkv,
                                int64_t Sq, int64_t qStart, int64_t qChunk,
                                int64_t Skv, int64_t SkvPad, uint32_t D,
-                               int32_t causal, int32_t hasMask, GM_ADDR nfFlags)
+                               int32_t causal, int32_t hasMask, GM_ADDR kvFirstNf)
     {
         pHiGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(pHi));
         pLoGm_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(pLo));
@@ -767,7 +813,7 @@ public:
         const int64_t totalItems = B * Hq * mTiles * nTiles;
         const bool skipCausal = (causal != 0) && (hasMask == 0);
         int64_t lastGroup = -1;
-        bool lastNf = false;
+        int64_t lastFirstNfSh = SkvPad;
 
         for (int64_t item = AscendC::GetBlockIdx(); item < totalItems; item += AscendC::GetBlockNum()) {
             const int64_t nt = item % nTiles;
@@ -777,13 +823,14 @@ public:
             const int64_t b = bh / Hq;
             const int64_t qh = bh - b * Hq;
             const int64_t kvh = qh / gSize;
-            if (nfFlags != nullptr) {
+            int64_t firstNfSh = SkvPad;
+            if (kvFirstNf != nullptr) {
                 const int64_t group = b * Hkv + kvh;
                 if (group != lastGroup) {
-                    lastNf = HasNonFiniteGroupAIC(nfFlags, group);
+                    lastFirstNfSh = ReadFirstNfShAIC(kvFirstNf, group, SkvPad);
                     lastGroup = group;
                 }
-                if (lastNf) continue;
+                firstNfSh = lastFirstNfSh;
             }
 
             const int64_t mLocal = mt * BM;
@@ -791,17 +838,23 @@ public:
             const int64_t n0 = nt * BN;
             if (mGlobal >= Sq) continue;
 
-            int64_t kLimit = SkvPad;
+            if (skipCausal && (mGlobal + Skv - Sq) >= firstNfSh) {
+                // Every row in this M-tile is >= firstNfSh and will be overwritten by Vector fallback.
+                continue;
+            }
+
+            int64_t maxK = SkvPad;
             if (skipCausal) {
                 const int64_t lastRow = (mGlobal + BM - 1 < Sq) ? (mGlobal + BM - 1) : (Sq - 1);
                 const int64_t maxLive = lastRow + Skv - Sq + 1;
                 if (maxLive <= 0) {
-                    kLimit = BK;  // pHi/pLo are 0 -> 1 dummy Mmad produces exact 0.0
+                    maxK = 0;
                 } else {
                     const int64_t rounded = ((maxLive + BK - 1) / BK) * BK;
-                    kLimit = (rounded < SkvPad) ? rounded : SkvPad;
+                    maxK = (rounded < SkvPad) ? rounded : SkvPad;
                 }
             }
+            const int64_t kLimit = (firstNfSh < maxK) ? firstNfSh : maxK;
 
             const uint32_t mBlocks = BM / FRAC;
             const uint32_t nBlocks = BN / FRAC;
@@ -811,15 +864,15 @@ public:
             const int64_t oBase = bh * Sq * D;
 
             auto c1 = outCO1_.AllocTensor<float>();
-            bool isFirst = true;
-
-            for (int64_t k0 = 0; k0 < kLimit; k0 += BK) {
+            if (kLimit <= 0) {
+                // No live finite keys in this M-tile (e.g. masked-out prefix rows with firstNfSh == 0):
+                // zero A1 and B1 in L1 so Mmad produces exact 0.0 without touching GM.
                 auto b1 = inB1_.AllocTensor<bfloat16_t>();
-                CopyNdToL1Nz(b1, vGm_, bBase + k0 * D + n0, BK, BN, D);
+                CopyNdToL1Nz(b1, vGm_, 0, BK, BN, D, 0);
                 inB1_.EnQue(b1);
 
                 auto a1 = inA1_.AllocTensor<bfloat16_t>();
-                CopyNdToL1Nz(a1, pHiGm_, aBase + mLocal * SkvPad + k0, BM, BK, SkvPad);
+                CopyNdToL1Nz(a1, pHiGm_, 0, BM, BK, SkvPad, 0);
                 inA1_.EnQue(a1);
 
                 b1 = inB1_.DeQue<bfloat16_t>();
@@ -836,32 +889,71 @@ public:
 
                 b2 = inB2_.DeQue<bfloat16_t>();
                 a2 = inA2_.DeQue<bfloat16_t>();
-
                 AscendC::MmadParams mp;
                 mp.m = BM;
                 mp.n = BN;
                 mp.k = BK;
                 mp.unitFlag = 0;
                 mp.cmatrixSource = false;
-                mp.cmatrixInitVal = isFirst;
+                mp.cmatrixInitVal = true;
                 AscendC::Mmad(c1, a2, b2, mp);
-                isFirst = false;
                 inA2_.FreeTensor(a2);
-
-                auto a1Lo = inA1_.AllocTensor<bfloat16_t>();
-                CopyNdToL1Nz(a1Lo, pLoGm_, aBase + mLocal * SkvPad + k0, BM, BK, SkvPad);
-                inA1_.EnQue(a1Lo);
-                a1Lo = inA1_.DeQue<bfloat16_t>();
-                auto a2Lo = inA2_.AllocTensor<bfloat16_t>();
-                LoadL1ToL0A_NoTrans(a2Lo, a1Lo, mBlocks, kBlocks);
-                inA2_.EnQue(a2Lo);
-                inA1_.FreeTensor(a1Lo);
-                a2Lo = inA2_.DeQue<bfloat16_t>();
-                mp.cmatrixInitVal = false;
-                AscendC::Mmad(c1, a2Lo, b2, mp);
-                inA2_.FreeTensor(a2Lo);
-
                 inB2_.FreeTensor(b2);
+            } else {
+                bool isFirst = true;
+
+                for (int64_t k0 = 0; k0 < kLimit; k0 += BK) {
+                    const uint32_t validRows = static_cast<uint32_t>(
+                        (kLimit - k0 < BK) ? (kLimit - k0) : BK);
+                    auto b1 = inB1_.AllocTensor<bfloat16_t>();
+                    CopyNdToL1Nz(b1, vGm_, bBase + k0 * D + n0, BK, BN, D, validRows);
+                    inB1_.EnQue(b1);
+
+                    auto a1 = inA1_.AllocTensor<bfloat16_t>();
+                    CopyNdToL1Nz(a1, pHiGm_, aBase + mLocal * SkvPad + k0, BM, BK, SkvPad);
+                    inA1_.EnQue(a1);
+
+                    b1 = inB1_.DeQue<bfloat16_t>();
+                    auto b2 = inB2_.AllocTensor<bfloat16_t>();
+                    LoadL1ToL0B_RhsNoTrans(b2, b1, kBlocks, nBlocks);
+                    inB2_.EnQue(b2);
+                    inB1_.FreeTensor(b1);
+
+                    a1 = inA1_.DeQue<bfloat16_t>();
+                    auto a2 = inA2_.AllocTensor<bfloat16_t>();
+                    LoadL1ToL0A_NoTrans(a2, a1, mBlocks, kBlocks);
+                    inA2_.EnQue(a2);
+                    inA1_.FreeTensor(a1);
+
+                    b2 = inB2_.DeQue<bfloat16_t>();
+                    a2 = inA2_.DeQue<bfloat16_t>();
+
+                    AscendC::MmadParams mp;
+                    mp.m = BM;
+                    mp.n = BN;
+                    mp.k = BK;
+                    mp.unitFlag = 0;
+                    mp.cmatrixSource = false;
+                    mp.cmatrixInitVal = isFirst;
+                    AscendC::Mmad(c1, a2, b2, mp);
+                    isFirst = false;
+                    inA2_.FreeTensor(a2);
+
+                    auto a1Lo = inA1_.AllocTensor<bfloat16_t>();
+                    CopyNdToL1Nz(a1Lo, pLoGm_, aBase + mLocal * SkvPad + k0, BM, BK, SkvPad);
+                    inA1_.EnQue(a1Lo);
+                    a1Lo = inA1_.DeQue<bfloat16_t>();
+                    auto a2Lo = inA2_.AllocTensor<bfloat16_t>();
+                    LoadL1ToL0A_NoTrans(a2Lo, a1Lo, mBlocks, kBlocks);
+                    inA2_.EnQue(a2Lo);
+                    inA1_.FreeTensor(a1Lo);
+                    a2Lo = inA2_.DeQue<bfloat16_t>();
+                    mp.cmatrixInitVal = false;
+                    AscendC::Mmad(c1, a2Lo, b2, mp);
+                    inA2_.FreeTensor(a2Lo);
+
+                    inB2_.FreeTensor(b2);
+                }
             }
 
             outCO1_.EnQue(c1);
@@ -1646,22 +1738,25 @@ private:
 
 class KernelFwdScanNonFinite {
 public:
-    __aicore__ inline void Run(AscendC::TPipe& pipe, GM_ADDR q, GM_ADDR k, GM_ADDR v,
+    __aicore__ inline void Run(AscendC::TPipe& pipe, GM_ADDR qPad, GM_ADDR kSh, GM_ADDR vSh,
                                int64_t B, int64_t Hq, int64_t Hkv,
-                               int64_t SqPad, int64_t SkvPad, uint32_t D, GM_ADDR nfFlags)
+                               int64_t SqPad, int64_t SkvPad, uint32_t D,
+                               GM_ADDR kvFirstNf, GM_ADDR qRowNf)
     {
         const uint32_t bid = AscendC::GetBlockIdx();
         const uint32_t bnum = AscendC::GetBlockNum();
-        pipe.InitBuffer(inQ_, 2, NF_SCAN_CHUNK * sizeof(int16_t));
-        pipe.InitBuffer(tmpBuf_, NF_SCAN_CHUNK * sizeof(int16_t));
-        pipe.InitBuffer(accBuf_, NF_SCAN_CHUNK * sizeof(int16_t));
-        pipe.InitBuffer(maskBuf_, NF_SCAN_CHUNK * sizeof(int16_t));
-        pipe.InitBuffer(outBuf_, NF_FLAG_STRIDE * sizeof(int32_t));
+        const uint32_t chunkElems = NF_SCAN_ROWS * D;
+        pipe.InitBuffer(inQ_, 2, chunkElems * sizeof(int16_t));
+        pipe.InitBuffer(tmpBuf_, chunkElems * sizeof(int16_t));
+        pipe.InitBuffer(accBuf_, chunkElems * sizeof(int16_t));
+        pipe.InitBuffer(maskBuf_, chunkElems * sizeof(int16_t));
+        pipe.InitBuffer(kvOutBuf_, KV_NF_STRIDE * sizeof(int64_t));
+        pipe.InitBuffer(qFlagBuf_, BM * sizeof(uint8_t));
 
         auto acc = accBuf_.Get<int16_t>();
         auto mask = maskBuf_.Get<int16_t>();
         auto tmp = tmpBuf_.Get<int16_t>();
-        AscendC::Duplicate(mask, static_cast<int16_t>(0x7F80), NF_SCAN_CHUNK);
+        AscendC::Duplicate(mask, static_cast<int16_t>(0x7F80), chunkElems);
         AscendC::PipeBarrier<PIPE_V>();
 
         const auto evVS = pipe.AllocEventID<AscendC::HardEvent::V_S>();
@@ -1669,46 +1764,157 @@ public:
         const auto evSMTE3 = pipe.AllocEventID<AscendC::HardEvent::S_MTE3>();
         const auto evMTE3S = pipe.AllocEventID<AscendC::HardEvent::MTE3_S>();
 
-        AscendC::GlobalTensor<int32_t> fg;
-        fg.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(nfFlags));
+        AscendC::GlobalTensor<int16_t> qGm, kGm, vGm;
+        qGm.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t*>(qPad));
+        kGm.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t*>(kSh));
+        vGm.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t*>(vSh));
+        AscendC::GlobalTensor<int64_t> kvNfGm;
+        kvNfGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(kvFirstNf));
+        AscendC::GlobalTensor<uint8_t> qNfGm;
+        qNfGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(qRowNf));
+
         const int64_t gSize = Hq / Hkv;
         const int64_t numGroups = B * Hkv;
-        const int64_t qGroupElems = gSize * SqPad * static_cast<int64_t>(D);
         const int64_t kvGroupElems = SkvPad * static_cast<int64_t>(D);
+        const int64_t qHeadElems = SqPad * static_cast<int64_t>(D);
 
         for (int64_t group = bid; group < numGroups; group += bnum) {
-            AscendC::Duplicate(acc, static_cast<int16_t>(0), NF_SCAN_CHUNK);
-            AscendC::PipeBarrier<PIPE_V>();
+            const int64_t b = group / Hkv;
+            const int64_t kvh = group - b * Hkv;
+            const int64_t kvBase = group * kvGroupElems;
 
-            ScanBf16Slice(q, group * qGroupElems, qGroupElems, acc, mask, tmp);
-            ScanBf16Slice(k, group * kvGroupElems, kvGroupElems, acc, mask, tmp);
-            ScanBf16Slice(v, group * kvGroupElems, kvGroupElems, acc, mask, tmp);
-
-            for (uint32_t half = NF_SCAN_CHUNK / 2; half >= 64; half >>= 1) {
-                AscendC::Max(acc, acc, acc[half], half);
+            // 1. Find smallest shifted key index firstNfSh in [0, SkvPad) with non-finite K_sh or V_sh.
+            int64_t firstNfSh = SkvPad;
+            for (int64_t rowStart = 0; rowStart < SkvPad; rowStart += NF_SCAN_ROWS) {
+                auto inK = inQ_.AllocTensor<int16_t>();
+                AscendC::DataCopy(inK, kGm[kvBase + rowStart * D], chunkElems);
+                inQ_.EnQue(inK);
+                inK = inQ_.DeQue<int16_t>();
+                AscendC::And(tmp, inK, mask, chunkElems);
                 AscendC::PipeBarrier<PIPE_V>();
-            }
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(evVS);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(evVS);
-            int32_t found = 0;
-            for (uint32_t i = 0; i < 64; ++i) {
-                if (acc.GetValue(i) == static_cast<int16_t>(0x7F80)) {
-                    found = 1;
+                inQ_.FreeTensor(inK);
+
+                auto inV = inQ_.AllocTensor<int16_t>();
+                AscendC::DataCopy(inV, vGm[kvBase + rowStart * D], chunkElems);
+                inQ_.EnQue(inV);
+                inV = inQ_.DeQue<int16_t>();
+                AscendC::And(acc, inV, mask, chunkElems);
+                AscendC::PipeBarrier<PIPE_V>();
+                inQ_.FreeTensor(inV);
+
+                AscendC::Max(tmp, tmp, acc, chunkElems);
+                AscendC::PipeBarrier<PIPE_V>();
+
+                uint32_t half = chunkElems / 2;
+                AscendC::Max(acc, tmp, tmp[half], half);
+                AscendC::PipeBarrier<PIPE_V>();
+                for (half >>= 1; half >= 64; half >>= 1) {
+                    AscendC::Max(acc, acc, acc[half], half);
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(evVS);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(evVS);
+                bool chunkNf = false;
+                for (uint32_t i = 0; i < 64; ++i) {
+                    if (acc.GetValue(i) == static_cast<int16_t>(0x7F80)) {
+                        chunkNf = true;
+                        break;
+                    }
+                }
+                if (chunkNf) {
+                    for (uint32_t r = 0; r < NF_SCAN_ROWS; ++r) {
+                        const uint32_t rOff = r * D;
+                        bool rowNf = false;
+                        for (uint32_t d = 0; d < D; ++d) {
+                            if (tmp.GetValue(rOff + d) == static_cast<int16_t>(0x7F80)) {
+                                rowNf = true;
+                                break;
+                            }
+                        }
+                        if (rowNf) {
+                            firstNfSh = rowStart + r;
+                            break;
+                        }
+                    }
+                }
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(evSV);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(evSV);
+                if (firstNfSh < SkvPad) {
                     break;
                 }
             }
-            AscendC::SetFlag<AscendC::HardEvent::S_V>(evSV);
-            AscendC::WaitFlag<AscendC::HardEvent::S_V>(evSV);
 
-            auto outL = outBuf_.Get<int32_t>();
-            for (uint32_t i = 0; i < NF_FLAG_STRIDE; ++i) {
-                outL.SetValue(i, found);
+            auto kvOut = kvOutBuf_.Get<int64_t>();
+            for (uint32_t i = 0; i < KV_NF_STRIDE; ++i) {
+                kvOut.SetValue(i, firstNfSh);
             }
             AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(evSMTE3);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(evSMTE3);
-            AscendC::DataCopy(fg[group * NF_FLAG_STRIDE], outL, NF_FLAG_STRIDE);
+            AscendC::DataCopy(kvNfGm[group * KV_NF_STRIDE], kvOut, KV_NF_STRIDE);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(evMTE3S);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(evMTE3S);
+
+            // 2. Scan Q rows per (b, qh, row) so non-finite Q only falls back that row.
+            auto qFlagL = qFlagBuf_.Get<uint8_t>();
+            for (int64_t g = 0; g < gSize; ++g) {
+                const int64_t qh = kvh * gSize + g;
+                const int64_t bh = b * Hq + qh;
+                const int64_t qBase = bh * qHeadElems;
+                for (int64_t rBlock = 0; rBlock < SqPad; rBlock += BM) {
+                    for (uint32_t i = 0; i < BM; ++i) {
+                        qFlagL.SetValue(i, static_cast<uint8_t>(0));
+                    }
+                    for (uint32_t sub = 0; sub < BM / NF_SCAN_ROWS; ++sub) {
+                        const int64_t rowStart = rBlock + static_cast<int64_t>(sub) * NF_SCAN_ROWS;
+                        auto inQ = inQ_.AllocTensor<int16_t>();
+                        AscendC::DataCopy(inQ, qGm[qBase + rowStart * D], chunkElems);
+                        inQ_.EnQue(inQ);
+                        inQ = inQ_.DeQue<int16_t>();
+                        AscendC::And(tmp, inQ, mask, chunkElems);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        inQ_.FreeTensor(inQ);
+
+                        uint32_t half = chunkElems / 2;
+                        AscendC::Max(acc, tmp, tmp[half], half);
+                        AscendC::PipeBarrier<PIPE_V>();
+                        for (half >>= 1; half >= 64; half >>= 1) {
+                            AscendC::Max(acc, acc, acc[half], half);
+                            AscendC::PipeBarrier<PIPE_V>();
+                        }
+
+                        AscendC::SetFlag<AscendC::HardEvent::V_S>(evVS);
+                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(evVS);
+                        bool chunkNf = false;
+                        for (uint32_t i = 0; i < 64; ++i) {
+                            if (acc.GetValue(i) == static_cast<int16_t>(0x7F80)) {
+                                chunkNf = true;
+                                break;
+                            }
+                        }
+                        if (chunkNf) {
+                            for (uint32_t r = 0; r < NF_SCAN_ROWS; ++r) {
+                                const uint32_t rOff = r * D;
+                                uint8_t rowNf = 0;
+                                for (uint32_t d = 0; d < D; ++d) {
+                                    if (tmp.GetValue(rOff + d) == static_cast<int16_t>(0x7F80)) {
+                                        rowNf = 1;
+                                        break;
+                                    }
+                                }
+                                qFlagL.SetValue(sub * NF_SCAN_ROWS + r, rowNf);
+                            }
+                        }
+                        AscendC::SetFlag<AscendC::HardEvent::S_V>(evSV);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_V>(evSV);
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(evSMTE3);
+                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(evSMTE3);
+                    AscendC::DataCopy(qNfGm[bh * SqPad + rBlock], qFlagL, BM);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(evMTE3S);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(evMTE3S);
+                }
+            }
         }
 
         pipe.ReleaseEventID<AscendC::HardEvent::V_S>(evVS);
@@ -1718,57 +1924,32 @@ public:
     }
 
 private:
-    __aicore__ inline void ScanBf16Slice(GM_ADDR ptr, int64_t baseOff, int64_t numElems,
-                                         const AscendC::LocalTensor<int16_t>& acc,
-                                         const AscendC::LocalTensor<int16_t>& mask,
-                                         const AscendC::LocalTensor<int16_t>& tmp)
-    {
-        if (ptr == nullptr || numElems <= 0) return;
-        AscendC::GlobalTensor<int16_t> gm;
-        gm.SetGlobalBuffer(reinterpret_cast<__gm__ int16_t*>(ptr));
-        for (int64_t off = 0; off < numElems; off += NF_SCAN_CHUNK) {
-            const uint32_t cnt = static_cast<uint32_t>(
-                (numElems - off < NF_SCAN_CHUNK) ? (numElems - off) : NF_SCAN_CHUNK);
-            const uint32_t cntAligned = (cnt + 15u) & ~15u;
-            auto in = inQ_.AllocTensor<int16_t>();
-            AscendC::DataCopyExtParams cp{1, static_cast<uint32_t>(cnt * sizeof(int16_t)), 0, 0, 0};
-            AscendC::DataCopyPadExtParams<int16_t> pp{
-                true, 0, static_cast<uint8_t>(cntAligned - cnt), 0};
-            AscendC::DataCopyPad(in, gm[baseOff + off], cp, pp);
-            inQ_.EnQue(in);
-            in = inQ_.DeQue<int16_t>();
-            AscendC::And(tmp, in, mask, cntAligned);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Max(acc, acc, tmp, cntAligned);
-            AscendC::PipeBarrier<PIPE_V>();
-            inQ_.FreeTensor(in);
-        }
-    }
-
     AscendC::TQue<AscendC::TPosition::VECIN, 2> inQ_;
-    AscendC::TBuf<AscendC::TPosition::VECCALC> tmpBuf_, accBuf_, maskBuf_, outBuf_;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> tmpBuf_, accBuf_, maskBuf_, kvOutBuf_, qFlagBuf_;
 };
 
 }  // namespace det_attn_fwd_cube
 
 extern "C" __global__ __vector__ void det_attn_fwd_scan_nonfinite_bf16_kernel(
-    GM_ADDR q, GM_ADDR k, GM_ADDR v,
-    int64_t B, int64_t Hq, int64_t Hkv, int64_t SqPad, int64_t SkvPad, uint32_t D, GM_ADDR nfFlags)
+    GM_ADDR qPad, GM_ADDR kSh, GM_ADDR vSh,
+    int64_t B, int64_t Hq, int64_t Hkv, int64_t SqPad, int64_t SkvPad, uint32_t D,
+    GM_ADDR kvFirstNf, GM_ADDR qRowNf)
 {
     AscendC::TPipe pipe;
     det_attn_fwd_cube::KernelFwdScanNonFinite op;
-    op.Run(pipe, q, k, v, B, Hq, Hkv, SqPad, SkvPad, D, nfFlags);
+    op.Run(pipe, qPad, kSh, vSh, B, Hq, Hkv, SqPad, SkvPad, D, kvFirstNf, qRowNf);
 }
 
 extern "C" __global__ __vector__ void det_attn_fwd_fallback_bf16_kernel(
-    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR out, GM_ADDR lse,
-    int64_t B, int64_t Hq, int64_t Hkv, int64_t Sq, int64_t Skv, uint32_t headDim,
-    float scale, int32_t causal, int32_t hasMask, int32_t outFp32, GM_ADDR nfFlags)
+    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR mask, GM_ADDR keyBegin, GM_ADDR out, GM_ADDR lse,
+    int64_t B, int64_t Hq, int64_t Hkv, int64_t Sq, int64_t SqPad, int64_t Skv, uint32_t headDim,
+    float scale, int32_t causal, int32_t hasMask, int32_t outFp32,
+    GM_ADDR kvFirstNf, GM_ADDR qRowNf)
 {
     AscendC::TPipe pipe;
     KernelDeterministicAttention<bfloat16_t> op(&pipe);
     op.Init(q, k, v, mask, out, lse, B, Hq, Hkv, Sq, Skv, headDim, scale, causal, hasMask, outFp32);
-    op.ProcessFiltered(nfFlags, det_attn_fwd_cube::NF_FLAG_STRIDE);
+    op.ProcessFiltered(keyBegin, kvFirstNf, qRowNf, SqPad, det_attn_fwd_cube::KV_NF_STRIDE);
 }
 
 extern "C" __global__ __vector__ void det_attn_fwd_shift_kv_bf16_kernel(
@@ -1784,45 +1965,47 @@ extern "C" __global__ __cube__ void det_attn_fwd_qk_cube_bf16_kernel(
     GM_ADDR qPad, GM_ADDR kSh, GM_ADDR sOut,
     int64_t B, int64_t Hq, int64_t Hkv, int64_t Sq, int64_t SqPad,
     int64_t qStart, int64_t qChunk, int64_t Skv, int64_t SkvPad,
-    uint32_t D, int32_t causal, int32_t hasMask, GM_ADDR nfFlags)
+    uint32_t D, int32_t causal, int32_t hasMask, GM_ADDR kvFirstNf)
 {
     AscendC::TPipe pipe;
     det_attn_fwd_cube::KernelFwdQkCube op;
     op.Run(pipe, qPad, kSh, sOut, B, Hq, Hkv, Sq, SqPad, qStart, qChunk, Skv, SkvPad, D,
-           causal, hasMask, nfFlags);
+           causal, hasMask, kvFirstNf);
 }
 
 extern "C" __global__ __vector__ void det_attn_fwd_softmax_vec_bf16_kernel(
     GM_ADDR sIn, GM_ADDR mask, GM_ADDR keyBegin, GM_ADDR lseOut, GM_ADDR pHiOut, GM_ADDR pLoOut,
-    int64_t B, int64_t Hq, int64_t Hkv, int64_t Sq, int64_t qStart, int64_t qChunk,
-    int64_t Skv, int64_t SkvPad, float scale, int32_t causal, int32_t hasMask, GM_ADDR nfFlags)
+    int64_t B, int64_t Hq, int64_t Hkv, int64_t Sq, int64_t SqPad, int64_t qStart, int64_t qChunk,
+    int64_t Skv, int64_t SkvPad, float scale, int32_t causal, int32_t hasMask,
+    GM_ADDR kvFirstNf, GM_ADDR qRowNf)
 {
     AscendC::TPipe pipe;
     det_attn_fwd_cube::KernelFwdSoftmaxVec op;
     op.Run(pipe, sIn, mask, keyBegin, lseOut, pHiOut, pLoOut,
-           B, Hq, Hkv, Sq, qStart, qChunk, Skv, SkvPad, scale, causal, hasMask, nfFlags);
+           B, Hq, Hkv, Sq, SqPad, qStart, qChunk, Skv, SkvPad, scale, causal, hasMask,
+           kvFirstNf, qRowNf);
 }
 
 extern "C" __global__ __cube__ void det_attn_fwd_pv_cube_bf16_kernel(
     GM_ADDR pHi, GM_ADDR pLo, GM_ADDR vSh, GM_ADDR outBuf,
     int64_t B, int64_t Hq, int64_t Hkv, int64_t Sq, int64_t qStart, int64_t qChunk,
-    int64_t Skv, int64_t SkvPad, uint32_t D, int32_t causal, int32_t hasMask, GM_ADDR nfFlags)
+    int64_t Skv, int64_t SkvPad, uint32_t D, int32_t causal, int32_t hasMask, GM_ADDR kvFirstNf)
 {
     AscendC::TPipe pipe;
     det_attn_fwd_cube::KernelFwdPvCube<false> op;
     op.Run(pipe, pHi, pLo, vSh, outBuf, B, Hq, Hkv, Sq, qStart, qChunk, Skv, SkvPad, D,
-           causal, hasMask, nfFlags);
+           causal, hasMask, kvFirstNf);
 }
 
 extern "C" __global__ __cube__ void det_attn_fwd_pv_cube_fp32_kernel(
     GM_ADDR pHi, GM_ADDR pLo, GM_ADDR vSh, GM_ADDR outBuf,
     int64_t B, int64_t Hq, int64_t Hkv, int64_t Sq, int64_t qStart, int64_t qChunk,
-    int64_t Skv, int64_t SkvPad, uint32_t D, int32_t causal, int32_t hasMask, GM_ADDR nfFlags)
+    int64_t Skv, int64_t SkvPad, uint32_t D, int32_t causal, int32_t hasMask, GM_ADDR kvFirstNf)
 {
     AscendC::TPipe pipe;
     det_attn_fwd_cube::KernelFwdPvCube<true> op;
     op.Run(pipe, pHi, pLo, vSh, outBuf, B, Hq, Hkv, Sq, qStart, qChunk, Skv, SkvPad, D,
-           causal, hasMask, nfFlags);
+           causal, hasMask, kvFirstNf);
 }
 
 extern "C" __global__ __mix__(1, 2) void deterministic_paged_decode_cv_kernel_bf16(
@@ -1917,22 +2100,30 @@ inline std::vector<torch::Tensor> LaunchForwardCubeBf16(
     }
     uint8_t* kbPtr = hasMask ? reinterpret_cast<uint8_t*>(keyBegin.mutable_data_ptr()) : nullptr;
 
-    // For causal attention, run a zero-host-sync, ACLGraph-safe per-(b, hkv)
-    // device BF16 non-finite scan over Q/K_sh/V_sh. Each (b, hkv) group writes
-    // its own 64B cacheline so finite groups stay on the Cube fast path even
-    // when another request/head in the same batch has non-finite values.
-    torch::Tensor nfFlags;
-    uint8_t* nfFlagPtr = nullptr;
+    // For causal attention, run a zero-host-sync, ACLGraph-safe non-finite scan
+    // over Q_pad and K_sh/V_sh:
+    //  - kvFirstNf[b, hkv] stores the smallest shifted key index with non-finite
+    //    K_sh/V_sh (or SkvPad if all live keys are finite), each in its own 64B
+    //    cacheline for AIC DCCI isolation.
+    //  - qRowNf[b, qh, row] flags non-finite Q per row.
+    // Cube clamps shifted key loads to [0, firstNfSh) so causal prefix rows
+    // (causalKeep < kb + firstNfSh with finite Q) remain bitwise on Cube while
+    // only affected rows fall back to Vector.
+    torch::Tensor kvFirstNf, qRowNf;
+    uint8_t* kvNfPtr = nullptr;
+    uint8_t* qNfPtr = nullptr;
     if (causal) {
-        nfFlags = torch::empty({B * Hkv * static_cast<int64_t>(NF_FLAG_STRIDE)},
-                               q.options().dtype(at::kInt));
-        nfFlagPtr = reinterpret_cast<uint8_t*>(nfFlags.mutable_data_ptr());
+        kvFirstNf = torch::empty({B * Hkv * static_cast<int64_t>(KV_NF_STRIDE)},
+                                 q.options().dtype(at::kLong));
+        qRowNf = torch::empty({B, Hq, SqPad}, q.options().dtype(at::kByte));
+        kvNfPtr = reinterpret_cast<uint8_t*>(kvFirstNf.mutable_data_ptr());
+        qNfPtr = reinterpret_cast<uint8_t*>(qRowNf.mutable_data_ptr());
         const uint32_t scanBlocks = static_cast<uint32_t>(std::min<int64_t>(B * Hkv, 48));
         det_attn_fwd_scan_nonfinite_bf16_kernel<<<scanBlocks, nullptr, stream>>>(
             reinterpret_cast<uint8_t*>(qPad.mutable_data_ptr()),
             reinterpret_cast<uint8_t*>(kSh.mutable_data_ptr()),
             reinterpret_cast<uint8_t*>(vSh.mutable_data_ptr()),
-            B, Hq, Hkv, SqPad, SkvPad, D, nfFlagPtr);
+            B, Hq, Hkv, SqPad, SkvPad, D, kvNfPtr, qNfPtr);
     }
 
     for (int64_t qStart = 0; qStart < SqPad; qStart += qChunkMax) {
@@ -1945,7 +2136,7 @@ inline std::vector<torch::Tensor> LaunchForwardCubeBf16(
             reinterpret_cast<uint8_t*>(kSh.mutable_data_ptr()),
             reinterpret_cast<uint8_t*>(sBuf.mutable_data_ptr()),
             B, Hq, Hkv, Sq, SqPad, qStart, qChunk, Skv, SkvPad, D,
-            causal ? 1 : 0, hasMask ? 1 : 0, nfFlagPtr);
+            causal ? 1 : 0, hasMask ? 1 : 0, kvNfPtr);
 
         const uint32_t smBlocks = static_cast<uint32_t>(std::min<int64_t>(B * Hq * qChunk, 48));
         det_attn_fwd_softmax_vec_bf16_kernel<<<smBlocks, nullptr, stream>>>(
@@ -1954,8 +2145,8 @@ inline std::vector<torch::Tensor> LaunchForwardCubeBf16(
             reinterpret_cast<uint8_t*>(lse.mutable_data_ptr()),
             reinterpret_cast<uint8_t*>(pHi.mutable_data_ptr()),
             reinterpret_cast<uint8_t*>(pLo.mutable_data_ptr()),
-            B, Hq, Hkv, Sq, qStart, qChunk, Skv, SkvPad, scale,
-            causal ? 1 : 0, hasMask ? 1 : 0, nfFlagPtr);
+            B, Hq, Hkv, Sq, SqPad, qStart, qChunk, Skv, SkvPad, scale,
+            causal ? 1 : 0, hasMask ? 1 : 0, kvNfPtr, qNfPtr);
 
         const int64_t pvItems = B * Hq * (qChunk / BM) * (D / BN);
         const uint32_t pvBlocks = static_cast<uint32_t>(std::min<int64_t>(pvItems, CUBE_BLOCKS));
@@ -1966,7 +2157,7 @@ inline std::vector<torch::Tensor> LaunchForwardCubeBf16(
                 reinterpret_cast<uint8_t*>(vSh.mutable_data_ptr()),
                 reinterpret_cast<uint8_t*>(out.mutable_data_ptr()),
                 B, Hq, Hkv, Sq, qStart, qChunk, Skv, SkvPad, D,
-                causal ? 1 : 0, hasMask ? 1 : 0, nfFlagPtr);
+                causal ? 1 : 0, hasMask ? 1 : 0, kvNfPtr);
         } else {
             det_attn_fwd_pv_cube_bf16_kernel<<<pvBlocks, nullptr, stream>>>(
                 reinterpret_cast<uint8_t*>(pHi.mutable_data_ptr()),
@@ -1974,7 +2165,7 @@ inline std::vector<torch::Tensor> LaunchForwardCubeBf16(
                 reinterpret_cast<uint8_t*>(vSh.mutable_data_ptr()),
                 reinterpret_cast<uint8_t*>(out.mutable_data_ptr()),
                 B, Hq, Hkv, Sq, qStart, qChunk, Skv, SkvPad, D,
-                causal ? 1 : 0, hasMask ? 1 : 0, nfFlagPtr);
+                causal ? 1 : 0, hasMask ? 1 : 0, kvNfPtr);
         }
     }
 
@@ -1984,10 +2175,11 @@ inline std::vector<torch::Tensor> LaunchForwardCubeBf16(
             reinterpret_cast<uint8_t*>(q.mutable_data_ptr()),
             reinterpret_cast<uint8_t*>(k.mutable_data_ptr()),
             reinterpret_cast<uint8_t*>(v.mutable_data_ptr()),
-            maskPtr,
+            maskPtr, kbPtr,
             reinterpret_cast<uint8_t*>(out.mutable_data_ptr()),
             reinterpret_cast<uint8_t*>(lse.mutable_data_ptr()),
-            B, Hq, Hkv, Sq, Skv, D, scale, 1, hasMask ? 1 : 0, outFp32 ? 1 : 0, nfFlagPtr);
+            B, Hq, Hkv, Sq, SqPad, Skv, D, scale, 1, hasMask ? 1 : 0, outFp32 ? 1 : 0,
+            kvNfPtr, qNfPtr);
     }
 
     return {out, lse};
