@@ -141,6 +141,15 @@ def test_unapproved_kernel(profile, kernel):
         check_run(profile, make_readbacks(profile), text_stream_cached=True)
 
 
+def test_frozen_kernels(profile):
+    kernels = dict(profile.kernels)
+    copied = replace(profile, kernels=kernels)
+    kernels["swiglu"] = "other"
+    assert copied == profile
+    with pytest.raises(TypeError):
+        copied.kernels["swiglu"] = "other"
+
+
 def test_unknown_operator(profile):
     readback = replace(next(make_readbacks(profile)), operator="relu")
     with pytest.raises(ValueError, match="^'relu' is not an approved operator$"):

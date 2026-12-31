@@ -88,6 +88,9 @@ class StrictProfile:
     topology: str
     compiled: bool = False
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kernels", MappingProxyType(dict(self.kernels)))
+
 
 def check_run(
     profile: StrictProfile,
