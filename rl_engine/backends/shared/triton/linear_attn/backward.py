@@ -5,13 +5,18 @@
 
 Same contracts and formulas as ``rl_engine.backends.cuda.linear_attn.backward`` (documented in
 ``docs/operators/gdn-backward.md``): FP32 arithmetic, the gradient of every dtype rounding is the
-identity, no atomics, one fixed order per sum. The replay of the recurrence repeats the arithmetic
-of the row 20 forward. The other sums still use ``tl.sum``, whose order the compiler chooses, so the
-bits are not equal to the CUDA path; the ports are held to the FP64 golden, to run-to-run
-reproducibility and to their own batch / slot / packing invariance.
+identity, no atomics, one fixed order per sum. The L2 norm and recurrence backward reduce in the
+order of the CUDA kernels with explicit round-to-nearest operations: the 32-lane fold and butterfly
+for the L2 norm and the replay, ascending left folds over the key columns and over the value rows
+for the gradients. A ``tl.sum`` only selects one index or adds two elements, so the bits do not
+depend on the warp count. The L2 bits equal the CUDA bits; the recurrence bits do where ``tl.exp``
+equals ``expf``. The conv and the gates fold in ascending token order; their FMA contraction is not
+pinned.
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 import torch
 
@@ -219,15 +224,20 @@ if _TRITON_AVAILABLE:
         r = row % (2 * HEADS)
         is_k = r >= HEADS
         h = tl.where(is_k, r - HEADS, r)
-        offs = tl.arange(0, HEAD_DIM)
+        TILES: tl.constexpr = HEAD_DIM // 32
+        tile = tl.arange(0, TILES)
+        offs = tile[:, None] * 32 + tl.arange(0, 32)[None, :]  # [TILES, 32]
         base = t * ROW_STRIDE + tl.where(is_k, HEADS * HEAD_DIM, 0) + h * HEAD_DIM
         src = (t * HEADS + h) * HEAD_DIM + offs
-        dy = tl.where(is_k, tl.load(DK + src), tl.load(DQ + src) * SCALE)
+        dy = tl.where(is_k, tl.load(DK + src), libdevice.mul_rn(tl.load(DQ + src), SCALE))
         if NORMALIZE:
             x = tl.load(QKV + base + offs).to(tl.float32)
-            n = tl.sqrt_rn(tl.sum(x * x, axis=0) + 1e-6)
-            coeff = tl.math.div_rn(tl.sum(dy * x, axis=0), n * n * n)
-            out = tl.math.div_rn(dy, n) - x * coeff
+            sq = declared_sum(libdevice.mul_rn(x, x)[:, None, :], tile, TILES, 1, 32)
+            dot = declared_sum(libdevice.mul_rn(dy, x)[:, None, :], tile, TILES, 1, 32)
+            n = tl.sqrt_rn(libdevice.add_rn(sq, 1e-6))
+            n3 = libdevice.mul_rn(libdevice.mul_rn(n, n), n)
+            coeff = tl.math.div_rn(dot, n3)[:, None]
+            out = libdevice.sub_rn(tl.math.div_rn(dy, n[:, None]), libdevice.mul_rn(x, coeff))
         else:
             out = dy
         tl.store(DQKV + base + offs, out.to(DQKV.dtype.element_ty))
@@ -281,6 +291,17 @@ if _TRITON_AVAILABLE:
     # ---- recurrence ------------------------------------------------------------------
 
     @triton.jit
+    def _ascending_sum(acc, x, lo, LO: tl.constexpr):  # acc [ROWS], x [LO, ROWS] -> [ROWS]
+        """Continue the left fold ``acc`` of every row over the next ``LO`` columns, ascending.
+
+        The ``tl.sum`` only selects column ``j``: the other terms are -0.0, the exact identity of
+        FP32 addition.
+        """
+        for j in tl.static_range(LO):
+            acc = libdevice.add_rn(acc, tl.sum(tl.where(lo[:, None] == j, x, -0.0), axis=0))
+        return acc
+
+    @triton.jit
     def _recurrence_bwd_kernel(
         Q,
         K_,
@@ -289,46 +310,50 @@ if _TRITON_AVAILABLE:
         BETA,
         DOUT,
         CKPT,
-        DNEW,
         CU,
         SLOTS,
         SCR_S,
         SCR_A,
-        DQP,
-        DKP,
+        SCR_R,
+        DQ,
+        DK,
         DV,
-        DGP,
-        DBP,
+        DG_FOLD,
+        DBETA,
         DSTATE,
-        TOKENS,
         NCHUNKS,
         INTERVAL: tl.constexpr,
-        NV: tl.constexpr,
         HEADS: tl.constexpr,
         HV: tl.constexpr,
         DIM: tl.constexpr,
-        BV: tl.constexpr,
         LANES: tl.constexpr,
     ):
-        vb = tl.program_id(0)
-        hv = tl.program_id(1)
-        seq = tl.program_id(2)
+        hv = tl.program_id(0)
+        seq = tl.program_id(1)
         start = tl.load(CU + seq)
         end = tl.load(CU + seq + 1)
         if end > start:
             slot = tl.load(SLOTS + seq).to(tl.int64)
-            ar = tl.arange(0, BV)
-            rows = vb * BV + ar
+            rows = tl.arange(0, DIM)  # value rows: V == K == DIM
             cols = tl.arange(0, DIM)
             head = hv // (HV // HEADS)
+            # replay layout of the columns: [TILES, LANES], as in the forward
             TILES: tl.constexpr = DIM // LANES
             tile = tl.arange(0, TILES)
-            tcols = tile[:, None] * LANES + tl.arange(0, LANES)[None, :]  # [TILES, LANES]
-            offs = ((slot * HV + hv) * DIM + rows[:, None]) * DIM + cols[None, :]
-            dS = tl.load(DNEW + offs)
+            tcols = tile[:, None] * LANES + tl.arange(0, LANES)[None, :]
+            # The reverse pass takes LO columns at a time and updates the state gradient in place.
+            # That needs one thread per element of a [LO, DIM] tile: 32 * num_warps <= LO * DIM.
+            LO: tl.constexpr = 8
+            lo = tl.arange(0, LO)
+            dbase = (slot * HV + hv) * DIM
             length = end - start
             nch = (length + INTERVAL - 1) // INTERVAL
-            blk = ((seq.to(tl.int64) * HV + hv) * NV + vb) * INTERVAL
+            prog = seq.to(tl.int64) * HV + hv
+            blk = prog * INTERVAL
+            # one token: [DIM, DIM] terms of dq, the same for dk, then ddecay[DIM] and dbeta[DIM]
+            RED_Q = SCR_R + prog * (2 * DIM * DIM + 2 * DIM)
+            RED_K = RED_Q + DIM * DIM
+            RED_S = RED_K + DIM * DIM
             for cj in range(0, nch):
                 ci = nch - 1 - cj
                 c0 = ci * INTERVAL
@@ -345,11 +370,11 @@ if _TRITON_AVAILABLE:
                     b = tl.load(BETA + t * HV + hv)
                     vv = tl.load(V + (t * HV + hv) * DIM + rows).to(tl.float32)
                     kt = tl.load(K_ + (t * HEADS + head) * DIM + tcols)[:, None, :]
-                    soffs = ((blk + ti) * BV + ar[None, :, None]) * DIM + tcols[:, None, :]
+                    soffs = ((blk + ti) * DIM + rows[None, :, None]) * DIM + tcols[:, None, :]
                     tl.store(SCR_S + soffs, S)
                     D = libdevice.mul_rn(S, decay)
-                    a = declared_sum(libdevice.mul_rn(D, kt), tile, TILES, BV, LANES)
-                    tl.store(SCR_A + (blk + ti) * BV + ar, a)
+                    a = declared_sum(libdevice.mul_rn(D, kt), tile, TILES, DIM, LANES)
+                    tl.store(SCR_A + (blk + ti) * DIM + rows, a)
                     delta = libdevice.mul_rn(libdevice.sub_rn(vv, a), b)
                     U = libdevice.add_rn(D, libdevice.mul_rn(delta[None, :, None], kt))
                     S = U.to(CKPT.dtype.element_ty).to(tl.float32)
@@ -361,30 +386,63 @@ if _TRITON_AVAILABLE:
                     b = tl.load(BETA + t * HV + hv)
                     vv = tl.load(V + (t * HV + hv) * DIM + rows).to(tl.float32)
                     dO = tl.load(DOUT + (t * HV + hv) * DIM + rows).to(tl.float32)
-                    kk = tl.load(K_ + (t * HEADS + head) * DIM + cols)
-                    qq = tl.load(Q + (t * HEADS + head) * DIM + cols)
-                    Sp = tl.load(SCR_S + ((blk + ti) * BV + ar[:, None]) * DIM + cols[None, :])
-                    a = tl.load(SCR_A + (blk + ti) * BV + ar)
-                    delta = (vv - a) * b
-                    D = Sp * decay
-                    U = D + delta[:, None] * kk[None, :]
-                    dU = dS + dO[:, None] * qq[None, :]
-                    ddelta = tl.sum(dU * kk[None, :], axis=1)
-                    dv = ddelta * b
+                    a = tl.load(SCR_A + (blk + ti) * DIM + rows)
+                    va = libdevice.sub_rn(vv, a)
+                    delta = libdevice.mul_rn(va, b)
+                    kbase = (t * HEADS + head) * DIM
+                    ddelta = tl.full([DIM], -0.0, tl.float32)  # -0.0 + x is x
+                    for i in range(0, DIM // LO):
+                        c = i * LO + lo
+                        kk = tl.load(K_ + kbase + c)[:, None]
+                        qq = tl.load(Q + kbase + c)[:, None]
+                        dS = tl.load(DSTATE + (dbase + rows[None, :]) * DIM + c[:, None])
+                        dU = libdevice.add_rn(dS, libdevice.mul_rn(dO[None, :], qq))
+                        ddelta = _ascending_sum(ddelta, libdevice.mul_rn(dU, kk), lo, LO)
+                    dv = libdevice.mul_rn(ddelta, b)
                     da = -dv
-                    dD = dU + da[:, None] * kk[None, :]
-                    ddecay = tl.sum(dD * Sp, axis=1)
-                    dq_part = tl.sum(dO[:, None] * U, axis=0)
-                    dk_part = tl.sum(dU * delta[:, None] + da[:, None] * D, axis=0)
-                    pt = (vb * TOKENS + t) * HV + hv
                     tl.store(DV + (t * HV + hv) * DIM + rows, dv)
-                    tl.store(DQP + pt * DIM + cols, dq_part)
-                    tl.store(DKP + pt * DIM + cols, dk_part)
-                    tl.store(DGP + pt, tl.sum(ddecay, axis=0))
-                    tl.store(DBP + pt, tl.sum(ddelta * (vv - a), axis=0))
-                    dS = dD * decay
-                tl.debug_barrier()
-            tl.store(DSTATE + offs, dS)
+                    ddecay = tl.full([DIM], -0.0, tl.float32)
+                    for i in range(0, DIM // LO):
+                        c = i * LO + lo
+                        kk = tl.load(K_ + kbase + c)[:, None]
+                        qq = tl.load(Q + kbase + c)[:, None]
+                        dS = tl.load(DSTATE + (dbase + rows[None, :]) * DIM + c[:, None])
+                        Sp = tl.load(SCR_S + ((blk + ti) * DIM + rows[None, :]) * DIM + c[:, None])
+                        D = libdevice.mul_rn(Sp, decay)
+                        U = libdevice.add_rn(D, libdevice.mul_rn(delta[None, :], kk))
+                        dU = libdevice.add_rn(dS, libdevice.mul_rn(dO[None, :], qq))
+                        dD = libdevice.add_rn(dU, libdevice.mul_rn(da[None, :], kk))
+                        ddecay = _ascending_sum(ddecay, libdevice.mul_rn(dD, Sp), lo, LO)
+                        tl.store(
+                            DSTATE + (dbase + rows[None, :]) * DIM + c[:, None],
+                            libdevice.mul_rn(dD, decay),
+                        )
+                        # terms of the row folds, stored [row, column]
+                        red = rows[None, :] * DIM + c[:, None]
+                        tl.store(RED_Q + red, libdevice.mul_rn(dO[None, :], U))
+                        dk_term = libdevice.add_rn(
+                            libdevice.mul_rn(dU, delta[None, :]), libdevice.mul_rn(da[None, :], D)
+                        )
+                        tl.store(RED_K + red, dk_term)
+                    tl.store(RED_S + rows, ddecay)
+                    tl.store(RED_S + DIM + rows, libdevice.mul_rn(ddelta, va))
+                    tl.debug_barrier()
+                    dq = tl.full([DIM], -0.0, tl.float32)
+                    dk = tl.full([DIM], -0.0, tl.float32)
+                    dg = -0.0
+                    dbeta = -0.0
+                    for r0 in range(0, DIM, 16):
+                        for j in tl.static_range(16):
+                            r = r0 + j
+                            dq = libdevice.add_rn(dq, tl.load(RED_Q + r * DIM + cols))
+                            dk = libdevice.add_rn(dk, tl.load(RED_K + r * DIM + cols))
+                            dg = libdevice.add_rn(dg, tl.load(RED_S + r))
+                            dbeta = libdevice.add_rn(dbeta, tl.load(RED_S + DIM + r))
+                    tl.store(DQ + (t * HV + hv) * DIM + cols, dq)
+                    tl.store(DK + (t * HV + hv) * DIM + cols, dk)
+                    tl.store(DG_FOLD + t * HV + hv, dg)
+                    tl.store(DBETA + t * HV + hv, dbeta)
+                    tl.debug_barrier()
 
 
 def _check() -> None:
@@ -538,6 +596,7 @@ def gdn_gates_l2norm_backward_triton(
                 mixed_qkv.shape[1],
                 float(scale),
                 use_qk_l2norm,
+                num_warps=1,  # speed only: the 32 lanes of the fold are one warp
             )
             _gates_backward_kernel[(triton.cdiv(tokens * hv, 256),)](
                 a,
@@ -595,20 +654,20 @@ def gdn_recurrence_backward_triton(
         if dnew_state is None
         else dnew_state.to(torch.float32).contiguous()
     )
-    block = 16
-    nv = dim // block
-    f32 = {"dtype": torch.float32, "device": q.device}
+    f32: dict[str, Any] = {"dtype": torch.float32, "device": q.device}
     dstate = dnew.clone()
     dv = torch.empty(v.shape, **f32)
-    dq_part = torch.empty(nv, tokens, hv, dim, **f32)
-    dk_part = torch.empty(nv, tokens, hv, dim, **f32)
-    dg_part = torch.empty(nv, tokens, hv, **f32)
-    db_part = torch.empty(nv, tokens, hv, **f32)
+    dq_hv = torch.empty(tokens, hv, dim, **f32)
+    dk_hv = torch.empty(tokens, hv, dim, **f32)
+    dg = torch.empty(tokens, hv, **f32)
+    dbeta = torch.empty(tokens, hv, **f32)
     with torch.get_device_module(q.device).device(q.device):  # not the caller's GPU
         if tokens and slots64.numel():
-            scr_s = torch.empty(slots64.numel() * hv * nv * interval * block * dim, **f32)
-            scr_a = torch.empty(slots64.numel() * hv * nv * interval * block, **f32)
-            _recurrence_bwd_kernel[(nv, hv, slots64.numel())](
+            programs = slots64.numel() * hv
+            scr_s = torch.empty(programs * interval * dim * dim, **f32)
+            scr_a = torch.empty(programs * interval * dim, **f32)
+            scr_r = torch.empty(programs * (2 * dim * dim + 2 * dim), **f32)
+            _recurrence_bwd_kernel[(hv, slots64.numel())](
                 q,
                 k,
                 v,
@@ -616,34 +675,25 @@ def gdn_recurrence_backward_triton(
                 beta,
                 dout,
                 ckpt.states,
-                dnew,
                 cu32,
                 slots64,
                 scr_s,
                 scr_a,
-                dq_part,
-                dk_part,
+                scr_r,
+                dq_hv,
+                dk_hv,
                 dv,
-                dg_part,
-                db_part,
+                dg,
+                dbeta,
                 dstate,
-                tokens,
                 ckpt.states.shape[1],
                 INTERVAL=interval,
-                NV=nv,
                 HEADS=heads,
                 HV=hv,
                 DIM=dim,
-                BV=block,
                 LANES=min(dim, 32),
-                num_warps=2,  # as in the forward; the bits of the tl.sum calls depend on it
+                num_warps=min(dim // 16, 8),  # speed only
             )
-
-    def fold_blocks(x: torch.Tensor) -> torch.Tensor:
-        total = x[0]
-        for i in range(1, x.shape[0]):  # ascending row blocks
-            total = total + x[i]
-        return total
 
     def group_sum(x: torch.Tensor) -> torch.Tensor:
         x = x.view(tokens, heads, hv // heads, dim)
@@ -653,10 +703,10 @@ def gdn_recurrence_backward_triton(
         return total.contiguous()
 
     return (
-        group_sum(fold_blocks(dq_part)),
-        group_sum(fold_blocks(dk_part)),
+        group_sum(dq_hv),
+        group_sum(dk_hv),
         dv.to(v.dtype),
-        fold_blocks(dg_part) * torch.exp(g),
-        fold_blocks(db_part),
+        dg * torch.exp(g),
+        dbeta,
         dstate.to(state.dtype),
     )
