@@ -29,6 +29,18 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+from rl_engine.backends.shared.rope_tables import build_cos_sin
+
+_FUSED_TABLE_BUILDER = (
+    getattr(_C, "rope_build_cos_sin", None)
+    if (_EXT_AVAILABLE and torch.version.hip is None)
+    else None
+)
+
+
+_ROW_TASKS_PER_PROGRAM = 4
+
 
 @triton.jit
 def _rope_kernel(
@@ -38,50 +50,88 @@ def _rope_kernel(
     out_ptr,  # [n_rows, D] output
     n_rows,
     S,
+    seq_len,
+    heads,
     SIN_SIGN: tl.constexpr,  # +1.0 forward, -1.0 backward
-    HALF: tl.constexpr,  # D // 2, power-of-two block width
+    HALF: tl.constexpr,  # rotary_dim // 2 (any positive int)
+    BLOCK: tl.constexpr,  # next power of two >= HALF
+    ROTARY_DIM: tl.constexpr,  # 2 * HALF
+    D: tl.constexpr,  # head_dim
+    TAIL_BLOCK: tl.constexpr,  # next power of two >= min(tail, 1024)
+    ROWS_PER_PROG: tl.constexpr,  # rows handled by one program
     stride_row,
     stride_d,
 ):
-    """One program per row (a single [B, H, S] token vector of width D)."""
-    row = tl.program_id(0)
-    if row >= n_rows:
-        return
-
-    # Row layout is [..., S, D] contiguous, so the sequence index is row % S.
-    seq_idx = row % S
-    d = tl.arange(0, HALF)
-    cos = tl.load(cos_ptr + seq_idx * HALF + d)
-    sin = tl.load(sin_ptr + seq_idx * HALF + d) * SIN_SIGN
-
-    base = row * stride_row
-    x1 = tl.load(x_ptr + base + d * stride_d).to(tl.float32)
-    x2 = tl.load(x_ptr + base + (d + HALF) * stride_d).to(tl.float32)
-
-    out1 = x1 * cos - x2 * sin
-    out2 = x2 * cos + x1 * sin
-
+    """Each program handles ROWS_PER_PROG rows (one [B, H, S] vector per row)."""
+    base_row = tl.program_id(0) * ROWS_PER_PROG
+    d = tl.arange(0, BLOCK)
+    mask = d < HALF
     out_dtype = out_ptr.dtype.element_ty
-    tl.store(out_ptr + base + d * stride_d, out1.to(out_dtype))
-    tl.store(out_ptr + base + (d + HALF) * stride_d, out2.to(out_dtype))
+    for rr in tl.static_range(ROWS_PER_PROG):
+        row = base_row + rr
+        if row < n_rows:
+            # 1-D positions: rows are [..., S, D] contiguous so the table index
+            # is row % S. For [B, H, S, D] x with [B, S] positions the caller
+            # passes heads > 0 and the row -> (b * seq_len + s) mapping avoids
+            # the [H, B, S, D] permute copy.
+            if heads > 0:
+                rows_per_batch = heads * seq_len
+                batch = row // rows_per_batch
+                seq_idx = batch * seq_len + (row % seq_len)
+            else:
+                seq_idx = row % S
+            cos = tl.load(cos_ptr + seq_idx * HALF + d, mask=mask, other=0.0)
+            sin = tl.load(sin_ptr + seq_idx * HALF + d, mask=mask, other=0.0) * SIN_SIGN
+
+            base = row * stride_row
+            x1 = tl.load(x_ptr + base + d * stride_d, mask=mask, other=0.0).to(tl.float32)
+            x2 = tl.load(x_ptr + base + (d + HALF) * stride_d, mask=mask, other=0.0).to(
+                tl.float32
+            )
+
+            out1 = x1 * cos - x2 * sin
+            out2 = x2 * cos + x1 * sin
+
+            tl.store(out_ptr + base + d * stride_d, out1.to(out_dtype), mask=mask)
+            tl.store(out_ptr + base + (d + HALF) * stride_d, out2.to(out_dtype), mask=mask)
+
+            # Copy the non-rotated tail unchanged in the same launch.
+            if ROTARY_DIM < D:
+                for tail_start in tl.static_range(ROTARY_DIM, D, TAIL_BLOCK):
+                    offs = tail_start + tl.arange(0, TAIL_BLOCK)
+                    tail_mask = offs < D
+                    vals = tl.load(x_ptr + base + offs * stride_d, mask=tail_mask)
+                    tl.store(out_ptr + base + offs * stride_d, vals, mask=tail_mask)
 
 
 def _build_cos_sin(positions: Tensor, half: int, theta: float, device: torch.device):
     """fp32 cos/sin caches of shape [S, half], identical math to NativeRoPEOp."""
-    inv_freq = 1.0 / (theta ** (torch.arange(0, half, dtype=torch.float32, device=device) / half))
-    pos = positions.to(device=device, dtype=torch.float32).reshape(-1, 1)
-    freqs = pos * inv_freq  # [S, half]
-    return freqs.cos().contiguous(), freqs.sin().contiguous()
+    return build_cos_sin(
+        positions, half, theta, device, fused_builder=_FUSED_TABLE_BUILDER
+    )
 
 
-def _launch_rope(x: Tensor, cos: Tensor, sin: Tensor, S: int, sin_sign: float) -> Tensor:
+def _launch_rope(
+    x: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    S: int,
+    sin_sign: float,
+    rotary_dim: int,
+    seq_len: int = 0,
+    heads: int = 0,
+) -> Tensor:
     D = x.shape[-1]
-    half = D // 2
+    half = rotary_dim // 2
     x_2d = x.contiguous().reshape(-1, D)
     n_rows = x_2d.shape[0]
 
     out = torch.empty_like(x_2d)
-    grid = (n_rows,)
+    if n_rows == 0:
+        return out.reshape(x.shape)
+    rows_per_prog = _ROW_TASKS_PER_PROGRAM
+    grid = (triton.cdiv(n_rows, rows_per_prog),)
+    tail = D - rotary_dim
     _rope_kernel[grid](
         x_2d,
         cos,
@@ -89,23 +139,43 @@ def _launch_rope(x: Tensor, cos: Tensor, sin: Tensor, S: int, sin_sign: float) -
         out,
         n_rows,
         S,
+        seq_len,
+        heads,
         SIN_SIGN=float(sin_sign),
         HALF=half,
+        BLOCK=triton.next_power_of_2(half),
+        ROTARY_DIM=rotary_dim,
+        D=D,
+        TAIL_BLOCK=triton.next_power_of_2(max(1, min(tail, 1024))),
+        ROWS_PER_PROG=rows_per_prog,
         stride_row=x_2d.stride(0),
         stride_d=x_2d.stride(1),
     )
     return out.reshape(x.shape)
 
 
-def _rope_table(x: Tensor, positions: Tensor, theta: float) -> tuple[Tensor, Tensor, Tensor, int]:
-    """Build (x_2d, cos, sin, table_len) for [S] or [B, S] positions.
+def _rope_table_mapped(
+    x: Tensor,
+    positions: Tensor,
+    theta: float,
+    rotary_dim: int | None,
+    *,
+    allow_permute: bool = False,
+) -> tuple[Tensor, Tensor, Tensor, int, int, int]:
+    """Build (x_2d, cos, sin, table_len, seq_len, heads) for [S] or [B, S] positions.
 
-    ``[B, H, S, D]`` + ``[B, S]`` is permuted to ``[H, B, S, D]`` so the existing
-    ``row % table_len`` index equals ``b * S + s``.
+    With ``allow_permute=False`` the ``[B, H, S, D]`` + ``[B, S]`` case keeps x
+    in ``[B, H, S, D]`` row order and returns ``(seq, heads)`` so the kernel maps
+    each row to its ``b * S + s`` table row without materializing the
+    ``[H, B, S, D]`` permute copy.
     """
     D = x.shape[-1]
     if D % 2 != 0:
         raise ValueError(f"RoPE head_dim must be even, got {D}")
+    if rotary_dim is None:
+        rotary_dim = D
+    if rotary_dim <= 0 or rotary_dim % 2 != 0 or rotary_dim > D:
+        raise ValueError(f"rotary_dim must be a positive even int <= head_dim {D}, got {rotary_dim}")
     if positions.dim() == 1:
         table_len = int(positions.shape[0])
         n_rows = x.numel() // D
@@ -115,8 +185,8 @@ def _rope_table(x: Tensor, positions: Tensor, theta: float) -> tuple[Tensor, Ten
                 "expected a [..., S, D] contiguous layout."
             )
         x_2d = x.contiguous().reshape(-1, D)
-        cos, sin = _build_cos_sin(positions, D // 2, float(theta), x.device)
-        return x_2d, cos, sin, table_len
+        cos, sin = _build_cos_sin(positions, rotary_dim // 2, float(theta), x.device)
+        return x_2d, cos, sin, table_len, 0, 0
     if positions.dim() != 2:
         raise ValueError(f"positions must be [S] or [B, S], got shape {tuple(positions.shape)}")
     batch, seq = positions.shape
@@ -125,18 +195,38 @@ def _rope_table(x: Tensor, positions: Tensor, theta: float) -> tuple[Tensor, Ten
             f"positions {tuple(positions.shape)} is incompatible with x {tuple(x.shape)}; "
             "expected x [B, ..., S, D]"
         )
+    table_len = batch * seq
     if x.dim() == 4:
-        x_2d = x.permute(1, 0, 2, 3).contiguous().reshape(-1, D)
-    elif x.dim() == 3:
+        if allow_permute:
+            x_2d = x.permute(1, 0, 2, 3).contiguous().reshape(-1, D)
+            if x_2d.shape[0] % table_len != 0:
+                raise ValueError(f"row count {x_2d.shape[0]} not divisible by B*S={table_len}")
+            cos, sin = _build_cos_sin(
+                positions.reshape(-1), rotary_dim // 2, float(theta), x.device
+            )
+            return x_2d, cos, sin, table_len, 0, 0
         x_2d = x.contiguous().reshape(-1, D)
-    else:
+        if x_2d.shape[0] % table_len != 0:
+            raise ValueError(f"row count {x_2d.shape[0]} not divisible by B*S={table_len}")
+        cos, sin = _build_cos_sin(positions.reshape(-1), rotary_dim // 2, float(theta), x.device)
+        return x_2d, cos, sin, table_len, int(seq), int(x.shape[1])
+    if x.dim() != 3:
         raise ValueError(
             f"RoPE [B, S] positions require x [B, S, D] or [B, H, S, D], got {x.dim()}D"
         )
-    table_len = batch * seq
+    x_2d = x.contiguous().reshape(-1, D)
     if x_2d.shape[0] % table_len != 0:
         raise ValueError(f"row count {x_2d.shape[0]} not divisible by B*S={table_len}")
-    cos, sin = _build_cos_sin(positions.reshape(-1), D // 2, float(theta), x.device)
+    cos, sin = _build_cos_sin(positions.reshape(-1), rotary_dim // 2, float(theta), x.device)
+    return x_2d, cos, sin, table_len, 0, 0
+
+
+def _rope_table(
+    x: Tensor, positions: Tensor, theta: float, rotary_dim: int | None
+) -> tuple[Tensor, Tensor, Tensor, int]:
+    x_2d, cos, sin, table_len, _seq_len, _heads = _rope_table_mapped(
+        x, positions, theta, rotary_dim, allow_permute=True
+    )
     return x_2d, cos, sin, table_len
 
 
@@ -147,35 +237,59 @@ def _restore_rope(out_2d: Tensor, x: Tensor, positions: Tensor) -> Tensor:
     return out_2d.reshape(heads, batch, seq, dim).permute(1, 0, 2, 3).contiguous()
 
 
+def _rope_forward_no_grad(
+    x: Tensor, positions: Tensor, theta: float, rotary_dim: int | None
+) -> Tensor:
+    x_2d, cos, sin, table_len, seq_len, heads = _rope_table_mapped(
+        x, positions, theta, rotary_dim, allow_permute=False
+    )
+    rd = x_2d.shape[-1] if rotary_dim is None else rotary_dim
+    out_2d = _launch_rope(
+        x_2d, cos, sin, table_len, sin_sign=1.0, rotary_dim=rd, seq_len=seq_len, heads=heads
+    )
+    return out_2d.reshape(x.shape)
+
+
 class _RoPEFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: Tensor, positions: Tensor, theta: float) -> Tensor:
-        x_2d, cos, sin, table_len = _rope_table(x, positions, theta)
+    def forward(ctx, x: Tensor, positions: Tensor, theta: float, rotary_dim: int | None) -> Tensor:
+        x_2d, cos, sin, table_len, seq_len, heads = _rope_table_mapped(
+            x, positions, theta, rotary_dim, allow_permute=False
+        )
         ctx.save_for_backward(cos, sin)
         ctx.seq_len = table_len
+        ctx.row_seq_len = seq_len
+        ctx.row_heads = heads
         ctx.x_shape = tuple(x.shape)
-        ctx.pos_dim = positions.dim()
-        out_2d = _launch_rope(x_2d, cos, sin, table_len, sin_sign=1.0)
-        return _restore_rope(out_2d, x, positions)
+        ctx.rotary_dim = x_2d.shape[-1] if rotary_dim is None else rotary_dim
+        out_2d = _launch_rope(
+            x_2d,
+            cos,
+            sin,
+            table_len,
+            sin_sign=1.0,
+            rotary_dim=ctx.rotary_dim,
+            seq_len=seq_len,
+            heads=heads,
+        )
+        return out_2d.reshape(x.shape)
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
         cos, sin = ctx.saved_tensors
         grad_x = None
         if ctx.needs_input_grad[0]:
-            if ctx.pos_dim == 2 and len(ctx.x_shape) == 4:
-                grad_2d = grad_out.permute(1, 0, 2, 3).contiguous().reshape(-1, ctx.x_shape[-1])
-                out_2d = _launch_rope(grad_2d, cos, sin, ctx.seq_len, sin_sign=-1.0)
-                heads, batch, seq, dim = (
-                    ctx.x_shape[1],
-                    ctx.x_shape[0],
-                    ctx.x_shape[2],
-                    ctx.x_shape[3],
-                )
-                grad_x = out_2d.reshape(heads, batch, seq, dim).permute(1, 0, 2, 3).contiguous()
-            else:
-                grad_x = _launch_rope(grad_out, cos, sin, ctx.seq_len, sin_sign=-1.0)
-        return grad_x, None, None
+            grad_x = _launch_rope(
+                grad_out,
+                cos,
+                sin,
+                ctx.seq_len,
+                sin_sign=-1.0,
+                rotary_dim=ctx.rotary_dim,
+                seq_len=ctx.row_seq_len,
+                heads=ctx.row_heads,
+            ).reshape(grad_out.shape)
+        return grad_x, None, None, None
 
 
 class TritonRoPEOp:
@@ -188,10 +302,26 @@ class TritonRoPEOp:
 
     op_class = "elementwise"
 
-    def __call__(self, x: Tensor, positions: Tensor, *, theta: float = 1_000_000.0) -> Tensor:
-        return self.forward(x, positions, theta=theta)
+    def __call__(
+        self,
+        x: Tensor,
+        positions: Tensor,
+        *,
+        theta: float = 1_000_000.0,
+        rotary_dim: int | None = None,
+    ) -> Tensor:
+        return self.forward(x, positions, theta=theta, rotary_dim=rotary_dim)
 
-    def forward(self, x: Tensor, positions: Tensor, *, theta: float = 1_000_000.0) -> Tensor:
+    def forward(
+        self,
+        x: Tensor,
+        positions: Tensor,
+        *,
+        theta: float = 1_000_000.0,
+        rotary_dim: int | None = None,
+    ) -> Tensor:
         if x.device.type not in ("cuda", "hip", "xpu", "musa"):
             raise RuntimeError(f"TritonRoPEOp requires a GPU tensor, got device '{x.device}'.")
-        return _RoPEFunction.apply(x, positions, theta)
+        if not torch.is_grad_enabled() or not x.requires_grad:
+            return _rope_forward_no_grad(x, positions, theta, rotary_dim)
+        return _RoPEFunction.apply(x, positions, theta, rotary_dim)

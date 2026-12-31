@@ -1113,8 +1113,12 @@ def _apply_rope_to_qk(inputs: AttentionComparisonInputs) -> tuple[torch.Tensor, 
     assert inputs.rope_positions is not None
     rope = NativeRoPEOp()
     output_dtype = _rope_output_dtype(inputs)
-    q = rope.forward_fp32(inputs.q, inputs.rope_positions, theta=inputs.rope_theta).to(output_dtype)
-    k = rope.forward_fp32(inputs.k, inputs.rope_positions, theta=inputs.rope_theta).to(output_dtype)
+    q = rope.forward_fp32(
+        inputs.q, inputs.rope_positions, theta=inputs.rope_theta, rotary_dim=inputs.rope_rotary_dim
+    ).to(output_dtype)
+    k = rope.forward_fp32(
+        inputs.k, inputs.rope_positions, theta=inputs.rope_theta, rotary_dim=inputs.rope_rotary_dim
+    ).to(output_dtype)
     return q, k
 
 
@@ -1137,12 +1141,13 @@ def _decode_logical_qkv(
             q,
             metadata.query_position_ids[batch_index : batch_index + 1],
             theta=inputs.rope_theta,
+            rotary_dim=inputs.rope_rotary_dim,
         ).to(_decode_q_rope_output_dtype(inputs))
     if metadata.k_cache_rope_state == "pre_rope":
         key_positions = metadata.key_position_ids[batch_index, slot_index].unsqueeze(0)
-        k = rope.forward_fp32(k, key_positions, theta=inputs.rope_theta).to(
-            _decode_k_rope_output_dtype(inputs)
-        )
+        k = rope.forward_fp32(
+            k, key_positions, theta=inputs.rope_theta, rotary_dim=inputs.rope_rotary_dim
+        ).to(_decode_k_rope_output_dtype(inputs))
     if inputs.k_new is not None:
         assert inputs.v_new is not None
         k_new = inputs.k_new[batch_index : batch_index + 1]
@@ -1151,6 +1156,7 @@ def _decode_logical_qkv(
                 k_new,
                 metadata.query_position_ids[batch_index : batch_index + 1],
                 theta=inputs.rope_theta,
+                rotary_dim=inputs.rope_rotary_dim,
             ).to(_decode_k_rope_output_dtype(inputs))
         k = torch.cat((k, k_new), dim=2)
         v = torch.cat((v, inputs.v_new[batch_index : batch_index + 1]), dim=2)
@@ -1761,12 +1767,9 @@ def _validate_rope_inputs(inputs: AttentionComparisonInputs) -> None:
     if inputs.q.size(2) != inputs.k.size(2):
         raise ValueError("RoPE+Attention comparison currently requires Sq == Skv")
     if inputs.rope_rotary_dim is not None:
-        if isinstance(inputs.rope_rotary_dim, bool) or inputs.rope_rotary_dim <= 0:
-            raise ValueError("rope_rotary_dim must be a positive integer when provided")
-        if inputs.rope_rotary_dim != inputs.q.size(-1):
-            raise ValueError(
-                "rope_rotary_dim must equal head_dim until partial-rotary RoPE is supported"
-            )
+        rotary_dim = _positive_int(inputs.rope_rotary_dim, "rope_rotary_dim")
+        if rotary_dim % 2 != 0 or rotary_dim > inputs.q.size(-1):
+            raise ValueError("rope_rotary_dim must be an even int <= head_dim")
     if inputs.rope_cast_at != "after_rope":
         raise ValueError("rope_cast_at must be 'after_rope' for the current fp32 RoPE reference")
     if (
@@ -1874,9 +1877,9 @@ def _validate_decode_inputs(inputs: DecodeAttentionInputs) -> None:
     if inputs.rope_cast_at != "after_rope":
         raise ValueError("rope_cast_at must be 'after_rope' for the current fp32 RoPE reference")
     if inputs.rope_rotary_dim is not None:
-        if inputs.rope_rotary_dim != head_dim:
-            raise ValueError("rope_rotary_dim must equal head_dim")
-        _positive_int(inputs.rope_rotary_dim, "rope_rotary_dim")
+        rotary_dim = _positive_int(inputs.rope_rotary_dim, "rope_rotary_dim")
+        if rotary_dim % 2 != 0 or rotary_dim > head_dim:
+            raise ValueError("rope_rotary_dim must be an even int <= head_dim")
     if (
         not isinstance(inputs.rope_theta, (float, int))
         or isinstance(inputs.rope_theta, bool)
