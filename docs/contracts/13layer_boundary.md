@@ -13,7 +13,7 @@ Code: `rl_engine/validation/k31_chain/` (`chain`, `weights`, `boundaries`, `matr
 `tests/validation/test_k31_13layer_boundary.py`, `tests/ops/norm/test_k31_attn_res_history.py`,
 `tests/contracts/test_k31_13layer_axes.py`, benchmark
 `benchmarks/benchmark_kimi_k31_13layer_boundary.py`, results
-`docs/assets/validation/kimi-k31-13layer-boundary/` (`summary.md`, `results.json`, 4 charts).
+`docs/assets/validation/kimi-k31-13layer-boundary/` (`summary.md`, `results-table.md`, 4 charts).
 
 ## 1. Layer types
 
