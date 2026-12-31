@@ -375,8 +375,19 @@ it computes `y = BF16(FP32(y_base) + scale * (h @ B^T))` in one deterministic Tr
 (FP32-`ieee` R-order accumulation, explicit `mul.rn` then `add.rn` with no FMA contraction), so no
 `[T, out]` FP32 delta tensor is materialized. It is row/batch-invariant and run-to-run deterministic,
 but its accumulation order differs in low bits from `dsv4-lora-v1`; rollout, training and reference
-consumers must enable the same profile together. The default stays `dsv4-lora-v1`, and SM90 keeps
-DeepGEMM byte-for-byte. The active profile is logged once at the first `lora_apply` call.
+consumers must enable the same profile together. The default stays `dsv4-lora-v1`.
+The active profile is logged once at the first `lora_apply` call.
+
+On SM90, the same default-off switch enables BF16 rollout slices under the
+`dsv4-lora-v1` byte-exact contract. Set both `RL_KERNEL_DSV4_LORA_CACHE=1` and
+`RLK_LORA_FUSED_EPILOGUE=1` before installation and graph capture. Eligible rank-16
+WQ-A/WKV adapters share a DeepGEMM down projection with disjoint padded views.
+For a full pair with a 128-column-aligned split, one Triton launch rounds hidden
+values to BF16, applies each B and scale separately, and writes BF16 slices after
+separate FP32 multiply and add steps. A full WQ-B slice can use the single-adapter
+kernel. Partial or unaligned pairs retain separate projections and direct writeback.
+Missing adapters leave their columns unchanged. Inputs requiring gradients use the
+existing dense path. SM90 dense projections and MoE reduction order are unchanged.
 
 ### 7.2 Backward per module
 

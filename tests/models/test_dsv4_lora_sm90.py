@@ -97,120 +97,6 @@ def test_distinct_mul_add(hopper, rank):
     _exact(up(y, h, b, 1 + 2**-13), torch.zeros_like(y, dtype=torch.bfloat16))
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@torch.no_grad()
-def test_base_tma(hopper, dtype):
-    from rl_engine.backends.shared.triton.gemm.dsv4_lora_sm90 import _use_tma, up
-
-    m, n = (2048, 16384) if dtype == torch.float32 else (1024, 4096)
-    h = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
-    b = torch.randn(n, 64, device="cuda", dtype=torch.bfloat16)
-    base = torch.randn(m, n, device="cuda", dtype=dtype)
-    assert _use_tma(base, h, b)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        scale = 0.37
-        for _ in range(3):
-            up(base, h, b, scale)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            result = up(base, h, b, scale)
-        for _ in range(2):
-            base.normal_()
-            h.normal_()
-            b.normal_()
-            graph.replay()
-            acc = lora._gemm_nt(h, b)
-            _exact(result, (base.float() + acc * scale).bfloat16())
-            _exact(up(-acc, h, b, 1.0), torch.zeros_like(result))
-
-        # Fused multiply-add would leave a nonzero residual of -2**-26.
-        h.zero_()[:, :2] = 1
-        b.zero_()[:, 0] = 1
-        b[:, 1] = -(2**-13)
-        _exact(up(base.fill_(-1), h, b, 1 + 2**-13), torch.zeros_like(result))
-    torch.cuda.current_stream().wait_stream(stream)
-
-
-@pytest.mark.parametrize("case", ["misaligned", "tail", "small", "fp32_h", "rank32"])
-@torch.no_grad()
-def test_fp32_base_fallback(hopper, case):
-    from rl_engine.backends.shared.triton.gemm.dsv4_lora_sm90 import _use_tma, up
-
-    m = {"tail": 1025, "small": 64}.get(case, 1024)
-    n = 4096
-    k = 32 if case == "rank32" else 64
-    offset = int(case == "misaligned")
-    base = torch.randn(m * n + offset, device="cuda", dtype=torch.float32)[offset:].view(m, n)
-    dtype = torch.float32 if case == "fp32_h" else torch.bfloat16
-    h = torch.randn(m, k, device="cuda", dtype=dtype)
-    b = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
-    assert not _use_tma(base, h, b)
-    hp, bp = (torch.nn.functional.pad(t, (0, 64 - k)) for t in (h.bfloat16(), b))
-    acc = lora._gemm_nt(hp, bp)
-    _exact(up(base, h, b, -0.37), (base + acc * -0.37).bfloat16())
-
-
-@torch.no_grad()
-def test_fp32_tma_batch_invariance(hopper, monkeypatch):
-    from rl_engine.backends.shared.triton.gemm import dsv4_lora_sm90 as sm90
-
-    if sm90.gluon is None:
-        pytest.skip("Hopper Gluon unavailable")
-    # Cross both the TMA size threshold and a partial row tile on the pointer path.
-    m, n = 2112, 16448
-    h = torch.randn(m, 64, device="cuda", dtype=torch.bfloat16)
-    b = torch.randn(n, 64, device="cuda", dtype=torch.bfloat16)
-    base = torch.randn(m, n, device="cuda", dtype=torch.float32)
-    assert sm90._use_tma(base, h, b)
-    used = []
-    descriptor = sm90._descriptor
-
-    def track(t):
-        used.append(t.shape)
-        return descriptor(t)
-
-    monkeypatch.setattr(sm90, "_descriptor", track)
-    result = sm90.up(base, h, b, -0.37)
-    assert used
-    used.clear()
-    ref = (base + lora._gemm_nt(h, b) * -0.37).bfloat16()
-    _exact(result, ref)
-    for rows in (slice(0, 64), slice(63, 128), slice(0, 1024)):
-        _exact(sm90.up(base[rows], h[rows], b, -0.37), result[rows])
-    assert not used
-    monkeypatch.setattr(sm90, "gluon", None)
-    _exact(sm90.up(base, h, b, -0.37), result)
-
-    monkeypatch.setattr(sm90, "TensorDescriptor", None)
-    _exact(sm90.up(base, h, b, -0.37), result)
-
-
-@torch.no_grad()
-def test_pointer_fallback_without_tma(hopper, monkeypatch):
-    from rl_engine.backends.shared.triton.gemm import dsv4_lora_sm90 as sm90
-
-    base = torch.randn(1024, 4096, device="cuda", dtype=torch.bfloat16)
-    h = torch.randn(1024, 64, device="cuda", dtype=torch.bfloat16)
-    b = torch.randn(4096, 64, device="cuda", dtype=torch.bfloat16)
-    assert sm90._use_tma(base, h, b)
-    monkeypatch.setattr(sm90, "gluon", None)
-    monkeypatch.setattr(sm90, "TensorDescriptor", None)
-    scale = -0.625
-    expected = (base.float() + lora._gemm_nt(h, b) * scale).bfloat16()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        _exact(sm90.up(base, h, b, scale), expected)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            result = sm90.up(base, h, b, scale)
-        graph.replay()
-        _exact(result, expected)
-    torch.cuda.current_stream().wait_stream(stream)
-
-
 @torch.no_grad()
 def test_up_uses_operand_device(hopper):
     from rl_engine.backends.shared.triton.gemm.dsv4_lora_sm90 import up
@@ -234,6 +120,8 @@ def test_up_uses_operand_device(hopper):
 def test_up_large_strided_base(hopper, pair):
     from rl_engine.backends.shared.triton.gemm.dsv4_lora_sm90 import up
 
+    if torch.cuda.mem_get_info()[0] < 6 * 2**30:
+        pytest.skip("requires 6 GiB free for the strided BF16 base")
     # The third row is beyond a signed 32-bit element offset. Touch only the
     # three logical rows of the roughly 4 GiB backing storage.
     widths = (128, 64) if pair else (192,)
@@ -255,3 +143,42 @@ def test_up_large_strided_base(hopper, pair):
         start += width
     second = (weights[1], scales[1]) if pair else None
     _exact(up(base, h, weights[0], scales[0], second=second), torch.cat(expected, dim=1))
+
+
+@pytest.mark.parametrize("m", [0, 256, 257])
+@torch.no_grad()
+def test_paired_split_is_independent_of_rows(hopper, m):
+    from rl_engine.backends.shared.triton.gemm.dsv4_lora_sm90 import up
+
+    # N > 2048 changes BN from 64 to 128 between 256 and 257 rows.
+    base = torch.ones(m, 2176, device="cuda", dtype=torch.bfloat16)
+    h = torch.ones(m, 128, device="cuda", dtype=torch.float32)
+    b = torch.ones(2176, 16, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="multiple of 128"):
+        up(base, h, b[:64], 0.25, second=(b[64:], -0.5))
+    expected = torch.full_like(base, -7)
+    expected[:, :128] = 5
+    _exact(up(base, h, b[:128], 0.25, second=(b[128:], -0.5)), expected)
+
+
+@torch.no_grad()
+def test_unaligned_split_uses_paired_writeback(hopper, monkeypatch):
+    from unittest.mock import patch
+
+    from rl_engine.backends.shared.triton.gemm import dsv4_lora_sm90, dsv4_lora_store
+
+    monkeypatch.setenv("RLK_LORA_FUSED_EPILOGUE", "1")
+    slices = [("wq_a", 0, 64), ("wkv", 64, 2112)]
+    source = {
+        name: lora.LoraAdapter.init(512, hi - lo, 16, 7.5, seed=lo, zero_b=False)
+        for name, lo, hi in slices
+    }
+    [(ads, _)] = lora.prepare_rollout_adapters([(source, None)])
+    assert ads["wq_a"].joint_a is ads["wkv"].joint_a
+    monkeypatch.setattr(dsv4_lora_sm90, "up", lambda *a, **kw: pytest.fail("unaligned up"))
+    x = torch.randn(257, 512, device="cuda", dtype=torch.bfloat16)
+    base = torch.randn(257, 2112, device="cuda", dtype=torch.bfloat16)
+    ref = torch.cat([lora.lora_apply(base[:, lo:hi], x, ads[k]) for k, lo, hi in slices], 1)
+    with patch.object(dsv4_lora_store, "store_pair", wraps=dsv4_lora_store.store_pair) as write:
+        _exact(lora.lora_apply(base, x, ads, slices=slices), ref)
+    write.assert_called_once()

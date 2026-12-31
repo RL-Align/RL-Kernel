@@ -183,7 +183,7 @@ def prepare_rollout_adapters(
             and a0.rank == a1.rank == 16
             and a0.in_features == a1.in_features
             and a0.a.is_cuda
-            and a0.a.device == a1.a.device
+            and a0.a.device == a0.b.device == a1.a.device == a1.b.device
             and torch.cuda.get_device_capability(a0.a.device) == (9, 0)
         ):
             joint = torch.cat((a0.storage[0], a1.storage[0]))
@@ -386,19 +386,32 @@ def _lora_apply_slices(
     if not active:
         return y
 
+    # Check every active slice before launching even the first projection.
+    if x.ndim != 2 or y.ndim != 2 or x.shape[0] != y.shape[0] or x.dtype != torch.bfloat16:
+        raise ValueError("expected BF16 x and 2D base with matching rows")
+    last = 0
+    for lo, hi, ad in active:
+        if not 0 <= last <= lo < hi <= y.shape[1] or hi - lo != ad.out_features:
+            raise ValueError("invalid DSv4 LoRA slice bounds")
+        if x.shape[1] != ad.in_features:
+            raise ValueError("invalid DSv4 LoRA projection input")
+        if not x.device == y.device == ad.a.device == ad.b.device:
+            raise ValueError("DSv4 LoRA slice operands must share a device")
+        last = hi
+
+    # As in the dense path, never bypass autograd for an input that needs it.
+    needs_grad = torch.is_grad_enabled() and (x.requires_grad or y.requires_grad)
     if (
         fused
-        and not torch.is_grad_enabled()
+        and not needs_grad
         and y.is_cuda
-        and x.device == y.device
-        and x.ndim == y.ndim == 2
-        and y.dtype == x.dtype == torch.bfloat16
-        and x.shape[0] == y.shape[0]
+        and y.dtype == torch.bfloat16
         and y.stride(1) == 1
         and torch.cuda.get_device_capability(y.device) == (9, 0)
     ):
         logger.info_once("DSv4 LoRA numeric profile: %s", PROFILE)
-        return _apply_sm90_slices(y, x, active)
+        with torch.cuda.device(y.device):
+            return _apply_sm90_slices(y, x, active)
 
     parts, last = [], 0
     for lo, hi, ad in active:
@@ -413,27 +426,13 @@ def _apply_sm90_slices(y: Tensor, x: Tensor, active: list[tuple[int, int, LoraAd
     from rl_engine.backends.shared.triton.gemm.dsv4_lora_store import store_delta, store_pair
 
     def project(ad):
-        if x.shape[1] != ad.in_features:
-            raise ValueError("invalid DSv4 LoRA projection input")
         a, b = _padded(ad)
         h = _gemm_nt(x, a).to(torch.bfloat16)
         return _gemm_nt(h, b)
 
-    last = 0
-    for lo, hi, ad in active:
-        if not 0 <= last <= lo < hi <= y.shape[1] or hi - lo != ad.out_features:
-            raise ValueError("invalid DSv4 LoRA slice bounds")
-        last = hi
-
     # Only reserved SM90 rollout slots have zero-filled rank padding. The original
     # projection path remains available for partial slices, training and other ranks.
-    if y.numel() and all(
-        isinstance(ad, _RolloutAdapter)
-        and ad.rank == 16
-        and ad.a.device == x.device
-        and x.shape[1] == ad.in_features
-        for _, _, ad in active
-    ):
+    if y.numel() and all(isinstance(ad, _RolloutAdapter) and ad.rank == 16 for _, _, ad in active):
         from rl_engine.backends.shared.triton.gemm.dsv4_lora_sm90 import up
 
         if len(active) == 2:

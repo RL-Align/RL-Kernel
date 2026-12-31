@@ -106,6 +106,8 @@ def test_rollout_projection_bytes(monkeypatch, tokens, rank, pair):
 def test_writeback_large_strided_base_and_destination(paired):
     from rl_engine.backends.shared.triton.gemm.dsv4_lora_store import store_delta, store_pair
 
+    if torch.cuda.mem_get_info()[0] < 6 * 2**30:
+        pytest.skip("requires 6 GiB free for the strided BF16 allocation")
     m, n0, n1 = 3, 129, 257
     width = n0 + n1
     # Use disjoint source and destination slices of one allocation. Only the

@@ -32,7 +32,7 @@ def test_vllm_uses_shared_lora_dispatch(monkeypatch, capability, flag):
         monkeypatch.setenv("RLK_LORA_FUSED_EPILOGUE", flag)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     add_lora(module, [("wq_a", 0, 2), ("wkv", 2, 4)])
-    adapter = object()
+    adapter = lora.LoraAdapter.init(4, 2, 16, 7.5, device="cuda")
     module.rlk_adapters.update(wq_a=adapter, wkv=None)
     calls = []
 
@@ -165,3 +165,73 @@ def test_portable_projection_large_output_offsets():
         PROMOTE_INPUTS=True,
     )
     assert torch.all(out == 65)
+
+
+@pytest.mark.parametrize("flag", ["0", "1"])
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        [(-1, 1)],
+        [(3, 3)],
+        [(4, 3)],
+        [(0, 3)],
+        [(5, 7)],
+        [(0, 2), (1, 3)],
+        [(4, 6), (0, 2)],
+    ],
+)
+def test_active_slices_checked_before_projection(monkeypatch, flag, bounds):
+    monkeypatch.setenv("RLK_LORA_FUSED_EPILOGUE", flag)
+    monkeypatch.setattr(lora, "_lora_apply_dense", lambda *a, **kw: pytest.fail("early GEMM"))
+    x = torch.ones(3, 4, dtype=torch.bfloat16)
+    base = torch.zeros(3, 6, dtype=torch.bfloat16)
+    ad = lora.LoraAdapter.init(4, 2, 16, 7.5, device="cpu")
+    with pytest.raises(ValueError, match="slice bounds"):
+        lora.lora_apply(base, x, {"q": ad}, slices=[("q", lo, hi) for lo, hi in bounds])
+
+
+@pytest.mark.parametrize("operand", ["a", "b", "base"])
+def test_slice_device_mismatch(monkeypatch, operand):
+    monkeypatch.setenv("RLK_LORA_FUSED_EPILOGUE", "1")
+    x = torch.ones(3, 4, dtype=torch.bfloat16)
+    base = torch.ones(3, 2, dtype=torch.bfloat16)
+    ad = lora.LoraAdapter.init(4, 2, 16, 7.5, device="cpu")
+    if operand == "base":
+        base = base.to("meta")
+    else:
+        setattr(ad, operand, getattr(ad, operand).to("meta"))
+    with pytest.raises(ValueError, match="share a device"):
+        lora.lora_apply(base, x, {"q": ad}, slices=[("q", 0, 2)])
+
+
+@pytest.mark.parametrize("flag", ["0", "1"])
+@pytest.mark.parametrize("grad_x,grad_y", [(True, False), (False, True), (True, True)])
+def test_slice_gradients_match_dense(monkeypatch, flag, grad_x, grad_y):
+    monkeypatch.setenv("RLK_LORA_FUSED_EPILOGUE", flag)
+    x = torch.randn(3, 4, dtype=torch.bfloat16, requires_grad=grad_x)
+    y = torch.randn(3, 6, dtype=torch.bfloat16, requires_grad=grad_y)
+    ad = lora.LoraAdapter.init(4, 2, 16, 7.5, device="cpu", zero_b=False)
+    expected = torch.cat([y[:, :1], lora.lora_apply(y[:, 1:3], x, ad), y[:, 3:]], dim=1)
+    actual = lora.lora_apply(y, x, {"q": ad}, slices=[("q", 1, 3)])
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    inputs = [t for t in (x, y) if t.requires_grad]
+    grad = torch.randn_like(y)
+    ref = torch.autograd.grad(expected, inputs, grad)
+    for got, want in zip(torch.autograd.grad(actual, inputs, grad), ref, strict=True):
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+
+
+@pytest.mark.cuda_only
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.parametrize("grad_x,grad_y", [(False, False), (True, False), (False, True)])
+def test_slice_dispatch_respects_input_gradients(monkeypatch, grad_x, grad_y):
+    monkeypatch.setenv("RLK_LORA_FUSED_EPILOGUE", "1")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    x = torch.ones(3, 4, device="cuda", dtype=torch.bfloat16, requires_grad=grad_x)
+    y = torch.ones(3, 2, device="cuda", dtype=torch.bfloat16, requires_grad=grad_y)
+    ad = lora.LoraAdapter.init(4, 2, 16, 7.5, device="cuda")
+    monkeypatch.setattr(lora, "_apply_sm90_slices", lambda y, x, active: y + 1)
+    monkeypatch.setattr(lora, "_lora_apply_dense", lambda y, x, ad, *, fused: y + 2)
+    with torch.enable_grad():
+        out = lora.lora_apply(y, x, {"q": ad}, slices=[("q", 0, 2)])
+    assert torch.all(out == (3 if grad_x or grad_y else 2))
