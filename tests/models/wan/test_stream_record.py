@@ -32,7 +32,7 @@ def rollout():
     adapter_version = np.str_("lora-1")  # a string that ``load`` rejects
 
     def make_entries(rotated, frames):
-        frames = np.array(frames)  # integers that ``load`` rejects too
+        frames = np.array(frames, dtype=int)  # integers that ``load`` rejects too
         positions = frames if rotated else np.arange(len(frames))
         pairs = torch.randn(2, 2, 2, 4 * len(frames), 2, 8, generator=rng).bfloat16()
         return tuple(
@@ -62,7 +62,7 @@ def rollout():
             start_frame=np.int64(frames[0]),
             prompt_id=np.str_(f"prompt-{index}"),
             step_versions=(adapter_version,) * 4,
-            history=make_entries(rotated, kept) if kept else (),
+            history=make_entries(rotated, kept),
             block_outputs=torch.randn(2, 4, 2, 12, 16, generator=rng).bfloat16(),
             clean_estimates=torch.randn_like(latents[:, 1:]),
             clean_pass=make_entries(rotated, frames),
@@ -198,6 +198,7 @@ def test_round_trip(rollout, tmp_path):
     assert actual != expected  # and no error about the truth value of a tensor
     assert not StreamChunk.__match_args__  # keywords only
     assert actual.prompt_id == "prompt-1"
+    assert loaded[2].history[1][:3] == ((0, 4, 5), (0, 1, 2), False)
     assert torch.equal(actual.block_outputs, expected.block_outputs)
     pairs = zip(actual.history + actual.clean_pass, expected.history + expected.clean_pass)
     assert all(torch.equal(x, y) for pair in pairs for x, y in zip(pair[0][4:], pair[1][4:]))
@@ -242,7 +243,7 @@ def test_invalid_tensor(rollout):
 def test_adapter_version(rollout):
     chunk = rollout[1]
     # The KL forward of TempAct runs without the adapter on history built with it, if there is any.
-    replace(rollout[0], step_versions=("none",) * 4, clean_pass=())
+    replace(rollout[0], step_versions=("none",) * 4, history=(), clean_pass=())
     reference = replace(chunk, step_versions=("none",) * 4, clean_pass=())
     for base, changes in (
         (chunk, {"step_versions": ("old",) * 4}),

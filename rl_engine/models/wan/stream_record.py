@@ -84,7 +84,7 @@ class StreamChunk(WanTrajectory):
             tensor = tensor.detach()
             if not take_ownership or tensor.untyped_storage().nbytes() > tensor.nbytes:
                 tensor = tensor.clone()
-            if not all(map(math.isfinite, torch.aminmax(tensor))):
+            if tensor.numel() and not all(map(math.isfinite, torch.aminmax(tensor))):
                 raise ValueError("keys and values must contain only finite values")
             return tensor
 
