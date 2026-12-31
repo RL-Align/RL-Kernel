@@ -94,6 +94,7 @@ from .ops import (
     selected_logprob,
     short_conv,
 )
+from .parallel import TensorParallel, check_shard, shard_config
 from .weights import LayerWeights, StrictInkling2Weights
 
 BACKEND_ID = "rl_engine.inkling2.strict"
@@ -190,21 +191,33 @@ class StrictInkling2Model:
         *,
         attention_backend: str | None = None,
         moe_backend: str | None = None,
+        parallel: TensorParallel | None = None,
     ) -> None:
         """``attention_backend`` / ``moe_backend`` pin a backend; ``None`` (default)
         follows ``RL_KERNEL_INKLING2_ARITH`` (and its per-operator overrides) at
-        every forward, so the trainer and the engine switch together."""
+        every forward, so the trainer and the engine switch together.
+
+        ``parallel``: ``weights`` are one rank's share (:mod:`.parallel`), and so are the KV
+        buffers and k/v convolution states of its caches (``cache_config``). Every rank calls
+        the same forwards with the same rows. Inference only."""
         self.weights = weights
+        self.parallel = parallel
         self.packed_q: PackedWeights | None = None
         # An engine may set a second stream. A captured decode batch then computes V and the
         # relative logits of a visit on it, beside K: neither reads the other's output, and
         # a small batch leaves most of the GPU idle. Same kernels, so the same bits.
         self.side_stream: torch.cuda.Stream | None = None
         self.config: StrictInkling2Config = weights.config
+        # the head counts this process computes and caches; ``config`` is always the whole model
+        self.cache_config = self.config
+        if parallel is not None:
+            self.cache_config = shard_config(self.config, parallel.size)
+            check_shard(weights, parallel.size)
         self.device = weights.embed.device
         self.attention_backend = attention_backend
         self.moe_backend = moe_backend
-        self._topology = read_topology(self.device, {}, platform="cuda")
+        groups = {} if parallel is None else {"tp": parallel.group}
+        self._topology = read_topology(self.device, groups, platform="cuda")
 
     def pack_query_projections(self) -> None:
         """Hold each layer's ``[wq, wr, gate, sink]`` concatenated instead of per visit.
@@ -412,7 +425,8 @@ class StrictInkling2Model:
 
     def _attention(self, ctx, visit: Visit, lw: LayerWeights, q_in, k_in, v_in):
         cfg, layout = self.config, ctx.layout
-        n, H, Hkv, Dh = q_in.shape[0], cfg.n_heads, cfg.n_kv_heads, cfg.head_dim
+        heads = self.cache_config
+        n, H, Hkv, Dh = q_in.shape[0], heads.n_heads, heads.n_kv_heads, cfg.head_dim
         j = visit.logical
 
         def linear(name, x, weight):
@@ -524,7 +538,10 @@ class StrictInkling2Model:
             gated = context
         else:
             gated = ctx.call("sink_gate", j, apply_attention_sink_gate, context, lse, sinks, gate)
-        out = linear("wo", gated.reshape(n, -1).to(q_in.dtype), lw.wo)
+        gated = gated.reshape(n, -1).to(q_in.dtype)
+        if self.parallel is not None:
+            gated = self.parallel.gather_heads(gated)
+        out = linear("wo", gated, lw.wo)
         return self._conv(ctx, visit, "attn", out, lw.attn_sconv)
 
     def _moe(self, ctx, visit: Visit, lw: LayerWeights, x):
@@ -543,6 +560,7 @@ class StrictInkling2Model:
         ctx.routes.append(ids)
         if ctx.recorder is not None:
             ctx.recorder.route(visit.logical, ids)
+        extra = {} if self.parallel is None else {"parallel": self.parallel}
         y = ctx.call(
             "moe",
             j,
@@ -554,6 +572,7 @@ class StrictInkling2Model:
             lw.w2,
             gate_cap=cfg.gate_cap,
             up_cap=cfg.up_cap,
+            **extra,
         )
         return self._conv(ctx, visit, "mlp", y, lw.mlp_sconv)
 
@@ -927,6 +946,8 @@ class StrictInkling2Model:
         decoder_input: torch.Tensor | None = None,
     ) -> StrictForwardOutput:
         cfg, w = self.config, self.weights
+        if self.parallel is not None and torch.is_grad_enabled():
+            raise RuntimeError("the tensor-parallel strict model has no backward: use no_grad")
         evidence = VisitEvidence(self._topology)
         ctx = _ForwardContext(layout, cache, trace, capture, recorder, evidence, mutation)
         version, ctx.attention, ctx.moe, ctx.kernel_id, ctx.overrides = self._backends()

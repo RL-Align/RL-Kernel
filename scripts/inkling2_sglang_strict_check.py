@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """INK-54 / INK-56 P3: single-engine SGLang probe for the strict Inkling-2-Mini binding.
 
-Runs inside the Miles image (SGLang 99f0be56 + Miles partial-load patch), one GPU.
+Runs inside the Miles image (SGLang 99f0be56 + Miles partial-load patch), on one GPU,
+or on N GPUs with ``--extra --tp-size N``.
 
-``probe`` starts one TP1 SGLang server with the engine flags Miles uses and records,
+``probe`` starts one SGLang server with the engine flags Miles uses and records,
 for the first ``--n`` distinct prompts of a Miles rollout dump:
 
 * prefill scores of the dumped sequences, one request at a time and 16 concurrent;
@@ -23,11 +24,17 @@ for the first ``--n`` distinct prompts of a Miles rollout dump:
 whole-sequence recompute) on every probed sequence, packed, and compares its
 selected-token logprobs bitwise with what SGLang returned.
 
+``--routes`` (INK-60) also asks for every request's routed experts
+(``--enable-return-routed-experts``), adds a run whose requests are retracted half way, and
+makes ``recompute`` compare the returned ``[tokens, 48 visits, 8]`` ids, in slot order, with
+the routes of the same ``forward_full``. For a strict probe any difference is exit status 1.
+
 ``compare a.pt b.pt`` reports FP32 bit mismatches (+0.0 vs -0.0 counts) and token
 mismatches between two probe outputs, key by key.
 """
 
 import argparse
+import base64
 import concurrent.futures as cf
 import json
 import os
@@ -90,8 +97,13 @@ def load_items(rollout: str, n: int) -> list[dict]:
 
 
 class Server:
-    def __init__(self, model: str, mode: str, port: int, log: str, extra: list[str]):
+    def __init__(
+        self, model: str, mode: str, port: int, log: str, extra: list[str], routes: bool = False
+    ):
         env = dict(os.environ)
+        self.routes = routes
+        if routes:
+            extra = ["--enable-return-routed-experts", *extra]
         if mode != "native":
             env["SGLANG_EXTERNAL_MODEL_PACKAGE"] = PACKAGE
             env["RL_KERNEL_INKLING2_STRICT"] = "1" if mode == "strict" else "0"
@@ -127,6 +139,7 @@ class Server:
             except OSError as exc:
                 raise SystemExit(f"port {port} is in use, refusing to start: {exc}") from exc
         self.port = port
+        self.tp = int(extra[extra.index("--tp-size") + 1]) if "--tp-size" in extra else 1
         self.proc = subprocess.Popen(cmd, stdout=open(log, "w"), stderr=subprocess.STDOUT, env=env)
         t0 = time.time()
         while True:
@@ -171,7 +184,13 @@ class Server:
             self.proc.kill()
 
 
-def score(server: Server, it: dict) -> list[float]:
+def returned_routes(meta: dict, rows: int) -> torch.Tensor:
+    """``[rows, layers, 8]`` ids of a response, with the layer count the server sent."""
+    ids = torch.frombuffer(bytearray(base64.b64decode(meta["routed_experts"])), dtype=torch.int32)
+    return ids.view(rows, -1, 8)
+
+
+def score(server: Server, it: dict):
     """Prefill logprobs of the dumped response tokens (FP32 values as returned)."""
     pl = len(it["tokens"]) - it["rl"]
     out = server.post(
@@ -179,6 +198,7 @@ def score(server: Server, it: dict) -> list[float]:
         {
             "input_ids": it["tokens"],
             "return_logprob": True,
+            "return_routed_experts": server.routes,
             "logprob_start_len": pl - 1,
             "sampling_params": {
                 "max_new_tokens": 0,
@@ -187,16 +207,21 @@ def score(server: Server, it: dict) -> list[float]:
             },
         },
     )
-    return [x[0] for x in out["meta_info"]["input_token_logprobs"]][-it["rl"] :]
+    logprobs = [x[0] for x in out["meta_info"]["input_token_logprobs"]][-it["rl"] :]
+    if not server.routes:
+        return logprobs
+    routes = returned_routes(out["meta_info"], len(it["tokens"]) - 1)
+    return {"tokens": it["tokens"], "logprobs": logprobs, "routes": routes}
 
 
-def generate(server: Server, it: dict, seed: int, n: int) -> dict:
+def generate(server: Server, it: dict, seed: int, n: int, ignore_eos: bool = False) -> dict:
     pl = len(it["tokens"]) - it["rl"]
     out = server.post(
         "/generate",
         {
             "input_ids": it["tokens"][:pl],
             "return_logprob": True,
+            "return_routed_experts": server.routes,
             "sampling_params": {
                 "max_new_tokens": n,
                 "temperature": 1.0,
@@ -204,16 +229,19 @@ def generate(server: Server, it: dict, seed: int, n: int) -> dict:
                 "top_k": -1,
                 "sampling_seed": seed,
                 "skip_special_tokens": False,
-                "ignore_eos": False,
+                "ignore_eos": ignore_eos,
             },
         },
     )
     rows = out["meta_info"]["output_token_logprobs"]
-    return {
+    res = {
         "prompt": it["tokens"][:pl],
         "tokens": [t for _, t, _ in rows],
         "logprobs": [lp for lp, _, _ in rows],
     }
+    if server.routes:
+        res["routes"] = returned_routes(out["meta_info"], pl + len(rows) - 1)
+    return res
 
 
 def run_many(fn, args: list, workers: int) -> list:
@@ -223,12 +251,27 @@ def run_many(fn, args: list, workers: int) -> list:
         return list(ex.map(lambda a: fn(*a), args))
 
 
+def generate_retracted(server: Server, items: list[dict], n: int, delay: float) -> list[dict]:
+    """Concurrent generations that SGLang retracts (KV dropped, prefilled again) half way."""
+    with cf.ThreadPoolExecutor(len(items)) as ex:
+        jobs = [ex.submit(generate, server, it, 3000 + i, n, True) for i, it in enumerate(items)]
+        time.sleep(delay)
+        server.post("/pause_generation", {"mode": "retract"})
+        unfinished = sum(not j.done() for j in jobs)
+        print("retracted; unfinished requests:", unfinished)
+        server.post("/continue_generation", {})
+        if not unfinished:
+            raise SystemExit("every request had finished: use a smaller --retract-after")
+        return [j.result() for j in jobs]
+
+
 def weight_update(server: Server, model: str) -> dict:
     """The Miles weight-update session with one ``flattened_bucket`` per tensor.
 
     The rescale runs on the CPU (IEEE FP32 multiply, round to BF16: the same bits as
     ``recompute``'s GPU version) and each tensor reaches the GPU only while its bucket
-    is sent, so the probe needs at most one tensor's memory next to the server.
+    is sent, so the probe needs at most one tensor's memory next to the server. As in Miles,
+    every rank of the server gets its own copy, on its own GPU.
     """
     from safetensors import safe_open
     from sglang.srt.utils import MultiprocessingSerializer
@@ -247,26 +290,30 @@ def weight_update(server: Server, model: str) -> dict:
         with safe_open(f"{model}/{index[name]}", "pt", device="cpu") as f:
             w = f.get_tensor(name)
         # deterministic elementwise rescale: identical bits in every run
-        named = [(name, (w.float() * 1.0625).to(w.dtype).cuda())]
-        bucket = FlattenedTensorBucket(named_tensors=named)
-        data = {
-            "flattened_tensor": bucket.get_flattened_tensor(),
-            "metadata": bucket.get_metadata(),
-        }
-        torch.cuda.synchronize()
+        new = (w.float() * 1.0625).to(w.dtype)
+        data = []
+        for rank in range(server.tp):
+            bucket = FlattenedTensorBucket(named_tensors=[(name, new.cuda(rank))])
+            data.append(
+                {
+                    "flattened_tensor": bucket.get_flattened_tensor(),
+                    "metadata": bucket.get_metadata(),
+                }
+            )
+            torch.cuda.synchronize(rank)
         results.append(
             server.post(
                 "/update_weights_from_tensor",
                 {
                     "serialized_named_tensors": [
-                        MultiprocessingSerializer.serialize(data, output_str=True)
+                        MultiprocessingSerializer.serialize(d, output_str=True) for d in data
                     ],
                     "load_format": "flattened_bucket",
                     "selector": "all",
                 },
             )
         )
-        del named, bucket, data
+        del bucket, data
         torch.cuda.empty_cache()
     results.append(server.post("/end_weight_update", {"expected_lora_checksums": None}))
     results.append(server.post("/continue_generation", {}))
@@ -276,8 +323,9 @@ def weight_update(server: Server, model: str) -> dict:
 def probe(a) -> None:
     items = load_items(a.rollout, a.n)
     port = int(os.environ.get("INK_PORT", "31000"))
-    server = Server(a.model, a.mode, port, a.log, a.extra)
+    server = Server(a.model, a.mode, port, a.log, a.extra, a.routes)
     res: dict = {"mode": a.mode, "n": len(items), "max_new_tokens": a.max_new_tokens}
+    res["routes"] = a.routes
     try:
         gen_args = [(server, it, 1000 + i, a.max_new_tokens) for i, it in enumerate(items[:16])]
         timing = res["seconds"] = {}
@@ -290,6 +338,8 @@ def probe(a) -> None:
             t0 = time.time()
             res[key] = run_many(fn, args, workers)
             timing[key] = time.time() - t0
+        if a.routes:
+            res["gen_retract"] = generate_retracted(server, items[:16], 256, a.retract_after)
         timing["prefill_tokens"] = sum(len(it["tokens"]) for it in items)
         nreq = a.tput_requests
         t0 = time.time()
@@ -307,6 +357,8 @@ def probe(a) -> None:
             "tokens_per_s": ntok / dt,
         }
         res["gen_tput"] = tput
+        if a.no_update:
+            return
         res["weight_update"] = weight_update(server, a.model)
         res["prefill_solo_upd"] = run_many(score, [(server, it) for it in items], 1)
         res["gen_solo_upd"] = run_many(generate, gen_args, 1)
@@ -403,10 +455,11 @@ def _strict_model(model: str, updated: bool):
 
 def _full_logprobs(
     strict, seqs: list[tuple[list[int], int]], pack_tokens: int
-) -> list[list[float]]:
+) -> tuple[list[list[float]], list[torch.Tensor]]:
     """forward_full over packed sequences; for each (tokens, first) the logprobs of
-    tokens[first:] (row i scores tokens[i + 1])."""
+    tokens[first:] (row i scores tokens[i + 1]) and the routes of tokens[:-1]."""
     out: list = [None] * len(seqs)
+    routes: list = [None] * len(seqs)
     order = list(range(len(seqs)))
     while order:
         pack, total = [], 0
@@ -425,11 +478,31 @@ def _full_logprobs(
             torch.tensor(pos, device="cuda"),
             targets=torch.tensor(tgt, device="cuda"),
         )
-        lp, start = res.logprob.float().cpu(), 0
+        lp, ids, start = res.logprob.float().cpu(), res.routes.cpu(), 0
         for i in pack:
             t, first = seqs[i]
             out[i] = lp[start + first - 1 : start + len(t) - 1].tolist()
+            routes[i] = ids[start : start + len(t) - 1]
             start += len(t)
+    return out, routes
+
+
+def compare_routes(got: list[torch.Tensor], ref: list[torch.Tensor]) -> dict:
+    """Returned ids against the strict model's own, per (token, visit) row of eight."""
+    out: dict = {
+        "ok": False,
+        "requests": len(got),
+        "layers": sorted({g.shape[1] for g in got}),
+        "tokens": sum(len(g) for g in got),
+        "all_zero_tokens": sum(int((g == 0).flatten(1).all(1).sum()) for g in got),
+    }
+    if any(g.shape != r.shape for g, r in zip(got, ref, strict=True)):
+        return {**out, "shape_mismatch": True}
+    x, y = torch.cat(got), torch.cat(ref)
+    out["rows"] = x.shape[0] * x.shape[1]
+    out["slot_order_mismatch_rows"] = int((x != y).any(-1).sum())
+    out["expert_set_mismatch_rows"] = int((x.sort(-1).values != y.sort(-1).values).any(-1).sum())
+    out["ok"] = not out["slot_order_mismatch_rows"] and not out["all_zero_tokens"]
     return out
 
 
@@ -441,7 +514,14 @@ def recompute(a) -> None:
         keys = (
             [
                 k
-                for k in ("prefill_solo", "prefill_conc16", "gen_solo", "gen_conc16", "gen_tput")
+                for k in (
+                    "prefill_solo",
+                    "prefill_conc16",
+                    "gen_solo",
+                    "gen_conc16",
+                    "gen_retract",
+                    "gen_tput",
+                )
                 if k in res
             ]
             if not updated
@@ -454,18 +534,22 @@ def recompute(a) -> None:
         for k in keys:
             if k.startswith("prefill"):
                 seqs = [(it["tokens"], len(it["tokens"]) - it["rl"]) for it in items]
-                got = res[k]
+                got = [g["logprobs"] if isinstance(g, dict) else g for g in res[k]]
             else:
                 seqs = [(g["prompt"] + g["tokens"], len(g["prompt"])) for g in res[k]]
                 got = [g["logprobs"] for g in res[k]]
             t0 = time.time()
-            ref = _full_logprobs(strict, seqs, a.pack_tokens)
+            ref, ref_routes = _full_logprobs(strict, seqs, a.pack_tokens)
             report[f"{k}_vs_forward_full"] = compare_lists(got, ref)
             report[f"{k}_vs_forward_full"]["seconds"] = time.time() - t0
+            if res.get("routes"):
+                report[f"{k}_routes"] = compare_routes([g["routes"] for g in res[k]], ref_routes)
         del strict
         torch.cuda.empty_cache()
     print(json.dumps(report, indent=1))
     json.dump(report, open(a.out, "w"), indent=1)
+    if res["mode"] == "strict" and not all(r.get("ok", True) for r in report.values()):
+        raise SystemExit("returned routes differ from forward_full")
 
 
 def main() -> None:
@@ -483,6 +567,9 @@ def main() -> None:
     p.add_argument("--max-new-tokens", type=int, default=128)
     p.add_argument("--tput-tokens", type=int, default=256)
     p.add_argument("--tput-requests", type=int, default=64)
+    p.add_argument("--routes", action="store_true", help="return and record routed experts")
+    p.add_argument("--retract-after", type=float, default=2.0, help="seconds, with --routes")
+    p.add_argument("--no-update", action="store_true", help="skip the weight-update part")
     p.add_argument(
         "--extra",
         nargs=argparse.REMAINDER,

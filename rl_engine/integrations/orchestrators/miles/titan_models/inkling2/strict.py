@@ -46,6 +46,7 @@ import torch
 import torch.distributed as dist
 from miles.backends.torchtitan_utils.models.inkling2.model import Fp32OutLinear, Inkling2Model
 
+from rl_engine.integrations.common.inkling2_routing_replay import finish_forward
 from rl_engine.integrations.common.inkling2_strict_env import ARITH as ARITH_ENV
 from rl_engine.integrations.common.inkling2_strict_env import READBACK_DIR as READBACK_ENV
 from rl_engine.integrations.common.inkling2_strict_env import backend_names, pin_ptxas, ptxas_record
@@ -302,6 +303,7 @@ class StrictInkling2Model(Inkling2Model):
         finally:
             self._evidence = None
         self._forwards += 1
+        report["routing_replay"] = finish_forward(self)
         _write_readback(report, forward=self._forwards, tokens=int(tokens.numel()))
         return out
 
@@ -331,6 +333,7 @@ def _write_readback(report: dict, *, forward: int, tokens: int) -> None:
         "fallbacks": sorted({r["fallback"] for r in records if r["fallback"] is not None}),
         "head": head_kernel,
         "logprob": logprob_kernel,
+        "routing_replay": report["routing_replay"],
         "arith": BACKENDS.get("arith"),
         "backends": {k: BACKENDS.get(k) for k in ("gemm", "attention", "moe", "logprob")},
         "ptxas": PTXAS,

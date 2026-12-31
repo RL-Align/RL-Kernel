@@ -30,6 +30,13 @@ variables:
 ``RL_KERNEL_INKLING2_TRAIN_MODE``
     Trainer-only diagnostic override: ``passthrough`` loads the RL-Kernel model
     package but builds the unchanged Miles model (proves the seam is inert).
+``RL_KERNEL_INKLING2_SGLANG_MODE``
+    Rollout-only override: ``passthrough`` loads the RL-Kernel SGLang package but
+    serves the native model, with its routes for Miles' routing replay.
+``RL_KERNEL_INKLING2_ROUTE_CHECK``
+    With Miles' ``--use-rollout-routing-replay``: ``enforce`` (default) fails the strict
+    old-logprob pass on a rollout route the trainer would not take itself, ``record``
+    only counts them (``rl_engine.integrations.common.inkling2_routing_replay``).
 ``RL_KERNEL_INKLING2_DETERMINISTIC`` (``1``), ``..._DETERMINISTIC_PIECES``,
 ``..._DETERMINISTIC_COLLECTIVE``, ``..._VISIT_ORDER``, ``..._STEP_DIGEST_DIR``,
 ``..._WEIGHT_SYNC_CHECK`` (``enforce`` / ``record``), ``..._WEIGHT_SYNC_DIR``

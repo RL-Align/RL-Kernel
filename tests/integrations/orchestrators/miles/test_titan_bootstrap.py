@@ -138,6 +138,11 @@ def _load_bootstrap(tmp_path, with_package: bool):
         ),
         ({strict_env.STRICT: "1"}, False, None),
         ({strict_env.TRAIN_MODE: "passthrough"}, True, None),
+        (
+            {"RL_KERNEL_INKLING2_SGLANG_MODE": "passthrough"},
+            True,
+            "rl_engine.integrations.engines.rollout.sglang.inkling2_strict",
+        ),
         ({}, True, None),
         ({strict_env.STRICT: "1", "SGLANG_EXTERNAL_MODEL_PACKAGE": "mine"}, True, "mine"),
     ],
@@ -264,3 +269,40 @@ def test_pin_ptxas_keeps_explicit_choice_and_old_ptxas(tmp_path):
     old = {"PATH": str(tmp_path)}
     assert strict_env.pin_ptxas(old) is None and strict_env.PTXAS_BLACKWELL not in old
     assert strict_env.pin_ptxas({"PATH": str(tmp_path / "missing")}) is None
+
+
+@pytest.mark.parametrize(
+    "extra_env,patched",
+    [({strict_env.STRICT: "1"}, True), ({strict_env.TRAIN_MODE: "passthrough"}, True), ({}, False)],
+)
+def test_routing_replay_hooks(tmp_path, extra_env, patched):
+    """INK-60: the hooks run before Miles' actor binds ``install`` by name."""
+    miles = tmp_path / "miles"
+    titan, utils = miles / "backends" / "torchtitan_utils", miles / "utils"
+    for d in (titan, utils):
+        d.mkdir(parents=True)
+    for d in (miles, titan.parent, titan, utils):
+        (d / "__init__.py").write_text("")
+    (titan / "routing_replay.py").write_text(
+        "def _part_routers(part):\n    return []\n\ndef install(parts):\n    return 0\n"
+    )
+    (titan / "actor.py").write_text(
+        "from miles.backends.torchtitan_utils.routing_replay import install\n"
+    )
+    (utils / "arguments.py").write_text("def resolve_fsdp_num_layers(config):\n    return 24\n")
+    repo = Path(rl_engine.__file__).parent.parent
+    env = {k: v for k, v in os.environ.items() if not k.startswith(strict_env.PREFIX)}
+    env["PYTHONPATH"] = os.pathsep.join([str(BOOTSTRAP), str(repo), str(tmp_path)])
+    code = (
+        "from miles.backends.torchtitan_utils.actor import install\n"
+        "from miles.utils.arguments import resolve_fsdp_num_layers\n"
+        "print(install.__module__, resolve_fsdp_num_layers.__module__)\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], env={**env, **extra_env}, capture_output=True, text=True
+    )
+    assert out.returncode == 0, out.stderr
+    ours = "rl_engine.integrations.common.inkling2_routing_replay"
+    native = ["miles.backends.torchtitan_utils.routing_replay", "miles.utils.arguments"]
+    # importing rl_engine may log to stdout first
+    assert out.stdout.splitlines()[-1].split() == ([ours] * 2 if patched else native)

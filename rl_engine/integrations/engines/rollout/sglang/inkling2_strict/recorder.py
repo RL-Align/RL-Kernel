@@ -10,10 +10,10 @@ same directory); ``miles_run_report --readback`` aggregates them per step.
 
 ``RL_KERNEL_INKLING2_SGLANG_ROUTES_DIR``: one ``fwd-<pid>-<n>.pt`` per forward
 holding, per request, its ``rid``, the positions of its rows and their routes
-(``[rows, 48, 8]``, selection order). The routes come from the strict gate, not
-from SGLang's routed-experts capturer, which indexes 24 physical layers so the
-three core passes would overwrite each other. INK-59 ``export_selected_logprob``
-consumes them after the caller aligns them with its token rows.
+(``[rows, 48, 8]``, selection order), straight from the strict gate. INK-59
+``export_selected_logprob`` consumes them after the caller aligns them with its token
+rows. Requests get the same routes from SGLang's own ``return_routed_experts``
+(``route_capture.py``), which Miles' routing replay uses.
 """
 
 from __future__ import annotations
@@ -28,6 +28,8 @@ import torch
 from . import env
 
 _COUNTER = itertools.count()
+# values this process has compared across the TP ranks so far (env.CHECK_RANKS)
+_COMPARED = {"token_ids": 0, "logprobs": 0}
 _LAST: dict = {}
 
 
@@ -41,6 +43,11 @@ def _request_keys(forward_batch, n: int) -> list:
     if keys is not None and len(keys) == n:
         return list(keys)
     return [f"slot{int(r)}" for r in forward_batch.req_pool_indices.tolist()]
+
+
+def count_compared(what: str, tensor: torch.Tensor) -> None:
+    """The rank check compared ``tensor`` and found no difference."""
+    _COMPARED[what] += tensor.numel()
 
 
 def _readback_line(directory: str, evidence: dict, *, rows: int) -> None:
@@ -64,6 +71,10 @@ def _readback_line(directory: str, evidence: dict, *, rows: int) -> None:
         "rows": rows,
         "graph_replay": bool(evidence.get("graph_replay")),
     }
+    tp = evidence.get("topology", {}).get("groups", {}).get("tp")
+    if tp is not None:  # each rank writes its own file
+        line["tp"] = tp
+        line["ranks_compared"] = dict(_COMPARED)  # running totals, 0 with the check off
     device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
     os.makedirs(directory, exist_ok=True)
     path = os.path.join(directory, f"sglang-gpu{device}-{os.getpid()}.jsonl")

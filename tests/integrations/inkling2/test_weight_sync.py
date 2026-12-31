@@ -253,16 +253,20 @@ class _Engine:
 
 
 class _Protocol:
-    def __init__(self, engine):
-        self._ipc_engine = engine
+    """Like Miles' UpdateWeightFromTensor: no engine is known before ``connect``."""
+
+    def __init__(self):
         self._ipc_gather_src = 0
         self._ipc_gather_group = object()
+
+    def connect(self, engine):
+        self._ipc_engine = engine
 
     def send_bucket(self, bucket):
         self._ipc_engine.load(bucket)
 
 
-def _fake_miles(monkeypatch, engine):
+def _fake_miles(monkeypatch, engine, *, rank=0, connects=True, sends=True):
     actor_mod = types.ModuleType("fake_actor")
 
     class TorchtitanTrainRayActor:
@@ -270,11 +274,14 @@ def _fake_miles(monkeypatch, engine):
             self.trainer = object()
             self.model_parts, self.optimizers = [], []
             self._published_weight_version = 0
-            self.weight_updater = types.SimpleNamespace(protocol=_Protocol(engine))
+            self.weight_updater = types.SimpleNamespace(protocol=_Protocol())
             return 0
 
         def update_weights(self):
-            for start in range(0, len(_named()), 3):
+            if not connects:  # Miles' debug_train_only: returns before it connects
+                return "updated"
+            self.weight_updater.protocol.connect(engine)  # inside the first update, as Miles does
+            for start in range(0, len(_named()) if sends else 0, 3):
                 self.weight_updater.protocol.send_bucket(_named()[start : start + 3])
             self._published_weight_version += 1
             return "updated"
@@ -294,9 +301,8 @@ def _fake_miles(monkeypatch, engine):
     }.items():
         monkeypatch.setitem(sys.modules, name, mod)
     monkeypatch.setattr(inkling2_ws2, "_sglang_hash", lambda: tensor_digest)
-    monkeypatch.setattr(inkling2_ws2, "_is_sender_rank", lambda actor: True)
-    monkeypatch.setattr(inkling2_ws2, "_rank", lambda: 0)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(inkling2_ws2, "_rank", lambda: rank)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: rank)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 1)
     return actor_mod
 
@@ -332,3 +338,60 @@ def test_weight_sync_check_end_to_end(monkeypatch, tmp_path, corrupt):
     assert lines[0]["matched"] == 3 and lines[0]["skipped_by_engine"] == 0
     assert lines[0]["engine_only"] == ["0/llm.layers.0.mlp.gate._one"]
     assert engine.flushed == 2 and actor._rlk_sync.sync.version == 2
+
+
+def _checked_actor(monkeypatch, tmp_path, engine, mode="enforce", **fake):
+    monkeypatch.setenv(inkling2_ws2.WEIGHT_SYNC_CHECK, mode)
+    monkeypatch.setenv(inkling2_ws2.WEIGHT_SYNC_DIR, str(tmp_path))
+    mod = _fake_miles(monkeypatch, engine, **fake)
+    inkling2_ws2.patch_actor(mod)
+    actor = mod.TorchtitanTrainRayActor()
+    actor.init()
+    return actor
+
+
+def test_weight_sync_check_records_a_bad_first_sync(monkeypatch, tmp_path):
+    engine = _Engine("llm.layers.0.attn.qkvr.weight")
+    actor = _checked_actor(monkeypatch, tmp_path, engine, mode="record")
+    assert actor.update_weights() == "updated"
+    (row,) = [json.loads(line) for line in open(tmp_path / "weight-sync-rank0.jsonl")]
+    assert row["version"] == 1 and row["ok"] is False and "digest mismatch" in row["error"]
+    assert engine.flushed == 0 and actor._rlk_sync.sync.version is None
+
+
+def test_weight_sync_check_leaves_other_ranks_of_an_engine_to_its_sender(
+    monkeypatch, tmp_path, capfd
+):
+    engine = _Engine()
+    actor = _checked_actor(monkeypatch, tmp_path, engine, rank=1)
+    assert [actor.update_weights(), actor.update_weights()] == ["updated", "updated"]
+    assert engine.flushed == 0 and not (tmp_path / "weight-sync-rank1.jsonl").exists()
+    assert "not checked" not in capfd.readouterr().err
+
+
+def test_weight_sync_check_says_when_a_rank_has_no_engine(monkeypatch, tmp_path, capfd):
+    actor = _checked_actor(monkeypatch, tmp_path, _Engine(), connects=False)
+    assert [actor.update_weights(), actor.update_weights()] == ["updated", "updated"]
+    assert not (tmp_path / "weight-sync-rank0.jsonl").exists()
+    assert capfd.readouterr().err.count("weight sync not checked") == 2
+
+
+def test_weight_sync_check_refuses_an_update_that_sent_nothing(monkeypatch, tmp_path):
+    actor = _checked_actor(monkeypatch, tmp_path, _Engine(), sends=False)
+    with pytest.raises(RuntimeError, match="no weights"):
+        actor.update_weights()
+
+
+def test_failed_update_voids_the_published_version(monkeypatch, tmp_path):
+    engine = _Engine()
+    actor = _checked_actor(monkeypatch, tmp_path, engine, mode="record")
+    actor.update_weights()
+    assert actor._rlk_sync.sync.version == 1
+
+    def broken(bucket):
+        raise RuntimeError("engine is gone")
+
+    engine.load = broken
+    with pytest.raises(RuntimeError, match="engine is gone"):
+        actor.update_weights()
+    assert actor._rlk_sync.sync.version is None
