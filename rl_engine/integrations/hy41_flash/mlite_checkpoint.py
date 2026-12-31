@@ -289,8 +289,8 @@ def map_checkpoint_to_native(
     report = CheckpointLoadReport()
     mapped: dict[str, torch.Tensor] = {}
     unpacked_experts: dict[tuple[int, str], dict[int, torch.Tensor]] = {}
+    deferred_gate_up_proj: dict[int, tuple[str, torch.Tensor]] = {}
     deferred_down_proj: dict[int, tuple[str, torch.Tensor]] = {}
-    transposed_expert_layers: set[int] = set()
 
     for raw_key, tensor in raw_tensors.items():
         skip_reason = classify_skip_reason(raw_key)
@@ -320,7 +320,11 @@ def map_checkpoint_to_native(
             bucket[exp_idx] = tensor
             continue
 
-        if canon in mapped or any(k == canon for k, _ in deferred_down_proj.values()):
+        if (
+            canon in mapped
+            or any(k == canon for k, _ in deferred_gate_up_proj.values())
+            or any(k == canon for k, _ in deferred_down_proj.values())
+        ):
             raise Hy41ModelProtocolError(
                 f"Duplicate canonical checkpoint key {canon!r} (from {raw_key!r})"
             )
@@ -361,16 +365,10 @@ def map_checkpoint_to_native(
                 padded[: val.numel()] = val
                 val = padded
         elif allow_transposed_experts and canon.endswith(".experts.gate_up_proj"):
-            if (
-                val.ndim == 3
-                and tuple(val.shape) != tuple(expected.shape)
-                and val.shape == (expected.shape[0], expected.shape[2], expected.shape[1])
-            ):
-                val = val.transpose(1, 2).contiguous()
-                report.transposed_keys.append(canon)
-                lm = _LAYER_PREFIX_RE.match(canon)
-                if lm is not None:
-                    transposed_expert_layers.add(int(lm.group(1)))
+            lm = _LAYER_PREFIX_RE.match(canon)
+            if lm is not None:
+                deferred_gate_up_proj[int(lm.group(1))] = (canon, val)
+                continue
         elif allow_transposed_experts and canon.endswith(".experts.down_proj"):
             lm = _LAYER_PREFIX_RE.match(canon)
             if lm is not None:
@@ -384,29 +382,55 @@ def map_checkpoint_to_native(
             )
         mapped[canon] = val
 
-    # Resolve packed down_proj transposition using non-square gate_up_proj decision per layer
-    # so square down_proj weights (routed_expert_hidden_size == moe_intermediate_size) are never
-    # corrupted when gate_up_proj is already in canonical [E, 2*I, L] layout!
-    for layer_idx, (canon, val) in sorted(deferred_down_proj.items()):
-        expected = expected_state_dict[canon]
-        is_square = expected.ndim == 3 and expected.shape[1] == expected.shape[2]
-        should_transpose = (
-            val.ndim == 3
-            and val.shape == (expected.shape[0], expected.shape[2], expected.shape[1])
-            and (
-                (not is_square and tuple(val.shape) != tuple(expected.shape))
-                or (is_square and layer_idx in transposed_expert_layers)
-            )
-        )
-        if should_transpose:
-            val = val.transpose(1, 2).contiguous()
-            report.transposed_keys.append(canon)
-        if tuple(val.shape) != tuple(expected.shape):
+    # Resolve packed gate_up_proj and down_proj transposition symmetrically per layer:
+    # at least one of [E, 2*I, L] (gate_up_proj) or [E, L, I] (down_proj) is always non-square
+    # for positive L, I, so inferring layer layout from non-square sibling(s) handles BOTH
+    # square down_proj (L == I) and square gate_up_proj (L == 2*I) cleanly and fails closed on
+    # conflicting per-layer layouts.
+    for layer_idx in sorted(set(deferred_gate_up_proj) | set(deferred_down_proj)):
+        layer_items: list[tuple[str, torch.Tensor]] = []
+        if layer_idx in deferred_gate_up_proj:
+            layer_items.append(deferred_gate_up_proj[layer_idx])
+        if layer_idx in deferred_down_proj:
+            layer_items.append(deferred_down_proj[layer_idx])
+
+        layout_votes: set[bool] = set()
+        for canon, val in layer_items:
+            expected = expected_state_dict[canon]
+            if val.ndim != 3 or expected.ndim != 3 or expected.shape[1] == expected.shape[2]:
+                continue
+            if tuple(val.shape) == tuple(expected.shape):
+                layout_votes.add(False)
+            elif val.shape == (expected.shape[0], expected.shape[2], expected.shape[1]):
+                layout_votes.add(True)
+
+        if len(layout_votes) > 1:
             raise Hy41ModelProtocolError(
-                f"Shape mismatch for {canon!r}: got {tuple(val.shape)}, "
-                f"expected {tuple(expected.shape)}"
+                f"Conflicting packed expert layouts on layer {layer_idx}: "
+                "one projection is canonical while its sibling is transposed."
             )
-        mapped[canon] = val
+        layer_transposed = bool(layout_votes) and next(iter(layout_votes))
+
+        for canon, val in layer_items:
+            expected = expected_state_dict[canon]
+            is_square = expected.ndim == 3 and expected.shape[1] == expected.shape[2]
+            should_transpose = (
+                val.ndim == 3
+                and val.shape == (expected.shape[0], expected.shape[2], expected.shape[1])
+                and (
+                    (not is_square and tuple(val.shape) != tuple(expected.shape))
+                    or (is_square and layer_transposed)
+                )
+            )
+            if should_transpose:
+                val = val.transpose(1, 2).contiguous()
+                report.transposed_keys.append(canon)
+            if tuple(val.shape) != tuple(expected.shape):
+                raise Hy41ModelProtocolError(
+                    f"Shape mismatch for {canon!r}: got {tuple(val.shape)}, "
+                    f"expected {tuple(expected.shape)}"
+                )
+            mapped[canon] = val
 
     # Assemble unpacked per-expert buckets into packed native tensors, verifying completeness.
     packed_layers = sorted({layer for layer, _ in unpacked_experts})

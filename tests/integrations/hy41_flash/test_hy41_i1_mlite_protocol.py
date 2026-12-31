@@ -749,6 +749,7 @@ def test_hy41_real_mlite_runtime_f4_f12_fwd_bwd_and_unmerged_lora(tmp_path: Path
                 "lora_alpha": 8.0,
                 "freeze_base_and_engram": True,
                 "dtype": "bfloat16",
+                "deterministic": True,
             },
         )
         runtime = create_runtime(
@@ -764,6 +765,24 @@ def test_hy41_real_mlite_runtime_f4_f12_fwd_bwd_and_unmerged_lora(tmp_path: Path
         assert all("lora_a" in n or "lora_b" in n for n in trainable)
         # Mandatory FP32 compressed_indexer.key_norm must remain FP32 under BF16 build.
         assert model.deterministic is True
+        # Also verify explicit deterministic=False propagates cleanly through ImplConfig.
+        rt_cfg_nondet = MegatronLiteConfig(
+            model_name=HY41_MLITE_MODEL_NAME,
+            impl=HY41_MLITE_IMPL,
+            hf_path=str(ckpt_dir),
+            parallel=ParallelConfig(tp=1, ep=1, pp=1, cp=1),
+            optimizer=OptimizerConfig(lr=1e-2, weight_decay=0.0),
+            load_hf_weights=False,
+            impl_cfg={
+                "optimizer": "adamw",
+                "dtype": "bfloat16",
+                "deterministic": False,
+            },
+        )
+        rt_nondet = create_runtime(
+            RuntimeConfig(backend="mlite", hf_path=str(ckpt_dir), backend_cfg=rt_cfg_nondet)
+        )
+        assert rt_nondet.build_model()._model.deterministic is False
         assert (
             model.model.layers[0].self_attn.compressed_indexer.key_norm.weight.dtype
             == torch.float32
@@ -1224,3 +1243,62 @@ def test_hy41_real_mlite_runtime_rfc1408_f12_top16_32_64h_mla_gt2048_gpu(tmp_pat
         unregister_hy41_mlite_model()
         if started_pg and dist.is_initialized():
             dist.destroy_process_group()
+
+
+def test_hy41_checkpoint_square_gate_up_proj_infers_transposition_from_down_proj_cpu():
+    """Square gate_up_proj (L == 2*I) must infer transposition from non-square down_proj."""
+    from rl_engine.integrations.hy41_flash.mlite_checkpoint import map_checkpoint_to_native
+
+    # routed_expert_hidden_size (64) == 2 * moe_intermediate_size (32) -> gate_up is [E, 64, 64].
+    cfg_dict = _make_reduced_text_config(layout="F4")
+    cfg_dict["moe_intermediate_size"] = 32
+    cfg_dict["routed_expert_hidden_size"] = 64
+    cfg = Hy41FlashConfig.from_hf_dict(cfg_dict)
+    model = Hy41FlashModel(cfg)
+    expected = model.state_dict()
+
+    gu_key = "model.layers.1.mlp.experts.gate_up_proj"
+    dn_key = "model.layers.1.mlp.experts.down_proj"
+    n_exp = cfg.n_routed_experts
+    assert expected[gu_key].shape == (n_exp, 64, 64)
+    assert expected[dn_key].shape == (n_exp, 64, 32)
+
+    # Asymmetric sentinel tensor for square gate_up_proj so transposition is strictly observable.
+    torch.manual_seed(1619)
+    canon_gu = torch.randn_like(expected[gu_key])
+    canon_dn = torch.randn_like(expected[dn_key])
+    assert not torch.equal(canon_gu, canon_gu.transpose(1, 2))
+
+    # 1. Transposed checkpoint: both gate_up_proj and down_proj are transposed -> both restored!
+    raw_transposed = {k: v.clone() for k, v in expected.items()}
+    raw_transposed[gu_key] = canon_gu.transpose(1, 2).contiguous()
+    raw_transposed[dn_key] = canon_dn.transpose(1, 2).contiguous()
+    mapped_t, rep_t = map_checkpoint_to_native(
+        raw_transposed, expected, cfg, allow_transposed_experts=True
+    )
+    assert torch.equal(mapped_t[gu_key], canon_gu)
+    assert torch.equal(mapped_t[dn_key], canon_dn)
+    assert gu_key in rep_t.transposed_keys and dn_key in rep_t.transposed_keys
+
+    # 2. Canonical checkpoint: down_proj is canonical -> square gate_up_proj is NOT transposed!
+    raw_canon = {k: v.clone() for k, v in expected.items()}
+    raw_canon[gu_key] = canon_gu.clone()
+    raw_canon[dn_key] = canon_dn.clone()
+    mapped_c, rep_c = map_checkpoint_to_native(
+        raw_canon, expected, cfg, allow_transposed_experts=True
+    )
+    assert torch.equal(mapped_c[gu_key], canon_gu)
+    assert torch.equal(mapped_c[dn_key], canon_dn)
+    assert not rep_c.transposed_keys
+
+    # 3. Conflicting non-square sibling layouts on the same layer must fail closed!
+    cfg_ns_dict = _make_reduced_text_config(layout="F4")
+    cfg_ns_dict["moe_intermediate_size"] = 24
+    cfg_ns_dict["routed_expert_hidden_size"] = 40
+    cfg_ns = Hy41FlashConfig.from_hf_dict(cfg_ns_dict)
+    exp_ns = Hy41FlashModel(cfg_ns).state_dict()
+    raw_conflict = {k: v.clone() for k, v in exp_ns.items()}
+    raw_conflict[gu_key] = exp_ns[gu_key].transpose(1, 2).contiguous()  # transposed
+    # down_proj stays canonical -> conflict!
+    with pytest.raises(Hy41ModelProtocolError, match="Conflicting packed expert layouts"):
+        map_checkpoint_to_native(raw_conflict, exp_ns, cfg_ns, allow_transposed_experts=True)
