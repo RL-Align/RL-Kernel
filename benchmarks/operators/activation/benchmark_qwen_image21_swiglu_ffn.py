@@ -65,6 +65,12 @@ def main():
     parser.add_argument("--quack", action="store_true", help="also time Quack FFN on SM90/SM100")
     args = parser.parse_args()
 
+    if args.quack:
+        if not torch.cuda.is_available() or torch.version.hip is not None:
+            parser.error("--quack requires NVIDIA CUDA")
+        if torch.cuda.get_device_capability() not in ((9, 0), (10, 0)):
+            parser.error("--quack requires SM90 or SM100")
+
     import triton
     from torch.utils.collect_env import get_nvidia_driver_version, run
 
