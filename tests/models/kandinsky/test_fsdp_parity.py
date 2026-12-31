@@ -114,27 +114,29 @@ def run_layout(samples, used=None, wrong_scale=1.0, **settings):
         )
 
 
-CASES = {
-    "right": lambda rank: run_layout([rank]),
-    "repeated": lambda rank: run_layout([rank]),
-    "swapped": lambda rank: run_layout([1 - rank]),
-    "sample 0 twice": lambda rank: run_layout([rank], used=0),
-    "sum of losses": lambda rank: run_layout([rank], wrong_scale=2.0),
-    "no clipping": lambda rank: run_layout([rank], max_norm=1e9),
-    "no weight decay": lambda rank: run_layout([rank], weight_decay=0.0),
+# The part of the update that each wrong setting changes first.
+WRONG_CASES = {
+    "sample 0 twice": ("gradients", {"used": 0}),
+    "sum of losses": ("gradients", {"wrong_scale": 2.0}),
+    "no clipping": ("clipped", {"max_norm": 1e9}),
+    "no weight decay": ("changes", {"weight_decay": 0.0}),
 }
 
 
 def run_rank(rank, path):
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", (path / "nccl_init").as_uri(), rank=rank, world_size=2)
-    torch.save({name: case(rank) for name, case in CASES.items()}, path / f"{rank}.pt")
+    samples = {"right": [rank], "repeated": [rank], "swapped": [1 - rank]}
+    updates = {case: run_layout(samples[case]) for case in samples}
+    for case, (_, settings) in WRONG_CASES.items():
+        updates[case] = run_layout([rank], **settings)
+    torch.save(updates, path / f"{rank}.pt")
     dist.destroy_process_group()
 
 
 @pytest.fixture(scope="module")
 def layouts(tmp_path_factory):
-    """The update on one GPU, and those of ``CASES`` as each of the two ranks has them."""
+    """The update on one GPU, and those of all cases as each of the two ranks has them."""
     ensure_deterministic_cublas_workspace()
     path = tmp_path_factory.mktemp("ranks")
     mp.spawn(run_rank, (path,), nprocs=2)
@@ -223,17 +225,10 @@ def test_changed_map(layouts):
         compare_updates(ranks[0]["swapped"], one, SAMPLE_MAP, LR)
 
 
-@pytest.mark.parametrize(
-    "case, field",
-    [
-        ("sample 0 twice", "gradients"),
-        ("sum of losses", "gradients"),
-        ("no clipping", "clipped"),
-        ("no weight decay", "changes"),
-    ],
-)
-def test_wrong_update(layouts, case, field):
+@pytest.mark.parametrize("case", WRONG_CASES)
+def test_wrong_update(layouts, case):
     """Every factor fails, not only one of them."""
     one, ranks = layouts
     failed = compare_updates(ranks[0][case], one, SAMPLE_MAP, LR)
+    field, _ = WRONG_CASES[case]
     assert {f"{field} {name}" for name in one.gradients} <= set(failed)
