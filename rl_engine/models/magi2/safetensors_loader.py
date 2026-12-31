@@ -1087,12 +1087,25 @@ def load_preview_weights(
     )
 
 
-def ep_rank_slice_bounds(dim_size: int, *, ep_rank: int, ep_size: int) -> tuple[int, int]:
+_MAGI2_482B_MOE_NUM_HEADS = 16
+
+
+def ep_rank_slice_bounds(
+    dim_size: int,
+    *,
+    ep_rank: int,
+    ep_size: int,
+    num_heads: int | None = None,
+) -> tuple[int, int]:
     """Return contiguous ``[start, stop)`` bounds for an expert-parallel rank share."""
     if isinstance(ep_size, bool) or not isinstance(ep_size, int) or ep_size <= 0:
         raise ValueError(f"ep_size must be a positive int, got {ep_size!r}")
     if isinstance(ep_rank, bool) or not isinstance(ep_rank, int) or not (0 <= ep_rank < ep_size):
         raise ValueError(f"ep_rank must be in [0, {ep_size}), got {ep_rank!r}")
+    if num_heads is not None and num_heads % ep_size != 0:
+        raise ValueError(
+            f"ep_size {ep_size} would split MoE heads (num_heads={num_heads} is not divisible)"
+        )
     if dim_size % ep_size != 0:
         raise ValueError(f"dimension size {dim_size} is not evenly divisible by ep_size {ep_size}")
     chunk = dim_size // ep_size
@@ -1118,8 +1131,9 @@ def read_ep_rank_slice(
 ) -> Tensor:
     """Read one evenly-divisible dim-0 EP rank slice for a 482B EP-sharded MoE tensor.
 
-    Rejects replicated (non-EP-sharded) keys with :class:`WeightLoadError`. For padded
-    Preview head topologies (e.g., 12 heads over EP8), use ``ep_head_plan.build_ep_head_plan``.
+    Rejects replicated (non-EP-sharded) keys with :class:`WeightLoadError` and rejects
+    ``ep_size`` values that split the 16 MoE heads. For padded Preview head topologies
+    (e.g., 12 heads over EP8), use ``ep_head_plan.build_ep_head_plan``.
     """
     if not key.endswith(_MAGI2_482B_EP_SHARDED_SUFFIXES):
         raise WeightLoadError(
@@ -1151,7 +1165,9 @@ def read_ep_rank_slice(
         ) from exc
     if not shape:
         raise ValueError(f"cannot EP-slice scalar tensor {key!r}")
-    start, stop = ep_rank_slice_bounds(shape[0], ep_rank=ep_rank, ep_size=ep_size)
+    start, stop = ep_rank_slice_bounds(
+        shape[0], ep_rank=ep_rank, ep_size=ep_size, num_heads=_MAGI2_482B_MOE_NUM_HEADS
+    )
     return reader.read(key, rows=(start, stop), device=device)
 
 

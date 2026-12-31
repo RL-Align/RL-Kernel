@@ -2596,116 +2596,26 @@ MAGI2_482B_LAYER_SUFFIX_OWNER_ROWS: Mapping[str, int] = MappingProxyType(
 )
 
 
-@dataclass(frozen=True)
-class Magi2FixtureSpec:
-    """Pinned contract for one RFC #1654 §2 fixture (no identifiable real person)."""
-
-    name: str
-    width: int
-    height: int
-    frames: int
-    fps: int
-    num_inference_steps: int
-    video_shift: float
-    audio_shift: float
-    seed: int
-    prompt: str
-    reference_image_count: int
-    includes_reference_video: bool
-    source_dataset: str
-    source_license: str
-    no_identifiable_real_person: bool
-    required_packed_fields: tuple[str, ...]
-    notes: str = ""
-
-
-_PACKED_SEQUENCE_FIELDS: tuple[str, ...] = (
-    "text",
-    "coordinates",
-    "modality",
-    "time_ids",
-    "static_tokens",
-    "valid_tokens",
-)
-
-MAGI2_482B_FIXTURES: Mapping[str, Magi2FixtureSpec] = MappingProxyType(
+# Maps safetensors header dtype tokens to the torch dtype names used by evidence.tensor_digest().
+_SAFETENSORS_TO_TORCH_DTYPE_NAME: Mapping[str, str] = MappingProxyType(
     {
-        "magi2-recipe": Magi2FixtureSpec(
-            name="magi2-recipe",
-            width=448,
-            height=256,
-            frames=130,
-            fps=25,
-            num_inference_steps=10,
-            video_shift=7.0,
-            audio_shift=3.0,
-            seed=42,
-            prompt=(
-                "A stylized wooden sailing boat gliding across calm teal water "
-                "at sunrise with gentle waves and distant gulls."
-            ),
-            reference_image_count=1,
-            includes_reference_video=False,
-            source_dataset="zxhhhhhh/MultiRef-Compass",
-            source_license="CC BY 4.0",
-            no_identifiable_real_person=True,
-            required_packed_fields=_PACKED_SEQUENCE_FIELDS,
-            notes="Recipe geometry (448x256, 130 frames @ 25 fps, 1 non-person reference image).",
-        ),
-        "magi2-longest": Magi2FixtureSpec(
-            name="magi2-longest",
-            width=448,
-            height=256,
-            frames=130,
-            fps=25,
-            num_inference_steps=10,
-            video_shift=7.0,
-            audio_shift=3.0,
-            seed=43,
-            prompt=(
-                "A ceramic teacup beside a brass compass and vintage map on a "
-                "sunlit oak table while rain taps softly on a window."
-            ),
-            reference_image_count=3,
-            includes_reference_video=True,
-            source_dataset="zxhhhhhh/MultiRef-Compass",
-            source_license="CC BY 4.0",
-            no_identifiable_real_person=True,
-            required_packed_fields=_PACKED_SEQUENCE_FIELDS,
-            notes=(
-                "Longest packed sample profile (up to 3 non-person reference images "
-                "+ 1 reference video)."
-            ),
-        ),
-        "magi2-short": Magi2FixtureSpec(
-            name="magi2-short",
-            width=448,
-            height=256,
-            frames=17,
-            fps=25,
-            num_inference_steps=10,
-            video_shift=7.0,
-            audio_shift=3.0,
-            seed=44,
-            prompt=(
-                "A paper lantern gently swaying beneath pine branches in evening "
-                "breeze with crickets chirping."
-            ),
-            reference_image_count=1,
-            includes_reference_video=False,
-            source_dataset="zxhhhhhh/MultiRef-Compass",
-            source_license="CC BY 4.0",
-            no_identifiable_real_person=True,
-            required_packed_fields=_PACKED_SEQUENCE_FIELDS,
-            notes="Short clip profile to expose low tokens-per-expert rounding differences.",
-        ),
+        "BOOL": "bool",
+        "U8": "uint8",
+        "I8": "int8",
+        "I16": "int16",
+        "I32": "int32",
+        "I64": "int64",
+        "F16": "float16",
+        "BF16": "bfloat16",
+        "F32": "float32",
+        "F64": "float64",
     }
 )
 
 
 @dataclass(frozen=True)
 class CheckpointTensorDigest:
-    """Deterministic SHA-256 digest of raw tensor bytes in their checkpoint dtypes."""
+    """Deterministic SHA-256 digest matching ``evidence.tensor_digest`` per tensor."""
 
     overall_digest: str
     per_tensor_digests: Mapping[str, str]
@@ -2829,6 +2739,13 @@ def compute_checkpoint_tensor_digest(
         with shard_path.open("rb") as fh:
             for key in sorted(by_shard[shard_name]):
                 entry = header[key]
+                st_dtype = entry["dtype"]
+                if st_dtype not in _SAFETENSORS_TO_TORCH_DTYPE_NAME:
+                    raise ValueError(
+                        f"unsupported safetensors dtype {st_dtype!r} for {shard_name}[{key!r}]"
+                    )
+                dtype_name = _SAFETENSORS_TO_TORCH_DTYPE_NAME[st_dtype]
+                shape = tuple(int(dim) for dim in entry["shape"])
                 start_off, end_off = entry["data_offsets"]
                 abs_start = data_start + start_off
                 abs_end = data_start + end_off
@@ -2839,7 +2756,8 @@ def compute_checkpoint_tensor_digest(
                 fh.seek(abs_start)
                 remaining = abs_end - abs_start
                 total_bytes += remaining
-                hasher = hashlib.sha256()
+                # Match rl_engine.models.magi2.evidence.tensor_digest() header exactly.
+                hasher = hashlib.sha256(f"{dtype_name}|{shape}|contiguous|".encode("utf-8"))
                 while remaining > 0:
                     chunk = fh.read(min(chunk_size, remaining))
                     if not chunk:
@@ -2875,6 +2793,9 @@ def validate_magi2_482b_checkpoint(
 
     Rejects Preview checkpoints, missing shards, size mismatches, missing/wrong
     LICENSE or NOTICE files, unowned tensors, and tensor dtype/shape mismatches.
+    With the default ``hash_weights=False``, shard weight payloads are not hashed,
+    so a checkpoint with valid headers and zeroed weight bytes passes unless
+    ``hash_weights=True`` is specified.
     """
     root = Path(weights_dir)
     issues: list[ValidationIssue] = []
@@ -3174,7 +3095,6 @@ __all__ = [
     "MAGI2_482B_COPYRIGHT_LINE",
     "MAGI2_482B_DENSE_LAYER_TENSOR_SPECS",
     "MAGI2_482B_EXPECTED_LICENSE_ID",
-    "MAGI2_482B_FIXTURES",
     "MAGI2_482B_LAYER_SUFFIX_OWNER_ROWS",
     "MAGI2_482B_MM_LAYERS",
     "MAGI2_482B_MODEL_ID",
@@ -3192,7 +3112,6 @@ __all__ = [
     "MAGI2_482B_TOTAL_SIZE_BYTES",
     "MAGI2_482B_WEIGHTS_REPO",
     "MAGI2_482B_WEIGHTS_REVISION",
-    "Magi2FixtureSpec",
     "MODEL_ID",
     "PREVIEW_ATTN_GATING_ENABLE",
     "PREVIEW_ATTN_SINK_TOKEN_NUM",
