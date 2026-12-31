@@ -5,6 +5,7 @@
 
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from functools import reduce
 
 import torch
 import torch.distributed as dist
@@ -66,10 +67,8 @@ def run_update(
     sample_weights = [1 / len(samples)] * len(samples)
     total = {}
     for name in factors:
-        first, *others = (
-            weight * sample[name] for weight, sample in zip(sample_weights, gradients)
-        )
-        total[name] = _gather(sum(others, first))
+        parts = (weight * sample[name] for weight, sample in zip(sample_weights, gradients))
+        total[name] = _gather(reduce(torch.add, parts))
     starts = {name: p.detach().clone() for name, p in factors.items()}
     norm = update_adapter(make_adamw(model, sample_weights, **settings), gradients)
     return AdapterUpdate(
@@ -110,7 +109,7 @@ def compare_updates(
                 value, reference, stream="adapter", boundary=boundary, name=key
             )
 
-    check("norm", actual.norm, expected.norm, expected.norm.double(), reduction)
+    check("norm", actual.norm, expected.norm, expected.norm, reduction)
     for field in ("gradients", "clipped"):
         for name, reference in getattr(expected, field).items():
             scale = reference.double().square().mean().sqrt()

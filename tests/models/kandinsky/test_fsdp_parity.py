@@ -3,6 +3,7 @@
 
 """One adapter update on one GPU against FSDP on two GPUs (RFC #1209 row 30)."""
 
+import re
 from dataclasses import replace
 from functools import partial
 
@@ -11,6 +12,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
+from torch.distributed import fsdp
 
 from rl_engine.models.kandinsky.av_layout import KANDINSKY_LITE_VIDEO_SPEC
 from rl_engine.models.kandinsky.evidence import tensor_digest
@@ -25,6 +27,7 @@ from rl_engine.models.kandinsky.strict_cuda_profile import (
 pytestmark = [
     pytest.mark.cuda_only,
     pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs"),
+    pytest.mark.skipif(not hasattr(fsdp, "fully_shard"), reason="needs FSDP2"),
 ]
 WIDTH, LR = 128, 1e-3
 SAMPLE_MAP = ((0,), (1,))
@@ -99,16 +102,14 @@ def sample_loss(model, sample, wrong_scale=1.0):
 
 
 def run_layout(samples, used=None, wrong_scale=1.0, **settings):
-    """``used`` are the samples that really run in place of ``samples``."""
     torch.manual_seed(0)
     model = PairedStack().cuda()
     if dist.is_initialized():
         shard_factors(model.blocks)
-    used = dict(zip(samples, used or samples))
     with strict_cuda_environment():
         return run_update(
             model,
-            lambda sample: sample_loss(model, used[sample], wrong_scale),
+            lambda sample: sample_loss(model, sample if used is None else used, wrong_scale),
             samples,
             **{**SETTINGS, **settings},
         )
@@ -118,7 +119,7 @@ CASES = {
     "right": lambda rank: run_layout([rank]),
     "repeated": lambda rank: run_layout([rank]),
     "swapped": lambda rank: run_layout([1 - rank]),
-    "sample 0 twice": lambda rank: run_layout([rank], used=[0]),
+    "sample 0 twice": lambda rank: run_layout([rank], used=0),
     "sum of losses": lambda rank: run_layout([rank], wrong_scale=2.0),
     "no clipping": lambda rank: run_layout([rank], max_norm=1e9),
     "no weight decay": lambda rank: run_layout([rank], weight_decay=0.0),
@@ -143,13 +144,12 @@ def layouts(tmp_path_factory):
 
 
 def digests(update):
-    fields = {name: getattr(update, name) for name in ("gradients", "clipped", "changes")}
-    fields["norm"] = {"": update.norm}
-    return {
+    matrices = {
         (field, name): tensor_digest(tensor, layout="OI")
-        for field, tensors in fields.items()
-        for name, tensor in tensors.items()
+        for field in ("gradients", "clipped", "changes")
+        for name, tensor in getattr(update, field).items()
     }
+    return {"norm": tensor_digest(update.norm, layout="scalar"), **matrices}
 
 
 def test_two_gpus(layouts):
@@ -172,7 +172,9 @@ def test_limits(layouts):
         changes={"factor": torch.tensor([4.84e-9, LR]), "unmoved": torch.zeros(2)},
     )
     close = replace(
-        expected, changes={**expected.changes, "factor": torch.tensor([1.4840048e-8, LR])}
+        expected,
+        gradients={"factor": torch.tensor([0.0049, 1.633])},
+        changes={**expected.changes, "factor": torch.tensor([1.4840048e-8, LR])},
     )
     assert compare_updates(close, expected, SAMPLE_MAP, LR) == {}
     infinite = replace(expected, norm=torch.tensor(torch.inf))
@@ -217,7 +219,8 @@ def test_shared_norm(layouts):
 def test_changed_map(layouts):
     """The swapped samples give the same gradients, so only the map shows them."""
     one, ranks = layouts
-    with pytest.raises(ValueError, match="samples of the ranks"):
+    message = re.escape("samples of the ranks: ((1,), (0,)), recorded ((0,), (1,))")
+    with pytest.raises(ValueError, match=f"^{message}$"):
         compare_updates(ranks[0]["swapped"], one, SAMPLE_MAP, LR)
 
 
