@@ -98,8 +98,7 @@ def test_approved_shapes():
     assert KLEIN_OPERATORS == {operator: (dtype, set(shapes)) for operator, dtype, *shapes in CALLS}
     with pytest.raises(TypeError):
         KLEIN_OPERATORS["swiglu"] = "float32", {(3072,)}
-    with pytest.raises(AttributeError):
-        KLEIN_OPERATORS["swiglu"][1].add((3072,))
+    assert all(isinstance(shapes, frozenset) for _, shapes in KLEIN_OPERATORS.values())
 
 
 # Half of an approved name is not approved either.
