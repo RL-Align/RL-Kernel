@@ -98,7 +98,8 @@ def _train(full, bsz: int, length: int, tp: int, rank: int, collective, device, 
         for k, v in shard_attention_weights(full, _SHAPE, tp, rank).items()
     }
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
-        out = attention_tp(x, w, _SHAPE, deterministic_gemm_triton, collective, rank=rank)
+        # No rank=: it comes from collective.rank (the rollout below passes it explicitly).
+        out = attention_tp(x, w, _SHAPE, deterministic_gemm_triton, collective)
     out.backward(dy)
     return {"out": out.detach(), "dx": x.grad, **{k: p.grad for k, p in w.items()}}
 

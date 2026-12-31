@@ -108,23 +108,26 @@ def _bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a.dtype == b.dtype and torch.equal(a.contiguous().view(bits), b.contiguous().view(bits))
 
 
-def _train(f, x, dy, tp: int, rank: int, collective):
+def _train(f, x, dy, tp: int, rank: int, collective, pass_rank: bool = True):
     w = {
         k: v.clone().requires_grad_()
         for k, v in shard_attention_weights(f, _SHAPE, tp, rank).items()
     }
     x = x.clone().requires_grad_()
-    out = attention_tp(x, w, _SHAPE, _gemm, collective, rank=rank)
+    if pass_rank:
+        out = attention_tp(x, w, _SHAPE, _gemm, collective, rank=rank)
+    else:  # the rank comes from collective.rank
+        out = attention_tp(x, w, _SHAPE, _gemm, collective)
     out.backward(dy)
     return {"out": out.detach(), "dx": x.grad, **{k: p.grad for k, p in w.items()}}
 
 
-def _run_tp(f, x, dy, tp: int) -> list[dict]:
+def _run_tp(f, x, dy, tp: int, pass_rank: bool = True) -> list[dict]:
     group, results, errors = _SimGroup(tp), [None] * tp, []
 
     def worker(rank: int) -> None:
         try:
-            results[rank] = _train(f, x, dy, tp, rank, _SimCollective(group, rank))
+            results[rank] = _train(f, x, dy, tp, rank, _SimCollective(group, rank), pass_rank)
         except BaseException as exc:  # surface thread failures in the test
             errors.append(exc)
             group.barrier.abort()
@@ -147,16 +150,17 @@ def test_tp1_matches_a_plain_gqa_reference() -> None:
     torch.testing.assert_close(out, _reference(x, f, _SHAPE), rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize("pass_rank", (True, False), ids=("rank_passed", "rank_inferred"))
 @pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
 @pytest.mark.parametrize("tp", (2, 4, 8))
-def test_simulated_tp_reproduces_tp1_bits(tp: int, dtype: torch.dtype) -> None:
+def test_simulated_tp_reproduces_tp1_bits(tp: int, dtype: torch.dtype, pass_rank: bool) -> None:
     f = _full(_SHAPE, dtype)
     gen = torch.Generator().manual_seed(2)
     x = torch.randn(2, 9, _SHAPE.hidden, generator=gen).to(dtype)
     dy = torch.randn(2, 9, _SHAPE.hidden, generator=gen).to(dtype)
     ref = _train(f, x, dy, 1, 0, None)
     d = _SHAPE.head_dim
-    for rank, got in enumerate(_run_tp(f, x, dy, tp)):
+    for rank, got in enumerate(_run_tp(f, x, dy, tp, pass_rank)):
         nq, nkv = _SHAPE.q_heads_local(tp), _SHAPE.kv_heads_local(tp)
         first = _SHAPE.first_kv_head(tp, rank)
         q = slice(rank * nq * d, (rank + 1) * nq * d)
@@ -234,11 +238,38 @@ def test_bad_tp_and_wrong_shard_are_rejected() -> None:
         AttentionShape(hidden=4, q_heads=8, kv_heads=2, head_dim=2).check(1)
     w = shard_attention_weights(f, _SHAPE, 1, 0)
     with pytest.raises(ValueError, match="not a tp=2 shard"):
-        attention_tp(torch.randn(1, 2, _SHAPE.hidden), w, _SHAPE, torch.matmul, _SimGroupStub())
+        attention_tp(
+            torch.randn(1, 2, _SHAPE.hidden), w, _SHAPE, torch.matmul, _SimGroupStub(), rank=0
+        )
+
+
+def test_rank_is_inferred_from_the_collective_or_rejected() -> None:
+    """Every worker must not silently act as rank 0 when ``rank`` is omitted."""
+
+    f = _full(_SHAPE)
+    x = torch.randn(1, 2, _SHAPE.hidden)
+    w = shard_attention_weights(f, _SHAPE, 2, 1)
+    with pytest.raises(ValueError, match="pass rank="):
+        attention_tp(x, w, _SHAPE, torch.matmul, _SimGroupStub())
+    with pytest.raises(ValueError, match="does not match collective.rank=1"):
+        attention_tp(x, w, _SHAPE, torch.matmul, _RankedStub(1), rank=0)
+    with pytest.raises(ValueError, match="outside tp=2"):
+        attention_tp(x, w, _SHAPE, torch.matmul, _SimGroupStub(), rank=2)
+    with pytest.raises(ValueError, match="outside tp=1"):
+        attention_tp(
+            x, shard_attention_weights(f, _SHAPE, 1, 0), _SHAPE, torch.matmul, None, rank=1
+        )
 
 
 class _SimGroupStub:
+    """A TP2 collective without a ``rank`` attribute."""
+
     world_size = 2
 
     def all_reduce(self, t: torch.Tensor) -> torch.Tensor:
         return t
+
+
+class _RankedStub(_SimGroupStub):
+    def __init__(self, rank: int) -> None:
+        self.rank = rank

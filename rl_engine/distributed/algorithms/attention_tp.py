@@ -176,6 +176,24 @@ def _chunk_attention(q: torch.Tensor, kv: torch.Tensor, scale: float) -> torch.T
     return out.to(q.dtype).transpose(1, 2).reshape(bsz, sq, heads * d)
 
 
+def _resolve_rank(collective: Any, tp: int, rank: int | None) -> int:
+    """This worker's TP rank: ``rank`` if given, else ``collective.rank``; they must agree."""
+    own = None if collective is None else getattr(collective, "rank", None)
+    if rank is None:
+        if own is None:
+            if tp > 1:
+                raise ValueError(
+                    f"tp={tp}: pass rank=, the collective has no rank attribute to infer it from"
+                )
+            own = 0
+        rank = int(own)
+    elif own is not None and int(own) != rank:
+        raise ValueError(f"rank={rank} does not match collective.rank={own}")
+    if not 0 <= rank < tp:
+        raise ValueError(f"rank={rank} is outside tp={tp}")
+    return rank
+
+
 def attention_tp(
     x: torch.Tensor,
     w: dict[str, torch.Tensor],
@@ -183,11 +201,15 @@ def attention_tp(
     gemm: GemmFn,
     collective: Any,
     *,
-    rank: int = 0,
+    rank: int | None = None,
     kv_cache: torch.Tensor | None = None,
     return_cache: bool = False,
 ):
     """NoPE GQA attention on ``x [B, S, hidden]`` with weights from ``shard_attention_weights``.
+
+    ``rank`` is this worker's TP rank. When it is omitted it comes from ``collective.rank``;
+    a collective without a ``rank`` attribute then needs it passed, and a ``rank`` that
+    disagrees with ``collective.rank`` is an error.
 
     ``kv_cache [B, S_past, kv_heads_local, 2, head_dim]`` holds earlier positions (decode,
     chunked prefill); the new tokens attend to it and to themselves causally. With
@@ -195,6 +217,7 @@ def attention_tp(
     """
 
     tp = 1 if collective is None else collective.world_size
+    rank = _resolve_rank(collective, tp, rank)
     shape.check(tp)
     d = shape.head_dim
     nq, nkv = shape.q_heads_local(tp), shape.kv_heads_local(tp)
