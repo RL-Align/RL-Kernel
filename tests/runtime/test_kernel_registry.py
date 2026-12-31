@@ -177,6 +177,55 @@ def test_arch_gated_backend_respects_requested_device(monkeypatch):
     assert registry._backend_runs_on_device(OpBackend.CUDA_SM90_EMBEDDING, None)
 
 
+def test_get_op_constructs_backend_on_requested_device(monkeypatch):
+    # In a mixed SM120 + SM86 process the SM90/SM120 backends run a launch probe
+    # in __init__. That probe must run on the *requested* device, not the current
+    # device, or a lower-capability current device poisons the process-wide
+    # failure cache and silently disables a usable SM120 device (regression for
+    # the #1084 review finding; full per-device caching tracked in #1715).
+    dev = registry_module.torch.device
+    caps = {0: (8, 6), 1: (12, 0)}  # request cuda:1 (SM120) while current is SM86
+
+    def fake_cap(device=None):
+        idx = getattr(device, "index", None)
+        return caps[idx if idx is not None else 0]
+
+    entered = []
+
+    class _RecCtx:
+        def __init__(self, d):
+            self.d = d
+
+        def __enter__(self):
+            entered.append(self.d)
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", fake_cap)
+    monkeypatch.setattr(registry_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(registry_module.torch.cuda, "device", lambda d: _RecCtx(d))
+
+    registry = KernelRegistry()
+    registry._priority_map["cuda"]["embedding"] = [
+        OpBackend.CUDA_SM90_EMBEDDING,
+        OpBackend.PYTORCH_NATIVE_EMBEDDING,
+    ]
+
+    class _FakeOp:
+        pass
+
+    monkeypatch.setattr(registry, "_load_backend", lambda backend: _FakeOp)
+
+    got = registry.get_op("embedding", dev("cuda", 1))
+    assert isinstance(got, _FakeOp)
+    # Construction (and therefore the constructor probe) ran on cuda:1, the
+    # requested SM120 device, not on the SM86 current device.
+    assert entered and dev("cuda", 1) == dev("cuda", int(entered[0].index))
+    assert OpBackend.CUDA_SM90_EMBEDDING.name not in registry._failed_backends
+
+
 def test_hardware_priority_skips_unavailable_cuda(monkeypatch):
     calls = []
     monkeypatch.setattr(registry_module.device_ctx, "device_type", "cuda")

@@ -108,6 +108,22 @@ def test_torch_cuda_arch_list_named_alias_drives_gencode_and_inclusion(monkeypat
     assert EMBEDDING_LM_HEAD_SOURCE in extension["sources"]
 
 
+def test_cuda_build_named_alias_ending_in_a_is_not_native(monkeypatch) -> None:
+    # Aliases are words: "Ada" and "Volta" end in the letter 'a' but must NOT be
+    # treated as the arch-native 'a' suffix (no sm_89a / sm_70a exist). Only a
+    # numeric token like "9.0a" may request the native image.
+    for alias, (maj, minr) in (("Ada", (8, 9)), ("Volta", (7, 0))):
+        (extension,) = _load_extension_config(
+            monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": alias}, capability=(8, 6)
+        )
+        joined = " ".join(extension["extra_compile_args"]["nvcc"])
+        arch = f"{maj}{minr}"
+        assert f"-gencode=arch=compute_{arch},code=sm_{arch}" in joined
+        # No arch-native image for a plain alias.
+        assert f"sm_{arch}a" not in joined
+        assert f"compute_{arch}a" not in joined
+
+
 def test_cuda_build_preserves_plus_ptx(monkeypatch) -> None:
     # ``12.0+PTX`` must emit both the SASS image and a PTX (compute_120) image so
     # forward compatibility is not lost when we emit explicit -gencode flags.

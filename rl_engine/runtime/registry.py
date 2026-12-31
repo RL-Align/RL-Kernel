@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import math
 import os
@@ -1435,11 +1436,37 @@ class KernelRegistry:
         for backend in candidates:
             if not self._backend_runs_on_device(backend, device):
                 continue
-            op_instance = self._get_or_create_backend(backend)
+            # Construct the backend on the *requested* device. Backends such as
+            # the SM90/SM120 embedding/lm-head ops run a one-time launch probe in
+            # their constructor; that probe must target the device the op will
+            # run on, not the process current device. Otherwise a lower-capability
+            # current device (e.g. SM86) fails the probe and poisons the
+            # process-wide `_failed_backends` cache, silently disabling a usable
+            # SM120 device. (Full per-device instance/failure caching for mixed
+            # processes is tracked separately in #1715.)
+            with self._op_construction_context(device):
+                op_instance = self._get_or_create_backend(backend)
             if op_instance is not None:
                 return op_instance
 
         raise RuntimeError(f"No functional backend found for {op_type} on {platform}")
+
+    @staticmethod
+    def _op_construction_context(device: torch.device | str | None):
+        """CUDA device context for ``device``, else a no-op context.
+
+        Lets a backend constructor's launch probe run on the device the op is
+        being created for rather than the current device.
+        """
+        if device is None or not torch.cuda.is_available():
+            return contextlib.nullcontext()
+        try:
+            resolved = torch.device(device)
+        except (TypeError, RuntimeError):
+            return contextlib.nullcontext()
+        if resolved.type != "cuda":
+            return contextlib.nullcontext()
+        return torch.cuda.device(resolved)
 
     @staticmethod
     def _backend_runs_on_device(backend: OpBackend, device: torch.device | str | None) -> bool:

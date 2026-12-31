@@ -194,7 +194,11 @@ def _cuda_arch_entries(cc_major: int, cc_minor: int) -> list[tuple[int, int, boo
         raw = token.strip()
         named = _NAMED_CUDA_ARCH_TARGETS.get(raw.split("+")[0].strip().lower())
         if named is not None:
-            native = raw.split("+")[0].strip().endswith(("a", "A"))
+            # Named aliases are words ("Ada", "Volta", "Hopper", ...); some of
+            # them end in the letter "a" but never carry the arch-native 'a'
+            # suffix (e.g. there is no sm_89a / sm_70a). Only numeric tokens
+            # like "9.0a" request the native variant, so aliases stay plain.
+            native = False
             ptx = any(p.strip().upper() == "PTX" for p in raw.split("+")[1:])
             for target in named:
                 cur = merged.setdefault(target, [False, False])
