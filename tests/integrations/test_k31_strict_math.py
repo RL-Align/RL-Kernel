@@ -46,6 +46,35 @@ def test_fixed_tree_matches_pairwise_rank_order():
         sm.fixed_tree(parts[:3])
 
 
+def test_kernels_without_a_backward_refuse_autograd(monkeypatch):
+    """An extension call cuts the graph without a word. Where a gradient is needed, it has to have a
+    backward or to raise."""
+    from rl_engine.backends import extension
+
+    class Extension:
+        def __getattr__(self, name):
+            pytest.fail(f"{name} ran under autograd")
+
+    monkeypatch.setattr(extension, "_C", Extension())
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: True))
+    x = torch.zeros(4, 16, dtype=torch.bfloat16, requires_grad=True)
+    heads = x.view(4, 2, 8)
+    ids = torch.zeros(4, 1, dtype=torch.int64)
+    n = torch.tensor([4], dtype=torch.int32)
+    plan = sm.ExpertRows(ids[:, 0], ids[:, 0].int(), torch.tensor([0, 4]).int(), n, ids[:, 0] == 0)
+    for name, run in {
+        "fixed_tree": lambda: sm.fixed_tree([x, x], n),
+        "situ": lambda: sm.situ(x, 2.0, 4.0, n),
+        "sparse_attention": lambda: sm.sparse_attention(heads, heads, heads, ids, scale=1.0),
+        "take_rows": lambda: sm.take_rows(x, ids[:, 0]),
+        "gather_rows": lambda: sm.gather_rows(x, plan, 1),
+        "scatter_rows": lambda: sm.scatter_rows([x], plan.inv, plan.has),
+        "lora_add_rows": lambda: sm.lora_add_rows(x.detach(), [x], torch.tensor(2.0), plan.has),
+    }.items():
+        with pytest.raises(RuntimeError, match=f"{name} has no backward"):
+            run()
+
+
 def test_indexer_logits_are_row_and_key_chunk_invariant():
     g = torch.Generator().manual_seed(1)
     t, h, d, s = 13, 4, 16, 37
@@ -348,7 +377,7 @@ def test_sparse_attention_kernel_fails_visibly_on_bad_ids():
 @gpu
 @pytest.mark.parametrize("count", [2, 4, 8, 16, 32])
 def test_fixed_tree_kernel_has_the_reference_bits(count):
-    """Over 24 binades (roundings, cancellations), odd sizes, and strided parts."""
+    """Over 24 binades (roundings, cancellations), odd sizes, strided parts, and the gradient."""
     g = torch.Generator().manual_seed(27)
     for shape in ((1,), (5, 4097), (128, 3584), (3, 2, 7)):
         mag = torch.exp2(torch.randint(-12, 13, (count, *shape), generator=g).float())
@@ -359,6 +388,11 @@ def test_fixed_tree_kernel_has_the_reference_bits(count):
         turned = [p.mT.contiguous().mT if p.dim() > 1 else p for p in x]
         assert torch.equal(_bits(sm.fixed_tree(turned)), _bits(want))
     assert sm.fixed_tree([p[:0] for p in x]).shape == (0, 2, 7)
+    leaves = [p.clone().requires_grad_() for p in x]
+    y, dy = sm.fixed_tree(leaves), torch.randn(x.shape[1:], device="cuda").to(x.dtype)
+    assert torch.equal(_bits(y.detach()), _bits(want))
+    y.backward(dy)
+    assert all(torch.equal(_bits(p.grad), _bits(dy)) for p in leaves)
     # zeros of both signs, subnormals, the smallest normals and the largest finite value: alone,
     # with a zero, and with each other
     pos = [0, 1, 2, 3, 0x3F, 0x40, 0x7E, 0x7F, 0x80, 0x81, 0x7F7F]

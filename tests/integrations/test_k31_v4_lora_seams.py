@@ -436,6 +436,45 @@ def test_row_lora_refuses_layouts_without_canonical_slices(env):
         sm.row_lora_partial(x[:, :128], wt[:, :128], a[:, :128], b, SCALE, 1)
 
 
+def _row_lora_grads(case, dy, tp: int):
+    """Gradients of ``x``, ``A``, ``B`` for the KDA ``o_proj`` of a trainer at TP ``tp``. Megatron's
+    all-reduce hands every rank the same ``dy``."""
+    x, a, b = (t.clone().requires_grad_() for t in (case[0], case[2], case[3]))
+    k = K // tp
+    for r in range(tp):
+        ks = slice(r * k, (r + 1) * k)
+        part = sm.row_lora_partial(x[:, ks], case[1][:, ks], a[:, ks], b, SCALE, tp)
+        part.backward(dy)
+    return x.grad, a.grad, b.grad
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_row_lora_trains_at_every_tp_size(env, monkeypatch, tp):
+    """On a GPU the slices of a rank are added by an extension kernel, and autograd does not see
+    those. Below TP8 the adapter, and every layer below it, once lost their gradient that way."""
+    case = x, w, a, b = _row_case(6)
+    dy = _rand(torch.Generator().manual_seed(7), T, H)
+    want = _row_lora_grads(case, dy, tp)  # on the CPU: autograd through the reference tree
+    calls = []
+
+    def kernel(parts, live=None):
+        calls.append(len(parts))
+        return sm.fixed_tree_reference([p.detach() for p in parts])
+
+    from rl_engine.backends import extension
+
+    monkeypatch.setattr(extension, "_C", types.SimpleNamespace(k31_fixed_tree=kernel))
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: True))
+    got = _row_lora_grads(case, dy, tp)
+    assert calls == ([] if tp == 8 else [8 // tp] * tp)
+    for name, p, q in zip("xAB", got, want):
+        assert p is not None and torch.equal(_bits(p), _bits(q)), name
+    x, w, a, b, dy = (t.double() for t in (x, w, a, b, dy))
+    back = SCALE * dy @ b
+    for name, p, q in zip("xAB", got, (dy @ w + back @ a, back.T @ x, SCALE * dy.T @ (x @ a.T))):
+        assert (p.double() - q).norm() < 0.02 * q.norm(), name
+
+
 @pytest.mark.parametrize("tp", [4, 8])
 def test_trainer_hook_replaces_the_per_rank_order(env, monkeypatch, tp):
     """``_hook_miles_lora`` on a stand-in with Miles' attach order: wrap the host, then bind it."""

@@ -116,15 +116,45 @@ def tree_sum(x: Tensor, dim: int) -> Tensor:
     return x.squeeze(dim)
 
 
+def _needs_grad(*tensors: Optional[Tensor]) -> bool:
+    return torch.is_grad_enabled() and any(t is not None and t.requires_grad for t in tensors)
+
+
+def _forward_only(name: str, *tensors: Optional[Tensor]) -> None:
+    """Autograd does not see an extension kernel: its output is cut from the graph, and whatever
+    is below gets no gradient, without an error. So a kernel without a backward refuses."""
+    if _needs_grad(*tensors):
+        raise RuntimeError(f"strict Kimi-K3.1: the kernel of {name} has no backward")
+
+
+class _FixedTreeFn(torch.autograd.Function):
+    """The kernel of :func:`fixed_tree`. The gradient of a sum is the same for every part, as in
+    autograd through :func:`fixed_tree_reference`."""
+
+    @staticmethod
+    def forward(ctx, *parts: Tensor) -> Tensor:  # type: ignore[override]
+        from rl_engine.backends.extension import _C
+
+        ctx.parts = len(parts)
+        return _C.k31_fixed_tree(list(parts), None)
+
+    @staticmethod
+    def backward(ctx, dy: Tensor):  # type: ignore[override]
+        return (dy,) * ctx.parts
+
+
 def fixed_tree(parts: Sequence[Tensor], live: Optional[Tensor] = None) -> Tensor:
     """:func:`fixed_tree_reference`, in one CUDA kernel for 2 to 32 BF16 parts on a GPU. With
     ``live`` (one int32 on the device) the rows from there on are not needed and may stay
-    unwritten."""
+    unwritten (forward only)."""
     if len(parts) in (2, 4, 8, 16, 32) and all(
         p.is_cuda and p.dtype == torch.bfloat16 for p in parts
     ):
+        if live is None and _needs_grad(*parts):
+            return _FixedTreeFn.apply(*parts)
         from rl_engine.backends.extension import _C
 
+        _forward_only("fixed_tree", *parts)
         return _C.k31_fixed_tree(list(parts), live)
     return fixed_tree_reference(parts)
 
@@ -1083,6 +1113,7 @@ def sparse_attention(
     if _tree_kernel(q, k, v):
         from rl_engine.backends.extension import _C
 
+        _forward_only("sparse_attention", q, k, v, k_extra)
         return _C.k31_sparse_attn_tree_fwd(q, k, v, idx.to(torch.int32), float(scale), k_extra)
     if k_extra is not None:
         k = _join_key(k, k_extra)
@@ -1111,6 +1142,7 @@ def take_rows(src: Tensor, at: Tensor) -> Tensor:
         if src.is_contiguous() and src.data_ptr() % 16 == 0:
             from rl_engine.backends.extension import _C
 
+            _forward_only("take_rows", src)
             return _C.k31_gather_rows(src, at, 1)
     return src.index_select(0, at)
 
@@ -1461,6 +1493,7 @@ def situ(gate_up: Tensor, beta: float, linear_beta: float, live: Optional[Tensor
     if live is not None:
         from rl_engine.backends.extension import _C
 
+        _forward_only("situ", gate_up)
         rows, inter = gate_up.shape[0], gate_up.shape[1] // 2
         out = gate_up.new_empty((rows, inter))
         _C.situ_glu_fwd(gate_up.contiguous(), None, beta, linear_beta, out, live)
@@ -1489,6 +1522,7 @@ def lora_add_rows(
     if base.is_cuda and isinstance(scale, Tensor):
         from rl_engine.backends.extension import _C
 
+        _forward_only("lora_add_rows", base, *deltas)
         _C.k31_lora_add_rows(base, [d.to(base.dtype) for d in deltas], scale.float(), mask)
         return
     delta = deltas[0] if len(deltas) == 1 else torch.cat(list(deltas), dim=-1)
@@ -1709,6 +1743,7 @@ def gather_rows(src: Tensor, plan: ExpertRows, k: int) -> Tensor:
     if src.is_cuda:
         from rl_engine.backends.extension import _C
 
+        _forward_only("gather_rows", src)
         return _C.k31_gather_rows(src.contiguous(), plan.perm, k, live)
     on = torch.arange(plan.perm.shape[0], device=src.device) < live
     out = src.index_select(0, torch.div(plan.perm, k, rounding_mode="floor"))
@@ -1725,6 +1760,7 @@ def scatter_rows(
     if inv.is_cuda:
         from rl_engine.backends.extension import _C
 
+        _forward_only("scatter_rows", *parts)
         return _C.k31_scatter_rows(list(parts), inv, has, positive)
     row = inv.long().clamp(min=0)
     on = [inv >= 0, (inv >= 0) & has[row]]
@@ -1744,8 +1780,7 @@ def combine_slots(
     ``lora``: ``(delta, scale, mask [T])``; the rows in ``mask`` first take :func:`lora_add` of
     their ``delta [T, k, C]`` (``scale`` is a 0-d tensor holding a power of two). One kernel on a
     GPU unless a gradient is needed."""
-    grad = torch.is_grad_enabled() and (out.requires_grad or w.requires_grad)
-    if out.is_cuda and out.dtype == torch.bfloat16 and not grad:
+    if out.is_cuda and out.dtype == torch.bfloat16 and not _needs_grad(out, w, *(lora or ())):
         from rl_engine.backends.extension import _C
 
         if lora is None:
