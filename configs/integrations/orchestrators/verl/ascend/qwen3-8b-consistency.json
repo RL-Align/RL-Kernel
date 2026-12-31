@@ -1,0 +1,11 @@
+{
+  "pair_id": "qwen3-8b-dense-ascend-910b-tp1-cp1",
+  "roles": {
+    "native": "qwen3-8b-dense-tp1-cp1-native.json",
+    "rl_kernel": "qwen3-8b-dense-tp1-cp1-rlkernel.json"
+  },
+  "prompt": [9707, 11, 358, 1091],
+  "tokens": 2,
+  "seed": 67,
+  "learning_rate": 0.1
+}
