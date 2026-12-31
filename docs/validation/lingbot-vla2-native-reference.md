@@ -31,14 +31,17 @@ The 16 samples are the four of row 01, and their prompts again with images and n
 seeds. A sample keeps its noise in every chunk size.
 
 - **Gap.** Each rollout is scored with each chunk size. The report has both metrics of RLinf, the
-  mean difference of a log-probability and the largest difference of the sum over one sample.
+  mean absolute difference of a log-probability and the largest difference of the sum over one
+  sample.
 - **Routes.** The four experts of each token in each of the 36 layers, their order and their
   weights are compared in every pair.
 - **First operator.** The transitions of chunk size 1 run once more in each chunk size, and every
   recorded operator starts from the inputs of chunk size 1. An operator that differs therefore
-  depends on the chunk size itself. The sums of the residual streams are not recorded.
+  depends on the chunk size itself. The logits, the choice and the weights are three outputs of one
+  router. The sums of the residual streams are not recorded.
 - **Repeat.** Every rollout, every score and one gradient for each chunk size are computed twice and
-  compared bit by bit.
+  compared bit by bit. Of a rollout these are the recorded transitions with their velocities and
+  routes, the log-probabilities and the values.
 
 RLinf stops at a joint gap above 0.001. Two different chunk sizes give 415 to 2,613 times as much:
 
@@ -51,9 +54,9 @@ RLinf stops at a joint gap above 0.001. Two different chunk sizes give 415 to 2,
 | 16 | 0.942 | 0.662 | 1.614 | 0.543 | 0 |
 
 With one chunk size on both sides, log-probabilities, velocities, values and routes have equal bits.
-With two, all 16 velocities differ. The mean difference of a log-probability is 0.0040 to 0.0065,
-the relative L2 difference of the velocities 1.2 % to 1.7 %, and the largest difference of a value
-0.016 to 0.023. All repeats have equal bits, also the 845 gradients.
+With two, all 16 velocities differ. The mean absolute difference of a log-probability is 0.0040 to
+0.0065, the relative L2 difference of the velocities 1.2 % to 1.7 %, and the largest difference of a
+value 0.016 to 0.023. All repeats have equal bits, also the 845 gradients.
 
 The rollout of chunk size 1, scored with the others:
 
@@ -65,9 +68,10 @@ The rollout of chunk size 1, scored with the others:
 | 16 | `linear_fc2` of vision block 0 | 1,381 | 1,661 | 14,876 |
 
 The experts are not the first. With the inputs, the choice and the weights of chunk size 1, the
-routed experts give equal bits in every chunk size on this GPU. The router does not: its FP32 logits
-change in every call. Of the 75 recorded kinds of operators, 19 depend on the chunk size. The table
-has the calls whose output changes:
+routed experts give equal bits in every chunk size on this GPU. The router does not. With equal
+inputs its FP32 logits change in every call, and with them some choices and weights. Of the 74
+recorded kinds of outputs, 19 depend on the chunk size. The table has the calls whose output
+changes:
 
 | Operator | 2 | 4 | 8 | 16 | Largest relative L2 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -94,10 +98,10 @@ One NVIDIA L40S, SM89, with no other process on it. TF32 is on and the MoE backe
 
 - **Prediction.** The 16 samples in chunks: the prefix, all denoising steps, the log-probabilities
   and the value, from tensors on the GPU. Preprocessing and the decoding of the actions are not
-  included. BF16 weights.
+  included. RLinf draws noise in every step, and that is timed too. BF16 weights.
 - **Training step.** Forward and backward of one micro-batch of as many samples as the chunk size,
   from tensors on the GPU, with the prefix, gradient checkpointing of the action experts and the PPO
-  loss of the recipe. FP32 weights under FSDP2, BF16 compute.
+  loss of the recipe. Trained weights in FP32 under FSDP2, BF16 compute.
 - **Optimizer step.** Timed apart: gradient clipping and AdamW. The learning rate is zero, so that
   the weights stay, and every call starts from the same gradients.
 
