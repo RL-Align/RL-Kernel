@@ -1696,18 +1696,12 @@ def cp_sparse_bwd_dkv_canonical_triton(
 
     # Map every valid (global_q, k_id) hitting local range [k_rank_start, k_rank_start + s_k_local)
     # and sort stably by (local_k, global_q) -> exact ascending global_q order per local key!
-    budget = int(indices_global.shape[1])
-    k_ids_flat = indices_global.to(torch.int64).reshape(-1)
-    q_ids_flat = (
-        torch.arange(s_q_total, device=dev, dtype=torch.int64)
-        .unsqueeze(1)
-        .expand(s_q_total, budget)
-        .reshape(-1)
-    )
     k_start = int(k_rank_start)
-    local_mask = (k_ids_flat >= k_start) & (k_ids_flat < k_start + s_k_local)
-    local_k = k_ids_flat[local_mask] - k_start
-    attending_q = q_ids_flat[local_mask]
+    k_hit_q, k_hit_s = torch.nonzero(
+        (indices_global >= k_start) & (indices_global < k_start + s_k_local), as_tuple=True
+    )
+    local_k = indices_global[k_hit_q, k_hit_s].to(torch.int64) - k_start
+    attending_q = k_hit_q.to(torch.int64)
 
     if local_k.numel() == 0:
         return dk, dv
