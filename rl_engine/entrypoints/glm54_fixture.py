@@ -41,10 +41,18 @@ def _format_roots(root: Path) -> list[Path]:
         raise fixture.FixtureError(
             f"{root} is neither a fixture root nor a --formats both output directory"
         )
+    missing = [fmt for fmt in ("bf16", "mxfp8") if not (root / fmt).is_dir()]
+    if missing:
+        raise fixture.FixtureError(
+            f"incomplete --formats both fixture layout in {root}: missing "
+            f"{', '.join(f'{fmt}/' for fmt in missing)}; both bf16/ and mxfp8/ are required"
+        )
     return subdirs
 
 
 def _check_fresh_layout(out: Path, formats: str) -> None:
+    if out.exists() and not out.is_dir():
+        raise fixture.FixtureError(f"fixture output path is not a directory: {out}")
     if formats == "both":
         if (out / "fixture_manifest.json").is_file():
             raise fixture.FixtureError(
@@ -101,6 +109,11 @@ def _build_one(
 
 
 def cmd_build(args: argparse.Namespace) -> int:
+    if args.formats == "both" and args.slice_source:
+        raise fixture.FixtureError(
+            "--formats both cannot be combined with --slice-source: sliced mode copies "
+            "source codes without requantization and requires a single matching target format"
+        )
     out = Path(args.out)
     formats = ("bf16", "mxfp8") if args.formats == "both" else (args.formats,)
     _check_fresh_layout(out, args.formats)

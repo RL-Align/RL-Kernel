@@ -1319,6 +1319,71 @@ def test_cli_rejects_mixed_fixture_layouts(tmp_path):
     assert "mixed fixture layout" in mixed_validate.stderr
 
 
+def test_cli_rejects_partial_both_fixture_layout(tmp_path):
+    from rl_engine.entrypoints.glm54_fixture import _format_roots
+
+    for present, missing in (("bf16", "mxfp8"), ("mxfp8", "bf16")):
+        partial = tmp_path / f"partial_{present}"
+        (partial / present).mkdir(parents=True)
+        with pytest.raises(fixture.FixtureError, match="incomplete --formats both"):
+            _format_roots(partial)
+        assert not (partial / missing).exists()
+        validated = subprocess.run(
+            [sys.executable, str(CLI), "validate", str(partial)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert validated.returncode != 0
+        assert "incomplete --formats both" in validated.stderr
+        assert "Traceback" not in validated.stderr
+
+
+def test_cli_rejects_both_formats_with_slice_source(tmp_path):
+    source = _make_full_source(tmp_path, "bf16")
+    out = tmp_path / "both_sliced"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(CLI),
+            "build",
+            "--tiny",
+            "--formats",
+            "both",
+            "--slice-source",
+            str(source),
+            "--out",
+            str(out),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    assert result.returncode != 0
+    assert "--formats both" in result.stderr
+    assert "--slice-source" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not out.exists()
+
+
+def test_cli_rejects_non_directory_output_root(tmp_path):
+    out = tmp_path / "out_is_file"
+    out.write_text("not a directory\n")
+    result = subprocess.run(
+        [sys.executable, str(CLI), "build", "--tiny", "--formats", "both", "--out", str(out)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode != 0
+    assert "not a directory" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert out.is_file()
+
+
 def test_cli_budget_rejects_scenario_all_with_measured_json(tmp_path):
     rejected = subprocess.run(
         [

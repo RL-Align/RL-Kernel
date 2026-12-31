@@ -109,6 +109,8 @@ def test_bf16_schema_counts_params_and_payload():
     assert stats.qweight_params == 10_910_564_352
     assert stats.unquantized_params == 1_905_767_618
     assert stats.unquantized_bytes == 3_811_535_236
+    assert stats.e4m3_bytes == 0
+    assert stats.to_dict()["e4m3_bytes"] == 0
     assert stats.group_counts == EXPECTED_GROUPS
     assert sum(EXPECTED_GROUPS.values()) == 817
     assert all(spec.dtype == torch.bfloat16 for spec in schema.values())

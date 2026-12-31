@@ -730,7 +730,7 @@ def schema_stats(config: Mapping[str, Any], format: str) -> SchemaStats:
         qweight_params=q_params,
         unquantized_params=unq_params,
         payload_bytes=payload,
-        e4m3_bytes=e4m3_bytes if format == "mxfp8" else q_params * 2,
+        e4m3_bytes=e4m3_bytes if format == "mxfp8" else 0,
         scale_bytes=scale_bytes,
         unquantized_bytes=unq_bytes,
         group_counts=group_counts,
