@@ -121,7 +121,8 @@ def _check(collective, group_rank, tp, device) -> None:
         assert torch.equal(_bits(got), _bits(expected)), ("after a refused reservation", shape)
 
     # a pending reservation: every other call that writes the payload is refused, and so are a
-    # tensor that is not the payload and an output inside it; the payload keeps its bytes
+    # tensor that is not the payload as reserved and an output inside it; the payload keeps its
+    # bytes
     small = torch.ones(tp * 8, dtype=torch.float32, device=device)
     collective.prepare_direct_staging_views([(64,)], dtype=torch.float32)
     direct = collective.direct_staging_view((64,), dtype=torch.float32)
@@ -143,11 +144,23 @@ def _check(collective, group_rank, tp, device) -> None:
     ):
         with pytest.raises(RuntimeError, match="reserve"):
             call()
-    with pytest.raises(ValueError, match="reserve_staging returned"):
-        collective.reduce_scatter_reserved(payload.clone())
+    # the views are over the payload's own bytes: only their dtype or shape is wrong
+    for wrong in (
+        payload.clone(),
+        payload.view(torch.bfloat16),
+        payload.view(torch.int32),
+        payload.view(shape[0] * 2, shape[1] // 2),
+        payload.view(-1),
+        payload[:tp],
+    ):
+        with pytest.raises(ValueError, match="reserve_staging returned"):
+            collective.reduce_scatter_reserved(wrong)
     with pytest.raises(ValueError, match="staging buffer"):
         collective.reduce_scatter_reserved(payload, out=payload[: shape[0] // tp])
     got = collective.reduce_scatter_reserved(payload)
+    with pytest.raises(ValueError, match="reserve_staging returned"):
+        collective.reduce_scatter_reserved(payload)  # published already
+    assert torch.equal(_bits(got), _bits(_tree(leaves).chunk(tp)[group_rank]))
     assert torch.equal(_bits(got), _bits(collective.reduce_scatter(rank_input(leaves))))
 
 

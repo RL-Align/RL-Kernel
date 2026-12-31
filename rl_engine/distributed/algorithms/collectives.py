@@ -309,6 +309,7 @@ class DeterministicCollective:
         self._lock = threading.Lock()
         self._handle = 0
         self._validated_signatures: set[tuple[Any, ...]] = set()
+        self._reserved_payload: tuple[torch.Size, torch.dtype] | None = None
         self._direct_staging_views: dict[tuple[tuple[int, ...], torch.dtype], torch.Tensor] = {}
         self._staging = torch.zeros(
             _COLLECTIVE_STAGING_FRAMES * (self.max_size_bytes + _COLLECTIVE_FRAME_METADATA_BYTES),
@@ -609,6 +610,7 @@ class DeterministicCollective:
             if validate_signature:
                 self._validate_matching_signature("reserve_staging", payload)
             self._extension.deterministic_collective_reserve(self._handle, size, self._staging)
+            self._reserved_payload = (payload.shape, payload.dtype)
         return payload
 
     def reduce_scatter_reserved(
@@ -621,22 +623,26 @@ class DeterministicCollective:
         the same fixed tree per element and the same rank-ordered dimension-0 scatter."""
 
         self._check_open()
-        if staged.dim() == 0 or staged.size(0) % self.world_size != 0:
+        # The native call sees only ``out``: another dtype or shape over the same bytes would be
+        # reduced as such.
+        if (
+            (staged.shape, staged.dtype) != self._reserved_payload
+            or not staged.is_contiguous()
+            or staged.data_ptr() != self._staging.data_ptr() + _COLLECTIVE_FRAME_METADATA_BYTES
+        ):
             raise ValueError(
-                f"reduce_scatter_reserved needs dimension 0 divisible by {self.world_size}"
+                "staged must be the pending tensor that reserve_staging returned, with its dtype "
+                f"and shape; got {staged.dtype} {tuple(staged.shape)}"
             )
         output_shape = (staged.size(0) // self.world_size, *staged.shape[1:])
         if out is None:
             out = torch.empty(output_shape, dtype=staged.dtype, device=self.device)
         self._validate_sharded_output(out, staged, output_shape)
-        if not staged.is_contiguous() or staged.data_ptr() != (
-            self._staging.data_ptr() + _COLLECTIVE_FRAME_METADATA_BYTES
-        ):
-            raise ValueError("staged must be the contiguous tensor that reserve_staging returned")
         if out.untyped_storage().data_ptr() == self._staging.untyped_storage().data_ptr():
             raise ValueError("out must not share the staging buffer, which the peers still read")
         with self._lock:
             self._extension.deterministic_collective_reduce_scatter_reserved(self._handle, out)
+            self._reserved_payload = None
         return out
 
     def reduce_scatter_many(
