@@ -131,10 +131,10 @@ def test_stored_factors():
     outputs, *gradients = zip(*parts)
     totals = [_pair_sum(torch.stack(samples, dim=-1))[:, 0] for samples in gradients]
     assert all_bits_equal([torch.cat(outputs), *totals], expected)
-    actual = run_stored(rms_norm, x[:, :557].float(), dy[:, :557])
-    dy[:, 557:] = 0
+    actual = run_stored(rms_norm, x[..., :557, :].float(), dy[..., :557, :])
+    dy[..., 557:, :] = 0
     masked = run_stored(rms_norm, x.float(), dy)
-    assert all_bits_equal(actual, [masked[0][:, :557], *masked[1:]])
+    assert all_bits_equal(actual, [masked[0][..., :557, :], *masked[1:]])
 
 
 def test_rlinf(monkeypatch):
