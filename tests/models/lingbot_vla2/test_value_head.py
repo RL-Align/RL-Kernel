@@ -17,7 +17,10 @@ from rl_engine.models.lingbot_vla2.value_head import value_head
 from rl_engine.ops.reduction.prefix import prefix_mean
 from rl_engine.validation.common.batch_invariance import bits_equal
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = [
+    pytest.mark.cuda_only,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"),
+]
 WIDTHS = (2560 + 55, 512, 128, 1)
 # The end of the valid tokens and the first token after a missing camera, which starts at 64.
 # The first sample has 283 valid tokens, and BF16 rounds this count to 284.
