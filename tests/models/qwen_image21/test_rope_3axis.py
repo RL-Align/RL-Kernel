@@ -89,6 +89,15 @@ def test_positions_text_condition_target_sequence():
     assert positions[23].tolist() == [11, 11, 11]
 
 
+def test_odd_image_dimensions_match_diffusers_negative_side():
+    single = rope_positions([("image", 1, 1)])
+    assert single.tolist() == [[0, -1, -1]]
+    positions = rope_positions([("image", 3, 5)])
+    assert positions[:, 0].tolist() == [0] * 15
+    assert positions[:, 1].tolist() == [-2] * 5 + [-1] * 5 + [0] * 5
+    assert positions[:, 2].tolist() == [-3, -2, -1, 0, 1] * 3
+
+
 def test_table_matches_diffusers_fp32_bits():
     positions = rope_positions(
         [("text", 3), ("image", 3, 5), ("text", 2), ("image", 4, 4), ("text", 1)]

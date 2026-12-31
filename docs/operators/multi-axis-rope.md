@@ -74,7 +74,10 @@ readback includes `table_revision` only when the caller supplies it; Qwen-Image'
 
 For Qwen-Image 2.1, `rope_positions` places text on all three axes, freezes an image
 block's frame coordinate at the position reached by preceding text, lays out its height
-and width grid centred on zero, and advances by `max(height, width)` after the block.
+and width grid with the pinned Diffusers formula `range(-(n - n // 2), n // 2)` (even
+sizes are symmetric around zero; odd sizes keep the extra coordinate on the negative
+side, e.g. `n=1 -> [-1]`, `n=3 -> [-2, -1, 0]`), and advances by `max(height, width)`
+after the block.
 `rope_positions_batch` and `prepare_rope_table_batch` handle per-sample segment lists;
 an optional `attention_mask` marks valid tokens (True/1 = valid), leaves padded slots at
 neutral `(0, 0, 0)`, and guarantees padding text never advances text or image positions.

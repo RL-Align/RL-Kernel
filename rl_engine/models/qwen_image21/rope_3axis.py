@@ -5,8 +5,10 @@
 
 Positions follow ``QwenImage21Rope.forward`` in Diffusers ``423ab90580b2``:
 text advances the shared position on all three axes, each image block uses
-the current position on the frame axis and a zero-centred height/width grid,
-and the text after an image block continues after ``max(height, width)``.
+the current position on the frame axis and Diffusers' height/width grid
+(zero-centred for even sizes, with the extra coordinate on the negative side
+for odd sizes), and the text after an image block continues after
+``max(height, width)``.
 """
 
 from __future__ import annotations
@@ -76,6 +78,8 @@ def rope_positions(segments: Sequence[Segment]) -> torch.Tensor:
                 raise ValueError(
                     f"image height and width must be positive integers, got {segment!r}"
                 )
+            # Exact QwenImage21Rope.forward formula: odd sizes keep the extra
+            # coordinate on the negative side (n=1 -> [-1], n=3 -> [-2, -1, 0]).
             h_coords = range(-(h - h // 2), h // 2)
             w_coords = range(-(w - w // 2), w // 2)
             for hh in h_coords:
