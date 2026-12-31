@@ -67,6 +67,9 @@ def test_reference(tokens):
     for index, pair in enumerate(zip(actual, expected, strict=True)):
         _check(*pair, "gradient_accuracy" if index else "forward_accuracy")
 
+    token_alone = run(lambda x: swiglu_ffn(x, *weights), x[5:6], dy=dy[5:6])
+    assert all(bits_equal(a, b[5:6]) for a, b in zip(token_alone, actual[:2], strict=True))
+
     # The limits above also accept one rounding, but half of its outputs have other bits.
     rounded = expected[0].bfloat16()
     assert (actual[0] != rounded).double().mean() < 0.2
@@ -91,13 +94,3 @@ def test_one_matrix():
 
     merged = run(merged_product, x, gate_up, down, dy=dy)
     assert [bits_equal(*pair) for pair in zip(merged, two)] == [True, False, True, True]
-
-
-def test_token_alone():
-    x, gate_up, down, dy = make_inputs(390)
-    weights = *gate_up.chunk(2), down
-    alone, batch = (
-        run(lambda x: swiglu_ffn(x, *weights), x[rows], dy=dy[rows])
-        for rows in (slice(5, 6), slice(None))
-    )
-    assert all(bits_equal(a, b[5:6]) for a, b in zip(alone, batch))
