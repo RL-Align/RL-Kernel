@@ -1,7 +1,9 @@
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
-#if !defined(USE_ROCM)
+// Unconditional: the launchers' device guards are compiled for ROCm too
+// (hipified, as in activation.cu).
 #include <c10/cuda/CUDAGuard.h>
+#if !defined(USE_ROCM)
 #include <c10/cuda/CUDAException.h>
 #endif
 #include <cuda.h>
@@ -256,12 +258,14 @@ void rmsnorm_forward_cuda(
     int threads = choose_threads(H);
     size_t smem = threads * sizeof(float);
 
+    const c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "rmsnorm_forward_cuda", [&] {
         using x_t = scalar_t;
         AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, weight.scalar_type(), "rmsnorm_forward_weight_cuda", [&] {
             using w_t = scalar_t;
+            if (T == 0) return;  // zero blocks is an invalid launch
             rmsnorm_fwd_kernel<x_t, w_t><<<T, threads, smem, stream>>>(
                 x.data_ptr<x_t>(),
                 weight.data_ptr<w_t>(),
@@ -288,12 +292,14 @@ void rmsnorm_backward_dx_cuda(
     int threads = choose_threads(H);
     size_t smem = threads * sizeof(float);
 
+    const c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "rmsnorm_backward_dx_cuda", [&] {
         using x_t = scalar_t;
         AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, weight.scalar_type(), "rmsnorm_backward_dx_weight_cuda", [&] {
             using w_t = scalar_t;
+            if (T == 0) return;  // zero blocks is an invalid launch
             rmsnorm_bwd_dx_kernel<x_t, w_t><<<T, threads, smem, stream>>>(
                 dy.data_ptr<x_t>(),
                 x.data_ptr<x_t>(),
@@ -322,9 +328,11 @@ void rmsnorm_backward_partial_dw_cuda(
     dim3 blocks(chunks, (H + RMSNORM_DW_H_TILE - 1) / RMSNORM_DW_H_TILE);
     dim3 threads(RMSNORM_DW_H_TILE);
 
+    const c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "rmsnorm_partial_dw_cuda", [&] {
+        if (T == 0) return;  // zero blocks is an invalid launch
         rmsnorm_partial_dw_kernel<scalar_t><<<blocks, threads, 0, stream>>>(
             dy.data_ptr<scalar_t>(),
             x.data_ptr<scalar_t>(),
@@ -348,6 +356,7 @@ void rmsnorm_backward_reduce_dw_cuda(
     dim3 blocks((H + RMSNORM_DW_H_TILE - 1) / RMSNORM_DW_H_TILE);
     dim3 threads(RMSNORM_DW_H_TILE);
 
+    const c10::cuda::CUDAGuard device_guard(partial_dw.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     rmsnorm_reduce_dw_kernel<<<blocks, threads, 0, stream>>>(
