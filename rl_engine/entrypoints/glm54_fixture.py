@@ -137,6 +137,8 @@ def cmd_build(args: argparse.Namespace) -> int:
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
+    if args.roundtrip_out is not None and not args.roundtrip:
+        raise fixture.FixtureError("--roundtrip-out requires --roundtrip")
     root = Path(args.root)
     roots = _format_roots(root)
     validated = []

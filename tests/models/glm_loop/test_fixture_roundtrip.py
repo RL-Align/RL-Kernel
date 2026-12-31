@@ -768,6 +768,50 @@ def test_tiny_golden_hashes_file_matches():
     assert committed == fixture.tiny_golden_hashes()
 
 
+def test_cli_validate_roundtrip_out_requires_roundtrip(tiny_fixtures, tmp_path):
+    root = tiny_fixtures["bf16"].root
+    rejected_out = tmp_path / "rejected_roundtrip_out"
+    rejected = subprocess.run(
+        [
+            sys.executable,
+            str(CLI),
+            "validate",
+            str(root),
+            "--roundtrip-out",
+            str(rejected_out),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    assert rejected.returncode == 1
+    assert rejected.stdout == ""
+    assert "--roundtrip-out requires --roundtrip" in rejected.stderr
+    assert not rejected_out.exists()
+
+    accepted_out = tmp_path / "accepted_roundtrip_out"
+    accepted = subprocess.run(
+        [
+            sys.executable,
+            str(CLI),
+            "validate",
+            str(root),
+            "--roundtrip",
+            "--roundtrip-out",
+            str(accepted_out),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    validated = json.loads(accepted.stdout)
+    assert validated["roundtrip"]["bitwise_equal"] is True
+    assert (accepted_out / "fixture_manifest.json").is_file()
+
+
 def test_cli_tiny_build_validate_roundtrip(tmp_path):
     out = tmp_path / "cli_tiny"
     build = subprocess.run(
