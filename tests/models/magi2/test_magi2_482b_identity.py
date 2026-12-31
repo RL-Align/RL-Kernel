@@ -243,6 +243,9 @@ def test_ep_rank_slice_qualifies_reader_for_expert_shares(tmp_path: Path):
         ep_rank_slice_bounds(10, ep_rank=0, ep_size=3)
     with pytest.raises(ValueError, match="split MoE heads"):
         ep_rank_slice_bounds(4096, ep_rank=1, ep_size=32, num_heads=16)
+    for bad_dim in (0, -8, True):
+        with pytest.raises(ValueError, match="dim_size must be a positive int"):
+            ep_rank_slice_bounds(bad_dim, ep_rank=0, ep_size=2)
 
     with ShardedSafetensorsReader(tmp_path) as reader:
         parts = [

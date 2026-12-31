@@ -2753,6 +2753,13 @@ def compute_checkpoint_tensor_digest(
                     raise ValueError(
                         f"invalid data_offsets [{start_off}, {end_off}] for {shard_name}[{key!r}]"
                     )
+                expected_nbytes = math.prod(shape) * _SAFETENSORS_DTYPE_BYTES[st_dtype]
+                if end_off - start_off != expected_nbytes:
+                    raise ValueError(
+                        f"byte span {end_off - start_off} does not match expected "
+                        f"{expected_nbytes} bytes for {shard_name}[{key!r}] "
+                        f"({st_dtype}{list(shape)})"
+                    )
                 fh.seek(abs_start)
                 remaining = abs_end - abs_start
                 total_bytes += remaining
@@ -2880,7 +2887,7 @@ def validate_magi2_482b_checkpoint(
                     f"size {actual_size} bytes does not match pinned {expected_size} bytes",
                 )
             )
-        elif hash_weights and sha256_file(extra_path) != expected_sha:
+        elif sha256_file(extra_path) != expected_sha:
             issues.append(
                 ValidationIssue(
                     "sha256_mismatch",
@@ -2929,7 +2936,26 @@ def validate_magi2_482b_checkpoint(
             )
         )
 
-    index_data = json.loads(index_path.read_text(encoding="utf-8"))
+    try:
+        index_data = json.loads(index_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        issues.append(
+            ValidationIssue(
+                "invalid_index_file",
+                "model.safetensors.index.json",
+                f"failed to parse index JSON: {exc}",
+            )
+        )
+        return False, tuple(issues)
+    if not isinstance(index_data, Mapping):
+        issues.append(
+            ValidationIssue(
+                "invalid_index_file",
+                "model.safetensors.index.json",
+                f"expected JSON object, got {type(index_data).__name__}",
+            )
+        )
+        return False, tuple(issues)
     index_meta = index_data.get("metadata")
     total_size_meta = index_meta.get("total_size") if isinstance(index_meta, Mapping) else None
     if total_size_meta != MAGI2_482B_TOTAL_SIZE_BYTES:
@@ -2941,7 +2967,17 @@ def validate_magi2_482b_checkpoint(
             )
         )
 
-    weight_map: Mapping[str, str] = index_data.get("weight_map") or {}
+    raw_weight_map = index_data.get("weight_map")
+    if not isinstance(raw_weight_map, Mapping):
+        issues.append(
+            ValidationIssue(
+                "invalid_index_file",
+                "weight_map",
+                f"expected JSON object for weight_map, got {type(raw_weight_map).__name__}",
+            )
+        )
+        return False, tuple(issues)
+    weight_map: Mapping[str, str] = raw_weight_map
     expected_keys = expected_magi2_482b_weight_keys()
     actual_keys = frozenset(weight_map.keys())
 

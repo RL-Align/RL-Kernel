@@ -38,11 +38,7 @@ from typing import Any, Callable, Mapping, Sequence
 import torch
 from torch import Tensor
 
-from .checkpoint_identity import (
-    CheckpointIdentitySpec,
-    ValidationIssue,
-    read_safetensors_header,
-)
+from .checkpoint_identity import CheckpointIdentitySpec, ValidationIssue, read_safetensors_header
 from .evidence import tensor_digest
 
 INDEX_NAME = "model.safetensors.index.json"
@@ -1098,6 +1094,8 @@ def ep_rank_slice_bounds(
     num_heads: int | None = None,
 ) -> tuple[int, int]:
     """Return contiguous ``[start, stop)`` bounds for an expert-parallel rank share."""
+    if isinstance(dim_size, bool) or not isinstance(dim_size, int) or dim_size <= 0:
+        raise ValueError(f"dim_size must be a positive int, got {dim_size!r}")
     if isinstance(ep_size, bool) or not isinstance(ep_size, int) or ep_size <= 0:
         raise ValueError(f"ep_size must be a positive int, got {ep_size!r}")
     if isinstance(ep_rank, bool) or not isinstance(ep_rank, int) or not (0 <= ep_rank < ep_size):
