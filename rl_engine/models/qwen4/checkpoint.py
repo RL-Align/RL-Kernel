@@ -322,16 +322,25 @@ def _weight_map(root: Path) -> dict:
     return json.loads(index)["weight_map"]
 
 
-def verify_files(root: str | Path) -> dict:
+def verify_files(root: str | Path, *, workers: int = 1) -> dict:
     """Check the complete staged checkpoint against the publisher's file hashes."""
+    from concurrent.futures import ThreadPoolExecutor
+
     root = Path(root)
-    records = {}
-    for name in sorted(set(_weight_map(root).values())):
+    names = sorted(set(_weight_map(root).values()))
+
+    def file_hash(name):
         digest = sha256()
         with (root / name).open("rb") as stream:
             while block := stream.read(_CHUNK_BYTES):
                 digest.update(block)
-        records[name] = digest.hexdigest()
+        return digest.hexdigest()
+
+    if workers == 1:
+        records = {name: file_hash(name) for name in names}
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            records = dict(zip(names, pool.map(file_hash, names), strict=True))
     if _digest(records) != FILES_SHA256:
         raise ValueError("safetensors content differs from the pinned HF file manifest")
     return {
