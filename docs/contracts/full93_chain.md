@@ -1,7 +1,7 @@
 # Kimi-K3.1 full 93-layer text chain on the released checkpoint (RFC #924 item 29)
 
-The item 27/28 `K31Chain` ([`four_layer_chain.md`](four_layer_chain.md),
-[`13layer_boundary.md`](13layer_boundary.md)) run over the whole text decoder of
+The item 27/28 `K31Chain` (`rl_engine/validation/k31_chain/`; its reduced 4- and 13-layer runs are
+recorded in #983 and #998) run over the whole text decoder of
 `moonshotai/Kimi-K3.1-Pro` @ `80aff651e9b2d2f5b9f70f92a0a7a77054418e16`: 93 layers (69 KDA, 24 Gated
 DSA at 0-based 3, 7, ..., 91 and 92; layer 0 dense, layers 1-92 latent MoE with **all 896 routed experts**,
 top-16, 2 shared experts), the full 163840-row embedding, the output AttnRes, the final norm and the
