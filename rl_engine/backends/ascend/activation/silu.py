@@ -8,7 +8,6 @@ from typing import Any
 
 import torch
 from torch import Tensor
-from torch.autograd.function import once_differentiable
 
 _C_npu: Any = None
 try:
@@ -26,25 +25,8 @@ def _validate_inputs(x: Tensor) -> None:
         raise TypeError(f"x must have dtype fp16, bf16, or fp32, got {x.dtype}.")
 
 
-class _SiLUAscendFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: Tensor) -> Tensor:
-        x_c = x.contiguous()
-        result = _C_npu.silu_forward(x_c)
-        ctx.save_for_backward(x_c)
-        return result
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_out: Tensor):
-        (x,) = ctx.saved_tensors
-        if not ctx.needs_input_grad[0]:
-            return None
-        return _C_npu.silu_backward(grad_out.contiguous(), x)
-
-
 class SiLUAscendOp:
-    """``x * sigmoid(x)`` on NPU, with first-order autograd.
+    """``x * sigmoid(x)`` on NPU, with C++ autograd.
 
     Shape-agnostic elementwise op: every element is evaluated by the same fixed
     FP32 expression regardless of tensor size or launched block count, so the
@@ -56,7 +38,7 @@ class SiLUAscendOp:
 
     def __init__(self) -> None:
         if _C_npu is None or not all(
-            hasattr(_C_npu, name) for name in ("silu_forward", "silu_backward")
+            hasattr(_C_npu, name) for name in ("silu_forward", "silu_backward", "silu_autograd")
         ):
             raise RuntimeError(
                 "Ascend C SiLU kernels are not compiled into rl_engine._C_npu. "
@@ -70,9 +52,14 @@ class SiLUAscendOp:
     def forward(self, x: Tensor) -> Tensor:
         """Compute in FP32 and return the input dtype."""
         _validate_inputs(x)
-        return _SiLUAscendFunction.apply(x)
+        if not torch.is_grad_enabled() or not x.requires_grad:
+            return _C_npu.silu_forward(x.contiguous())
+        return _C_npu.silu_autograd(x)
 
     def forward_fp32(self, x: Tensor) -> Tensor:
         """Compute and return FP32, preserving gradients to the original input."""
         _validate_inputs(x)
-        return _SiLUAscendFunction.apply(x.float())
+        x_f = x.float()
+        if not torch.is_grad_enabled() or not x_f.requires_grad:
+            return _C_npu.silu_forward(x_f.contiguous())
+        return _C_npu.silu_autograd(x_f)

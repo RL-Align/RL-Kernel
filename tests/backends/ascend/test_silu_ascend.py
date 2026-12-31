@@ -20,11 +20,23 @@ from __future__ import annotations
 import pytest
 import torch
 
+from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.reference.activation.swiglu import NativeSiLUOp
 
-# Elementwise tolerances from the gtest contract, bf16.
-_ATOL = 5.0e-2
-_RTOL = 2.0e-2
+_CONTRACT = load_contract()
+
+
+def _tol(dtype: torch.dtype, judgment: str) -> tuple[float, float]:
+    """Resolve the ws1.json elementwise tolerance (atol, rtol) for this judgment."""
+    spec = resolve_tolerance(
+        _CONTRACT,
+        judgment=judgment,
+        op_class="elementwise",
+        dtype=dtype,
+        backend_profile="ascend_bf16",
+    )
+    return spec.atol, spec.rtol
+
 
 # Deliberately spans tile boundaries: TILE_LENGTH is 2048 and MAX_BLOCKS is 32,
 # so 2047/2048/2049 and a size beyond one full strided sweep exercise the tail
@@ -47,7 +59,9 @@ def _ascend_kernel_available() -> bool:
         from rl_engine.backends.ascend.activation.silu import _C_npu
     except Exception:
         return False
-    return _C_npu is not None and hasattr(_C_npu, "silu_forward")
+    return _C_npu is not None and all(
+        hasattr(_C_npu, name) for name in ("silu_forward", "silu_backward", "silu_autograd")
+    )
 
 
 requires_ascend = pytest.mark.skipif(
@@ -82,17 +96,19 @@ class TestAscendSiLUCorrectness:
     def test_forward_matches_fp32_reference(self, n):
         x = _rand(n)
         out = _get_op().forward(x)
-        expected = NativeSiLUOp()(x.float().cpu()).to(torch.bfloat16)
+        expected = NativeSiLUOp().forward_fp32(x.cpu().float())
+        atol, rtol = _tol(torch.bfloat16, "forward_accuracy")
         assert out.dtype == torch.bfloat16
-        torch.testing.assert_close(out.cpu(), expected, atol=_ATOL, rtol=_RTOL)
+        torch.testing.assert_close(out.cpu().float(), expected, atol=atol, rtol=rtol)
 
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
     def test_supported_dtypes_round_trip(self, dtype):
         x = _rand(4096, dtype=dtype)
         out = _get_op().forward(x)
         assert out.dtype == dtype
-        expected = NativeSiLUOp()(x.float().cpu()).to(dtype)
-        torch.testing.assert_close(out.cpu(), expected, atol=_ATOL, rtol=_RTOL)
+        expected = NativeSiLUOp().forward_fp32(x.cpu().float())
+        atol, rtol = _tol(dtype, "forward_accuracy")
+        torch.testing.assert_close(out.cpu().float(), expected, atol=atol, rtol=rtol)
 
     def test_forward_fp32_returns_fp32(self):
         x = _rand(1024)
@@ -159,11 +175,10 @@ class TestAscendSiLUCorrectness:
         xa = x.clone().requires_grad_(True)
         _get_op().forward(xa).backward(torch.ones_like(xa))
 
-        ref = x.float().cpu().requires_grad_(True)
-        NativeSiLUOp()(ref).backward(torch.ones_like(ref))
-        torch.testing.assert_close(
-            xa.grad.float().cpu(), ref.grad.to(torch.bfloat16).float(), atol=_ATOL, rtol=_RTOL
-        )
+        ref = x.cpu().float().requires_grad_(True)
+        NativeSiLUOp().forward_fp32(ref).backward(torch.ones_like(ref))
+        atol, rtol = _tol(torch.bfloat16, "gradient_accuracy")
+        torch.testing.assert_close(xa.grad.cpu().float(), ref.grad, atol=atol, rtol=rtol)
 
 
 @requires_ascend
