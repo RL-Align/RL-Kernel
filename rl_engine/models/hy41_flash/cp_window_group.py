@@ -353,7 +353,7 @@ class _Hy41CPSwaHaloFn(torch.autograd.Function):
         need_dsink = ctx.needs_input_grad[3]
         any_need_dkv = need_dk or need_dv
         any_need_dsink = need_dsink
-        if plan.cp_world_size > 1 and ctx.cp_group is not None and dist.is_initialized():
+        if plan.cp_world_size > 1 and dist.is_initialized():
             flags = torch.tensor(
                 [int(any_need_dkv), int(any_need_dsink)],
                 device=out_local.device,
@@ -856,7 +856,7 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
         need_dsink = ctx.needs_input_grad[3]
         any_need_dkv = need_dk or need_dv
         any_need_dsink = need_dsink
-        if plan.cp_world_size > 1 and ctx.cp_group is not None and dist.is_initialized():
+        if plan.cp_world_size > 1 and dist.is_initialized():
             flags = torch.tensor(
                 [int(any_need_dkv), int(any_need_dsink)],
                 device=out_local.device,

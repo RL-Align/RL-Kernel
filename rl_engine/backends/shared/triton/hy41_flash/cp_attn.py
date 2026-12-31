@@ -217,8 +217,8 @@ if _TRITON_AVAILABLE:
         NUM_BLOCKS,
         BLOCK_T: tl.constexpr,
     ):
-        h = tl.program_id(0).to(tl.int64)
-        b = tl.program_id(1).to(tl.int64)
+        b = tl.program_id(0).to(tl.int64)
+        h = tl.program_id(1).to(tl.int64)
         if h >= H or b >= NUM_BLOCKS:
             return
         h_i64 = tl.cast(H, tl.int64)
@@ -1096,6 +1096,7 @@ def cp_dsink_reduce_triton(dsink_tok_global: Tensor) -> Tensor:
             f"dsink_tok_global must be 2D (T_total, H), got {tuple(dsink_tok_global.shape)}"
         )
     t_total, h_size = dsink_tok_global.shape
+    _check_grid_y(h_size, "h_size")
     dsink = torch.zeros((h_size,), device=dsink_tok_global.device, dtype=torch.float32)
     if t_total > 0 and h_size > 0:
         block_t = 256
@@ -1105,7 +1106,7 @@ def cp_dsink_reduce_triton(dsink_tok_global: Tensor) -> Tensor:
         )
         tok_c = dsink_tok_global.to(torch.float32).contiguous()
         with torch.cuda.device(dsink_tok_global.device):
-            _hy41_cp_dsink_part_kernel[(h_size, num_blocks)](
+            _hy41_cp_dsink_part_kernel[(num_blocks, h_size)](
                 tok_c,
                 partial,
                 t_total,
