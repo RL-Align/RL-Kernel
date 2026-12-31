@@ -852,3 +852,59 @@ def test_hy41_engram_weight_shape_device_and_launcher_validation():
     if torch.cuda.device_count() >= 2:
         with pytest.raises(ValueError, match="must be on"):
             hy41_engram_4stream_inject(h, k.to("cuda:1"), v, nkw, nqw, pg, hcs, pm)
+
+
+@_requires_cuda_triton()
+def test_hy41_engram_embedding_cuda_graph_safe_and_zero_init_reset():
+    """GPU-resident Engram embedding must be CUDA-graph-capturable (no host sync) & zero-init."""
+    from rl_engine.models.hy41_flash.engram import Hy41EngramEmbedding
+
+    emb = Hy41EngramEmbedding((17, 19), head_dim=32, host_offload=False, device="cuda")
+    assert torch.equal(emb.weight, torch.zeros_like(emb.weight))
+    with torch.no_grad():
+        emb.weight.normal_(0.0, 0.25)
+
+    # Capture GPU-resident forward inside a CUDA graph (would fail if bool(valid.all()) synced).
+    static_ids = torch.tensor([[0, 1], [-1, 19], [5, 18]], device="cuda", dtype=torch.int64)
+    # Warmup on a side stream before capture.
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        _ = emb(static_ids)
+    torch.cuda.current_stream().wait_stream(s)
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        static_out = emb(static_ids)
+    g.replay()
+    torch.cuda.synchronize()
+    expected = emb(static_ids)
+    _assert_bytes(static_out, expected)
+    # OOB row 1 (-1, 19) must be exact zero.
+    assert torch.equal(static_out[1], torch.zeros_like(static_out[1]))
+
+    # Verify reset_parameters restores all norm/gamma weights cleanly.
+    cfg = Hy41EngramConfig(
+        layer_id_1based=1,
+        declared_1based_ids=(1,),
+        hidden_size=64,
+        hc_mult=HY41_HC_MULT,
+        embed_dim_per_ngram=32,
+        head_vocab_sizes=(17, 19),
+        ngram_size=2,
+        heads_per_ngram=2,
+        pad_token_id=0,
+    )
+    layer = Hy41EngramLayer(cfg, torch.arange(64, dtype=torch.int32), device="cuda")
+    with torch.no_grad():
+        layer.lookup_per_head_norm_weights.fill_(3.0)
+        layer.norm_key_weight.fill_(2.0)
+        layer.norm_query_weight.fill_(4.0)
+        layer.unified_pre_gamma.fill_(5.0)
+    layer.reset_parameters()
+    assert torch.equal(
+        layer.lookup_per_head_norm_weights, torch.ones_like(layer.lookup_per_head_norm_weights)
+    )
+    assert torch.equal(layer.norm_key_weight, torch.ones_like(layer.norm_key_weight))
+    assert torch.equal(layer.norm_query_weight, torch.ones_like(layer.norm_query_weight))
+    assert torch.equal(layer.unified_pre_gamma, torch.ones_like(layer.unified_pre_gamma))

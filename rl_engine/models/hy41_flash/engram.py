@@ -323,19 +323,23 @@ class Hy41EngramEmbedding(nn.Module):
         offsets = [0]
         for v in self.head_vocab_sizes[:-1]:
             offsets.append(offsets[-1] + v)
-        self.register_buffer("offsets", torch.tensor(offsets, dtype=torch.int64), persistent=False)
-        self.register_buffer(
-            "head_vocab_sizes_tensor",
-            torch.tensor(self.head_vocab_sizes, dtype=torch.int64),
-            persistent=False,
-        )
-
         if self.host_offload:
-            weight_data = torch.empty((total_rows, self.head_dim), dtype=dtype, device="cpu")
+            weight_data = torch.zeros((total_rows, self.head_dim), dtype=dtype, device="cpu")
             if torch.cuda.is_available():
                 weight_data = weight_data.pin_memory()
         else:
-            weight_data = torch.empty((total_rows, self.head_dim), dtype=dtype, device=device)
+            weight_data = torch.zeros((total_rows, self.head_dim), dtype=dtype, device=device)
+        buf_device = weight_data.device
+        self.register_buffer(
+            "offsets",
+            torch.tensor(offsets, dtype=torch.int64, device=buf_device),
+            persistent=False,
+        )
+        self.register_buffer(
+            "head_vocab_sizes_tensor",
+            torch.tensor(self.head_vocab_sizes, dtype=torch.int64, device=buf_device),
+            persistent=False,
+        )
         self.weight = nn.Parameter(weight_data, requires_grad=False)
 
     def forward(self, hash_ids: Tensor) -> Tensor:
@@ -360,8 +364,7 @@ class Hy41EngramEmbedding(nn.Module):
         safe_local = torch.where(valid, local_ids, torch.zeros_like(local_ids))
         flat_idx = safe_local + offsets[None, :]
         gathered = F.embedding(flat_idx, self.weight)
-        if not bool(valid.all()):
-            gathered = gathered.masked_fill(~valid.unsqueeze(-1), 0.0)
+        gathered = gathered.masked_fill(~valid.unsqueeze(-1), 0.0)
         return gathered.to(device=target_device, non_blocking=self.host_offload)
 
 
@@ -780,10 +783,14 @@ class Hy41EngramLayer(nn.Module):
 
     def reset_parameters(self) -> None:
         with torch.no_grad():
+            self.lookup_per_head_norm_weights.fill_(1.0)
             self.value_proj_weight.normal_(0.0, 1.0 / math.sqrt(self.engram_width))
             self.value_proj_bias.zero_()
             self.key_proj_weights.normal_(0.0, 1.0 / math.sqrt(self.engram_width))
             self.key_proj_biases.zero_()
+            self.norm_key_weight.fill_(1.0)
+            self.norm_query_weight.fill_(1.0)
+            self.unified_pre_gamma.fill_(1.0)
             self.unified_per_hc_scales.normal_(0.0, 0.05)
 
     def lookup_features(self, ngram_windows: Tensor) -> Tensor:
