@@ -8,7 +8,7 @@ reports for every call what the run requested and what ran.
 """
 
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from rl_engine.models.flux3_klein.trajectory import (
@@ -83,7 +83,7 @@ class OperatorReadback:
 @dataclass(frozen=True)
 class StrictProfile:
     profile_id: str
-    kernels: Mapping[str, str]
+    kernels: Mapping[str, str] = field(hash=False)
     architecture: str
     topology: str
     compiled: bool = False
@@ -105,6 +105,8 @@ def check_run(
     without an SDE step, names its ``operators``.
     """
     missing = set(operators)
+    if unknown := missing - KLEIN_OPERATORS.keys():
+        raise ValueError(f"{sorted(unknown)} are not approved operators")
     for readback in readbacks:
         operator = readback.operator
         if operator not in KLEIN_OPERATORS:

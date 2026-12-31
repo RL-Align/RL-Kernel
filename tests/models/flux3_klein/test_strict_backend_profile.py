@@ -145,7 +145,7 @@ def test_frozen_kernels(profile):
     kernels = dict(profile.kernels)
     copied = replace(profile, kernels=kernels)
     kernels["swiglu"] = "other"
-    assert copied == profile
+    assert copied == profile and hash(copied) == hash(profile)
     with pytest.raises(TypeError):
         copied.kernels["swiglu"] = "other"
 
@@ -154,6 +154,8 @@ def test_unknown_operator(profile):
     readback = replace(next(make_readbacks(profile)), operator="relu")
     with pytest.raises(ValueError, match="^'relu' is not an approved operator$"):
         check_run(profile, [readback], text_stream_cached=True)
+    with pytest.raises(ValueError, match=r"^\['relu'\] are not approved operators$"):
+        check_run(profile, [], text_stream_cached=True, operators=["relu", "silu"])
 
 
 def test_missing_kernel(profile):
