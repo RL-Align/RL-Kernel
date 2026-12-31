@@ -1,0 +1,185 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""Row 19 tests. Set ``RLINF`` to a checkout of RLinf 926e01daf04e to run its step as well."""
+
+import ast
+import os
+from pathlib import Path
+
+import pytest
+import torch
+
+from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+from rl_engine.models.lingbot_vla2.flow_sde_step import flow_sde_step, get_timesteps
+from rl_engine.validation.common.batch_invariance import bits_equal
+
+pytestmark = pytest.mark.unit
+CONTRACT = load_contract()
+NUM_STEPS, NOISE_LEVEL = 10, 0.3
+STEPS = range(NUM_STEPS)
+DEVICES = [
+    "cpu",
+    pytest.param(
+        "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    ),
+]
+
+
+def make_mask(device):
+    """14 of 55 dimensions that are not adjacent."""
+    return (torch.arange(55, device=device) % 4) == 1
+
+
+def make_inputs(indices, device):
+    """State, velocity, noise, and the arguments of the step after them."""
+    rng = torch.Generator().manual_seed(1539)
+    x_t, v_t, noise = torch.randn(3, len(indices), 50, 55, generator=rng).to(device)
+    indices = torch.tensor(indices, device=device)
+    return x_t, v_t, noise, (get_timesteps(NUM_STEPS, device), indices, make_mask(device))
+
+
+def reference(x_t, v_t, timesteps, indices, noise_level=NOISE_LEVEL):
+    """Mean and standard deviation in FP64, from the formula."""
+    x_t, v_t, timesteps = (x.double() for x in (x_t, v_t, timesteps))
+    time, time_next = (timesteps[i][:, None, None] for i in (indices, indices + 1))
+    sigma = noise_level * (time / (1 - torch.where(time == 1, timesteps[1], time))).sqrt()
+    clean, noisy = x_t - time * v_t, x_t + (1 - time) * v_t
+    x1_weight = time_next - sigma**2 * (time - time_next) / (2 * time)
+    mean = (1 - time_next) * clean + x1_weight * noisy
+    return mean, sigma * (time - time_next).sqrt()
+
+
+def assert_tier(actual, expected, tier, scale=1.0):
+    limit = resolve_tolerance(CONTRACT, judgment="forward_accuracy", op_class=tier, dtype="float32")
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(
+        actual.double(), expected, rtol=limit.rtol * scale, atol=limit.atol * scale
+    )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("index", STEPS)
+def test_reference(index, device):
+    """Sampler and scorer against FP64 under the FP32 tiers of the RFC, and with equal bits.
+
+    The score follows the recorded state. One from the drawn noise would ignore the change.
+    """
+    x_t, v_t, noise, grid = make_inputs([index] * 2, device)
+    step = flow_sde_step(x_t, v_t, *grid, noise_level=NOISE_LEVEL, noise=noise)
+    mean, std = reference(x_t, v_t, *grid[:2])
+    assert_tier(step.mean, mean, "elementwise")
+    assert_tier(step.std, std[:, 0, 0], "elementwise")
+    assert_tier(step.x_next, mean + std * noise, "elementwise")
+    same = flow_sde_step(x_t, v_t, *grid, noise_level=NOISE_LEVEL, x_next=step.x_next)
+    assert all(map(bits_equal, step, same))
+    changed = step.x_next + 0.5 * step.std[:, None, None]
+    score = flow_sde_step(x_t, v_t, *grid, noise_level=NOISE_LEVEL, x_next=changed)
+    for actual in (step, score):
+        log_prob = torch.distributions.Normal(mean, std).log_prob(actual.x_next)[..., grid[2]]
+        assert_tier(actual.log_prob, log_prob, "logprob", max(1, 0.2 / std[0].item()))
+
+
+@pytest.mark.parametrize("index", STEPS)
+def test_deterministic(index):
+    x_t, v_t, noise, grid = make_inputs([index] * 2, "cpu")
+    v_t.requires_grad_()
+    step = flow_sde_step(x_t, v_t, *grid, noise_level=0, noise=noise)
+    assert_tier(step.x_next, reference(x_t, v_t, *grid[:2], 0)[0], "elementwise")
+    (gradient,) = torch.autograd.grad(step.log_prob.sum(), v_t)
+    assert not step.std.any() and not step.log_prob.any() and not gradient.any()
+
+
+@pytest.mark.parametrize("index", STEPS)
+def test_velocity_gradient(index):
+    x_t, v_t, noise, grid = make_inputs([index] * 2, "cpu")
+    v_t.requires_grad_()
+    x_next = x_t + noise
+    score = flow_sde_step(x_t, v_t, *grid, noise_level=NOISE_LEVEL, x_next=x_next)
+    wide = v_t.detach().double().requires_grad_()
+    mean, std = reference(x_t, wide, *grid[:2])
+    log_prob = torch.distributions.Normal(mean, std).log_prob(x_next)[..., grid[2]]
+    (actual,) = torch.autograd.grad(score.log_prob.sum(), v_t)
+    (expected,) = torch.autograd.grad(log_prob.sum(), wide)
+    rms = expected.square().mean().sqrt()
+    scale = max(1, 0.2 / std[0].item())
+    assert_tier((actual.double() / rms).float(), expected / rms, "elementwise", scale)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_mixed_indices(device):
+    """Samples with different steps give the bits that each gives alone."""
+    x_t, v_t, noise, (timesteps, indices, mask) = make_inputs(list(STEPS), device)
+    step = flow_sde_step(x_t, v_t, timesteps, indices, mask, noise_level=NOISE_LEVEL, noise=noise)
+    for row in torch.arange(NUM_STEPS)[:, None]:
+        arguments = x_t[row], v_t[row], timesteps, indices[row], mask
+        alone = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, noise=noise[row])
+        assert all(bits_equal(batched[row], single) for batched, single in zip(step, alone))
+
+
+def test_all_dimensions():
+    """RL-Kernel scores the 14 decoded dimensions, not the 55 of the latent."""
+    x_t, v_t, noise, (timesteps, indices, mask) = make_inputs([0], "cpu")
+    with pytest.raises(ValueError, match="14 decoded"):
+        flow_sde_step(
+            x_t, v_t, timesteps, indices, mask | True, noise_level=NOISE_LEVEL, noise=noise
+        )
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_timesteps(device):
+    expected = torch.arange(NUM_STEPS, -1, -1, dtype=torch.float64, device=device) / NUM_STEPS
+    assert_tier(get_timesteps(NUM_STEPS, device), expected, "elementwise")
+
+
+@pytest.fixture(scope="module")
+def rlinf():
+    """The functions of the step, without the imports of the other helpers in that file."""
+    if "RLINF" not in os.environ:
+        pytest.skip("RLINF is not set")
+    path = Path(os.environ["RLINF"], "rlinf/models/embodiment/lingbotvlav2/utils.py")
+    names = {"flow_sde_transition", "gaussian_logprob", "_denoise_step"}
+    names |= {"sample_with_one_sde_step", "score_sde_step"}
+    tree = ast.parse(path.read_text())
+    tree.body = [x for x in tree.body if isinstance(x, ast.FunctionDef) and x.name in names]
+    tree.body.insert(0, ast.parse("from __future__ import annotations").body[0])
+    functions = {"torch": torch}
+    exec(compile(tree, str(path), "exec"), functions)
+    return functions
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_rlinf(device, rlinf):
+    """Every bit of a rollout of RLinf with ten samples, one for each stochastic step, and of its
+    score with the gradient. Each sample takes the deterministic step at the other nine."""
+    x_t, weight, _, (timesteps, sde_steps, mask) = make_inputs(list(STEPS), device)
+
+    def predict(latent, time):
+        return torch.tanh(latent * weight + time[:, None, None])
+
+    torch.manual_seed(0)
+    final, states, log_probs = rlinf["sample_with_one_sde_step"](
+        x_t, predict, timesteps, NOISE_LEVEL, sde_steps
+    )
+    torch.manual_seed(0)
+    latent = x_t
+    for index in STEPS:
+        indices = torch.full_like(sde_steps, index)
+        arguments = latent, predict(latent, timesteps[indices]), timesteps, indices, mask
+        noise = torch.randn_like(latent)
+        sde, ode = (flow_sde_step(*arguments, noise_level=s, noise=noise) for s in (NOISE_LEVEL, 0))
+        assert bits_equal(latent[index], states[index, 0])
+        assert bits_equal(sde.x_next[index], states[index, 1])
+        assert bits_equal(sde.log_prob[index], log_probs[index][:, mask])
+        latent = torch.where((sde_steps == index)[:, None, None], sde.x_next, ode.x_next)
+    assert bits_equal(latent, final)
+
+    velocity = predict(states[:, 0], timesteps[sde_steps]).requires_grad_()
+    arguments = states[:, 0], velocity, timesteps, sde_steps, mask
+    actual = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, x_next=states[:, 1]).log_prob
+    expected = rlinf["score_sde_step"](
+        states, lambda *_: velocity, timesteps, sde_steps, NOISE_LEVEL
+    )[..., mask]
+    assert bits_equal(actual, expected)
+    gradients = [torch.autograd.grad(x.sum(), velocity)[0] for x in (actual, expected)]
+    assert bits_equal(*gradients)
