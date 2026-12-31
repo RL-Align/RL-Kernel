@@ -39,6 +39,7 @@ from rl_engine.models.vidu_s3.replay_provider import (
     ReplayProvider,
     WindowOutput,
 )
+from rl_engine.reference.vidu_s3.block import GOLDEN, Kernels
 
 LossFn = Callable[[WindowOutput], Tensor]
 
@@ -76,13 +77,26 @@ class UpdateLoop:
         window: tuple[int, int],
         gemm: str = "tc",
         linear_fn: LinearFn | None = None,
+        engine_kernels: Kernels = GOLDEN,
+        trainer_kernels: Kernels = GOLDEN,
+        attention: Sequence[str] = ("eager",),
     ):
+        """``engine_kernels`` run the rollout and ``trainer_kernels`` the replay (a strict replay
+        detaches the frozen KV segments inside attention, the rollout has nothing to detach);
+        ``attention`` names their backend for the profile check."""
         self.window = window
         self.adapter = adapter
         self.rollout_adapter = RolloutAdapter(adapter)
         self.rollout_adapter.sync(adapter)
         self.trainer = ReplayProvider(
-            fx, inputs, component=component, adapter=adapter, gemm=gemm, linear_fn=linear_fn
+            fx,
+            inputs,
+            component=component,
+            adapter=adapter,
+            kernels=trainer_kernels,
+            attention=attention,
+            gemm=gemm,
+            linear_fn=linear_fn,
         )
         self._engine_adapter = Adapter(
             adapter.spec, dict(self.rollout_adapter.buffers), adapter.version, adapter.layers
@@ -92,6 +106,8 @@ class UpdateLoop:
             inputs,
             component=component,
             adapter=self._engine_adapter,
+            kernels=engine_kernels,
+            attention=attention,
             gemm=gemm,
             linear_fn=linear_fn,
         )

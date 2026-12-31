@@ -956,9 +956,8 @@ def rollout(
             latent, tr = s.evaluate_chunk(chunk, noise)
             latents.append(latent)
             trace.append(tr)
-    return RolloutResult(
-        ledger, trace, latents, list(s.cache.evicted), s.condition_stats(), s.cache
-    )
+    evicted = list(s.cache.evicted)
+    return RolloutResult(ledger, trace, latents, evicted, s.condition_stats(), s.cache)
 
 
 def replay(
