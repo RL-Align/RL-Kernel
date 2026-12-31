@@ -738,8 +738,17 @@ class TritonDeterministicAttentionOp:
         causal: bool = True,
         scale: Optional[float] = None,
         key_padding_mask: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        return self.forward(q, k, v, causal=causal, scale=scale, key_padding_mask=key_padding_mask)
+        return self.forward(
+            q,
+            k,
+            v,
+            causal=causal,
+            scale=scale,
+            key_padding_mask=key_padding_mask,
+            attention_mask=attention_mask,
+        )
 
     def forward(
         self,
@@ -750,9 +759,16 @@ class TritonDeterministicAttentionOp:
         causal: bool = True,
         scale: Optional[float] = None,
         key_padding_mask: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         out, _lse = self.forward_with_lse(
-            q, k, v, causal=causal, scale=scale, key_padding_mask=key_padding_mask
+            q,
+            k,
+            v,
+            causal=causal,
+            scale=scale,
+            key_padding_mask=key_padding_mask,
+            attention_mask=attention_mask,
         )
         return out
 
@@ -765,7 +781,12 @@ class TritonDeterministicAttentionOp:
         causal: bool = True,
         scale: Optional[float] = None,
         key_padding_mask: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if attention_mask is not None:
+            raise NotImplementedError(
+                "attention_mask is only supported by the native CUDA DeterministicAttentionOp"
+            )
         self._validate_inputs(q, k, v, key_padding_mask)
         resolved_scale = scale if scale is not None else (1.0 / math.sqrt(q.shape[-1]))
         return _TritonDeterministicAttentionFn.apply(
