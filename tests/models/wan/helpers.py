@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -142,7 +143,12 @@ TINY_CONFIG = {
 }
 
 
-def write_tiny_snapshot(tmp_path: Path, checkpoint_id: str = "tiny") -> dict[str, Any]:
+def write_tiny_snapshot(
+    tmp_path: Path,
+    checkpoint_id: str = "tiny",
+    config: dict[str, Any] = TINY_CONFIG,
+    change: Callable[[dict[str, torch.Tensor]], None] = lambda state: None,
+) -> dict[str, Any]:
     """Build a self-contained tiny manifest/snapshot for offline verification."""
 
     root = tmp_path / "snapshot"
@@ -150,10 +156,8 @@ def write_tiny_snapshot(tmp_path: Path, checkpoint_id: str = "tiny") -> dict[str
     transformer.mkdir(parents=True)
     (root / "vae").mkdir()
     (root / "README.md").write_bytes(real_file_bytes("wan2.1-t2v-1.3b", "README.md"))
-    (transformer / "config.json").write_text(
-        json.dumps(TINY_CONFIG, indent=2, sort_keys=True) + "\n"
-    )
-    schema = identity.expected_transformer_schema(TINY_CONFIG)
+    (transformer / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
+    schema = identity.expected_transformer_schema(config)
     names = sorted(schema)
     state: dict[str, torch.Tensor] = {}
     for index, name in enumerate(names):
@@ -162,6 +166,10 @@ def write_tiny_snapshot(tmp_path: Path, checkpoint_id: str = "tiny") -> dict[str
             numel *= dim
         values = torch.arange(numel, dtype=torch.float32).reshape(schema[name].shape)
         state[name] = (values * 0.03125 - 0.25 + index * 0.001).contiguous()
+        if schema[name].dtype == "BF16":
+            state[name] = state[name].bfloat16()
+    change(state)
+    names = sorted(state)
     split = len(names) // 2
     chunks = (names[:split], names[split:])
     weight_map: dict[str, str] = {}
@@ -174,7 +182,7 @@ def write_tiny_snapshot(tmp_path: Path, checkpoint_id: str = "tiny") -> dict[str
         )
         for name in chunk:
             weight_map[name] = basename
-    total_size = sum(tensor.numel() * 4 for tensor in state.values())
+    total_size = sum(tensor.nbytes for tensor in state.values())
     index = {"metadata": {"total_size": total_size}, "weight_map": weight_map}
     (transformer / "diffusion_pytorch_model.safetensors.index.json").write_text(
         json.dumps(index, indent=2, sort_keys=True) + "\n"
@@ -207,7 +215,7 @@ def write_tiny_snapshot(tmp_path: Path, checkpoint_id: str = "tiny") -> dict[str
                     "sha256": files["README.md"]["sha256"],
                 },
                 "bf16_sha256": reference_digest_from_f32(state),
-                "config": TINY_CONFIG,
+                "config": config,
                 "files": files,
             }
         },
