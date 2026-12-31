@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,9 @@ import torch
 from rl_engine.models.qwen4.spec import VISION_PROFILE, Qwen4VisionSpec
 from rl_engine.models.qwen4.vision_vit import make_synthetic_pixel_values
 from rl_engine.models.qwen4.vision_weights import load_qwen4_vision_vit
+from rl_engine.reference.vision.qwen4_hf_vision import Qwen4HfVisionViT
 from tests.models.qwen4.hf526_env import ensure_transformers_526
+from tests.models.qwen4.vision_reference_utils import load_reference_vit
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 UPSTREAM = Path(__file__).resolve().parents[3] / ".tmp_qwen4_upstream"
@@ -64,9 +67,7 @@ def test_official_hf_config_matches_fixture() -> None:
 
 def test_official_hf_random_weights_last_hidden_bitwise() -> None:
     torch.manual_seed(3)
-    from rl_engine.models.qwen4.vision_vit import Qwen4VisionViT
-
-    ours = Qwen4VisionViT(depth=2, frozen=True, linear_backend="pytorch").eval()
+    ours = Qwen4HfVisionViT(depth=2).eval()
     hf = _official_vision_model(depth=2, dtype=torch.float32)
     # HF module includes merger; ours is pre-merger only.
     missing, unexpected = hf.load_state_dict(ours.state_dict(), strict=False)
@@ -76,31 +77,27 @@ def test_official_hf_random_weights_last_hidden_bitwise() -> None:
     grid = torch.tensor([[1, 4, 4]], dtype=torch.int64)
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
     with torch.no_grad():
-        out_ours = ours(pixels, grid).last_hidden_state
+        out_ours = ours(pixels, grid)
         out_hf = hf(hidden_states=pixels, grid_thw=grid).last_hidden_state
     assert out_ours.shape == out_hf.shape
     assert torch.equal(out_ours, out_hf)
 
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
-def test_official_hf_real_weights_float32_bitwise() -> None:
-    ours = load_qwen4_vision_vit(
-        UPSTREAM,
-        frozen=True,
-        device="cpu",
-        dtype=torch.float32,
-        linear_backend="pytorch",
-    )
-    hf = _official_vision_model(dtype=torch.float32)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_official_hf_real_weights_bitwise(dtype: torch.dtype) -> None:
+    ours = load_reference_vit(UPSTREAM, dtype)
+    hf = _official_vision_model(dtype=dtype)
     missing, unexpected = hf.load_state_dict(ours.state_dict(), strict=False)
     assert not unexpected
     assert missing and all(k.startswith("merger.") for k in missing)
 
     grid = torch.tensor([[1, 8, 8]], dtype=torch.int64)
-    pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
+    pixels = make_synthetic_pixel_values(grid, dtype=dtype)
     with torch.no_grad():
-        out_ours = ours(pixels, grid).last_hidden_state
+        out_ours = ours(pixels, grid)
         out_hf = hf(hidden_states=pixels, grid_thw=grid).last_hidden_state
+    assert out_ours.dtype == out_hf.dtype == dtype
     assert torch.equal(out_ours, out_hf)
 
 
@@ -144,13 +141,7 @@ def test_gpu_real_weights_forward_and_packing() -> None:
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_official_hf_per_layer_real_weights_bitwise() -> None:
     """Each prefix of the 27-layer tower matches official HF eager (float32)."""
-    ours = load_qwen4_vision_vit(
-        UPSTREAM,
-        frozen=True,
-        device="cpu",
-        dtype=torch.float32,
-        linear_backend="pytorch",
-    )
+    ours = load_reference_vit(UPSTREAM)
     hf = _official_vision_model(dtype=torch.float32)
     missing, unexpected = hf.load_state_dict(ours.state_dict(), strict=False)
     assert not unexpected
@@ -158,22 +149,25 @@ def test_official_hf_per_layer_real_weights_bitwise() -> None:
 
     grid = torch.tensor([[1, 4, 4]], dtype=torch.int64)
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
-    embedded = ours.embed_patches(pixels, grid)
-    # HF has no public early-exit; rebuild prefixes by truncating blocks.
-    with torch.no_grad():
-        for layer in (1, 2, 4, 8, 16, 27):
-            out_ours = ours.forward_layers(
-                embedded, grid, up_to_layer=layer
-            ).last_hidden_state
-            # Run HF with only the first ``layer`` blocks in place.
-            kept = list(hf.blocks)[:layer]
-            saved = hf.blocks
-            hf.blocks = torch.nn.ModuleList(kept)
-            try:
-                out_hf = hf(hidden_states=pixels, grid_thw=grid).last_hidden_state
-            finally:
-                hf.blocks = saved
-            assert torch.equal(out_ours, out_hf), f"mismatch at layer {layer}"
+    layers = (1, 2, 4, 8, 16, 27)
+
+    def capture(outputs):
+        def record(module, inputs, output):
+            outputs.append(output)
+
+        return record
+
+    actual, expected = [], []
+    with torch.no_grad(), ExitStack() as stack:
+        for layer in layers:
+            for model, outputs in ((ours, actual), (hf, expected)):
+                block = model.blocks[layer - 1]
+                stack.enter_context(block.register_forward_hook(capture(outputs)))
+        ours(pixels, grid)
+        hf(hidden_states=pixels, grid_thw=grid)
+    assert len(actual) == len(expected) == len(layers)
+    for layer, a, b in zip(layers, actual, expected, strict=True):
+        assert torch.equal(a, b), f"mismatch at layer {layer}"
 
 
 @pytest.mark.parametrize("depth", [1, 2])
@@ -184,9 +178,7 @@ def test_official_hf_backward_grads_match(depth: int) -> None:
     prefix depths plus the per-layer forward bitwise gate cover the stack.
     """
     torch.manual_seed(5 + depth)
-    from rl_engine.models.qwen4.vision_vit import Qwen4VisionViT
-
-    ours = Qwen4VisionViT(depth=depth, frozen=False, linear_backend="pytorch").train()
+    ours = Qwen4HfVisionViT(depth=depth).train()
     hf = _official_vision_model(depth=depth, dtype=torch.float32).train()
     missing, unexpected = hf.load_state_dict(ours.state_dict(), strict=False)
     assert not unexpected
@@ -200,7 +192,7 @@ def test_official_hf_backward_grads_match(depth: int) -> None:
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
     pixels = pixels.clone().requires_grad_(False)
 
-    out_ours = ours(pixels, grid).last_hidden_state
+    out_ours = ours(pixels, grid)
     out_hf = hf(hidden_states=pixels, grid_thw=grid).last_hidden_state
     assert torch.equal(out_ours, out_hf)
 

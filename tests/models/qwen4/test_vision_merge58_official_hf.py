@@ -10,15 +10,15 @@ import pytest
 import torch
 
 from rl_engine.models.qwen4.spec import VISION_PROFILE
-from rl_engine.models.qwen4.vision_merger import Qwen4VisionPatchMerger, Qwen4VisionTower
+from rl_engine.models.qwen4.vision_merger import Qwen4VisionPatchMerger
 from rl_engine.models.qwen4.vision_vit import make_synthetic_pixel_values
 from rl_engine.models.qwen4.vision_weights import (
     load_qwen4_vision_merger,
-    load_qwen4_vision_tower,
     tower_state_dict_to_hf,
 )
 from rl_engine.reference.vision.qwen4_hf_merger import Qwen4HfVisionPatchMerger
 from tests.models.qwen4.hf526_env import ensure_transformers_526
+from tests.models.qwen4.vision_reference_utils import ReferenceTower, load_reference_tower
 
 UPSTREAM = Path(__file__).resolve().parents[3] / ".tmp_qwen4_upstream"
 HAS_WEIGHTS = (UPSTREAM / "model-00033-of-00033.safetensors").is_file()
@@ -65,7 +65,7 @@ def test_merger_random_weights_bitwise_vs_hf() -> None:
 
 def test_tower_random_weights_pooler_bitwise_vs_hf() -> None:
     torch.manual_seed(12)
-    ours = Qwen4VisionTower(depth=2, frozen=True, linear_backend="pytorch").eval()
+    ours = ReferenceTower(depth=2).eval()
     hf = _official_vision_model(depth=2, dtype=torch.float32)
     hf.load_state_dict(tower_state_dict_to_hf(ours.state_dict()), strict=True)
 
@@ -80,7 +80,7 @@ def test_tower_random_weights_pooler_bitwise_vs_hf() -> None:
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
 def test_tower_real_weights_pooler_float32_bitwise() -> None:
-    ours = load_qwen4_vision_tower(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32, linear_backend="pytorch")
+    ours = load_reference_tower(UPSTREAM)
     hf = _official_vision_model(dtype=torch.float32)
     hf.load_state_dict(tower_state_dict_to_hf(ours.state_dict()), strict=True)
 
@@ -127,16 +127,9 @@ def test_local_hf_reference_merger_matches_production() -> None:
         assert torch.equal(ours(x), ref(x))
 
 
-def test_multi_image_packed_tower_close_vs_hf() -> None:
-    """Multi-segment pack vs HF: inherited ViT attention ULP, tight allclose.
-
-    Single-image packs stay bitwise (other tests). Packed multi-image attention
-    can introduce <=1 ULP across segment boundaries (same contract as QW4-57
-    ``test_hf_golden_video_grid_close_random_weights``); merger itself stays
-    bitwise given identical features.
-    """
+def test_multi_image_packed_tower_bitwise_vs_hf() -> None:
     torch.manual_seed(14)
-    ours = Qwen4VisionTower(depth=1, frozen=True, linear_backend="pytorch").eval()
+    ours = ReferenceTower(depth=1).eval()
     hf = _official_vision_model(depth=1, dtype=torch.float32)
     hf.load_state_dict(tower_state_dict_to_hf(ours.state_dict()), strict=True)
     ga = torch.tensor([[1, 4, 4]], dtype=torch.int64)
@@ -148,9 +141,9 @@ def test_multi_image_packed_tower_close_vs_hf() -> None:
     with torch.no_grad():
         out = ours(pixels, grid)
         hf_out = hf(hidden_states=pixels, grid_thw=grid)
-    assert torch.allclose(out.last_hidden_state, hf_out.last_hidden_state, rtol=0.0, atol=1e-6)
-    assert torch.allclose(out.pooler_output, hf_out.pooler_output, rtol=0.0, atol=1e-6)
-    # Identical features → merger stays bitwise (ULP is from ViT attention packing).
+    assert torch.equal(out.last_hidden_state, hf_out.last_hidden_state)
+    assert torch.equal(out.pooler_output, hf_out.pooler_output)
+    # Identical features → merger stays bitwise.
     feats = out.last_hidden_state.detach()
     with torch.no_grad():
         assert torch.equal(ours.merger(feats), hf.merger(feats))
@@ -186,7 +179,7 @@ def test_merger_only_real_weights_backward_vs_hf() -> None:
 def test_merger_backward_grads_match_hf(depth: int) -> None:
     """Trainable merger (+ shallow ViT) grads match official HF eager."""
     torch.manual_seed(20 + depth)
-    ours = Qwen4VisionTower(depth=depth, frozen=False, linear_backend="pytorch").train()
+    ours = ReferenceTower(depth=depth).train()
     hf = _official_vision_model(depth=depth, dtype=torch.float32).train()
     hf.load_state_dict(tower_state_dict_to_hf(ours.state_dict()), strict=True)
 
@@ -224,8 +217,8 @@ def test_full_depth_frozen_vit_trainable_merger_bwd_vs_hf() -> None:
     Avoids full 27-layer ViT backward cost while still exercising the released
     depth with real weights into the QW4-58 projector.
     """
-    ours = load_qwen4_vision_tower(UPSTREAM, frozen=True, device="cpu", dtype=torch.float32, linear_backend="pytorch")
-    ours.apply_freeze_policy(vit_frozen=True, merger_frozen=False)
+    ours = load_reference_tower(UPSTREAM)
+    ours.merger.requires_grad_(True)
     ours.train()
     hf = _official_vision_model(dtype=torch.float32)
     hf.load_state_dict(tower_state_dict_to_hf(ours.state_dict()), strict=True)

@@ -1,65 +1,66 @@
-# Qwen4 vision BF16 reference calls
+# QW4-60 · Qwen4 vision reference
 
-Use the PyTorch backend to compare the vision tower against eager Transformers
-5.26.0 with the same weights, dtype, pixels, grid order and call boundaries.
-The option applies to one call. It does not change the checkpoint, freeze
-policy, or backend.
+Use `Qwen4HfVisionViT` and `Qwen4HfVisionPatchMerger` to compare the vision
+boundary with Transformers 5.26.0 eager. Load the same visual weights on
+both sides and convert both modules to the target dtype before the call.
 
 ```python
-import torch
-from rl_engine.models.qwen4.vision_weights import load_qwen4_vision_tower
-
-tower = load_qwen4_vision_tower(
-    checkpoint_dir, linear_backend="pytorch", dtype=torch.bfloat16, device=pixel_values.device
-)
-result = tower(pixel_values, grid_thw, hf_reference="packed")
+# vit and merger are the loaded reference modules.
+hidden = vit(pixel_values, grid_thw)
+pooled = merger(hidden)
 ```
 
-| `hf_reference` | Projection and attention behavior |
-| --- | --- |
-| Omitted or `False` | Existing segmented path. The default backend remains `det_gemm`. |
-| `True` | Per-item Conv3d patch embedding, reference positions and rotary frequencies, segmented blocks and merger, native attention. Useful for isolating input arithmetic. |
-| `"packed"` | One Conv3d for all rows, joint projections and norms, eager attention within each frame, joint merger. Use for packed forward and gradient comparisons. |
+Compare `hidden` with `last_hidden_state` and `pooled` with `pooler_output`.
+Production keeps its existing API, segmented execution and default
+`det_gemm` backend. The reference shares grid geometry, rotary application
+and the MLP with production. Tests against Transformers cover those helpers.
 
-Use `"packed"` even for a single image when comparing to eager Transformers.
-The boolean `True` only selects reference input arithmetic. For example,
-a two-image pack with 16 and 4 patches produces five merged rows. The
-segmented merger processes four rows and one row separately. Either linear
-layer can round differently from a five-row call even in FP32.
+## Input arithmetic
 
-Both opt-ins require `linear_backend="pytorch"`. A strict backend rejects
-the request. For staged ViT evaluation, pass the same option to
-`embed_patches` and `forward_layers`. The tower returns the original grid
-and cumulative frame boundaries before and after spatial merging.
+1. Reshape each flattened patch into channels, time, height and width.
+   Run a single biased Conv3d over the packed batch with stride equal to
+   kernel size. Folding this operation into a linear projection preserves
+   the algebra but can change rounding at the first projection.
+2. Multiply the four learned position vectors by FP32 interpolation weights.
+   Sum in FP32, then cast once to the patch dtype before addition.
+3. Create the axial inverse frequencies in FP32 as a nonpersistent buffer.
+   Converting the module to BF16 rounds that buffer. Promote the rounded
+   values to FP32 for angles, sine and cosine. Recomputing the base in FP32
+   after conversion would lose the BF16 rounding.
 
-## Numerical scope
+## Packing and gradients
 
-Both reference modes sum interpolated positions in FP32 before casting
-and temporarily round rotary frequencies to the embedding dtype. Packed
-attention splits Q, K and V by frame after rotary embedding. It computes
-softmax in FP32 and casts probabilities back for the value product.
-This keeps FP32 probabilities available to softmax backward.
+QKV, output projections, MLPs and the merger operate on packed rows.
+Attention is local to each frame. Softmax runs in FP32 and probabilities
+return to the query dtype before the value product.
 
-A frame cannot attend to another frame. Packing can still change GEMM shapes,
-rounding and shared gradient reductions. Compare a packed call with a packed
-reference. For separate calls, keep all frames of a video together and
-concatenate the resulting outputs before applying the same upstream gradient.
-Do not require equality between the two ways of batching.
+Match call boundaries on both sides. For a separate-call check, keep each
+video intact, concatenate the results and apply the same upstream gradient.
+Compare the pixel gradient and every mapped parameter gradient. A change
+in matrix dimensions can change rounding across calls even when no frame
+affects another. Test isolation by perturbing one frame in a fixed pack and
+checking both outputs and gradients outside it.
 
-The regression target is finite BF16 bitwise equality for the tested eager
-calls. It does not extend to arbitrary hardware, library versions, autocast,
-fused attention, distributed execution or optimizer updates. Eager attention
-materializes per-frame attention scores and can use more memory on large grids.
+Plan for eager attention memory on long sequences. In the
+[B200 review](https://github.com/RL-Align/RL-Kernel/pull/1725#pullrequestreview-6564754753),
+forward and backward at 7,168 patches used 57 GiB for Transformers eager
+and the earlier packed prototype, versus 24 GiB for production PyTorch.
+These measurements predate this reference revision.
 
 ## Local checks
 
-Run from the repository root with PyTorch and the Transformers 5.26.0 test
-environment available. The repository's `.venv_hf526` helper can supply the
-reference separately from the preprocessing dependency pin. No checkpoint
-download is needed. Check for skips when the optional environment is absent.
+With Transformers 5.26.0 and PyTorch installed, the reduced fixtures need
+no checkpoint or downloads.
 
 ```sh
-HF_HUB_OFFLINE=1 DEVICE=cpu python -m pytest -q -rs \
+HF_HUB_OFFLINE=1 python -m pytest -q \
   tests/models/qwen4/test_vision_hf_reference.py \
   tests/models/qwen4/test_vision_packed_reference.py
 ```
+
+The official HF tests also exercise the released visual weights when
+`.tmp_qwen4_upstream` contains the visual shards and index. Pin
+`Qwen/Qwen4-35B-A3B` at `849378c8db0d4537b7c6731738147378729d8920`.
+Exact comparisons apply to matched inputs, dtype, grouping, backend and
+device. They provide no guarantee for strict GEMM, fused attention or live
+rollout engines.

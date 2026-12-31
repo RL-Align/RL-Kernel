@@ -11,17 +11,16 @@ import pytest
 import torch
 
 from rl_engine.models.qwen4.spec import Qwen4VisionSpec
-from rl_engine.models.qwen4.vision_merger import Qwen4VisionTower
 from rl_engine.models.qwen4.vision_weights import tower_state_dict_to_hf
 from tests.models.qwen4.hf526_env import ensure_transformers_526
-from tests.models.qwen4.vision_reference_utils import PROFILE, SPEC, assert_bits
+from tests.models.qwen4.vision_reference_utils import PROFILE, SPEC, ReferenceTower, assert_bits
 
 
 @pytest.fixture
 def model():
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(93)
-        return Qwen4VisionTower(replace(SPEC, depth=2), linear_backend="pytorch").bfloat16()
+        return ReferenceTower(replace(SPEC, depth=2)).bfloat16()
 
 
 def pixels(g, seed):
@@ -48,7 +47,6 @@ def test_packed_eager_all_gradients(model, seed, grid, separate):
     with torch.random.fork_rng(devices=[]):
         hf = Qwen4MoeVisionModel(cfg).eval().bfloat16()
     hf.load_state_dict(tower_state_dict_to_hf(model.state_dict()), strict=True)
-    model.apply_freeze_policy(False)
     model.eval()
     g = torch.tensor(grid)
     x = pixels(g, seed).requires_grad_()
@@ -68,7 +66,7 @@ def test_packed_eager_all_gradients(model, seed, grid, separate):
             torch.cat([o.pooler_output for o in outputs]),
         )
 
-    vit, actual = evaluate(lambda p, grid: model(p, grid, hf_reference="packed"), x)
+    vit, actual = evaluate(model, x)
     ref_vit, ref = evaluate(lambda p, grid: hf(hidden_states=p, grid_thw=grid), other)
     assert_bits(vit, ref_vit)
     assert_bits(actual, ref)
@@ -83,61 +81,29 @@ def test_packed_eager_all_gradients(model, seed, grid, separate):
         assert_bits(grads[name], param.grad)
 
 
-def test_row_grouping_and_call_locality(model):
-    g = torch.tensor([[1, 4, 6], [2, 2, 14]])
-    x = pixels(g, 57)
-    state = {k: v.clone() for k, v in model.state_dict().items()}
-    before = model(x, g)
-    segmented = model(x, g, hf_reference=True)
-
-    def observe(mode):
-        calls = defaultdict(list)
-        with ExitStack() as stack:
-            for name, layer in model.named_modules():
-                if name.endswith(
-                    (".proj", ".qkv", ".linear_fc1", ".linear_fc2", ".norm1", ".norm2", ".norm")
-                ):
-                    stack.enter_context(
-                        layer.register_forward_pre_hook(
-                            lambda m, args, k=name: calls[k].append(len(args[0]))
-                        )
+def test_joint_projections(model):
+    grid = torch.tensor([[1, 4, 6], [2, 2, 14]])
+    calls = defaultdict(list)
+    with ExitStack() as stack:
+        for name, layer in model.named_modules():
+            if name.endswith((".proj", ".qkv", ".linear_fc1", ".linear_fc2")):
+                stack.enter_context(
+                    layer.register_forward_pre_hook(
+                        lambda m, args, k=name: calls[k].append(len(args[0]))
                     )
-            out = model(x, g, hf_reference=mode)
-        return calls, out
-
-    joint, out = observe("packed")
-    split, after = observe(True)
-    assert joint["vit.patch_embed.proj"] == [80] and split["vit.patch_embed.proj"] == [24, 56]
-    assert len(joint) == len(split) == 16
-    for key in joint:
-        if key.startswith("vit.blocks.") or key == "merger.norm":
-            assert joint[key] == [80] and split[key] == [24, 28, 28]
-        if key.startswith("merger.linear"):
-            assert joint[key] == [20] and split[key] == [6, 7, 7]
-    assert out.cu_seqlens.tolist() == [0, 24, 52, 80]
-    assert out.merged_cu_seqlens.tolist() == [0, 6, 13, 20]
-    assert torch.equal(g, out.grid_thw)
-    assert_bits(before.pooler_output, model(x, g).pooler_output)
-    assert_bits(segmented.pooler_output, after.pooler_output)
-    assert not model.training and all(not p.requires_grad for p in model.parameters())
-    assert model.state_dict().keys() == state.keys()
-    for k, v in model.state_dict().items():
-        assert torch.equal(v, state[k])
+                )
+        model(pixels(grid, 57), grid)
+    assert calls["vit.patch_embed.proj"] == [80]
+    for i in range(2):
+        for layer in ("attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2"):
+            assert calls[f"vit.blocks.{i}.{layer}"] == [80]
+    assert calls["merger.linear_fc1"] == calls["merger.linear_fc2"] == [20]
 
 
-def test_staged_and_frame_isolation(model):
+def test_frame_isolation(model):
     g = torch.tensor([[1, 4, 6], [2, 2, 14]])
     x = pixels(g, 57).requires_grad_()
-    y = model(x, g, hf_reference="packed")
-    v = model.vit
-    embedded = v.embed_patches(x, g, hf_reference="packed")
-    assert_bits(
-        embedded,
-        v.forward_layers(embedded, g, up_to_layer=0, hf_reference="packed").last_hidden_state,
-    )
-    assert_bits(
-        y.last_hidden_state, v.forward_layers(embedded, g, hf_reference="packed").last_hidden_state
-    )
+    y = model(x, g)
     for start, end in [(0, 24), (24, 52), (52, 80)]:
         pooled = y.pooler_output[start // 4 : end // 4]
         (dx,) = torch.autograd.grad(pooled.sum(), x, retain_graph=True)
@@ -145,33 +111,25 @@ def test_staged_and_frame_isolation(model):
         assert not dx[:start].count_nonzero() and not dx[end:].count_nonzero()
         changed = x.detach().clone()
         changed[start:end].neg_()
-        other = model(changed, g, hf_reference="packed").pooler_output
+        other = model(changed, g).pooler_output
         assert_bits(y.pooler_output[: start // 4], other[: start // 4])
         assert_bits(y.pooler_output[end // 4 :], other[end // 4 :])
         assert not torch.equal(pooled, other[start // 4 : end // 4])
 
 
-def test_mode_guards(model):
+def test_invalid_grid(model):
     g = torch.tensor([[1, 2, 2]])
     x = pixels(g, 18)
-    strict = Qwen4VisionTower(SPEC)
-    assert strict.linear_backend == "det_gemm"
-    with pytest.raises(ValueError, match="requires linear_backend"):
-        strict(x, g, hf_reference="packed")
-    with pytest.raises(ValueError, match="requires linear_backend"):
-        strict.vit.forward_layers(torch.zeros(4, 72), g, hf_reference="packed")
-    with pytest.raises(ValueError, match="hf_reference"):
-        model(x, g, hf_reference="typo")
     with pytest.raises(ValueError, match="expects"):
-        model(x[:1], g, hf_reference="packed")
+        model(x[:1], g)
     with pytest.raises(ValueError):
-        model(x, torch.tensor([[1, 1, 4]]), hf_reference="packed")
+        model(x, torch.tensor([[1, 1, 4]]))
 
 
 def test_packed_frozen_encoder_trainable_merger(model):
-    model.apply_freeze_policy(vit_frozen=True, merger_frozen=False)
+    model.vit.eval().requires_grad_(False)
     g = torch.tensor([[1, 4, 6], [2, 2, 14]])
-    out = model(pixels(g, 57), g, hf_reference="packed")
+    out = model(pixels(g, 57), g)
     assert not out.last_hidden_state.requires_grad
     out.pooler_output.float().square().mean().backward()
     assert not model.vit.training and model.merger.training
@@ -191,16 +149,14 @@ def test_packed_two_image_float32_merger():
     config = Qwen4MoeVisionConfig.from_dict(profile.copy(), attn_implementation="eager")
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(14)
-        tower = Qwen4VisionTower(
+        tower = ReferenceTower(
             Qwen4VisionSpec.from_profile(profile),
-            linear_backend="pytorch",
         ).eval()
         hf = Qwen4MoeVisionModel(config).eval()
         x = torch.randn(20, 1536)
     hf.load_state_dict(tower_state_dict_to_hf(tower.state_dict()), strict=True)
     grid = torch.tensor([[1, 4, 4], [1, 2, 2]])
     expected = hf(hidden_states=x, grid_thw=grid)
-    actual = tower(x, grid, hf_reference="packed")
-    assert actual.merged_cu_seqlens.tolist() == [0, 4, 5]
+    actual = tower(x, grid)
     assert torch.equal(actual.last_hidden_state, expected.last_hidden_state)
     assert torch.equal(actual.pooler_output, expected.pooler_output)

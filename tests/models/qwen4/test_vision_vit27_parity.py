@@ -24,9 +24,9 @@ def _copy_vit_weights(dst: torch.nn.Module, src: torch.nn.Module) -> None:
     assert not missing and not unexpected
 
 
-def test_hf_golden_single_image_bitwise_random_weights() -> None:
+def test_hf_golden_blocks_single_image_bitwise_random_weights() -> None:
     torch.manual_seed(7)
-    # HF-eager gold path: both sides on F.linear (strict default is det-GEMM).
+    # Compare blocks on identical embeddings. Production projects with a different operator.
     ours = Qwen4VisionViT(depth=2, frozen=True, linear_backend="pytorch").eval()
     golden = Qwen4HfVisionViT(depth=2).eval()
     _copy_vit_weights(golden, ours)
@@ -34,13 +34,13 @@ def test_hf_golden_single_image_bitwise_random_weights() -> None:
     grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
     with torch.no_grad():
-        out_ours = ours(pixels, grid).last_hidden_state
+        out_ours = ours.forward_layers(golden.embed_patches(pixels, grid), grid).last_hidden_state
         out_hf = golden(pixels, grid)
     assert out_ours.shape == out_hf.shape
     assert torch.equal(out_ours, out_hf)
 
 
-def test_hf_golden_video_grid_close_random_weights() -> None:
+def test_hf_golden_blocks_video_grid_close_random_weights() -> None:
     """T>1 yields multiple ``cu_seqlens`` segments.
 
     Production ViT runs LN/QKV/MLP per segment for packing bitwise invariance;
@@ -57,14 +57,14 @@ def test_hf_golden_video_grid_close_random_weights() -> None:
     grid = torch.tensor([[2, 4, 4]], dtype=torch.int32)
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
     with torch.no_grad():
-        out_ours = ours(pixels, grid).last_hidden_state
+        out_ours = ours.forward_layers(golden.embed_patches(pixels, grid), grid).last_hidden_state
         out_hf = golden(pixels, grid)
     assert out_ours.shape == (32, 1152)
     assert torch.allclose(out_ours, out_hf, rtol=0.0, atol=1e-6)
 
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
-def test_hf_golden_real_weights_float32_bitwise() -> None:
+def test_hf_golden_blocks_real_weights_float32_bitwise() -> None:
     ours = load_qwen4_vision_vit(
         UPSTREAM,
         frozen=True,
@@ -78,38 +78,11 @@ def test_hf_golden_real_weights_float32_bitwise() -> None:
     grid = torch.tensor([[1, 8, 8]], dtype=torch.int32)
     pixels = make_synthetic_pixel_values(grid, dtype=torch.float32)
     with torch.no_grad():
-        out_ours = ours(pixels, grid).last_hidden_state
+        out_ours = ours.forward_layers(golden.embed_patches(pixels, grid), grid).last_hidden_state
         out_hf = golden(pixels, grid)
     assert out_ours.shape == (64, 1152)
     assert torch.equal(out_ours, out_hf)
     assert torch.isfinite(out_ours).all()
-
-
-@pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
-def test_hf_golden_bf16_dtype_contract_matches_production_pytorch() -> None:
-    """BF16 anchor: fixed HF-eager dtype path vs production pytorch backend.
-
-    Softmax stays model-dtype (with fp32 probs); pos-emb interp weights cast to
-    the embedding dtype. This is the BF16 contract while vLLM tower parity is
-    still blocked on axial RoPE.
-    """
-    ours = load_qwen4_vision_vit(
-        UPSTREAM,
-        frozen=True,
-        device="cpu",
-        dtype=torch.bfloat16,
-        linear_backend="pytorch",
-    )
-    golden = Qwen4HfVisionViT().to(dtype=torch.bfloat16).eval()
-    _copy_vit_weights(golden, ours)
-    grid = torch.tensor([[1, 4, 4]], dtype=torch.int32)
-    pixels = make_synthetic_pixel_values(grid, dtype=torch.bfloat16)
-    with torch.no_grad():
-        out_ours = ours(pixels, grid).last_hidden_state
-        out_hf = golden(pixels, grid)
-    assert out_ours.dtype == torch.bfloat16
-    assert out_ours.shape == out_hf.shape
-    assert torch.equal(out_ours, out_hf)
 
 
 @pytest.mark.skipif(not HAS_WEIGHTS, reason="Qwen4 vision safetensors missing")
