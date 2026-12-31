@@ -15,7 +15,9 @@ Every step verifies, and refuses to continue otherwise:
 
 1. the engine buffers hold the trainer's adapter version (a stale engine is an error);
 2. before the update, the replay equals the rollout bitwise on the window (on-policy parity);
-3. the update is *effective*: some adapter element changed, and :meth:`verify_parity` after the
+3. no sync lands inside a stream: the engine reads the version of the buffers around every chunk
+   and refuses a stream whose cached KV would mix two adapter versions;
+4. the update is *effective*: some adapter element changed, and :meth:`verify_parity` after the
    sync shows the post-sync replay equal to a fresh rollout from the synced buffers.
 
 The loop owns no loss and no optimizer policy beyond the master-copy rule: the caller passes
@@ -110,6 +112,7 @@ class UpdateLoop:
             attention=attention,
             gemm=gemm,
             linear_fn=linear_fn,
+            version_source=lambda: self.rollout_adapter.version,
         )
         params = adapter.parameters()
         self._masters = [p.detach().float().clone() for p in params]
@@ -127,11 +130,14 @@ class UpdateLoop:
             )
         self._engine_adapter.version = self.rollout_adapter.version
 
-    def rollout(self) -> S.RolloutResult:
-        """Generate under the synced buffers (cached until the next update)."""
+    def rollout(self, *, ledger: S.Ledger | None = None) -> S.RolloutResult:
+        """Generate under the synced buffers (cached until the next update).
+
+        ``ledger`` is used when this call generates; a cached rollout keeps the one it has.
+        """
         self._check_synced()
         if self._ro is None:
-            self._ro = self.engine.rollout()
+            self._ro = self.engine.rollout(ledger=ledger)
         return self._ro
 
     def verify_parity(self) -> bool:
