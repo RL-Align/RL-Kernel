@@ -138,7 +138,7 @@ def _wan_gelu_tanh_fwd_kernel(
     OUT_FP32: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
     x = tl.load(x_ptr + offs, mask=mask, other=0.0)
     y = _gelu_tanh_f32(x)
@@ -155,7 +155,7 @@ def _wan_gelu_tanh_bwd_kernel(
     OUT_FP32: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < numel
     dy = tl.load(dy_ptr + offs, mask=mask, other=0.0)
     pre = tl.load(pre_ptr + offs, mask=mask, other=0.0)
