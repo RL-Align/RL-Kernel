@@ -165,6 +165,17 @@ def test_trace_keeps_requested_and_actual_architecture_distinct():
     assert trace["architecture"] == "cpu"
 
 
+def test_explicit_auto_uses_bound_fallback_resolution():
+    bound = get_multi_axis_rope_op("reference").bind_resolution(
+        requested_backend="auto", primary_backend="cuda", fallback=True
+    )
+    for kwargs in ({}, {"requested_backend": "auto"}):
+        trace = bound.trace(**kwargs)
+        assert trace["requested_backend"] == "auto"
+        assert trace["fallback"] is True
+        assert "unavailable" in trace["fallback_reason"]
+
+
 def test_shared_table_builder_requires_model_parameters():
     positions = torch.zeros((5, 3), dtype=torch.int64)
     with pytest.raises(TypeError):
@@ -402,6 +413,13 @@ def test_cuda_registry_falls_back_to_triton(monkeypatch):
 def test_reject_invalid_positions(bad):
     with pytest.raises((TypeError, ValueError)):
         build_tables(bad)
+
+
+@pytest.mark.parametrize("theta", [0.0, -1.0, float("inf"), float("nan")])
+def test_reject_invalid_theta(theta):
+    positions = torch.zeros((2, 3), dtype=torch.int64)
+    with pytest.raises(ValueError, match="theta"):
+        build_tables(positions, theta=theta)
 
 
 @pytest.mark.parametrize("dim,axes", [(96, (16, 16, 64)), (192, (16, 48, 128))])

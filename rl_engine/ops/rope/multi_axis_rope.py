@@ -11,6 +11,7 @@ share one CPU-built table across devices without changing its bits.
 from __future__ import annotations
 
 import copy
+import math
 from functools import lru_cache
 
 import torch
@@ -85,6 +86,9 @@ def build_multi_axis_cos_sin(
         )
     if not axes_dims_tuple or any(dim <= 0 or dim % 2 for dim in axes_dims_tuple):
         raise ValueError("axes_dims must contain positive even integers")
+    theta_value = float(theta)
+    if not math.isfinite(theta_value) or theta_value <= 0.0:
+        raise ValueError(f"theta must be a positive finite number, got {theta!r}")
     if min_position > -1 or max_position < 0:
         raise ValueError("position range must include both negative and non-negative indices")
     cpu = positions.detach().to(device="cpu", dtype=torch.long)
@@ -92,7 +96,7 @@ def build_multi_axis_cos_sin(
         low, high = int(min_position), int(max_position)
         if bool(((cpu < low) | (cpu > high)).any()):
             raise ValueError(f"positions exceed the pinned [{low}, {high}] range")
-    tables = _axis_tables(axes_dims_tuple, float(theta), int(min_position), int(max_position))
+    tables = _axis_tables(axes_dims_tuple, theta_value, int(min_position), int(max_position))
     positive_count = int(max_position) + 1
     cos_parts: list[torch.Tensor] = []
     sin_parts: list[torch.Tensor] = []
@@ -189,7 +193,8 @@ class MultiAxisRoPEMetadata:
         table_revision: str | None = None,
     ) -> dict:
         resolution = getattr(self, "_resolution", None)
-        if requested_backend is None and resolution is not None:
+        requested_arg = "auto" if requested_backend is None else str(requested_backend)
+        if requested_arg == "auto" and resolution is not None:
             requested = resolution["requested_backend"]
             fallback = resolution["fallback"]
             if fallback:
@@ -200,7 +205,7 @@ class MultiAxisRoPEMetadata:
             else:
                 fallback_reason = None
         else:
-            requested = "auto" if requested_backend is None else str(requested_backend)
+            requested = requested_arg
             fallback = requested not in ("auto", self.backend_alias)
             fallback_reason = (
                 None

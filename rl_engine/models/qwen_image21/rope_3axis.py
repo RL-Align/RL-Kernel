@@ -327,6 +327,13 @@ def apply_rope(
         cos_tensor, sin_tensor = cos, sin
     if not isinstance(cos_tensor, torch.Tensor) or not isinstance(sin_tensor, torch.Tensor):
         raise TypeError("cos and sin must be torch.Tensor values")
+    if sin_tensor.shape != cos_tensor.shape:
+        raise ValueError(
+            f"cos/sin table shapes must match, got {tuple(cos_tensor.shape)} and "
+            f"{tuple(sin_tensor.shape)}"
+        )
+    if sin_tensor.dtype != cos_tensor.dtype or sin_tensor.device != cos_tensor.device:
+        raise ValueError("cos and sin must share dtype and device")
     if cos_tensor.ndim not in (2, 3) or cos_tensor.shape[-1] != HEAD_WIDTH // 2:
         raise ValueError(
             f"cos/sin table must be [S, {HEAD_WIDTH // 2}] or "

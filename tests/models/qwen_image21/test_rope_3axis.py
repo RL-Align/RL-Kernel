@@ -343,6 +343,17 @@ def test_apply_rope_validates_x_and_table_alignment():
         assert "table batch size" in str(error)
     else:
         raise AssertionError("mismatched table batch size accepted")
+    for bad_sin, message in (
+        (table.sin[:-1], "shapes must match"),
+        (table.sin.to(torch.bfloat16), "share dtype and device"),
+        (table.sin.to("meta"), "share dtype and device"),
+    ):
+        try:
+            apply_rope(x, table.cos, bad_sin, backend="reference")
+        except ValueError as error:
+            assert message in str(error)
+        else:
+            raise AssertionError(f"malformed sin accepted: {tuple(bad_sin.shape)}")
     valid = apply_rope(x, table, backend="reference")
     assert valid.shape == x.shape
 
