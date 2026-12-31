@@ -255,10 +255,6 @@ void rmsnorm_forward_cuda(
 ) {
     int T = x.size(0);
     int H = x.size(1);
-    if (T == 0 || H == 0) {
-        // A zero-sized grid launch is an invalid CUDA configuration.
-        return;
-    }
     int threads = choose_threads(H);
     size_t smem = threads * sizeof(float);
 
@@ -269,7 +265,7 @@ void rmsnorm_forward_cuda(
         using x_t = scalar_t;
         AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, weight.scalar_type(), "rmsnorm_forward_weight_cuda", [&] {
             using w_t = scalar_t;
-            if (T == 0) return;  // zero blocks is an invalid launch
+            if (T == 0 || H == 0) return;  // zero-sized launch is invalid
             rmsnorm_fwd_kernel<x_t, w_t><<<T, threads, smem, stream>>>(
                 x.data_ptr<x_t>(),
                 weight.data_ptr<w_t>(),
@@ -293,10 +289,6 @@ void rmsnorm_backward_dx_cuda(
 ) {
     int T = x.size(0);
     int H = x.size(1);
-    if (T == 0 || H == 0) {
-        // A zero-sized grid launch is an invalid CUDA configuration.
-        return;
-    }
     int threads = choose_threads(H);
     size_t smem = threads * sizeof(float);
 
@@ -307,7 +299,7 @@ void rmsnorm_backward_dx_cuda(
         using x_t = scalar_t;
         AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, weight.scalar_type(), "rmsnorm_backward_dx_weight_cuda", [&] {
             using w_t = scalar_t;
-            if (T == 0) return;  // zero blocks is an invalid launch
+            if (T == 0 || H == 0) return;  // zero-sized launch is invalid
             rmsnorm_bwd_dx_kernel<x_t, w_t><<<T, threads, smem, stream>>>(
                 dy.data_ptr<x_t>(),
                 x.data_ptr<x_t>(),
@@ -333,10 +325,6 @@ void rmsnorm_backward_partial_dw_cuda(
     int H = x.size(1);
 
     int chunks = (T + RMSNORM_DW_ROWS_PER_CHUNK - 1) / RMSNORM_DW_ROWS_PER_CHUNK;
-    if (chunks == 0 || H == 0) {
-        // A zero-sized grid launch is an invalid CUDA configuration.
-        return;
-    }
     dim3 blocks(chunks, (H + RMSNORM_DW_H_TILE - 1) / RMSNORM_DW_H_TILE);
     dim3 threads(RMSNORM_DW_H_TILE);
 
@@ -344,7 +332,7 @@ void rmsnorm_backward_partial_dw_cuda(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, x.scalar_type(), "rmsnorm_partial_dw_cuda", [&] {
-        if (T == 0) return;  // zero blocks is an invalid launch
+        if (T == 0 || H == 0) return;  // zero-sized launch is invalid
         rmsnorm_partial_dw_kernel<scalar_t><<<blocks, threads, 0, stream>>>(
             dy.data_ptr<scalar_t>(),
             x.data_ptr<scalar_t>(),

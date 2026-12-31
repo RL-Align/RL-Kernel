@@ -354,9 +354,10 @@ def test_cuda_rms_norm_empty_input_still_checks_dtype():
     weight = torch.ones(_HIDDEN, device="cuda")
     rstd = torch.empty((0,), device="cuda")
 
-    with pytest.raises(RuntimeError, match="not implemented for"):
+    # The bindings reject unsupported dtypes before the kernel dispatch.
+    with pytest.raises(RuntimeError, match="float32, float64, float16 or bfloat16"):
         _C.rmsnorm_forward(x, weight, _EPS)
-    with pytest.raises(RuntimeError, match="not implemented for"):
+    with pytest.raises(RuntimeError, match="float32, float64, float16 or bfloat16"):
         _C.rmsnorm_backward_dx(x, x, weight, rstd)
 
 
