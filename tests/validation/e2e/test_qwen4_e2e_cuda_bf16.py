@@ -198,6 +198,18 @@ def test_evaluate_teacher_forced_parity():
     assert r_ulp.bit_mismatch_count == 1
     assert r_ulp.mismatch_rate == pytest.approx(0.25)
 
+    # Numerically equal but bitwise distinct signed zeros must still fail
+    z_pos = torch.tensor([0.0], dtype=torch.float32)
+    z_neg = torch.tensor([-0.0], dtype=torch.float32)
+    r_zero = harness.evaluate_teacher_forced_parity(z_pos, z_neg)
+    assert r_zero.strict_pass is False
+    assert r_zero.bit_mismatch_count == 1
+
+    # Non-contiguous strided 1D slices must not fail reinterpret view(torch.int32)
+    r_strided = harness.evaluate_teacher_forced_parity(a[::2], b[::2])
+    assert r_strided.strict_pass is False
+    assert r_strided.bit_mismatch_count == 1
+
     # Rollout correction flag prevents claiming strict pass even with 0 mismatch
     r_corr = harness.evaluate_teacher_forced_parity(a, a.clone(), rollout_correction_applied=True)
     assert r_corr.strict_pass is False
@@ -210,15 +222,22 @@ def test_evaluate_teacher_forced_parity():
     assert r_nan.all_finite is False
     assert r_nan.strict_pass is False
 
-    # Unclamped float64 k3 KL preserves severe drift magnitude and uses +inf overflow sentinel
+    # Unclamped float64 k3 KL preserves drift magnitude up to float64 overflow (~709.78)
     r_large = harness.evaluate_teacher_forced_parity(
         torch.tensor([0.0], dtype=torch.float32),
         torch.tensor([-25.0], dtype=torch.float32),
     )
-    assert r_large.k3_kl > 1e10
-    r_huge = harness.evaluate_teacher_forced_parity(
+    assert math.isfinite(r_large.k3_kl)
+    assert r_large.k3_kl == pytest.approx(math.exp(25.0) - 1.0 - 25.0, rel=1e-6)
+    r_701 = harness.evaluate_teacher_forced_parity(
         torch.tensor([0.0], dtype=torch.float32),
         torch.tensor([-701.0], dtype=torch.float32),
+    )
+    assert math.isfinite(r_701.k3_kl)
+    assert r_701.k3_kl == pytest.approx(math.exp(701.0) - 1.0 - 701.0, rel=1e-6)
+    r_huge = harness.evaluate_teacher_forced_parity(
+        torch.tensor([0.0], dtype=torch.float32),
+        torch.tensor([-800.0], dtype=torch.float32),
     )
     assert r_huge.strict_pass is False
     assert math.isinf(r_huge.k3_kl) and r_huge.k3_kl > 0
@@ -314,6 +333,9 @@ def test_launcher_dry_run_both_arms():
 
     assert "trainer.seed=" not in proc.stdout
     assert "actor_rollout_ref.rollout.kv_cache_dtype=" not in proc.stdout
+    assert "actor_rollout_ref.actor.use_remove_padding=" not in proc.stdout
+    assert "actor_rollout_ref.model.use_remove_padding=True" in path_a_line
+    assert "actor_rollout_ref.model.use_remove_padding=True" in path_b_line
     assert "model_engine=veomni" in path_a_line
     assert "model_engine=rlkernel" in path_b_line
     assert "RL_KERNEL_QWEN4_ROLLOUT=0" in path_a_line

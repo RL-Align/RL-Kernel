@@ -92,6 +92,13 @@ case "${STAGE}" in
   *) echo "ERROR: unknown STAGE='${STAGE}'" >&2; exit 2 ;;
 esac
 
+check_path_b_modules() {
+  if [[ "${DRY_RUN}" != "1" ]]; then
+    PYTHONPATH="${RUN_PYTHONPATH}" "${PYTHON_BIN}" -c \
+      "import importlib.util, sys; mods = ('${PATH_B_CONFIG_PKG}', '${PATH_B_EXTERNAL_LIB}'); missing = [m for m in mods if importlib.util.find_spec(m) is None]; sys.exit(0 if not missing else f'ERROR: Path B modules not installed (requires QW4-50): {missing}')"
+  fi
+}
+
 run_arm() {
   local arm="$1"
   local engine extra_flags=() extra_env=()
@@ -120,7 +127,7 @@ run_arm() {
     "data.train_batch_size=${TRAIN_BATCH_SIZE}"
     "actor_rollout_ref.model.path=${CHECKPOINT}"
     "actor_rollout_ref.model.trust_remote_code=True"
-    "actor_rollout_ref.actor.use_remove_padding=True"
+    "actor_rollout_ref.model.use_remove_padding=True"
     "actor_rollout_ref.actor.ppo_mini_batch_size=${PPO_MINI_BATCH_SIZE}"
     "actor_rollout_ref.actor.${engine}.seed=${SEED}"
     "actor_rollout_ref.actor.${engine}.fsdp_size=${FSDP_SIZE}"
@@ -154,18 +161,18 @@ run_arm() {
   fi
   echo "[QW4-61][${STAGE}][${arm}][kv_fp4=${KV_FP4}] ${env_prefix}${cmd[*]}"
   if [[ "${DRY_RUN}" != "1" ]]; then
-    if [[ "${arm}" == "path_b" ]]; then
-      PYTHONPATH="${RUN_PYTHONPATH}" "${PYTHON_BIN}" -c \
-        "import importlib.util, sys; mods = ('${PATH_B_CONFIG_PKG}', '${PATH_B_EXTERNAL_LIB}'); missing = [m for m in mods if importlib.util.find_spec(m) is None]; sys.exit(0 if not missing else f'ERROR: Path B modules not installed (requires QW4-50): {missing}')"
-    fi
     env ${extra_env[@]+"${extra_env[@]}"} "PYTHONPATH=${RUN_PYTHONPATH}" "${cmd[@]}"
   fi
 }
 
 case "${ARM}" in
   path_a) run_arm path_a ;;
-  path_b) run_arm path_b ;;
+  path_b)
+    check_path_b_modules
+    run_arm path_b
+    ;;
   both)
+    check_path_b_modules
     run_arm path_a
     run_arm path_b
     ;;

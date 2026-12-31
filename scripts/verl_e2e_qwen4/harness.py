@@ -307,19 +307,17 @@ def evaluate_teacher_forced_parity(
     if total == 0:
         raise ValueError("cannot evaluate parity on zero tokens")
     all_finite = bool(torch.isfinite(a).all() and torch.isfinite(b).all())
-    bit_mismatch = int((a.view(torch.int32) != b.view(torch.int32)).sum().item())
+    bit_mismatch = int(
+        (a.contiguous().view(torch.int32) != b.contiguous().view(torch.int32)).sum().item()
+    )
     if all_finite:
         diff = (a - b).abs()
         max_abs = float(diff.max().item())
         mean_abs = float(diff.mean().item())
-        # k3 KL estimator in float64 (matching qwen4_strict_logp_gate):
-        # E[exp(log_a - log_b) - 1 - (log_a - log_b)]
+        # k3 KL estimator in unclamped float64:
+        # E[exp(log_a - log_b) - 1 - (log_a - log_b)] (overflows naturally to +inf past ~709.78)
         delta = a.double() - b.double()
-        k3 = (
-            float("inf")
-            if float(delta.max().item()) > 700.0
-            else float((torch.exp(delta) - 1.0 - delta).mean().item())
-        )
+        k3 = float((torch.exp(delta) - 1.0 - delta).mean().item())
     else:
         max_abs = float("nan")
         mean_abs = float("nan")
