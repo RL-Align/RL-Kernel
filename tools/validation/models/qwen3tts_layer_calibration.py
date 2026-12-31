@@ -23,6 +23,7 @@ import qwen_tts.core.models.modeling_qwen3_tts as native
 import torch
 from safetensors.torch import load_file, save_file
 from transformers import DynamicCache
+from verl.utils.tensordict_utils import index_select_tensor_dict
 from verl_omni.pipelines.qwen3_tts.talker_forward import (
     TalkerTokens,
     build_talker_batch,
@@ -67,51 +68,38 @@ def load_samples(folder: Path, name: str) -> list[Sample]:
 
 
 @contextmanager
-def record_layer(model: torch.nn.Module) -> Iterator[list[Tensors]]:
-    """What the layer gets in each forward of the model, and the gradient at its output.
+def capture(model: torch.nn.Module) -> Iterator[list[Tensors]]:
+    """What the layer gets in each forward of the model, and the gradient at its output."""
+    captured: list[Tensors] = []
 
-    Gradient checkpointing calls the layer again, with equal inputs.
-    """
-    recorded: list[Tensors] = []
-
-    def on_start(module: torch.nn.Module, args: tuple) -> None:
-        recorded.append({})
-
-    def on_input(module: torch.nn.Module, args: tuple, kwargs: dict[str, Any]) -> None:
+    def on_forward(module: torch.nn.Module, args: tuple, kwargs: dict, output: tuple) -> None:
         cos, sin = kwargs["position_embeddings"]
-        recorded[-1] |= {"hidden": args[0].detach(), "cos": cos, "sin": sin}
-
-    def on_output(module: torch.nn.Module, args: tuple) -> None:
-        args[0].register_hook(partial(recorded[-1].__setitem__, "grad"))
+        inputs = {"hidden": args[0].detach(), "cos": cos, "sin": sin}
+        output[0].register_hook(lambda grad: captured.append(inputs | {"grad": grad}))
 
     layers = [x for x in model.modules() if isinstance(x, native.Qwen3TTSTalkerDecoderLayer)]
-    with (
-        model.register_forward_pre_hook(on_start),
-        layers[LAYER].register_forward_pre_hook(on_input, with_kwargs=True),
-        layers[LAYER + 1].register_forward_pre_hook(on_output),
-    ):
-        yield recorded
+    with layers[LAYER].register_forward_hook(on_forward, with_kwargs=True):
+        yield captured
 
 
 def record_inputs(root: Path, folder: Path) -> None:
     """The longest sample of each text, with the gradient of the recipe's loss."""
     with TemporaryDirectory() as scratch:
         trainer = start_trainer(root, Path(scratch))
-    selected = []
+    recorded = []
     for name in FIXTURES:
         samples = load_samples(folder, name)
         batch = make_train_batch(samples, score(trainer, samples))
-        with trainer.train_mode(), record_layer(trainer.module) as recorded:
-            trainer.forward_backward_batch(batch, make_loss())
-        for case in fixture(name)["cases"]:
-            rows = [x for x in range(len(samples)) if samples[x].text_ids == case["text_ids"]]
-            longest = max(rows, key=lambda x: len(samples[x].token_ids))
-            fields = {
-                "text_ids": torch.tensor(samples[longest].text_ids),
-                "audio_codes": samples[longest].audio_codes,
-            }
-            selected.append(recorded[longest] | fields)
-    for index, inputs in enumerate(selected):
+        lengths = torch.tensor([len(sample.token_ids) for sample in samples])
+        per_text = fixture(name)["samples_per_text"]
+        longest = lengths.view(-1, per_text).argmax(1) + torch.arange(0, len(samples), per_text)
+        with trainer.train_mode(), capture(trainer.module) as captured:
+            trainer.forward_backward_batch(index_select_tensor_dict(batch, longest), make_loss())
+        for index, inputs in zip(longest, captured):
+            text_ids = torch.tensor(samples[index].text_ids)
+            fields = {"text_ids": text_ids, "audio_codes": samples[index].audio_codes}
+            recorded.append(inputs | fields)
+    for index, inputs in enumerate(recorded):
         inputs = {key: value.cpu().contiguous() for key, value in inputs.items()}
         save_file(inputs, folder / f"{index}-inputs.safetensors")
 
@@ -119,11 +107,11 @@ def record_inputs(root: Path, folder: Path) -> None:
 def load_model(root: Path) -> Any:
     return native.Qwen3TTSForConditionalGeneration.from_pretrained(
         root, dtype=torch.bfloat16, attn_implementation="eager"
-    ).cuda()
+    )
 
 
-def make_mask(hidden: torch.Tensor) -> torch.Tensor:
-    """The causal mask of the model for a sequence without padding."""
+def causal_mask(hidden: torch.Tensor) -> torch.Tensor:
+    """The mask of the model for a sequence without padding."""
     length = hidden.shape[1]
     return hidden.new_full((length, length), torch.finfo(hidden.dtype).min).triu(1)[None, None]
 
@@ -139,12 +127,12 @@ def record_boundaries(layer: torch.nn.Module) -> Iterator[Tensors]:
         if name.endswith(("o_proj", "down_proj", "post_attention_layernorm")):
             seen[f"{name}.input"] = args[0]
 
-    def on_rotation(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    def record_rotation(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         seen["self_attn.query"], seen["self_attn.key"] = rotate(*args, **kwargs)
         return seen["self_attn.query"], seen["self_attn.key"]
 
     with (
-        patch.object(native, "apply_multimodal_rotary_pos_emb", on_rotation),
+        patch.object(native, "apply_multimodal_rotary_pos_emb", record_rotation),
         ExitStack() as hooks,
     ):
         for name, module in layer.named_modules():
@@ -153,26 +141,34 @@ def record_boundaries(layer: torch.nn.Module) -> Iterator[Tensors]:
         yield seen
 
 
-def differentiate(layer: torch.nn.Module, inputs: Tensors) -> Tensors:
+def load_inputs(path: Path, dtype: torch.dtype) -> tuple[torch.Tensor, dict, torch.Tensor]:
+    """The input of the layer, its other arguments and the gradient at its output."""
+    inputs = load_file(path, device="cuda")
+    hidden, cos, sin, grad = (inputs[x].to(dtype) for x in ("hidden", "cos", "sin", "grad"))
+    arguments = {"attention_mask": causal_mask(hidden), "position_embeddings": (cos, sin)}
+    return hidden.requires_grad_(), arguments, grad
+
+
+def differentiate(
+    layer: torch.nn.Module, hidden: torch.Tensor, arguments: dict, grad: torch.Tensor
+) -> Tensors:
     """The output, and the gradients of the input and of all weights."""
-    dtype = next(layer.parameters()).dtype
-    hidden, cos, sin, grad = (inputs[x].to("cuda", dtype) for x in ("hidden", "cos", "sin", "grad"))
-    leaves = {"hidden": hidden.requires_grad_(), **dict(layer.named_parameters())}
-    (output,) = layer(hidden, attention_mask=make_mask(hidden), position_embeddings=(cos, sin))
+    leaves = {"hidden": hidden, **dict(layer.named_parameters())}
+    (output,) = layer(hidden, **arguments)
     grads = torch.autograd.grad(output, list(leaves.values()), grad)
     return {"output": output} | {f"grad.{name}": x for name, x in zip(leaves, grads)}
 
 
 @torch.no_grad()
 def compute_logits(model: Any, inputs: Tensors) -> torch.Tensor:
-    """The logits from which the tokens were sampled."""
+    """The logits that score the recorded tokens."""
     codes = inputs["audio_codes"]
-    codebook_size = model.talker.code_predictor.get_input_embeddings()[0].num_embeddings
+    sub_vocab = model.talker.code_predictor.get_input_embeddings()[0].num_embeddings
     batch = build_talker_batch(
         [inputs["text_ids"]],
         [codes],
         TalkerTokens.from_config(model.config),
-        sub_codebook_vocab=codebook_size,
+        sub_codebook_vocab=sub_vocab,
         device="cuda",
     )
     # FP32 starts from the values that BF16 reads.
@@ -183,17 +179,17 @@ def compute_logits(model: Any, inputs: Tensors) -> torch.Tensor:
 
 def run_inputs(root: Path, folder: Path) -> None:
     """The same weight values in BF16 and in FP32."""
-    model = load_model(root)
+    model = load_model(root).cuda()
     layer = model.talker.model.layers[LAYER]
     paths = sorted(folder.glob("*-inputs.safetensors"))
 
     def run_precision(name: str) -> list[Tensors]:
         results = []
         for path in paths:
-            inputs = load_file(path)
+            inputs = load_inputs(path, next(layer.parameters()).dtype)
             with record_boundaries(layer) as found:
-                found |= differentiate(layer, inputs)
-            found["logits"] = compute_logits(model, inputs)
+                found |= differentiate(layer, *inputs)
+            found["logits"] = compute_logits(model, load_file(path))
             found = {key: x.detach().cpu().contiguous() for key, x in found.items()}
             save_file(found, path.with_name(path.name.replace("inputs", name)))
             results.append(found)
@@ -225,45 +221,42 @@ def measure_rounds(run: Callable[[], object], warmup: int, timed: int) -> dict[s
     return summarize(rounds)
 
 
-def time_layer(root: Path, folder: Path) -> None:
-    """The longest input: forward and backward, and one decode step of eight requests."""
-    layer = load_model(root).talker.model.layers[LAYER]
-    recorded = [load_file(path) for path in folder.glob("*-inputs.safetensors")]
-    inputs = max(recorded, key=lambda x: x["hidden"].shape[1])
-    train = measure_rounds(partial(differentiate, layer, inputs), *TRAIN_STEPS)
+def benchmark(root: Path, folder: Path) -> None:
+    """The longest input: forward and backward, and the last decode step of eight requests."""
+    layer = load_model(root).talker.model.layers[LAYER].cuda()
+    path = max(folder.glob("*-inputs.safetensors"), key=lambda path: path.stat().st_size)
+    hidden, arguments, grad = load_inputs(path, torch.bfloat16)
+    train = measure_rounds(partial(differentiate, layer, hidden, arguments, grad), *TRAIN_STEPS)
 
-    hidden = inputs["hidden"].cuda().expand(REQUESTS, -1, -1)
-    tables = [inputs[name].cuda().expand(-1, REQUESTS, -1, -1) for name in ("cos", "sin")]
-    mask, length = make_mask(hidden), hidden.shape[1]
+    # The last row holds the end token, which the engine never reads.
+    length = hidden.shape[1] - 1
+    requests = hidden.detach().expand(REQUESTS, -1, -1)
+    tables = [x.expand(-1, REQUESTS, -1, -1) for x in arguments["position_embeddings"]]
     cache: Any = DynamicCache()
 
     def forward(rows: slice) -> None:
-        position = tuple(x[:, :, rows] for x in tables)
         layer(
-            hidden[:, rows],
-            attention_mask=mask[:, :, rows],
-            position_embeddings=position,
+            requests[:, rows],
+            attention_mask=arguments["attention_mask"][:, :, rows, : rows.stop],
+            position_embeddings=tuple(x[:, :, rows] for x in tables),
             past_key_values=cache,
         )
 
     def decode() -> None:
         forward(slice(length - 1, length))
-        cache.crop(-1)
+        cache.layers[LAYER].crop(-1)
 
     with torch.no_grad():
-        forward(slice(length - 1))
+        forward(slice(0, length - 1))
         decoded = measure_rounds(decode, *DECODE_STEPS)
-    report = {
-        "tokens": length,
-        "train_step": train,
-        "decode_step": decoded | {"requests": REQUESTS},
-    }
-    print(json.dumps(environment() | report, indent=1))
+    train["tokens"] = hidden.shape[1]
+    decoded |= {"tokens": length, "requests": REQUESTS}
+    print(json.dumps(environment() | {"train_step": train, "decode_step": decoded}, indent=1))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = {"record": record_inputs, "run": run_inputs, "time": time_layer}
+    commands = {"record": record_inputs, "run": run_inputs, "time": benchmark}
     parser.add_argument("command", choices=commands)
     parser.add_argument("root", type=Path, help="snapshot of the pinned checkpoint")
     parser.add_argument("folder", type=Path, help="directory of the recorded files")
