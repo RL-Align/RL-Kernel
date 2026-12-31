@@ -1321,7 +1321,13 @@ def fp32_diagnostic(
     *,
     chunk_rows: int | None = None,
 ) -> dict[str, Any]:
-    """Diagnostics of ``candidate`` versus ``a.float() @ b.float()`` (TF32 off)."""
+    """Diagnostics of ``candidate`` versus ``a.float() @ b.float()`` (TF32 off).
+
+    When ``chunk_rows`` is set, the FP32 reference is recomputed per row chunk,
+    so a chunked candidate should be compared against a reference built with
+    the same row chunks rather than a full matmul whose BLAS last bits may
+    differ.
+    """
 
     if a.dim() != 2 or b.dim() != 2:
         raise ValueError("fp32_diagnostic expects two 2-D reference operands")

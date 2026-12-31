@@ -34,6 +34,18 @@ def _chunked_gold(gold_fn, a, b, *, chunk_rows=64, full_vocab=True):
         return torch.cat(chunks, dim=0)
 
 
+def _chunked_fp32_reference(a, b, *, chunk_rows):
+    """FP32 reference computed with the same row chunks as ``fp32_diagnostic``."""
+
+    with glm.strict_fp32_context(a.device.type):
+        b_fp32 = b.float()
+        chunks = [
+            a[start : start + chunk_rows].float() @ b_fp32
+            for start in range(0, a.size(0), chunk_rows)
+        ]
+    return torch.cat(chunks, dim=0)
+
+
 def _tiny_projection(
     *,
     name: str = "tiny",
@@ -769,11 +781,26 @@ def test_fp32_reference_diagnostic_and_strict_context_restore():
 
     candidate = ref.clone()
     full = glm.fp32_diagnostic(candidate, a, b)
-    chunked = glm.fp32_diagnostic(candidate, a, b, chunk_rows=2)
-    assert full["N"] == 35 and chunked["N"] == 35
+    assert full["N"] == 35
     assert full["max_abs"] == pytest.approx(0.0)
+
+    # A chunked diagnostic must be checked against a reference built with the
+    # same row chunks.  Full and chunked matmuls can differ in their last bits
+    # because BLAS accumulation order depends on the row count (e.g. 4.77e-7 on
+    # macOS arm64 with PyTorch 2.8), so a full-matmul candidate is not an exact
+    # expected value for a chunked diagnostic.
+    chunk_candidate = _chunked_fp32_reference(a, b, chunk_rows=2)
+    chunked = glm.fp32_diagnostic(chunk_candidate, a, b, chunk_rows=2)
+    assert chunked["N"] == 35 and chunked["chunk_rows"] == 2
     assert chunked["max_abs"] == pytest.approx(0.0)
-    perturbed = candidate.clone()
+
+    # The full-vs-chunked BLAS drift is reported as a bounded diagnostic, not
+    # asserted to be bitwise zero.
+    drift = glm.fp32_diagnostic(candidate, a, b, chunk_rows=2)
+    assert drift["N"] == 35 and not drift["shape_mismatch"]
+    assert drift["max_abs"] < 1e-4
+
+    perturbed = chunk_candidate.clone()
     perturbed[0, 0] += 1.0
     diag = glm.fp32_diagnostic(perturbed, a, b, chunk_rows=2)
     assert diag["max_abs"] == pytest.approx(1.0)
@@ -793,6 +820,29 @@ def test_fp32_reference_diagnostic_and_strict_context_restore():
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
         torch.set_float32_matmul_precision(previous_precision)
+
+
+def test_fp32_diagnostic_chunked_does_not_require_full_matmul_equality():
+    generator = torch.Generator().manual_seed(11)
+    a = torch.randn(5, 64, generator=generator, dtype=torch.bfloat16)
+    b = torch.randn(64, 7, generator=generator, dtype=torch.bfloat16)
+    same_chunk_ref = _chunked_fp32_reference(a, b, chunk_rows=2)
+
+    # Same row chunks -> identical per-chunk reference, independent of BLAS.
+    exact = glm.fp32_diagnostic(same_chunk_ref, a, b, chunk_rows=2)
+    assert exact["chunk_rows"] == 2 and exact["N"] == 35
+    assert exact["max_abs"] == pytest.approx(0.0)
+
+    # Simulate a candidate computed with a different BLAS accumulation order or
+    # chunk partition drifting by a float32 ULP, as seen between full and
+    # chunked matmuls on macOS arm64 with PyTorch 2.8.  The chunked diagnostic
+    # reports the bounded drift instead of failing an exact comparison.
+    alternate = same_chunk_ref.clone()
+    alternate[2:4] = torch.nextafter(alternate[2:4], torch.full_like(alternate[2:4], float("inf")))
+    drifted = glm.fp32_diagnostic(alternate, a, b, chunk_rows=2)
+    assert drifted["chunk_rows"] == 2 and drifted["N"] == 35
+    assert 0.0 < drifted["max_abs"] < 1e-5
+    assert drifted["mean_abs"] <= drifted["max_abs"]
 
 
 # --------------------------------------------------------------------------- #
