@@ -563,14 +563,14 @@ def tensor_bytes(tensor: torch.Tensor) -> bytes:
     t = tensor.contiguous().reshape(-1)
     if t.dtype != torch.uint8:
         t = t.view(torch.uint8)
-    return memoryview(t.numpy()).tobytes()
+    return t.numpy().data.tobytes()
 
 
 def tensor_sha256(tensor: torch.Tensor) -> str:
     t = tensor.contiguous().reshape(-1)
     if t.dtype != torch.uint8:
         t = t.view(torch.uint8)
-    return hashlib.sha256(memoryview(t.numpy())).hexdigest()
+    return hashlib.sha256(t.numpy().data).hexdigest()
 
 
 def tensors_bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
