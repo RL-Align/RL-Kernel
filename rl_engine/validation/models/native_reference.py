@@ -9,9 +9,10 @@ import json
 import os
 import subprocess
 from collections import Counter
-from collections.abc import Callable, Container, Iterable, Mapping
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
+from contextlib import suppress
 from importlib import import_module
-from importlib.metadata import distribution, version
+from importlib.metadata import PackageNotFoundError, distribution, version
 from importlib.util import find_spec
 from pathlib import Path
 from statistics import median
@@ -36,14 +37,29 @@ DEFAULT_PACKAGES = (
 
 def source_revision(name: str) -> str:
     """Read VCS metadata for checkouts, source archives and direct URL installs."""
-    root = Path(import_module(name).__file__ or "").resolve().parents[1]
-    if (root / ".git").exists():
-        return subprocess.check_output(
-            ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
-        ).strip()
+    source = import_module(name).__file__
+    if source:
+        path = Path(source).resolve()
+        for root in path.parents:
+            if root.name in {"site-packages", "dist-packages"}:
+                break  # A virtualenv inside a checkout does not belong to that checkout.
+            if (root / ".git").exists():
+                # Resolve both objects so an enclosing checkout cannot claim an unpacked archive.
+                relative = path.relative_to(root).as_posix()
+                git = subprocess.run(
+                    ["git", "-C", str(root), "rev-parse", "HEAD", f"HEAD:{relative}"],
+                    capture_output=True,
+                    text=True,
+                )
+                if git.returncode == 0:
+                    return git.stdout.splitlines()[0]
+                break
     if rev := os.getenv(name.upper() + "_REVISION"):
         return rev
-    url = distribution(name).read_text("direct_url.json")
+    try:
+        url = distribution(name).read_text("direct_url.json")
+    except PackageNotFoundError:
+        url = None
     commit = json.loads(url or "{}").get("vcs_info", {}).get("commit_id")
     if not commit:
         raise ValueError(
@@ -58,8 +74,13 @@ def provenance(
     files: Mapping[str, str | Path] | None = None,
 ) -> dict[str, Any]:
     """Record installed package versions, upstream source revisions and script digests."""
+    versions = {}
+    for name in packages:
+        if find_spec(name) is not None:
+            with suppress(PackageNotFoundError):  # Source checkouts can lack installed metadata.
+                versions[name] = version(name)
     info: dict[str, Any] = {
-        "versions": {k: version(k) for k in packages if find_spec(k) is not None},
+        "versions": versions,
         "revisions": {k: source_revision(k) for k in sources},
     }
     if files:
@@ -131,14 +152,33 @@ def differences(
         right = actual[name]
         if left.shape != right.shape:
             raise ValueError(f"{name}: {left.shape} != {right.shape}")
-        result[name] = (left.float() - right.float()).abs().max().item()
+        dtype = torch.float64 if torch.float64 in (left.dtype, right.dtype) else torch.float32
+        result[name] = (left.to(dtype) - right.to(dtype)).abs().max().item()
     return result
 
 
 def measure_steps(
-    steps: Mapping[str, Callable[[], None]], *, warmup: int = 5, repeats: int = 20, rounds: int = 3
+    steps: Mapping[str, Callable[[], None]],
+    *,
+    device: torch.device | str | int | None = None,
+    extra_devices: Sequence[torch.device | str | int] = (),
+    warmup: int = 5,
+    repeats: int = 20,
+    rounds: int = 3,
 ) -> dict:
-    """Time completed CUDA steps with host overhead, alternating order in each round."""
+    """Time completed CUDA steps with host overhead, alternating order each round.
+
+    Report memory on device (default: current GPU at entry). For multi-GPU steps,
+    list all other participating devices in extra_devices to wait for them too.
+    """
+    if device is None:
+        device = torch.cuda.current_device()
+
+    def synchronize():
+        torch.cuda.synchronize(device)
+        for other in extra_devices:
+            torch.cuda.synchronize(other)
+
     names = list(steps)
     times: dict[str, list[float]] = {name: [] for name in names}
     peaks = dict.fromkeys(names, 0)
@@ -148,15 +188,15 @@ def measure_steps(
             step = steps[name]
             for _ in range(warmup):
                 step()
-            torch.cuda.synchronize()
-            live = torch.cuda.memory_allocated()
-            torch.cuda.reset_peak_memory_stats()
+            synchronize()
+            live = torch.cuda.memory_allocated(device)
+            torch.cuda.reset_peak_memory_stats(device)
             for _ in range(repeats):
                 start = perf_counter()
                 step()
-                torch.cuda.synchronize()
+                synchronize()
                 times[name].append((perf_counter() - start) * 1000)
-            peak = torch.cuda.max_memory_allocated()
+            peak = torch.cuda.max_memory_allocated(device)
             peaks[name] = max(peaks[name], peak - live)
             allocated[name] = max(allocated[name], peak)
         names.reverse()

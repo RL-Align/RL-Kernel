@@ -28,6 +28,20 @@ def test_measure_errors():
     actual = ref.bfloat16()
     actual[0], actual[-1] = 0, 3 * ref[-1]
     assert measure_errors(actual, ref) == pytest.approx((math.sqrt(5 / size), 2))
+    # A later chunk must neither rescale infinity to NaN nor overwrite an earlier NaN.
+    bad = ref.double()
+    bad[0], bad[-1] = math.inf, 1.0
+    with pytest.raises(ValueError, match="non-finite"):
+        measure_errors(bad, ref)
+    bad[0], bad[-1] = math.nan, math.inf
+    with pytest.raises(ValueError, match="not a number"):
+        measure_errors(bad, ref)
+
+    tiny = torch.tensor([1e-170], dtype=torch.float64)
+    assert measure_errors(2 * tiny, tiny) == (1.0, 1.0)
+    assert measure_errors(tiny, 0 * tiny) == (math.inf, math.inf)
+    assert grade(0 * tiny, tiny, tiny, (0.0, 0.0)).verdict == "fail"
+
     zero = torch.zeros(2)
     assert measure_errors(zero, zero) == (0, 0)
     assert measure_errors(zero + 1, zero) == (math.inf, math.inf)

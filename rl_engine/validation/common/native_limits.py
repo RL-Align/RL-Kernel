@@ -31,6 +31,19 @@ class FrozenLimit(TypedDict):
     report_only: bool
 
 
+def _scaled_squares(x: torch.Tensor, scale: float, total: float) -> tuple[float, float]:
+    """Accumulate sum(x²) as scale² * total without squaring extreme FP64 values."""
+    peak = x.abs().max().item()
+    if not isfinite(peak) or not isfinite(total):
+        return scale, total + peak
+    if peak > scale:
+        total *= (scale / peak) ** 2
+        scale = peak
+    if peak:
+        total += (x / scale).square().sum().item()
+    return scale, total
+
+
 @torch.no_grad()
 def measure_errors(
     actual: torch.Tensor, reference: torch.Tensor, *, allow_zero_reference: bool = True
@@ -42,14 +55,20 @@ def measure_errors(
         raise ValueError("cannot compare empty tensors")
 
     # Bound the FP64 working set even for long sequences and large weight gradients.
-    ref_sq = diff_sq = peak = 0.0
+    scaled = torch.float64 in (actual.dtype, reference.dtype)
+    ref_sq = diff_sq = ref_scale = peak = 0.0
     chunk = 1 << 20
     for a, b in zip(actual.flatten().split(chunk), reference.flatten().split(chunk), strict=True):
         ref = b.double()
         delta = a.double() - ref
-        ref_sq += ref.square().sum().item()
-        diff_sq += delta.square().sum().item()
-        peak = max(peak, delta.abs().max().item())
+        if scaled:
+            ref_scale, ref_sq = _scaled_squares(ref, ref_scale, ref_sq)
+            peak, diff_sq = _scaled_squares(delta, peak, diff_sq)
+        else:
+            # Keep the original reductions for BF16/FP32 calibration records.
+            ref_sq += ref.square().sum().item()
+            diff_sq += delta.square().sum().item()
+            peak = max(peak, delta.abs().max().item())
     if isnan(ref_sq + diff_sq):
         raise ValueError("the error is not a number")
     if not isfinite(ref_sq + diff_sq):
@@ -60,6 +79,9 @@ def measure_errors(
         if not allow_zero_reference:
             raise ValueError("nonzero result for a zero reference")
         return (inf, inf)
+    if scaled:
+        ratio = peak / ref_scale
+        return ratio * sqrt(diff_sq / ref_sq), ratio * sqrt(reference.numel() / ref_sq)
     return sqrt(diff_sq / ref_sq), peak / sqrt(ref_sq / reference.numel())
 
 
