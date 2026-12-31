@@ -3,8 +3,6 @@
 
 """Benchmark token linear for Qwen3-TTS 0.6B (#1478, row 08) against cuBLAS."""
 
-from benchmarks.operators.gemm.token_linear_benchmark import run
-
 # Synthetic full sequence: 512 text tokens, 360 frames and 8 extra positions.
 # VeRL-Omni drops the last row after the frozen text projection.
 DECODE_ROWS = (1, 8)
@@ -23,4 +21,12 @@ SHAPES = (
 )
 
 if __name__ == "__main__":
-    run(SHAPES, decode_rows=DECODE_ROWS)
+    if not __package__:
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+    from benchmarks.operators.gemm.token_linear_benchmark import run_cli
+
+    run_cli(SHAPES, decode_rows=DECODE_ROWS)

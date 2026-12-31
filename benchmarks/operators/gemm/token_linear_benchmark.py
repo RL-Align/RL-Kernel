@@ -14,35 +14,35 @@ import torch.nn.functional as F
 from rl_engine.backends.cuda.gemm.token_linear import token_linear
 
 
-def _measure_decode(op, inputs):
-    """Use 20 warm-ups and 200 timed calls for short decode projections."""
-    for _ in range(20):
-        op(*inputs)
+def _measure(op, inputs, dy, *, decode=False):
+    """Short decode forwards need more samples than full projections."""
+    warmup, repeats = (20, 200) if decode else (5, 20)
+
+    def train(*args):
+        torch.autograd.grad(op(*args), args, dy)
+
+    step = op if dy is None else train
+    for _ in range(warmup):
+        step(*inputs)
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
-    events = [torch.cuda.Event(enable_timing=True) for _ in range(201)]
+    events = [torch.cuda.Event(enable_timing=True) for _ in range(repeats + 1)]
     events[0].record()
     for end in events[1:]:
-        op(*inputs)
+        step(*inputs)
         end.record()
     events[-1].synchronize()
     ms = median(a.elapsed_time(b) for a, b in pairwise(events))
     return ms, torch.cuda.max_memory_allocated() / 2**20
 
 
-def run(shapes, *, decode_rows=()):
+def run(shapes, *, decode_rows=(), quack=False):
     """Each shape gives the projection name, input/output widths, bias and row counts."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--quack", action="store_true", help="also measure Quack on SM90/SM100")
-    args = parser.parse_args()
-
     import triton
 
-    from benchmarks.operators.gemm.benchmark_token_linear import _measure
-
     torch.manual_seed(1476)
-    ops = {"cublas": F.linear, "triton": token_linear}
-    if args.quack:
+    ops = {"cublas": F.linear, "triton": partial(token_linear, backend="triton")}
+    if quack:
         ops["quack"] = partial(token_linear, backend="quack")
     print(torch.cuda.get_device_name(), torch.__version__, torch.version.cuda, triton.__version__)
     print("projection,M,K,N,mode,backend,median_ms,over_cublas,peak_MiB")
@@ -56,12 +56,17 @@ def run(shapes, *, decode_rows=()):
             decode = not backward and m in decode_rows
             timings = {name: [] for name in ops}
             for name in chain(ops, reversed(ops), ops):
-                op = ops[name]
-                trial = _measure_decode(op, inputs) if decode else _measure(op, inputs, dy)
-                timings[name].append(trial)
+                timings[name].append(_measure(ops[name], inputs, dy, decode=decode))
             baseline = median(t for t, _ in timings["cublas"])
             mode = "fwd+bwd" if backward else "fwd"
             for name, runs in timings.items():
                 ms = median(t for t, _ in runs)
                 peak = max(p for _, p in runs)
                 print(f"{label},{m},{k},{n},{mode},{name},{ms:.6f},{ms/baseline:.3f},{peak:.2f}")
+
+
+def run_cli(shapes, *, decode_rows=()):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--quack", action="store_true", help="also measure Quack on SM90/SM100")
+    args = parser.parse_args()
+    run(shapes, decode_rows=decode_rows, quack=args.quack)
