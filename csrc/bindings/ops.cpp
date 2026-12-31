@@ -82,7 +82,7 @@ torch::Tensor linear_logp_logits_bf16_to_dlogits(torch::Tensor logits,
 torch::Tensor rope_apply_sm90(torch::Tensor x, torch::Tensor cos, torch::Tensor sin, double sin_sign);
 #endif
 
-// embedding/lm_head: plain CUDA reference kernels, built for SM90/SM100/SM120.
+// embedding/lm_head: plain CUDA reference kernels, built for SM90/SM120.
 #if defined(KERNEL_ALIGN_WITH_EMBEDDING)
 torch::Tensor embedding_sm90_forward(torch::Tensor token_ids, torch::Tensor weight);
 torch::Tensor embedding_sm90_forward_fp32(torch::Tensor token_ids, torch::Tensor weight);
@@ -865,13 +865,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 #if defined(KERNEL_ALIGN_WITH_EMBEDDING)
     m.def("embedding_sm90_forward", &embedding_sm90_forward,
-          "Single-card batch-invariant embedding forward, CUDA (SM90/SM100/SM120)");
+          "Single-card batch-invariant embedding forward, CUDA (SM90/SM120)");
     m.def("embedding_sm90_forward_fp32", &embedding_sm90_forward_fp32,
-          "Single-card batch-invariant embedding forward with fp32 output, CUDA (SM90/SM100/SM120)");
+          "Single-card batch-invariant embedding forward with fp32 output, CUDA (SM90/SM120)");
     m.def("lm_head_sm90_forward", &lm_head_sm90_forward,
-          "Single-card batch-invariant LM-head forward, CUDA (SM90/SM100/SM120)");
+          "Single-card batch-invariant LM-head forward, CUDA (SM90/SM120)");
     m.def("lm_head_sm90_forward_fp32", &lm_head_sm90_forward_fp32,
-          "Single-card batch-invariant LM-head forward with fp32 output, CUDA (SM90/SM100/SM120)");
+          "Single-card batch-invariant LM-head forward with fp32 output, CUDA (SM90/SM120)");
 #endif
 
 #if defined(__CUDACC__) || defined(KERNEL_ALIGN_WITH_CUDA) || defined(KERNEL_ALIGN_WITH_ROCM)
