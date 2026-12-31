@@ -3530,11 +3530,18 @@ def test_lora_dense_shared_chain_gradients(mode: str, intermediate: int) -> None
             if key.endswith("_base"):
                 assert value.grad is None
                 _assert_raw_equal(value, result["frozen_after"][key])
+        ref_grads, _ = _ref_dense_chain(intermediate, frozen=True)
         for key in ("gate_a", "gate_b", "up_a", "up_b", "down_a", "down_b"):
             grad = result["grads"][key]
             assert grad is not None and grad.dtype == torch.bfloat16
             assert torch.isfinite(grad).all()
             assert int((grad != 0).sum()) > 0
+            _assert_accuracy(
+                grad,
+                ref_grads[key],
+                judgment="gradient_accuracy",
+                op_class="reduction",
+            )
     else:
         ref_grads, ref_out = _ref_dense_chain(intermediate)
         for key in (
@@ -3986,11 +3993,18 @@ def test_lora_attention_q_a_proj_chain_gradients(mode: str) -> None:
             assert not result["params"][key].requires_grad
             assert result["params"][key].grad is None
             _assert_raw_equal(result["params"][key], result["frozen_after"][key])
+        ref_grads, _ = _ref_attention_chain(frozen=True)
         for key in ("qa_a", "qa_b", "o_a", "o_b"):
             grad = result["grads"][key]
             assert grad is not None and grad.dtype == torch.bfloat16
             assert torch.isfinite(grad).all()
             assert int((grad != 0).sum()) > 0
+            _assert_accuracy(
+                grad,
+                ref_grads[key],
+                judgment="gradient_accuracy",
+                op_class="reduction",
+            )
     else:
         ref_grads, ref_out = _ref_attention_chain()
         for key in ("embedding", "w_in", "w_out", "qa_a", "qa_b", "o_a", "o_b"):
