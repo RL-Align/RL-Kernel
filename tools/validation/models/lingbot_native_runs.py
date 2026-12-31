@@ -213,7 +213,7 @@ def replay(model: LingbotVLAV2ActionModel, batch: Batch, record: Record, chunk_s
     transitions = {name: record[name] for name in ("sde_states", "sde_steps")}
     with torch.no_grad(), watch_model(model) as seen:
         result = model(forward_inputs=batch | transitions)
-    layers = len(seen["experts"]) // (SAMPLES // chunk_size)
+    layers = len(seen["experts"]) // len(seen["velocity"])
     choices = torch.stack(seen["experts"]).unflatten(0, (-1, layers))
     return {
         "log_probs": result["logprobs"].cpu(),
