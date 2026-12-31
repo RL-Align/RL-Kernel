@@ -49,12 +49,12 @@ def flow_sde_step(
     time, time_next = (timesteps[i][:, None, None] for i in (indices, indices + 1))
     delta = time - time_next
     # At t = 1 the noise scale would divide by zero, and the second time takes its place there.
-    variance = noise_level**2 * time / torch.where(time == 1, delta, 1 - time)
-    mean = x_t - delta * v_t - variance * delta / (2 * time) * (x_t + (1 - time) * v_t)
-    std = torch.sqrt(delta * variance)
+    sigma_squared = noise_level**2 * time / torch.where(time == 1, delta, 1 - time)
+    mean = x_t - delta * v_t - sigma_squared * delta / (2 * time) * (x_t + (1 - time) * v_t)
+    std = torch.sqrt(delta * sigma_squared)
     if x_next is None:
         assert noise is not None
-        x_next = mean + std * noise
+        x_next = mean if noise_level == 0 else mean + std * noise
     normal = torch.distributions.Normal(mean, torch.where(std == 0, 1, std), validate_args=False)
     log_prob = torch.where(std == 0, 0, normal.log_prob(x_next))[..., action_joint_mask]
     return FlowStep(x_next, mean, std[:, 0, 0], log_prob)

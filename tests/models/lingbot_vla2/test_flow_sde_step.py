@@ -26,17 +26,12 @@ DEVICES = [
 ]
 
 
-def make_mask(device):
-    """14 of 55 dimensions that are not adjacent."""
-    return (torch.arange(55, device=device) % 4) == 1
-
-
 def make_inputs(indices, device):
-    """State, velocity, noise, and the arguments of the step after them."""
     rng = torch.Generator().manual_seed(1539)
     x_t, v_t, noise = torch.randn(3, len(indices), 50, 55, generator=rng).to(device)
     indices = torch.tensor(indices, device=device)
-    return x_t, v_t, noise, (get_timesteps(NUM_STEPS, device), indices, make_mask(device))
+    mask = torch.arange(55, device=device) % 4 == 1  # 14 dimensions
+    return x_t, v_t, noise, (get_timesteps(NUM_STEPS, device), indices, mask)
 
 
 def reference(x_t, v_t, timesteps, indices, noise_level=NOISE_LEVEL):
@@ -50,8 +45,8 @@ def reference(x_t, v_t, timesteps, indices, noise_level=NOISE_LEVEL):
     return mean, sigma * (time - time_next).sqrt()
 
 
-def assert_tier(actual, expected, tier, scale=1.0):
-    limit = resolve_tolerance(CONTRACT, judgment="forward_accuracy", op_class=tier, dtype="float32")
+def assert_tier(actual, expected, tier, scale=1.0, judgment="forward_accuracy"):
+    limit = resolve_tolerance(CONTRACT, judgment=judgment, op_class=tier, dtype="float32")
     assert actual.dtype == torch.float32
     torch.testing.assert_close(
         actual.double(), expected, rtol=limit.rtol * scale, atol=limit.atol * scale
@@ -88,6 +83,10 @@ def test_deterministic(index):
     assert_tier(step.x_next, reference(x_t, v_t, *grid[:2], 0)[0], "elementwise")
     (gradient,) = torch.autograd.grad(step.log_prob.sum(), v_t)
     assert not step.std.any() and not step.log_prob.any() and not gradient.any()
+    # Adding a noise of zero would change the sign of a zero.
+    zero = torch.zeros_like(x_t)
+    step = flow_sde_step(-zero, zero, *grid, noise_level=0, noise=zero + 1)
+    assert bits_equal(step.x_next, -zero)
 
 
 @pytest.mark.parametrize("index", STEPS)
@@ -102,8 +101,8 @@ def test_velocity_gradient(index):
     (actual,) = torch.autograd.grad(score.log_prob.sum(), v_t)
     (expected,) = torch.autograd.grad(log_prob.sum(), wide)
     rms = expected.square().mean().sqrt()
-    scale = max(1, 0.2 / std[0].item())
-    assert_tier((actual.double() / rms).float(), expected / rms, "elementwise", scale)
+    actual = (actual.double() / rms).float()
+    assert_tier(actual, expected / rms, "elementwise", judgment="gradient_accuracy")
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -129,7 +128,12 @@ def test_all_dimensions():
 @pytest.mark.parametrize("device", DEVICES)
 def test_timesteps(device):
     expected = torch.arange(NUM_STEPS, -1, -1, dtype=torch.float64, device=device) / NUM_STEPS
-    assert_tier(get_timesteps(NUM_STEPS, device), expected, "elementwise")
+    torch.set_default_dtype(torch.float64)
+    try:
+        timesteps = get_timesteps(NUM_STEPS, device)
+    finally:
+        torch.set_default_dtype(torch.float32)
+    assert_tier(timesteps, expected, "elementwise")
 
 
 @pytest.fixture(scope="module")
@@ -154,27 +158,29 @@ def test_rlinf(device, rlinf):
     score with the gradient. Each sample takes the deterministic step at the other nine."""
     x_t, weight, _, (timesteps, sde_steps, mask) = make_inputs(list(STEPS), device)
 
-    def predict(latent, time):
+    def velocity_fn(latent, time):
         return torch.tanh(latent * weight + time[:, None, None])
 
     torch.manual_seed(0)
-    final, states, log_probs = rlinf["sample_with_one_sde_step"](
-        x_t, predict, timesteps, NOISE_LEVEL, sde_steps
+    final, states, logprobs = rlinf["sample_with_one_sde_step"](
+        x_t, velocity_fn, timesteps, NOISE_LEVEL, sde_steps
     )
     torch.manual_seed(0)
     latent = x_t
     for index in STEPS:
         indices = torch.full_like(sde_steps, index)
-        arguments = latent, predict(latent, timesteps[indices]), timesteps, indices, mask
+        arguments = latent, velocity_fn(latent, timesteps[indices]), timesteps, indices, mask
         noise = torch.randn_like(latent)
-        sde, ode = (flow_sde_step(*arguments, noise_level=s, noise=noise) for s in (NOISE_LEVEL, 0))
+        step, ode = (
+            flow_sde_step(*arguments, noise_level=s, noise=noise) for s in (NOISE_LEVEL, 0)
+        )
         assert bits_equal(latent[index], states[index, 0])
-        assert bits_equal(sde.x_next[index], states[index, 1])
-        assert bits_equal(sde.log_prob[index], log_probs[index][:, mask])
-        latent = torch.where((sde_steps == index)[:, None, None], sde.x_next, ode.x_next)
+        assert bits_equal(step.x_next[index], states[index, 1])
+        assert bits_equal(step.log_prob[index], logprobs[index][:, mask])
+        latent = torch.where((sde_steps == index)[:, None, None], step.x_next, ode.x_next)
     assert bits_equal(latent, final)
 
-    velocity = predict(states[:, 0], timesteps[sde_steps]).requires_grad_()
+    velocity = velocity_fn(states[:, 0], timesteps[sde_steps]).requires_grad_()
     arguments = states[:, 0], velocity, timesteps, sde_steps, mask
     actual = flow_sde_step(*arguments, noise_level=NOISE_LEVEL, x_next=states[:, 1]).log_prob
     expected = rlinf["score_sde_step"](
