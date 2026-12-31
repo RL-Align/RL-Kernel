@@ -4,6 +4,10 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -118,3 +122,86 @@ def test_load_optional_module_reraises_plain_import_error(monkeypatch):
     monkeypatch.setattr(topology, "importlib", SimpleNamespace(import_module=fake_import))
     with pytest.raises(ImportError, match="broken_symbol"):
         topology._load_optional_module("architecture_fingerprint")
+
+
+class _SlotRequiringSlotRecord:
+    def __init__(self, slot, layer, visit, caches, index_source, dense, gate=None):
+        self.slot = slot
+
+
+def test_records_for_row03_converts_compatible_slot_record(monkeypatch):
+    config = fixture_config(format="bf16")
+    golden = topology.compat_build_slot_records(config)
+    monkeypatch.setattr(
+        topology,
+        "_arch_fp",
+        SimpleNamespace(SlotRecord=_Row03SlotRecord),
+    )
+    converted = topology._records_for_row03(golden)
+    assert len(converted) == len(golden)
+    assert all(isinstance(r, _Row03SlotRecord) for r in converted)
+    assert tuple(converted) == tuple(_row03_records(config))
+
+
+def test_records_for_row03_rejects_incompatible_slot_record_signature(monkeypatch):
+    config = fixture_config(format="bf16")
+    golden = topology.compat_build_slot_records(config)
+    monkeypatch.setattr(
+        topology,
+        "_arch_fp",
+        SimpleNamespace(SlotRecord=_SlotRequiringSlotRecord),
+    )
+    with pytest.raises(
+        FixtureError,
+        match="incompatible row03 SlotRecord signature",
+    ):
+        topology._records_for_row03(golden)
+
+
+def test_optional_architecture_fingerprint_import_is_deferred():
+    root = Path(__file__).resolve().parents[3]
+    code = """
+import importlib.abc
+import importlib.util
+import sys
+
+class FakeLoader(importlib.abc.Loader):
+    def create_module(self, spec):
+        return None
+    def exec_module(self, module):
+        from rl_engine.models.glm_loop.topology import (
+            HAS_ARCHITECTURE_FINGERPRINT,
+            _records_for_row03,
+            active_slot_record_source,
+            build_slot_records,
+        )
+        import rl_engine.models.glm_loop.fixture  # model-layer alias
+        module.loaded = True
+
+class FakeFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "rl_engine.models.glm_loop.architecture_fingerprint":
+            return importlib.util.spec_from_loader(fullname, FakeLoader())
+        return None
+
+sys.meta_path.insert(0, FakeFinder())
+import rl_engine.models.glm_loop.fixture as fixture
+assert fixture.HAS_ARCHITECTURE_FINGERPRINT is True
+config = fixture.fixture_config(format="bf16", tiny=True)
+# Compat path since the fake row03 module has no build_slot_records.
+assert fixture.build_slot_records(config)
+from rl_engine.models.glm_loop import topology
+arch_fp = topology._get_arch_fp()
+assert arch_fp is not None and arch_fp.loaded is True
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(root) + os.pathsep + env.get("PYTHONPATH", "")
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

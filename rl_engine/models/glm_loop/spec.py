@@ -293,7 +293,7 @@ def fixture_config(
             "quant_method": "mxfp8",
             "fmt": "e4m3",
             "scale_fmt": "ue8m0",
-            "weight_block_size": [1, 32],
+            "weight_block_size": [1, MX_BLOCK],
             "activation_scheme": "dynamic",
             "modules_to_not_convert": _modules_to_not_convert_from_text(tc),
         }
@@ -786,24 +786,14 @@ def expand_modules_to_not_convert(config: Mapping[str, Any], *, format: str = "m
         if not isinstance(entry, str) or not entry:
             raise FixtureError(f"invalid modules_to_not_convert entry {entry!r}")
         resolved = resolve_gate_alias(entry)
-        if resolved not in all_weight_names and resolved not in unquantized:
-            # Allow module prefixes that match exactly one or more weight/bias names.
-            candidates = {
-                name
-                for name in all_weight_names
-                if name == resolved or name == f"{resolved}.weight" or name == f"{resolved}.bias"
-            }
-            if not candidates:
-                raise FixtureError(
-                    f"modules_to_not_convert entry matches no fixture tensor: {entry!r}"
-                )
+        # Allow module prefixes that match exactly one or more weight/bias names.
         matched = {
             name
             for name in all_weight_names
             if name == resolved or name == f"{resolved}.weight" or name == f"{resolved}.bias"
         }
         if not matched:
-            raise FixtureError(f"modules_to_not_convert entry matches no tensor: {entry!r}")
+            raise FixtureError(f"modules_to_not_convert entry matches no fixture tensor: {entry!r}")
         resolved_entries.append(resolved)
         expanded.update(matched)
     missing = sorted(unquantized - expanded)

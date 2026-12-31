@@ -10,6 +10,8 @@ architecture identity; fixture generation and validation live under
 from __future__ import annotations
 
 import importlib
+import importlib.util
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -409,14 +411,37 @@ def _load_optional_module(name: str) -> Any | None:
         raise
 
 
-_arch_fp = _load_optional_module("architecture_fingerprint")
-HAS_ARCHITECTURE_FINGERPRINT = _arch_fp is not None
+_ARCH_FP_UNSET = object()
+_arch_fp: Any = _ARCH_FP_UNSET
+
+
+def _optional_module_available(name: str) -> bool:
+    """Check optional module presence without importing it at module import time."""
+    full_name = f"rl_engine.models.glm_loop.{name}"
+    if full_name in sys.modules:
+        return sys.modules[full_name] is not None
+    try:
+        return importlib.util.find_spec(full_name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _get_arch_fp() -> Any | None:
+    """Lazily resolve the optional row 03 module after topology is initialized."""
+    global _arch_fp
+    if _arch_fp is _ARCH_FP_UNSET:
+        _arch_fp = _load_optional_module("architecture_fingerprint")
+    return _arch_fp
+
+
+HAS_ARCHITECTURE_FINGERPRINT = _optional_module_available("architecture_fingerprint")
 
 
 def build_slot_records(config: Mapping[str, Any]) -> tuple[SlotRecord, ...]:
     """Use row 03 ``build_slot_records`` when importable, else the compat mirror."""
-    if _arch_fp is not None and hasattr(_arch_fp, "build_slot_records"):
-        raw = list(_arch_fp.build_slot_records(dict(config)))
+    arch_fp = _get_arch_fp()
+    if arch_fp is not None and hasattr(arch_fp, "build_slot_records"):
+        raw = list(arch_fp.build_slot_records(dict(config)))
         for idx, record in enumerate(raw):
             _check_row03_slot_order(record, idx, config)
         normalized = _normalize_records(raw)
@@ -426,15 +451,17 @@ def build_slot_records(config: Mapping[str, Any]) -> tuple[SlotRecord, ...]:
 
 
 def active_slot_record_source() -> str:
-    if _arch_fp is not None and hasattr(_arch_fp, "build_slot_records"):
+    arch_fp = _get_arch_fp()
+    if arch_fp is not None and hasattr(arch_fp, "build_slot_records"):
         return "row03_architecture_fingerprint"
     return "fixture_compat"
 
 
 def _records_for_row03(records: Sequence[SlotRecord]) -> Sequence[Any]:
-    if _arch_fp is None:
+    arch_fp = _get_arch_fp()
+    if arch_fp is None:
         return records
-    slot_cls = getattr(_arch_fp, "SlotRecord", None)
+    slot_cls = getattr(arch_fp, "SlotRecord", None)
     if slot_cls is None:
         return records
     converted = []
@@ -453,6 +480,8 @@ def _records_for_row03(records: Sequence[SlotRecord]) -> Sequence[Any]:
                     gate=r.gate,
                 )
             )
-        except TypeError:
-            return records
+        except TypeError as exc:
+            raise FixtureError(
+                f"incompatible row03 SlotRecord signature for {slot_cls!r}: {exc}"
+            ) from exc
     return converted

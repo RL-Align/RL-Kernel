@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from rl_engine.models.glm_loop import fixture
+from rl_engine.models.glm_loop import fixture, spec as glm_spec
 
 ROOT = Path(__file__).resolve().parents[3]
 GOLDEN_MANIFEST = ROOT / "rl_engine" / "models" / "glm_loop" / "fixture_manifest.json"
@@ -394,3 +394,33 @@ def test_model_package_aliases_share_canonical_validation_modules():
         assert model_module is canonical
     entrypoint = importlib.import_module("rl_engine.entrypoints.glm54_fixture")
     assert callable(entrypoint.main)
+
+
+def test_mxfp8_weight_block_size_tracks_mx_block(monkeypatch):
+    monkeypatch.setattr(glm_spec, "MX_BLOCK", 64)
+    cfg = glm_spec.fixture_config(format="mxfp8", tiny=True)
+    assert cfg["quantization_config"]["weight_block_size"] == [1, 64]
+    schema = glm_spec.tensor_schema(cfg, "mxfp8")
+    # layers.0.mlp.gate_proj has K=64: ceil(64/64) == 1 (would be 2 for block 32).
+    weight = "model.language_model.layers.0.mlp.gate_proj.weight"
+    assert schema[f"{weight}_scale_inv"].shape == (schema[weight].shape[0], 1)
+
+
+def test_expand_modules_to_not_convert_matches_and_rejects_unmatched(monkeypatch):
+    cfg = fixture.fixture_config(format="mxfp8", tiny=True)
+    expanded = fixture.expand_modules_to_not_convert(cfg)
+    assert "model.language_model.loop_region_gate_1_0.weight" in expanded
+    assert "model.language_model.loop_region_gate_1_0.bias" in expanded
+    bad = json.loads(json.dumps(cfg))
+    bad["quantization_config"]["modules_to_not_convert"].append(
+        "model.language_model.does_not_exist"
+    )
+    # Bypass frozen-config equality check to exercise the per-entry lookup.
+    monkeypatch.setattr(
+        glm_spec, "validate_fixture_config", lambda config, *, format=None: format or "mxfp8"
+    )
+    with pytest.raises(
+        fixture.FixtureError,
+        match="modules_to_not_convert entry matches no fixture tensor",
+    ):
+        fixture.expand_modules_to_not_convert(bad)
