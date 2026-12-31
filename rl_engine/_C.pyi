@@ -1173,13 +1173,6 @@ def k31_fixture_synth_mxfp4(
     col_offset: int,
 ) -> list[torch.Tensor]: ...
 def k31_fixture_checksum_u64(input: torch.Tensor, seed: int) -> torch.Tensor: ...
-def k31_det_fixed_order_reduce(
-    partials: torch.Tensor,
-    rank_order: torch.Tensor | None = None,
-    schedule_mode: int = 0,
-) -> torch.Tensor: ...
-def k31_pack_unpack_reorder(src: torch.Tensor, row_map: torch.Tensor) -> torch.Tensor: ...
-def k31_parallel_schedule_diff(a: torch.Tensor, b: torch.Tensor) -> list[torch.Tensor]: ...
 def k31_rank_slice_provenance_hash(
     tensor: torch.Tensor,
     salt: int = 0,
@@ -1207,24 +1200,6 @@ def k31_dsa_sparse_bwd(
     dy: torch.Tensor,
     scale: float,
     gate: torch.Tensor | None = None,
-) -> list[torch.Tensor]: ...
-def k31_lora_pack_expert_slice(
-    lora_a: torch.Tensor,
-    lora_b: torch.Tensor,
-    expert_ids: torch.Tensor,
-    seed: int,
-) -> list[torch.Tensor]: ...
-def k31_lora_unpack_verify_expert_slice(
-    packed_in: torch.Tensor,
-    expected_digests: torch.Tensor,
-    expert_ids: torch.Tensor,
-    dst_a: torch.Tensor,
-    dst_b: torch.Tensor,
-    seed: int,
-) -> list[torch.Tensor]: ...
-def k31_lora_delta_diff_stats(
-    train_out: torch.Tensor,
-    rollout_out: torch.Tensor,
 ) -> list[torch.Tensor]: ...
 def k31_cp_zigzag_index_map(
     cu_seqlens: torch.Tensor,

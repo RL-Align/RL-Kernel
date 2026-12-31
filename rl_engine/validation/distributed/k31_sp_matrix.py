@@ -91,8 +91,8 @@ SP_REDUCTION_ORDER: dict[str, str] = {
 
 #: ``nccl`` = ``torch.distributed.reduce_scatter_tensor`` on the TP group, the call behind
 #: Megatron-Core's ``reduce_scatter_to_sequence_parallel_region``. ``fp32_tree_975`` = #975's
-#: ``k31_det_fixed_order_reduce`` (FIXED_TREE) on the gathered partials: one FP32 tree, one
-#: rounding. ``rotated_tree`` = the fixed tree starting at the receiving rank (ring-like order).
+#: fixed tree on the gathered partials: one FP32 tree, one rounding (:func:`fp32_tree`).
+#: ``rotated_tree`` = the fixed tree starting at the receiving rank (ring-like order).
 RS_IMPLS = ("fixed_tree", "rotated_tree", "nccl", "fp32_tree_975")
 RESIDUAL_MODES = ("after_reduce", "fused_into_reduce")
 NORM_MODES = ("strict_rows", "split_by_sp")
@@ -280,6 +280,15 @@ SP_PRIOR_ART_CASES: tuple[SPCase, ...] = (
 ALL_SP_CASES = {c.name: c for c in (STRICT_SP_CASE,) + SP_NEGATIVE_CONTROLS + SP_PRIOR_ART_CASES}
 
 
+def fp32_tree(parts: list[torch.Tensor]) -> torch.Tensor:
+    """Pairwise FP32 tree over the partials in rank order, rounded once to their dtype."""
+    cur = [p.float() for p in parts]
+    while len(cur) > 1:
+        pairs = [a + b for a, b in zip(cur[::2], cur[1::2], strict=False)]
+        cur = pairs + cur[len(pairs) * 2 :]
+    return cur[0].to(parts[0].dtype)
+
+
 @dataclass
 class SPContext(tpm.TPContext):
     """Item 31 TP context plus sequence parallelism.
@@ -387,14 +396,7 @@ class SPContext(tpm.TPContext):
                 r = self.tp_rank
                 out = tpm.software_fixed_tree(parts[r:] + parts[:r])
             else:  # fp32_tree_975
-                from rl_engine.validation.ablation.k31_parallel_batch import (
-                    SCHEDULE_FIXED_TREE,
-                    det_fixed_order_reduce,
-                )
-
-                out = det_fixed_order_reduce(
-                    torch.stack(parts).contiguous(), None, SCHEDULE_FIXED_TREE
-                )
+                out = fp32_tree(parts)
         if self.sp_case.fault_row and call == FAULT_RS_CALL and self.tp_rank == n - 1:
             out = out.clone()
             out.view(torch.int16)[FAULT_LOCAL_ROW, 0] ^= 1
