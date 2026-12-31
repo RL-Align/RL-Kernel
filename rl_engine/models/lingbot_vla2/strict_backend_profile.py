@@ -98,7 +98,7 @@ def check_run(
     """Reject a state that is not approved or not what was requested, and a missing readback.
 
     One readback of each operator is enough, so a call that the provider leaves out goes unnoticed.
-    A run of a part of the model, or without the value head, names its ``operators``.
+    A run of a part of the model names its ``operators``.
     """
     missing = set(operators)
     if unknown := missing - OPERATORS.keys():

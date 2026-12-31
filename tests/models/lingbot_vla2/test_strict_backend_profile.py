@@ -28,13 +28,8 @@ CALLS = [
         "token_linear",
         "bfloat16",
         # Vision tower and mergers.
-        *(
-            (3 * 2 * 16 * 16, VISION),
-            (VISION, VISION),
-            (VISION, 3 * VISION),
-            (VISION, 4096),
-            (4096, VISION),
-        ),
+        (3 * 2 * 16 * 16, VISION),
+        *((VISION, VISION), (VISION, 3 * VISION), (VISION, 4096), (4096, VISION)),
         *((MERGED, MERGED), (MERGED, PREFIX)),
         # Queries of the prefix model, then its layers and those of the action expert, with Q, K
         # and V apart or in one matrix.
@@ -128,15 +123,19 @@ OTHER_STATES = {
 }
 
 
-@pytest.mark.parametrize("name, value", OTHER_STATES.items())
-def test_actual_state(profile, name, value):
+@pytest.mark.parametrize(
+    "operator, name, value",
+    # The last one is approved, but the call asked for the other approved value.
+    [("routed_experts", *state) for state in OTHER_STATES.items()] + [("swiglu", "chunk_size", 16)],
+)
+def test_actual_state(profile, operator, name, value):
     """What ran has to be what was requested, in every call."""
-    readbacks = make_changed_readbacks(profile, "routed_experts", actual={name: value})
+    readbacks = make_changed_readbacks(profile, operator, actual={name: value})
     changed = next(readback for readback in readbacks if readback.requested != readback.actual)
     with pytest.raises(ValueError) as error:
         check_run(profile, readbacks)
     requested = getattr(changed.requested, name)
-    assert str(error.value) == f"routed_experts.{name}: {value!r} ran, {requested!r} requested"
+    assert str(error.value) == f"{operator}.{name}: {value!r} ran, {requested!r} requested"
 
 
 @pytest.mark.parametrize("name, value", OTHER_STATES.items())
@@ -146,13 +145,6 @@ def test_requested_state(profile, name, value):
     with pytest.raises(ValueError) as error:
         check_run(profile, readbacks)
     assert str(error.value).startswith(f"routed_experts.{name}: {value!r} requested, ")
-
-
-def test_approved_setting(profile):
-    """Two approved chunk sizes are still two settings, so a call cannot mix them."""
-    readbacks = make_changed_readbacks(profile, "swiglu", actual={"chunk_size": 16})
-    with pytest.raises(ValueError, match="^swiglu.chunk_size: 16 ran, 1 requested$"):
-        check_run(profile, readbacks)
 
 
 @pytest.mark.parametrize("kernel", [None, ""])
@@ -224,11 +216,12 @@ def test_profile_mismatch(profile, name, value):
 
 
 @pytest.mark.parametrize("side", [0, 1], ids=["rollout", "trainer"])
-def test_other_record(profile, side):
+def test_other_platform(profile, side):
     """A record of the other platform is rejected, although both runs are strict."""
+    other = {"lingbot-cuda": "lingbot-rocm", "lingbot-rocm": "lingbot-cuda"}[profile.profile_id]
     runs = [make_run(profile), make_run(profile)]
-    runs[side] = replace(runs[side], record=SimpleNamespace(profile_id="other"))
-    message = f"^the record names profile 'other', the run '{profile.profile_id}'$"
+    runs[side] = replace(runs[side], record=SimpleNamespace(profile_id=other))
+    message = f"^the record names profile '{other}', the run '{profile.profile_id}'$"
     with pytest.raises(ValueError, match=message):
         compare_runs(*runs, compare=pytest.fail)
 
@@ -239,10 +232,10 @@ def test_comparison(profile):
     trainer = make_run(profile, chunk_size=16, prefix_cache=False)
     records = [rollout.record, trainer.record]
     assert compare_runs(rollout, trainer, lambda *arguments: list(arguments)) == records
-    # A trainer without the value head names its operators.
-    operators = OPERATORS.keys() - {"value_pool"}
-    policy = make_run(profile, operators=operators)
-    with pytest.raises(ValueError, match=r"^no readback of \['value_pool'\]$"):
-        compare_runs(rollout, policy, compare=pytest.fail)
-    policy = replace(policy, operators=operators)
-    assert compare_runs(rollout, policy, lambda *_: "difference") == "difference"
+    # A trainer that ends at the velocity names its operators.
+    operators = OPERATORS.keys() - {"flow_sde_step"}
+    partial = make_run(profile, operators=operators)
+    with pytest.raises(ValueError, match=r"^no readback of \['flow_sde_step'\]$"):
+        compare_runs(rollout, partial, compare=pytest.fail)
+    partial = replace(partial, operators=operators)
+    assert compare_runs(rollout, partial, lambda *_: "difference") == "difference"
