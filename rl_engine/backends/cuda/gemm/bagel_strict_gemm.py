@@ -4,6 +4,7 @@
 """Shared deterministic GEMM profiles for BAGEL projections on CUDA SM80+."""
 
 import os
+from contextlib import nullcontext
 from functools import lru_cache
 from threading import Lock
 
@@ -122,6 +123,10 @@ if _TRITON_AVAILABLE:
 
 
 def _triton_bf16_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    if a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16:
+        raise TypeError("BAGEL Triton GEMM requires two BF16 operands")
+    if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0] or a.device != b.device:
+        raise ValueError("BAGEL Triton GEMM requires [M, K] and [K, N] on the same device")
     m_size, k_size = a.shape
     n_size = b.shape[1]
     out = a.new_empty((m_size, n_size))
@@ -212,9 +217,11 @@ def bagel_gemm_backend(device: torch.device | None = None) -> str:
     shared, requested = _backend_pins(
         os.getenv(_SHARED_BACKEND_ENV, "auto"), os.getenv(_BAGEL_BACKEND_ENV, "")
     )
+    cc_major = torch.cuda.get_device_capability(device)[0]
+    if cc_major < 8:
+        raise RuntimeError("BAGEL GEMM requires SM80+")
     if requested == _TRITON_BACKEND:
         return _TRITON_BACKEND
-    cc_major = torch.cuda.get_device_capability(device)[0]
     if cc_major != 9:
         if requested == "auto":
             return _TRITON_BACKEND
@@ -257,10 +264,11 @@ def _configure_reductions(matmul, *, first_use: bool) -> None:
         matmul.allow_bf16_reduced_precision_reduction_split_k is False
         and getattr(matmul, "allow_bf16_reduced_precision_reduction", None) is False
         and getattr(matmul, "allow_fp16_reduced_precision_reduction", None) is False
-        and getattr(matmul, "allow_fp16_reduced_precision_reduction_split_k", None) is False
+        and getattr(matmul, "allow_fp16_reduced_precision_reduction_split_k", False) is False
     ):
         return
     try:
+        # A scalar False disables reduced precision but permits Split-K.
         matmul.allow_bf16_reduced_precision_reduction = (False, False)
         matmul.allow_fp16_reduced_precision_reduction = (False, False)
     except (AttributeError, TypeError, RuntimeError) as exc:
@@ -268,8 +276,13 @@ def _configure_reductions(matmul, *, first_use: bool) -> None:
     assert_split_k_disabled()
 
 
-def configure_strict_backend(backend: str, *, required_symbols: tuple[str, ...] = ()) -> None:
-    """Initialize once per process, active CUDA device and strict profile."""
+def configure_strict_backend(
+    backend: str,
+    *,
+    device: torch.device | None = None,
+    required_symbols: tuple[str, ...] = (),
+) -> None:
+    """Initialize once per process, target CUDA device and strict profile."""
     if backend == _TRITON_BACKEND:
         if not _TRITON_AVAILABLE:
             raise RuntimeError("BAGEL triton backend requires triton")
@@ -283,8 +296,9 @@ def configure_strict_backend(backend: str, *, required_symbols: tuple[str, ...] 
         if not hasattr(matmul, "allow_bf16_reduced_precision_reduction_split_k"):
             raise RuntimeError(_CUBLASLT_UNSUPPORTED)
 
-    key = (os.getpid(), torch.cuda.current_device(), backend)
-    with _SETUP_LOCK:
+    target = torch.cuda.device(device) if device is not None else nullcontext()
+    with target, _SETUP_LOCK:
+        key = (os.getpid(), torch.cuda.current_device(), backend)
         first_use = key not in _INITIALIZED
         if first_use:
             # Complete det_gemm's lazy scalar setup before applying strict flags.
