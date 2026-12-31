@@ -388,14 +388,6 @@ void reduce_rows_fp32_tile_tree_cuda(
   torch::Tensor output,
   int64_t tile_rows);
 
-// Kimi-K3.1 Miles mode switch & independent selected-logp audit (RFC #924 item 42)
-std::vector<torch::Tensor> k31_miles_independent_selected_logp(
-    torch::Tensor logits,
-    torch::Tensor token_ids);
-torch::Tensor k31_miles_logp_audit_compare(
-    torch::Tensor trainer_logp,
-    torch::Tensor rollout_logp,
-    c10::optional<torch::Tensor> active_mask);
 // Kimi-K3.1 Miles weight-sync audit (RFC #924 item 41)
 torch::Tensor k31_miles_adapter_shard_audit(
     torch::Tensor cur_shard,
@@ -1723,18 +1715,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &deterministic_attention_backward,
         "Deterministic standard softmax attention backward (dQ, dK, dV)");
 #if !defined(USE_ROCM)
-    // Kimi-K3.1 Miles mode switch & independent selected-logp audit (RFC #924 item 42)
-    m.def(
-        "k31_miles_independent_selected_logp",
-        &k31_miles_independent_selected_logp,
-        "Kimi-K3.1 batch-invariant single-pass selected-token logp recompute CUDA");
-    m.def(
-        "k31_miles_logp_audit_compare",
-        &k31_miles_logp_audit_compare,
-        "Kimi-K3.1 trainer-vs-rollout independent selected-logp drift audit CUDA",
-        py::arg("trainer_logp"),
-        py::arg("rollout_logp"),
-        py::arg("active_mask") = py::none());
     // Kimi-K3.1 Miles weight-sync audit (RFC #924 item 41)
     m.def(
         "k31_miles_adapter_shard_audit",

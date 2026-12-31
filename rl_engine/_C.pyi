@@ -1092,15 +1092,6 @@ def k31_mxfp4_epilogue(
     requant: bool = False,
     out_nonfinite_flag: torch.Tensor | None = None,
 ) -> torch.Tensor | list[torch.Tensor]: ...
-def k31_miles_independent_selected_logp(
-    logits: torch.Tensor,
-    token_ids: torch.Tensor,
-) -> list[torch.Tensor]: ...
-def k31_miles_logp_audit_compare(
-    trainer_logp: torch.Tensor,
-    rollout_logp: torch.Tensor,
-    active_mask: torch.Tensor | None = None,
-) -> torch.Tensor: ...
 def k31_miles_adapter_shard_audit(
     cur_shard: torch.Tensor,
     prev_shard: torch.Tensor | None = None,

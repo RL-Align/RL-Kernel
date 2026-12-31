@@ -248,7 +248,6 @@ def get_extensions():
             # CUDA IPC and the fixed-tree collective implementation are not
             # part of the ROCm extension.
             cuda_sources.append("csrc/cuda/collectives/deterministic_collective.cu")
-            cuda_sources.append("csrc/cuda/integration/k31_miles_mode_switch.cu")
             cuda_sources.append("csrc/cuda/integration/k31_miles_weight_sync_audit.cu")
             cuda_sources.append("csrc/cuda/distributed/k31_distributed_ownership_trace.cu")
             cuda_sources.append("csrc/cuda/distributed/k31_cp_dsa_indices.cu")

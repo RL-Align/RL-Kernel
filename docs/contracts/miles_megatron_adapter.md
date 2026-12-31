@@ -60,8 +60,6 @@ raises.
 The selected logprob is recomputed from the trainer's own logits on every forward through one
 of the two bound paths. It is never copied from the rollout. (The recipes' `--use-rollout-logprobs` only replaces the *old* logprob
 of the importance ratio, and Miles still computes the current-policy logprob in the trainer.)
-#980's `k31_miles_independent_selected_logp` kernel reduces over one vocab shard only, so it
-cannot serve the TP trainer seam. Its comparator stays available for trainer-vs-rollout audits.
 
 Generic seams (TE `RMSNorm`, the logprob paths above) act only after a Kimi-K3/K3.1 model module has
 been imported in the process. Any other model keeps Miles' native path even with the variables
