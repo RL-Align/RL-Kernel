@@ -24,11 +24,15 @@ sync-free.  CP attention ``(out, lse)`` merging delegates to the canonical
 
 from __future__ import annotations
 
+import functools
 import socket
 import threading
 import time
-from collections.abc import Iterable, Sequence
+import weakref
+from collections import deque
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from types import ModuleType, TracebackType
 from typing import Any, Literal
 
@@ -59,6 +63,58 @@ _REDUCTION_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _INT_SUM_DTYPES = (torch.int32, torch.int64)
 _ORDER_FREE_OPS = ("max", "min", "int_sum")
 _SIGNATURE_POLICIES = ("always", "first_call", "off")
+
+
+_P2P_WIRE_TAG_BASE = 1 << 30
+
+
+class _GroupInitState:
+    """Per-process-group initiation ordering state."""
+
+    def __init__(self) -> None:
+        # Reentrant so a caller that already owns the per-group ordering lock
+        # (e.g. nesting another same-group collective entrypoint on one thread)
+        # does not deadlock; different threads still serialize completely.
+        self.init_lock = threading.RLock()
+        self.next_seq = 1
+
+
+_GROUP_INIT_STATES_GUARD = threading.Lock()
+_GROUP_INIT_STATES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_GROUP_INIT_STATES_STRONG: dict[int, tuple[Any, _GroupInitState]] = {}
+
+
+def _group_init_state(group: Any) -> _GroupInitState:
+    with _GROUP_INIT_STATES_GUARD:
+        try:
+            state = _GROUP_INIT_STATES.get(group)
+        except TypeError:
+            key = id(group)
+            entry = _GROUP_INIT_STATES_STRONG.get(key)
+            if entry is None or entry[0] is not group:
+                state = _GroupInitState()
+                _GROUP_INIT_STATES_STRONG[key] = (group, state)
+            else:
+                state = entry[1]
+            return state
+        if state is None:
+            state = _GroupInitState()
+            _GROUP_INIT_STATES[group] = state
+        return state
+
+
+def _serialized_on_group(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Serialize a same-process-group collective entrypoint on init_lock."""
+
+    @functools.wraps(method)
+    def _wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if int(getattr(self, "world_size", 1)) <= 1:
+            return method(self, *args, **kwargs)
+        group = self.group if hasattr(self, "group") else self._group
+        with _group_init_state(group).init_lock:
+            return method(self, *args, **kwargs)
+
+    return _wrapper
 
 
 def _npu_available() -> bool:
@@ -658,6 +714,7 @@ class AscendDeterministicCollective:
             self._npu_staging = staging
         return True
 
+    @_serialized_on_group
     def _exchange_and_validate_meta(self, init_exc: BaseException | None = None) -> None:
         if self.world_size == 1:
             if init_exc is not None:
@@ -818,6 +875,7 @@ class AscendDeterministicCollective:
         """Return a pre-bound direct-output view, or ``None`` for an uncaptured shape."""
         return self._direct_staging_views.get((tuple(int(dim) for dim in shape), dtype))
 
+    @_serialized_on_group
     def all_reduce(
         self,
         input: torch.Tensor,
@@ -954,6 +1012,7 @@ class AscendDeterministicCollective:
             )
         return out
 
+    @_serialized_on_group
     def reduce_scatter(
         self,
         input: torch.Tensor,
@@ -1106,6 +1165,7 @@ class AscendDeterministicCollective:
             )
         return out
 
+    @_serialized_on_group
     def reduce_scatter_many(
         self,
         inputs: tuple[torch.Tensor, ...] | list[torch.Tensor],
@@ -1205,6 +1265,7 @@ class AscendDeterministicCollective:
                 for idx, value in enumerate(safe_inputs)
             )
 
+    @_serialized_on_group
     def all_gather(
         self,
         input: torch.Tensor,
@@ -1308,6 +1369,7 @@ class AscendDeterministicCollective:
             )
         return out
 
+    @_serialized_on_group
     def all_gather_many(
         self,
         inputs: tuple[torch.Tensor, ...] | list[torch.Tensor],
@@ -1384,6 +1446,7 @@ class AscendDeterministicCollective:
                 for idx, value in enumerate(safe_inputs)
             )
 
+    @_serialized_on_group
     def all_reduce_order_free(
         self,
         input: torch.Tensor,
@@ -1520,6 +1583,7 @@ class AscendDeterministicCollective:
             )
         return out
 
+    @_serialized_on_group
     def merge_cp_attention_partials(
         self,
         local_out: torch.Tensor,
@@ -1958,10 +2022,2340 @@ class AscendDeterministicCollective:
             pass
 
 
+# ========================================================================== #
+# Task 25: HCCL EP Transport Bindings (Send/Recv, All-to-All, Async Events)
+# ========================================================================== #
+
+
+class EPTransportError(RuntimeError):
+    """Base fail-closed error for HCCL EP transport bindings."""
+
+
+class EPTransportCapacityError(EPTransportError):
+    """Raised when buffer pool, staging workspace, or in-flight op limits are exceeded."""
+
+
+class EPTransportUnfinishedAccessError(EPTransportError):
+    """Raised when accessing async receive output before completion."""
+
+
+class EPTransportBufferInUseError(EPTransportError):
+    """Raised on premature buffer reuse, release, or aliasing with an in-flight transfer."""
+
+
+class EPTransportMismatchError(EPTransportError):
+    """Raised on cross-rank count-matrix, mode, dtype, shape, tag, or strict mismatch."""
+
+
+_EP_ERROR_CLASS_MAP: dict[str, type[EPTransportError]] = {
+    "EPTransportError": EPTransportError,
+    "EPTransportCapacityError": EPTransportCapacityError,
+    "EPTransportUnfinishedAccessError": EPTransportUnfinishedAccessError,
+    "EPTransportBufferInUseError": EPTransportBufferInUseError,
+    "EPTransportMismatchError": EPTransportMismatchError,
+}
+
+
+class EPTransportMode(str, Enum):
+    """Wire primitive mode for variable-count EP exchanges."""
+
+    ALL_TO_ALL = "all_to_all"
+    P2P = "p2p"
+
+
+class EPBufferLeaseState(str, Enum):
+    """Lifecycle states of an :class:`EPBufferLease`."""
+
+    FREE = "free"
+    IN_FLIGHT_SEND = "in_flight_send"
+    IN_FLIGHT_RECV = "in_flight_recv"
+    READY = "ready"
+    RELEASED = "released"
+
+
+def _require_pos_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise EPTransportError(f"{name} must be a positive integer; got {value!r}")
+    return int(value)
+
+
+def _ep_prefix_sums(counts: Sequence[int]) -> tuple[int, ...]:
+    offsets = [0]
+    acc = 0
+    for c in counts:
+        acc += int(c)
+        offsets.append(acc)
+    return tuple(offsets)
+
+
+def _spans_overlap(
+    a_dev: torch.device,
+    a_span: tuple[int, int],
+    b_dev: torch.device,
+    b_span: tuple[int, int],
+) -> bool:
+    if a_dev != b_dev:
+        return False
+    a_start, a_end = a_span
+    b_start, b_end = b_span
+    if a_start >= a_end or b_start >= b_end:
+        return False
+    return a_start < b_end and b_start < a_end
+
+
+class _CPUCompletionEvent:
+    """Lightweight completion marker mirroring device Event API on CPU/Gloo."""
+
+    def __init__(self) -> None:
+        self._recorded = False
+
+    def record(self, stream: Any = None) -> None:
+        del stream
+        self._recorded = True
+
+    def query(self) -> bool:
+        return self._recorded
+
+    def synchronize(self) -> None:
+        return None
+
+
+def _create_completion_event(device: torch.device) -> Any:
+    if device.type == "npu":
+        return torch.npu.Event(enable_timing=False)
+    if device.type == "cuda":
+        return torch.cuda.Event(enable_timing=False)
+    return _CPUCompletionEvent()
+
+
+def _current_device_stream(device: torch.device) -> Any:
+    if device.type == "npu":
+        return torch.npu.current_stream(device)
+    if device.type == "cuda":
+        return torch.cuda.current_stream(device)
+    return None
+
+
+def _device_stream_ctx(device: torch.device, stream: Any) -> Any:
+    if device.type == "npu":
+        return torch.npu.stream(stream)
+    if device.type == "cuda":
+        return torch.cuda.stream(stream)
+    raise EPTransportError(f"device stream context unsupported on {device}")
+
+
+@dataclass(frozen=True)
+class HCCLEPTransportConfig:
+    """Immutable configuration for :class:`HCCLEPTransport`."""
+
+    mode: EPTransportMode = EPTransportMode.ALL_TO_ALL
+    max_buffer_bytes: int | None = None
+    max_inflight_ops: int = 8
+    strict: bool = True
+    verify_counts: bool = True
+    use_dedicated_stream: bool = False
+    accounting_history_limit: int = 256
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.mode, EPTransportMode):
+            try:
+                object.__setattr__(self, "mode", EPTransportMode(self.mode))
+            except ValueError as exc:
+                raise EPTransportError(f"unsupported EPTransportMode: {self.mode!r}") from exc
+        if self.max_buffer_bytes is not None:
+            if (
+                isinstance(self.max_buffer_bytes, bool)
+                or not isinstance(self.max_buffer_bytes, int)
+                or self.max_buffer_bytes <= 0
+            ):
+                raise EPTransportCapacityError(
+                    "max_buffer_bytes must be a positive integer when provided; "
+                    f"got {self.max_buffer_bytes!r}"
+                )
+        if (
+            isinstance(self.max_inflight_ops, bool)
+            or not isinstance(self.max_inflight_ops, int)
+            or self.max_inflight_ops < 1
+        ):
+            raise EPTransportCapacityError(
+                f"max_inflight_ops must be an integer >= 1; got {self.max_inflight_ops!r}"
+            )
+        if not isinstance(self.strict, bool):
+            raise EPTransportError(f"strict must be a bool; got {self.strict!r}")
+        if not isinstance(self.verify_counts, bool):
+            raise EPTransportError(f"verify_counts must be a bool; got {self.verify_counts!r}")
+        if self.strict and not self.verify_counts:
+            raise EPTransportError(
+                "strict=True requires verify_counts=True so cross-rank counts are verified "
+                "atomically before every transfer"
+            )
+        if not isinstance(self.use_dedicated_stream, bool):
+            raise EPTransportError(
+                f"use_dedicated_stream must be a bool; got {self.use_dedicated_stream!r}"
+            )
+        _require_pos_int("accounting_history_limit", self.accounting_history_limit)
+
+
+class EPBufferLease:
+    """Tracked contiguous buffer lease preventing premature reuse or unfinished access."""
+
+    def __init__(
+        self,
+        lease_id: int,
+        storage: torch.Tensor,
+        *,
+        pool: EPBufferPool | None = None,
+    ) -> None:
+        if not isinstance(storage, torch.Tensor) or storage.dtype != torch.uint8:
+            raise EPTransportError("EPBufferLease storage must be a contiguous uint8 tensor")
+        if storage.dim() != 1 or not storage.is_contiguous():
+            raise EPTransportError("EPBufferLease storage must be 1D contiguous")
+        self.lease_id = int(lease_id)
+        self.capacity_bytes = int(storage.numel())
+        self.device = storage.device
+        self._storage: torch.Tensor | None = storage
+        self._pool = pool
+        self._state = EPBufferLeaseState.FREE
+        self._owner_transfer_id: int | None = None
+        self._active_view: torch.Tensor | None = None
+        self._inflight_send_count = 0
+        self._release_callbacks: list[Callable[[], None]] = []
+
+    @property
+    def state(self) -> EPBufferLeaseState:
+        return self._state
+
+    @property
+    def owner_transfer_id(self) -> int | None:
+        return self._owner_transfer_id
+
+    @property
+    def in_flight(self) -> bool:
+        return (
+            self._state
+            in (
+                EPBufferLeaseState.IN_FLIGHT_SEND,
+                EPBufferLeaseState.IN_FLIGHT_RECV,
+            )
+            or self._inflight_send_count > 0
+        )
+
+    def _pin_in_flight_send(self) -> None:
+        if self._state is EPBufferLeaseState.RELEASED or self._storage is None:
+            raise EPTransportBufferInUseError(
+                f"EPBufferLease {self.lease_id} has already been released"
+            )
+        self._inflight_send_count += 1
+
+    def _unpin_in_flight_send(self) -> None:
+        if self._inflight_send_count > 0:
+            self._inflight_send_count -= 1
+
+    def _register_release_callback(self, cb: Callable[[], None]) -> None:
+        self._release_callbacks.append(cb)
+
+    def byte_span(self) -> tuple[int, int]:
+        if self._storage is None or self.capacity_bytes == 0:
+            return (0, 0)
+        return _tensor_byte_span(self._storage)
+
+    def view_as(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        if self.in_flight:
+            raise EPTransportBufferInUseError(
+                f"EPBufferLease {self.lease_id} is currently {self._state.value} "
+                f"(transfer_id={self._owner_transfer_id})"
+            )
+        if self._state is EPBufferLeaseState.RELEASED or self._storage is None:
+            raise EPTransportBufferInUseError(
+                f"EPBufferLease {self.lease_id} has already been released"
+            )
+        elem_size = torch.empty((), dtype=dtype).element_size()
+        numel = 1
+        for dim in shape:
+            numel *= int(dim)
+        req_bytes = numel * elem_size
+        if req_bytes > self.capacity_bytes:
+            raise EPTransportCapacityError(
+                f"EPBufferLease {self.lease_id} capacity {self.capacity_bytes} bytes "
+                f"is smaller than required {req_bytes} bytes for shape {shape}, dtype {dtype}"
+            )
+        if req_bytes == 0:
+            return torch.empty(shape, dtype=dtype, device=self.device)
+        return self._storage[:req_bytes].view(dtype).reshape(shape)
+
+    @property
+    def tensor(self) -> torch.Tensor:
+        if self.in_flight:
+            raise EPTransportUnfinishedAccessError(
+                f"EPBufferLease {self.lease_id} is still {self._state.value}; "
+                "wait for transfer completion before reading"
+            )
+        if self._state is EPBufferLeaseState.RELEASED or self._storage is None:
+            raise EPTransportBufferInUseError(
+                f"EPBufferLease {self.lease_id} has already been released"
+            )
+        return self._active_view if self._active_view is not None else self._storage
+
+    def _bind_in_flight(
+        self,
+        state: EPBufferLeaseState,
+        transfer_id: int,
+        view: torch.Tensor,
+    ) -> None:
+        if self._state is not EPBufferLeaseState.FREE:
+            raise EPTransportBufferInUseError(
+                f"EPBufferLease {self.lease_id} must be FREE to start a transfer; "
+                f"got {self._state.value}"
+            )
+        self._state = state
+        self._owner_transfer_id = int(transfer_id)
+        self._active_view = view
+
+    def _mark_ready(self) -> None:
+        if self._state in (
+            EPBufferLeaseState.IN_FLIGHT_SEND,
+            EPBufferLeaseState.IN_FLIGHT_RECV,
+        ):
+            self._state = EPBufferLeaseState.READY
+
+    def release(self) -> None:
+        if self.in_flight:
+            raise EPTransportBufferInUseError(
+                f"cannot release EPBufferLease {self.lease_id} while in flight "
+                f"(state={self._state.value}, send_refs={self._inflight_send_count}, "
+                f"transfer_id={self._owner_transfer_id})"
+            )
+        if self._state is EPBufferLeaseState.RELEASED:
+            return
+        storage = self._storage
+        callbacks = list(self._release_callbacks)
+        self._release_callbacks.clear()
+        self._storage = None
+        self._active_view = None
+        self._owner_transfer_id = None
+        self._state = EPBufferLeaseState.RELEASED
+        for cb in callbacks:
+            cb()
+        if self._pool is not None:
+            self._pool._return_lease(self, storage)
+
+
+class EPBufferPool:
+    """Bounded reusable byte-buffer pool with strict lifetime and capacity guards."""
+
+    def __init__(self, device: torch.device | str, max_bytes: int) -> None:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+            raise EPTransportCapacityError(
+                f"EPBufferPool max_bytes must be a positive integer; got {max_bytes!r}"
+            )
+        self._device = torch.device(device)
+        self._max_bytes = int(max_bytes)
+        self._lock = threading.Lock()
+        self._next_lease_id = 1
+        self._active_leases: dict[int, EPBufferLease] = {}
+        self._free_blocks: list[torch.Tensor] = []
+        self._active_bytes = 0
+        self._cached_bytes = 0
+        self._peak_active_bytes = 0
+        self._reused_count = 0
+        self._allocated_count = 0
+
+    @property
+    def device(self) -> torch.device:
+        return self._device
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    @property
+    def active_bytes(self) -> int:
+        with self._lock:
+            return self._active_bytes
+
+    @property
+    def cached_bytes(self) -> int:
+        with self._lock:
+            return self._cached_bytes
+
+    @property
+    def peak_active_bytes(self) -> int:
+        with self._lock:
+            return self._peak_active_bytes
+
+    @property
+    def reused_count(self) -> int:
+        with self._lock:
+            return self._reused_count
+
+    @property
+    def allocated_count(self) -> int:
+        with self._lock:
+            return self._allocated_count
+
+    def acquire(self, nbytes: int) -> EPBufferLease:
+        if isinstance(nbytes, bool) or not isinstance(nbytes, int) or nbytes < 0:
+            raise EPTransportError(f"nbytes must be a non-negative integer; got {nbytes!r}")
+        with self._lock:
+            if nbytes == 0:
+                storage = torch.empty(0, dtype=torch.uint8, device=self._device)
+                lease = EPBufferLease(self._next_lease_id, storage, pool=self)
+                self._next_lease_id += 1
+                self._active_leases[lease.lease_id] = lease
+                return lease
+
+            if self._active_bytes + nbytes > self._max_bytes:
+                raise EPTransportCapacityError(
+                    f"EPBufferPool capacity exceeded: requested {nbytes} bytes with "
+                    f"{self._active_bytes} active bytes (max_bytes={self._max_bytes})"
+                )
+
+            best_idx: int | None = None
+            best_size: int | None = None
+            for idx, block in enumerate(self._free_blocks):
+                bsize = int(block.numel())
+                if bsize >= nbytes and self._active_bytes + bsize <= self._max_bytes:
+                    if best_size is None or bsize < best_size:
+                        best_idx = idx
+                        best_size = bsize
+
+            if best_idx is not None:
+                storage = self._free_blocks.pop(best_idx)
+                bsize = int(storage.numel())
+                self._cached_bytes -= bsize
+                self._reused_count += 1
+            else:
+                while self._free_blocks and (
+                    self._active_bytes + self._cached_bytes + nbytes > self._max_bytes
+                ):
+                    evicted = self._free_blocks.pop()
+                    self._cached_bytes -= int(evicted.numel())
+                storage = torch.empty(nbytes, dtype=torch.uint8, device=self._device)
+                self._allocated_count += 1
+
+            lease = EPBufferLease(self._next_lease_id, storage, pool=self)
+            self._next_lease_id += 1
+            self._active_leases[lease.lease_id] = lease
+            self._active_bytes += lease.capacity_bytes
+            if self._active_bytes > self._peak_active_bytes:
+                self._peak_active_bytes = self._active_bytes
+            return lease
+
+    def release(self, lease: EPBufferLease) -> None:
+        if not isinstance(lease, EPBufferLease):
+            raise EPTransportError(f"expected EPBufferLease; got {type(lease)!r}")
+        if lease._pool is not self:
+            raise EPTransportBufferInUseError(
+                f"EPBufferLease {lease.lease_id} does not belong to this EPBufferPool"
+            )
+        lease.release()
+
+    def _return_lease(self, lease: EPBufferLease, storage: torch.Tensor | None) -> None:
+        with self._lock:
+            existing = self._active_leases.pop(lease.lease_id, None)
+            if existing is None:
+                return
+            self._active_bytes -= lease.capacity_bytes
+            if (
+                storage is not None
+                and storage.numel() > 0
+                and self._active_bytes + self._cached_bytes + int(storage.numel())
+                <= self._max_bytes
+            ):
+                self._free_blocks.append(storage)
+                self._cached_bytes += int(storage.numel())
+
+    def _find_overlapping_active_leases(
+        self,
+        device: torch.device,
+        span: tuple[int, int],
+    ) -> list[EPBufferLease]:
+        if span[0] >= span[1]:
+            return []
+        with self._lock:
+            matched: list[EPBufferLease] = []
+            for lease in self._active_leases.values():
+                if lease.capacity_bytes > 0 and _spans_overlap(
+                    device, span, lease.device, lease.byte_span()
+                ):
+                    matched.append(lease)
+            return matched
+
+    def _has_overlapping_cached_block(
+        self,
+        device: torch.device,
+        span: tuple[int, int],
+    ) -> bool:
+        if span[0] >= span[1]:
+            return False
+        with self._lock:
+            for block in self._free_blocks:
+                if block.numel() > 0 and _spans_overlap(
+                    device, span, block.device, _tensor_byte_span(block)
+                ):
+                    return True
+            return False
+
+    def _resolve_recv_buf_lease(self, recv_buf: torch.Tensor) -> EPBufferLease | None:
+        """Return the pool lease backing ``recv_buf``, or fail closed on pool aliases.
+
+        Returns ``None`` for external tensors that do not touch pool memory. A view
+        contained in one FREE active lease is bound to that lease so the lease cannot be
+        released or recycled while the receive is in flight. Overlap with cached free
+        blocks, multiple/non-FREE leases, or partial lease overlap is rejected.
+        """
+        span = _tensor_byte_span(recv_buf)
+        if span[0] >= span[1]:
+            return None
+        device = recv_buf.device
+        with self._lock:
+            active: list[EPBufferLease] = []
+            for lease in self._active_leases.values():
+                if lease.capacity_bytes > 0 and _spans_overlap(
+                    device, span, lease.device, lease.byte_span()
+                ):
+                    active.append(lease)
+            cached_overlap = any(
+                block.numel() > 0
+                and _spans_overlap(device, span, block.device, _tensor_byte_span(block))
+                for block in self._free_blocks
+            )
+        if cached_overlap:
+            raise EPTransportBufferInUseError(
+                "recv_buf aliases cached EPBufferPool storage; pass recv_lease or an "
+                "external tensor"
+            )
+        if not active:
+            return None
+        if len(active) != 1:
+            raise EPTransportBufferInUseError(
+                "recv_buf overlaps multiple EPBufferPool leases: "
+                f"{[lease.lease_id for lease in active]}"
+            )
+        lease = active[0]
+        if lease.state is not EPBufferLeaseState.FREE:
+            raise EPTransportBufferInUseError(
+                f"recv_buf aliases EPBufferLease {lease.lease_id} in state "
+                f"{lease.state.value}; release it and use recv_lease"
+            )
+        l_start, l_end = lease.byte_span()
+        r_start, r_end = span
+        if r_start < l_start or r_end > l_end:
+            raise EPTransportBufferInUseError(
+                f"recv_buf partially overlaps EPBufferLease {lease.lease_id}; "
+                "pass recv_lease instead"
+            )
+        return lease
+
+    def clear_cache(self) -> None:
+        with self._lock:
+            self._free_blocks.clear()
+            self._cached_bytes = 0
+
+    def close(self) -> None:
+        with self._lock:
+            inflight = [
+                lid for lid, lease in self._active_leases.items() if lease.in_flight
+            ]
+            if inflight:
+                raise EPTransportBufferInUseError(
+                    f"cannot close EPBufferPool with in-flight leases: {inflight}"
+                )
+            self._free_blocks.clear()
+            self._cached_bytes = 0
+
+
+@dataclass(frozen=True)
+class EPTransferRecord:
+    """Bounded telemetry entry for one completed EP transfer."""
+
+    transfer_id: int
+    mode: str
+    send_bytes: int
+    recv_bytes: int
+    staging_bytes: int
+    dtype: str
+    trailing_shape: tuple[int, ...]
+    sync_ms: float
+    tag: str | int | None
+
+
+@dataclass(frozen=True)
+class HCCLEPTransportStats:
+    """Point-in-time telemetry snapshot for :class:`HCCLEPTransport`."""
+
+    transfers_launched: int
+    transfers_completed: int
+    transfers_failed: int
+    bytes_sent: int
+    bytes_received: int
+    active_inflight_ops: int
+    active_buffer_bytes: int
+    peak_active_buffer_bytes: int
+    peak_inflight_ops: int
+    total_sync_ms: float
+    per_mode_counts: dict[str, int]
+
+
+class EPTransferHandle:
+    """Asynchronous handle guarding receive output and buffer lifetimes until completion."""
+
+    def __init__(
+        self,
+        *,
+        transport: HCCLEPTransport,
+        transfer_id: int,
+        mode: EPTransportMode,
+        send_counts: tuple[int, ...],
+        recv_counts: tuple[int, ...],
+        dtype: torch.dtype,
+        trailing_shape: tuple[int, ...],
+        device: torch.device,
+        send_bytes: int,
+        recv_bytes: int,
+        staging_bytes: int,
+        tracked_buffer_bytes: int,
+        tag: str | int | None,
+        recv_tensor: torch.Tensor,
+        completion_event: Any,
+        comm_stream: Any,
+        caller_stream: Any,
+        works: list[Any],
+        send_refs: list[torch.Tensor],
+        staging_refs: list[torch.Tensor],
+        recv_lease: EPBufferLease | None = None,
+        pinned_send_leases: list[EPBufferLease] | None = None,
+        post_wait_fn: Callable[[], None] | None = None,
+    ) -> None:
+        self._transport = transport
+        self.transfer_id = int(transfer_id)
+        self.mode = mode
+        self.send_counts = send_counts
+        self.recv_counts = recv_counts
+        self.dtype = dtype
+        self.trailing_shape = trailing_shape
+        self.device = device
+        self.send_bytes = int(send_bytes)
+        self.recv_bytes = int(recv_bytes)
+        self.staging_bytes = int(staging_bytes)
+        self._tracked_buffer_bytes = int(tracked_buffer_bytes)
+        self.tag = tag
+        self._recv_tensor: torch.Tensor | None = recv_tensor
+        self.completion_event = completion_event
+        self._comm_stream = comm_stream
+        self._caller_stream = caller_stream
+        self._wait_stream: Any = None
+        self._works = works
+        self._send_refs = send_refs
+        self._staging_refs = staging_refs
+        self._recv_lease = recv_lease
+        self._pinned_send_leases: list[EPBufferLease] = (
+            list(pinned_send_leases) if pinned_send_leases is not None else []
+        )
+        self._post_wait_fn = post_wait_fn
+        self._event_recorded = False
+        self._completed = False
+        self._failed = False
+        self._failure_error: BaseException | None = None
+        self._released = False
+        self._lock = threading.Lock()
+        if self._recv_lease is not None:
+            self._recv_lease._register_release_callback(self._on_lease_released)
+
+    def _on_lease_released(self) -> None:
+        with self._lock:
+            self._released = True
+            self._recv_tensor = None
+            self._recv_lease = None
+
+    @property
+    def output(self) -> torch.Tensor:
+        return self.get_output()
+
+    def get_output(self) -> torch.Tensor:
+        with self._lock:
+            if self._failed:
+                raise EPTransportError(
+                    f"transfer {self.transfer_id} failed: {self._failure_error}"
+                ) from self._failure_error
+            if not self._completed:
+                raise EPTransportUnfinishedAccessError(
+                    f"transfer {self.transfer_id} is not completed; call wait() before accessing "
+                    "output"
+                )
+            if self._released or self._recv_tensor is None:
+                raise EPTransportBufferInUseError(
+                    f"transfer {self.transfer_id} output buffer has already been released"
+                )
+            return self._recv_tensor
+
+    def is_completed(self) -> bool:
+        """Return True iff all works and the recorded completion event have finished."""
+        with self._lock:
+            if self._failed:
+                return False
+            if self._post_wait_fn is not None:
+                return False
+            for work in self._works:
+                if not (hasattr(work, "is_completed") and bool(work.is_completed())):
+                    return False
+            if not self._event_recorded:
+                return False
+            if self.completion_event is not None and hasattr(self.completion_event, "query"):
+                try:
+                    return bool(self.completion_event.query())
+                except Exception:
+                    return False
+            return self._completed
+
+    def wait(self, stream: Any = None) -> torch.Tensor:
+        with self._lock:
+            if self._failed:
+                raise EPTransportError(
+                    f"HCCLEPTransport is poisoned: transfer {self.transfer_id} failed: "
+                    f"{self._failure_error}"
+                ) from self._failure_error
+            if self._completed:
+                if self._released or self._recv_tensor is None:
+                    raise EPTransportBufferInUseError(
+                        f"transfer {self.transfer_id} output buffer has already been released"
+                    )
+                if self.device.type in ("npu", "cuda"):
+                    target_stream = (
+                        stream if stream is not None else _current_device_stream(self.device)
+                    )
+                    if target_stream is not None and target_stream != self._wait_stream:
+                        target_stream.wait_event(self.completion_event)
+                        if self._recv_tensor.numel() > 0:
+                            self._recv_tensor.record_stream(target_stream)
+                return self._recv_tensor
+
+            assert self._recv_tensor is not None
+            t0 = time.perf_counter()
+            try:
+                if self.device.type in ("npu", "cuda"):
+                    wait_stream = (
+                        self._comm_stream
+                        if self._comm_stream is not None
+                        else (
+                            self._caller_stream
+                            if self._caller_stream is not None
+                            else _current_device_stream(self.device)
+                        )
+                    )
+                    self._wait_stream = wait_stream
+                    if wait_stream is not None:
+                        with _device_stream_ctx(self.device, wait_stream):
+                            for work in self._works:
+                                work.wait()
+                            if self._post_wait_fn is not None:
+                                self._post_wait_fn()
+                                self._post_wait_fn = None
+                            self.completion_event.record(wait_stream)
+                            self._event_recorded = True
+                    else:
+                        for work in self._works:
+                            work.wait()
+                        if self._post_wait_fn is not None:
+                            self._post_wait_fn()
+                            self._post_wait_fn = None
+                        self.completion_event.record()
+                        self._event_recorded = True
+
+                    target_stream = (
+                        stream if stream is not None else _current_device_stream(self.device)
+                    )
+                    if target_stream is not None:
+                        if target_stream != wait_stream:
+                            target_stream.wait_event(self.completion_event)
+                            if self._recv_tensor.numel() > 0:
+                                self._recv_tensor.record_stream(target_stream)
+                    else:
+                        self.completion_event.synchronize()
+
+                    if (
+                        self._caller_stream is not None
+                        and self._caller_stream != wait_stream
+                        and self._caller_stream != target_stream
+                    ):
+                        self._caller_stream.wait_event(self.completion_event)
+                else:
+                    for work in self._works:
+                        work.wait()
+                    if self._post_wait_fn is not None:
+                        self._post_wait_fn()
+                        self._post_wait_fn = None
+                    self.completion_event.record()
+                    self._event_recorded = True
+            except Exception as exc:
+                self._failed = True
+                self._failure_error = exc
+                self._transport._fail_transfer(self, exc)
+                raise
+
+            sync_ms = (time.perf_counter() - t0) * 1000.0
+            self._completed = True
+            self._works.clear()
+            self._send_refs.clear()
+            self._staging_refs.clear()
+            for send_lease in self._pinned_send_leases:
+                send_lease._unpin_in_flight_send()
+            self._pinned_send_leases.clear()
+            if self._recv_lease is not None:
+                self._recv_lease._mark_ready()
+
+            self._transport._complete_transfer(self, sync_ms=sync_ms)
+            return self._recv_tensor
+
+    def release(self) -> None:
+        with self._lock:
+            if self._failed:
+                raise EPTransportBufferInUseError(
+                    f"cannot release transfer {self.transfer_id}: transfer failed and its buffers "
+                    f"are quarantined ({self._failure_error})"
+                ) from self._failure_error
+            if not self._completed:
+                raise EPTransportBufferInUseError(
+                    f"cannot release transfer {self.transfer_id} before wait() completes"
+                )
+            if self._released:
+                return
+            lease = self._recv_lease
+            if lease is None:
+                self._released = True
+                self._recv_tensor = None
+                return
+        # Release outside the handle lock: lease.release() invokes _on_lease_released,
+        # which re-enters this handle's lock. On failure (e.g. lease still pinned as an
+        # in-flight send), preserve the association so a later release() can retry.
+        lease.release()
+        with self._lock:
+            if not self._released:
+                self._released = True
+                self._recv_tensor = None
+                self._recv_lease = None
+
+    def __enter__(self) -> torch.Tensor:
+        return self.wait()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        del exc_type, exc_value, traceback
+        if self._completed and not self._released:
+            self.release()
+
+
+class HCCLEPTransport:
+    """Fail-closed HCCL/Gloo EP transport with send/recv, all-to-all, and buffer safety.
+
+    Implements RL-Kernel issue #563 Task 25 and satisfies Task 24's :class:`EPTransport`
+    protocol (:meth:`all_gather_int64` and :meth:`all_to_all_v`).
+    """
+
+    def __init__(
+        self,
+        group: dist.ProcessGroup | None = None,
+        device: torch.device | str | int | None = None,
+        *,
+        config: HCCLEPTransportConfig | None = None,
+        buffer_pool: EPBufferPool | None = None,
+    ) -> None:
+        if not dist.is_available() or not dist.is_initialized():
+            raise EPTransportError("torch.distributed must be initialized before HCCLEPTransport")
+
+        self._group = group if group is not None else dist.group.WORLD
+        self._rank = int(dist.get_rank(group=self._group))
+        self._world_size = int(dist.get_world_size(group=self._group))
+        self._dist_backend = str(dist.get_backend(self._group)).lower()
+        self.config = config if config is not None else HCCLEPTransportConfig()
+        self._device = self._resolve_device(device)
+        self._is_npu = self._device.type == "npu"
+
+        if self._is_npu and "hccl" not in self._dist_backend:
+            raise EPTransportError(
+                "HCCLEPTransport on NPU requires an HCCL process group; "
+                f"got backend {self._dist_backend!r}"
+            )
+        if buffer_pool is not None:
+            if not isinstance(buffer_pool, EPBufferPool):
+                raise EPTransportError(
+                    f"buffer_pool must be an EPBufferPool; got {type(buffer_pool)!r}"
+                )
+            if buffer_pool.device != self._device:
+                raise EPTransportError(
+                    f"buffer_pool device ({buffer_pool.device}) != transport device "
+                    f"({self._device})"
+                )
+        self._buffer_pool = buffer_pool
+
+        self._comm_stream: Any = None
+        if self.config.use_dedicated_stream:
+            if self._device.type == "npu":
+                self._comm_stream = torch.npu.Stream(device=self._device)
+            elif self._device.type == "cuda":
+                self._comm_stream = torch.cuda.Stream(device=self._device)
+
+        self._lock = threading.Lock()
+        self._next_transfer_id = 1
+        self._inflight_handles: dict[int, EPTransferHandle] = {}
+        self._inflight_send_spans: dict[int, list[tuple[torch.device, tuple[int, int]]]] = {}
+        self._inflight_recv_spans: dict[int, list[tuple[torch.device, tuple[int, int]]]] = {}
+        self._pending_send_spans: dict[int, list[tuple[torch.device, tuple[int, int]]]] = {}
+        self._pending_recv_spans: dict[int, list[tuple[torch.device, tuple[int, int]]]] = {}
+        self._reserved_ops = 0
+        self._reserved_bytes = 0
+        self._poisoned = False
+        self._poison_reason: str | None = None
+        self._quarantined_ops: list[tuple[Any, ...]] = []
+        self._active_buffer_bytes = 0
+        self._peak_active_buffer_bytes = 0
+        self._peak_inflight_ops = 0
+        self._transfers_launched = 0
+        self._transfers_completed = 0
+        self._transfers_failed = 0
+        self._bytes_sent = 0
+        self._bytes_received = 0
+        self._total_sync_ms = 0.0
+        self._per_mode_counts: dict[str, int] = {
+            EPTransportMode.ALL_TO_ALL.value: 0,
+            EPTransportMode.P2P.value: 0,
+        }
+        self._history: deque[EPTransferRecord] = deque(maxlen=self.config.accounting_history_limit)
+
+    def _resolve_device(self, device: torch.device | str | int | None) -> torch.device:
+        if device is None:
+            if "hccl" in self._dist_backend:
+                if not _npu_available():
+                    raise EPTransportError("HCCL backend requested but torch.npu is unavailable")
+                return torch.device("npu", int(torch.npu.current_device()))
+            if "nccl" in self._dist_backend and torch.cuda.is_available():
+                return torch.device("cuda", int(torch.cuda.current_device()))
+            return torch.device("cpu")
+        if isinstance(device, int):
+            if "hccl" in self._dist_backend:
+                if not _npu_available():
+                    raise EPTransportError("integer NPU device index requires torch.npu")
+                return torch.device("npu", device)
+            if "nccl" in self._dist_backend and torch.cuda.is_available():
+                return torch.device("cuda", device)
+            raise EPTransportError(f"integer device index unsupported for {self._dist_backend!r}")
+        normalized = torch.device(device)
+        if normalized.type == "npu":
+            if not _npu_available():
+                raise EPTransportError("NPU device requested but torch.npu is unavailable")
+            if normalized.index is None:
+                return torch.device("npu", int(torch.npu.current_device()))
+        return normalized
+
+    @property
+    def backend_id(self) -> str:
+        return f"hccl_ep_{self._dist_backend}_{self.config.mode.value}"
+
+    @property
+    def group(self) -> dist.ProcessGroup:
+        return self._group
+
+    @property
+    def world_size(self) -> int:
+        return self._world_size
+
+    @property
+    def rank(self) -> int:
+        return self._rank
+
+    @property
+    def device(self) -> torch.device:
+        return self._device
+
+    @property
+    def comm_stream(self) -> Any:
+        return self._comm_stream
+
+    @property
+    def buffer_pool(self) -> EPBufferPool | None:
+        return self._buffer_pool
+
+    @property
+    def poisoned(self) -> bool:
+        with self._lock:
+            return self._poisoned
+
+    def stats(self) -> HCCLEPTransportStats:
+        with self._lock:
+            return HCCLEPTransportStats(
+                transfers_launched=self._transfers_launched,
+                transfers_completed=self._transfers_completed,
+                transfers_failed=self._transfers_failed,
+                bytes_sent=self._bytes_sent,
+                bytes_received=self._bytes_received,
+                active_inflight_ops=len(self._inflight_handles),
+                active_buffer_bytes=self._active_buffer_bytes,
+                peak_active_buffer_bytes=self._peak_active_buffer_bytes,
+                peak_inflight_ops=self._peak_inflight_ops,
+                total_sync_ms=round(self._total_sync_ms, 6),
+                per_mode_counts=dict(self._per_mode_counts),
+            )
+
+    def recent_transfers(self) -> tuple[EPTransferRecord, ...]:
+        with self._lock:
+            return tuple(self._history)
+
+    # ------------------------------------------------------------------ #
+    # Task 24 EPTransport protocol compatibility
+    # ------------------------------------------------------------------ #
+
+    def all_gather_object(self, obj: Any) -> list[Any]:
+        with self._lock:
+            if self._poisoned:
+                raise EPTransportError(f"HCCLEPTransport is poisoned: {self._poison_reason}")
+        if self._world_size == 1:
+            return [obj]
+        with _group_init_state(self._group).init_lock:
+            gathered: list[Any] = [None] * self._world_size
+            dist.all_gather_object(gathered, obj, group=self._group)
+            return gathered
+
+    def all_gather_int64(self, local_vec: torch.Tensor) -> torch.Tensor:
+        if self._world_size <= 1:
+            return self._all_gather_int64_impl(local_vec)
+        with _group_init_state(self._group).init_lock:
+            return self._all_gather_int64_impl(local_vec)
+
+    def _all_gather_int64_impl(self, local_vec: torch.Tensor) -> torch.Tensor:
+        local_exc: EPTransportError | None = None
+        src_device: torch.device | None = None
+        send: torch.Tensor | None = None
+        gathered: list[torch.Tensor] | None = None
+        vec_len: int | None = None
+
+        try:
+            with self._lock:
+                if self._poisoned:
+                    raise EPTransportError(
+                        f"HCCLEPTransport is poisoned: {self._poison_reason}"
+                    )
+            if not isinstance(local_vec, torch.Tensor):
+                raise EPTransportError(
+                    f"all_gather_int64 expects a 1D torch.int64 tensor; got {type(local_vec)!r}"
+                )
+            if local_vec.device.type == "meta":
+                raise EPTransportError("all_gather_int64 does not support meta tensors")
+            if local_vec.ndim != 1:
+                raise EPTransportError(
+                    f"all_gather_int64 expects a 1D torch.int64 tensor; got ndim={local_vec.ndim}"
+                )
+            if local_vec.dtype != torch.int64:
+                raise EPTransportError(
+                    f"all_gather_int64 expects torch.int64; got {local_vec.dtype}"
+                )
+            src_device = local_vec.device
+            vec_len = int(local_vec.numel())
+            with self._lock:
+                self._check_inflight_collisions_locked(
+                    local_vec, None, None, send_label="all_gather_int64 input"
+                )
+            send = local_vec.to(device=self._device, dtype=torch.int64).contiguous()
+            if self._world_size > 1:
+                # Prepare output storage before the cross-rank metadata handshake so a
+                # unilateral allocation failure aborts every rank atomically.
+                gathered = [torch.empty_like(send) for _ in range(self._world_size)]
+        except EPTransportError as exc:
+            local_exc = exc
+        except Exception as exc:
+            local_exc = EPTransportError(str(exc))
+
+        if self._world_size > 1:
+            local_msg = (
+                self._rank,
+                None if local_exc is None else type(local_exc).__name__,
+                None if local_exc is None else str(local_exc),
+                vec_len,
+            )
+            gathered_meta: list[Any] = [None] * self._world_size
+            dist.all_gather_object(gathered_meta, local_msg, group=self._group)
+            if local_exc is not None:
+                with self._lock:
+                    self._transfers_failed += 1
+                raise local_exc
+            peer_errors = [
+                (int(item[0]), str(item[1]), str(item[2]))
+                for item in gathered_meta
+                if item[1] is not None
+            ]
+            if peer_errors:
+                with self._lock:
+                    self._transfers_failed += 1
+                detail = "; ".join(f"rank {r}: {cls}: {msg}" for r, cls, msg in peer_errors)
+                err_type = _EP_ERROR_CLASS_MAP.get(peer_errors[0][1], EPTransportError)
+                raise err_type(f"all_gather_int64 aborted due to peer error: {detail}")
+            lengths = {int(item[3]) for item in gathered_meta}
+            if len(lengths) != 1:
+                with self._lock:
+                    self._transfers_failed += 1
+                raise EPTransportMismatchError(
+                    f"Cross-rank all_gather_int64 length mismatch: {sorted(lengths)}"
+                )
+        elif local_exc is not None:
+            with self._lock:
+                self._transfers_failed += 1
+            raise local_exc
+
+        assert send is not None and src_device is not None
+        if self._world_size == 1:
+            return send.unsqueeze(0).to(device=src_device)
+        assert gathered is not None
+        dist.all_gather(gathered, send, group=self._group)
+        return torch.stack(gathered, dim=0).to(device=src_device)
+
+    def all_to_all_v(
+        self,
+        send_buf: torch.Tensor,
+        send_counts: Sequence[int],
+        recv_counts: Sequence[int],
+    ) -> torch.Tensor:
+        """Task 24 ``EPTransport.all_to_all_v`` entry point (sync, 0-numel-safe)."""
+        src_device = (
+            send_buf.device
+            if isinstance(send_buf, torch.Tensor) and send_buf.device.type != "meta"
+            else self._device
+        )
+        handle = self._launch_exchange_async(
+            send_buf,
+            send_counts,
+            recv_counts,
+            mode=self.config.mode,
+            _allow_stage_send=True,
+        )
+        out = handle.wait()
+        return out if out.device == src_device else out.to(device=src_device)
+
+    # ------------------------------------------------------------------ #
+    # Public async & sync transfer APIs
+    # ------------------------------------------------------------------ #
+
+    def all_to_all_async(
+        self,
+        send_buf: torch.Tensor,
+        send_counts: Sequence[int] | torch.Tensor,
+        recv_counts: Sequence[int] | torch.Tensor,
+        *,
+        recv_buf: torch.Tensor | None = None,
+        recv_lease: EPBufferLease | None = None,
+        tag: str | int | None = None,
+    ) -> EPTransferHandle:
+        return self._launch_exchange_async(
+            send_buf,
+            send_counts,
+            recv_counts,
+            mode=EPTransportMode.ALL_TO_ALL,
+            recv_buf=recv_buf,
+            recv_lease=recv_lease,
+            tag=tag,
+        )
+
+    def all_to_all(
+        self,
+        send_buf: torch.Tensor,
+        send_counts: Sequence[int] | torch.Tensor,
+        recv_counts: Sequence[int] | torch.Tensor,
+        *,
+        recv_buf: torch.Tensor | None = None,
+        recv_lease: EPBufferLease | None = None,
+        tag: str | int | None = None,
+        stream: Any = None,
+    ) -> torch.Tensor:
+        handle = self.all_to_all_async(
+            send_buf,
+            send_counts,
+            recv_counts,
+            recv_buf=recv_buf,
+            recv_lease=recv_lease,
+            tag=tag,
+        )
+        return handle.wait(stream=stream)
+
+    def p2p_exchange_async(
+        self,
+        send_buf: torch.Tensor,
+        send_counts: Sequence[int] | torch.Tensor,
+        recv_counts: Sequence[int] | torch.Tensor,
+        *,
+        recv_buf: torch.Tensor | None = None,
+        recv_lease: EPBufferLease | None = None,
+        tag: str | int | None = None,
+    ) -> EPTransferHandle:
+        return self._launch_exchange_async(
+            send_buf,
+            send_counts,
+            recv_counts,
+            mode=EPTransportMode.P2P,
+            recv_buf=recv_buf,
+            recv_lease=recv_lease,
+            tag=tag,
+        )
+
+    def p2p_exchange(
+        self,
+        send_buf: torch.Tensor,
+        send_counts: Sequence[int] | torch.Tensor,
+        recv_counts: Sequence[int] | torch.Tensor,
+        *,
+        recv_buf: torch.Tensor | None = None,
+        recv_lease: EPBufferLease | None = None,
+        tag: str | int | None = None,
+        stream: Any = None,
+    ) -> torch.Tensor:
+        handle = self.p2p_exchange_async(
+            send_buf,
+            send_counts,
+            recv_counts,
+            recv_buf=recv_buf,
+            recv_lease=recv_lease,
+            tag=tag,
+        )
+        return handle.wait(stream=stream)
+
+    def exchange_async(
+        self,
+        send_buf: torch.Tensor,
+        send_counts: Sequence[int] | torch.Tensor,
+        recv_counts: Sequence[int] | torch.Tensor,
+        *,
+        mode: EPTransportMode | str | None = None,
+        recv_buf: torch.Tensor | None = None,
+        recv_lease: EPBufferLease | None = None,
+        tag: str | int | None = None,
+    ) -> EPTransferHandle:
+        return self._launch_exchange_async(
+            send_buf,
+            send_counts,
+            recv_counts,
+            mode=self.config.mode if mode is None else mode,
+            recv_buf=recv_buf,
+            recv_lease=recv_lease,
+            tag=tag,
+        )
+
+    def exchange(
+        self,
+        send_buf: torch.Tensor,
+        send_counts: Sequence[int] | torch.Tensor,
+        recv_counts: Sequence[int] | torch.Tensor,
+        *,
+        mode: EPTransportMode | str | None = None,
+        recv_buf: torch.Tensor | None = None,
+        recv_lease: EPBufferLease | None = None,
+        tag: str | int | None = None,
+        stream: Any = None,
+    ) -> torch.Tensor:
+        handle = self.exchange_async(
+            send_buf,
+            send_counts,
+            recv_counts,
+            mode=mode,
+            recv_buf=recv_buf,
+            recv_lease=recv_lease,
+            tag=tag,
+        )
+        return handle.wait(stream=stream)
+
+    # ------------------------------------------------------------------ #
+    # Internal validation, atomic handshake, and launch
+    # ------------------------------------------------------------------ #
+
+    def _parse_counts(self, name: str, counts: Sequence[int] | torch.Tensor) -> tuple[int, ...]:
+        if isinstance(counts, torch.Tensor):
+            if counts.ndim != 1 or counts.dtype not in (torch.int32, torch.int64):
+                raise EPTransportError(
+                    f"{name} tensor must be 1D int32/int64; got shape={tuple(counts.shape)}, "
+                    f"dtype={counts.dtype}"
+                )
+            raw_list = [int(v) for v in counts.detach().to("cpu").tolist()]
+        elif isinstance(counts, (str, bytes)) or not isinstance(counts, Sequence):
+            raise EPTransportError(f"{name} must be a sequence of ints or 1D int tensor")
+        else:
+            raw_list = []
+            for idx, v in enumerate(counts):
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise EPTransportError(
+                        f"{name}[{idx}] must be an int (got {type(v).__name__}: {v!r})"
+                    )
+                raw_list.append(int(v))
+
+        if len(raw_list) != self._world_size:
+            raise EPTransportError(
+                f"{name} length ({len(raw_list)}) must equal world_size ({self._world_size})"
+            )
+        if any(v < 0 for v in raw_list):
+            raise EPTransportError(f"{name} must be non-negative; got {raw_list}")
+        return tuple(raw_list)
+
+    def _check_inflight_collisions_locked(
+        self,
+        send_buf: torch.Tensor,
+        recv_candidate: torch.Tensor | None,
+        recv_lease: EPBufferLease | None,
+        *,
+        send_label: str = "send_buf",
+    ) -> None:
+        if send_buf.numel() > 0:
+            s_span = _tensor_byte_span(send_buf)
+            for span_map, label in (
+                (self._inflight_recv_spans, "in-flight"),
+                (self._pending_recv_spans, "pending"),
+            ):
+                for tid, spans in span_map.items():
+                    for dev, r_span in spans:
+                        if _spans_overlap(send_buf.device, s_span, dev, r_span):
+                            raise EPTransportBufferInUseError(
+                                f"{send_label} overlaps {label} receive buffer of "
+                                f"transfer {tid}"
+                            )
+
+        recv_check_dev: torch.device | None = None
+        recv_check_span: tuple[int, int] | None = None
+        if recv_lease is not None and recv_lease.capacity_bytes > 0:
+            recv_check_dev = recv_lease.device
+            recv_check_span = recv_lease.byte_span()
+        elif recv_candidate is not None and recv_candidate.numel() > 0:
+            recv_check_dev = recv_candidate.device
+            recv_check_span = _tensor_byte_span(recv_candidate)
+
+        if recv_check_dev is not None and recv_check_span is not None:
+            for span_map, label, kind in (
+                (self._inflight_send_spans, "in-flight", "send"),
+                (self._pending_send_spans, "pending", "send"),
+                (self._inflight_recv_spans, "in-flight", "receive"),
+                (self._pending_recv_spans, "pending", "receive"),
+            ):
+                for tid, spans in span_map.items():
+                    for dev, s_span in spans:
+                        if _spans_overlap(recv_check_dev, recv_check_span, dev, s_span):
+                            raise EPTransportBufferInUseError(
+                                f"recv buffer overlaps {label} {kind} buffer of "
+                                f"transfer {tid}"
+                            )
+
+    def _launch_exchange_async(
+        self,
+        send_buf: torch.Tensor,
+        send_counts: Sequence[int] | torch.Tensor,
+        recv_counts: Sequence[int] | torch.Tensor,
+        *,
+        mode: EPTransportMode | str,
+        recv_buf: torch.Tensor | None = None,
+        recv_lease: EPBufferLease | None = None,
+        tag: str | int | None = None,
+        _allow_stage_send: bool = False,
+    ) -> EPTransferHandle:
+        if self._world_size <= 1:
+            return self._launch_exchange_async_impl(
+                send_buf,
+                send_counts,
+                recv_counts,
+                mode=mode,
+                recv_buf=recv_buf,
+                recv_lease=recv_lease,
+                tag=tag,
+                _allow_stage_send=_allow_stage_send,
+            )
+        state = _group_init_state(self._group)
+        state.init_lock.acquire()
+        try:
+            order_seq = state.next_seq
+            state.next_seq += 1
+            return self._launch_exchange_async_impl(
+                send_buf,
+                send_counts,
+                recv_counts,
+                mode=mode,
+                recv_buf=recv_buf,
+                recv_lease=recv_lease,
+                tag=tag,
+                _allow_stage_send=_allow_stage_send,
+                order_seq=order_seq,
+                p2p_tags_supported=("gloo" in self._dist_backend),
+            )
+        finally:
+            state.init_lock.release()
+
+    def _launch_exchange_async_impl(
+        self,
+        send_buf: torch.Tensor,
+        send_counts: Sequence[int] | torch.Tensor,
+        recv_counts: Sequence[int] | torch.Tensor,
+        *,
+        mode: EPTransportMode | str,
+        recv_buf: torch.Tensor | None = None,
+        recv_lease: EPBufferLease | None = None,
+        tag: str | int | None = None,
+        _allow_stage_send: bool = False,
+        order_seq: int = 0,
+        p2p_tags_supported: bool = False,
+    ) -> EPTransferHandle:
+        local_exc: EPTransportError | None = None
+        resolved_mode: EPTransportMode | None = None
+        s_counts: tuple[int, ...] | None = None
+        r_counts: tuple[int, ...] | None = None
+        trailing_shape: tuple[int, ...] | None = None
+        dtype_str: str | None = None
+        send_bytes = 0
+        recv_bytes = 0
+        row_bytes = 0
+        safe_tag: str | int | None = None
+        reserved_op = False
+        reserved_bytes = 0
+        transfer_id = -1
+        pending_spans_reserved = False
+        pinned_send_leases: list[EPBufferLease] = []
+        lease_bound = False
+        bound_state = False
+        tracked_buffer_bytes = 0
+        recv_lease_from_recv_buf = False
+        input_staging_bytes = 0
+        effective_send_buf: torch.Tensor | None = None
+        prepared_recv_tensor: torch.Tensor | None = None
+        completion_event: Any = None
+        caller_stream: Any = None
+
+        def _release_reserved_bytes_locked() -> None:
+            nonlocal reserved_bytes
+            if reserved_bytes:
+                self._reserved_bytes = max(0, self._reserved_bytes - reserved_bytes)
+                reserved_bytes = 0
+
+        def _release_reservation_locked() -> None:
+            nonlocal reserved_op
+            _release_reserved_bytes_locked()
+            if reserved_op:
+                self._reserved_ops = max(0, self._reserved_ops - 1)
+                reserved_op = False
+
+        def _drop_pending_spans_locked() -> None:
+            nonlocal pending_spans_reserved
+            if pending_spans_reserved and transfer_id >= 0:
+                self._pending_send_spans.pop(transfer_id, None)
+                self._pending_recv_spans.pop(transfer_id, None)
+            pending_spans_reserved = False
+
+        def _rollback_attempt() -> None:
+            nonlocal bound_state, lease_bound
+            with self._lock:
+                _release_reservation_locked()
+                _drop_pending_spans_locked()
+                if bound_state:
+                    self._inflight_send_spans.pop(transfer_id, None)
+                    self._inflight_recv_spans.pop(transfer_id, None)
+                    self._active_buffer_bytes = max(
+                        0, self._active_buffer_bytes - tracked_buffer_bytes
+                    )
+                if lease_bound and recv_lease is not None:
+                    recv_lease._state = EPBufferLeaseState.FREE
+                    recv_lease._owner_transfer_id = None
+                    recv_lease._active_view = None
+                self._transfers_failed += 1
+                bound_state = False
+                lease_bound = False
+            for send_lease in pinned_send_leases:
+                send_lease._unpin_in_flight_send()
+            pinned_send_leases.clear()
+
+        try:
+            with self._lock:
+                if self._poisoned:
+                    raise EPTransportError(
+                        f"HCCLEPTransport is poisoned: {self._poison_reason}"
+                    )
+
+            if not isinstance(mode, EPTransportMode):
+                try:
+                    resolved_mode = EPTransportMode(mode)
+                except ValueError as exc:
+                    raise EPTransportError(f"unsupported EPTransportMode: {mode!r}") from exc
+            else:
+                resolved_mode = mode
+
+            if tag is not None and type(tag) is not str and type(tag) is not int:
+                raise EPTransportError(
+                    f"tag must be an exact str, int, or None; got {type(tag).__name__}: {tag!r}"
+                )
+            safe_tag = tag
+
+            s_counts = self._parse_counts("send_counts", send_counts)
+            r_counts = self._parse_counts("recv_counts", recv_counts)
+            total_send = sum(s_counts)
+            total_recv = sum(r_counts)
+
+            if not isinstance(send_buf, torch.Tensor):
+                raise EPTransportError(
+                    f"send_buf must be a torch.Tensor; got {type(send_buf)!r}"
+                )
+            if send_buf.device.type == "meta":
+                raise EPTransportError("send_buf cannot be a meta tensor")
+            if send_buf.ndim < 1:
+                raise EPTransportError("send_buf must have at least 1 dimension")
+            if not _allow_stage_send:
+                if send_buf.device != self._device:
+                    raise EPTransportError(
+                        f"send_buf must be on {self._device}; got {send_buf.device}"
+                    )
+                if not send_buf.is_contiguous():
+                    raise EPTransportError("send_buf must be contiguous")
+            if int(send_buf.size(0)) != total_send:
+                raise EPTransportError(
+                    f"send_buf.size(0) ({send_buf.size(0)}) != sum(send_counts) ({total_send})"
+                )
+
+            trailing_shape = tuple(int(d) for d in send_buf.shape[1:])
+            dtype_str = str(send_buf.dtype)
+            trailing_elems = 1
+            for d in trailing_shape:
+                trailing_elems *= d
+            row_bytes = trailing_elems * send_buf.element_size()
+            send_bytes = total_send * row_bytes
+            recv_bytes = total_recv * row_bytes
+            recv_shape = (total_recv, *trailing_shape)
+            if _allow_stage_send and (
+                send_buf.device != self._device or not send_buf.is_contiguous()
+            ):
+                input_staging_bytes = send_bytes
+
+            if recv_buf is not None and recv_lease is not None:
+                raise EPTransportError("cannot specify both recv_buf and recv_lease")
+
+            if recv_buf is not None:
+                if not isinstance(recv_buf, torch.Tensor):
+                    raise EPTransportError(
+                        f"recv_buf must be a torch.Tensor; got {type(recv_buf)!r}"
+                    )
+                if recv_buf.device.type == "meta":
+                    raise EPTransportError("recv_buf cannot be a meta tensor")
+                if recv_buf.device != self._device:
+                    raise EPTransportError(
+                        f"recv_buf must be on {self._device}; got {recv_buf.device}"
+                    )
+                if recv_buf.dtype != send_buf.dtype:
+                    raise EPTransportError(
+                        f"recv_buf dtype ({recv_buf.dtype}) != send_buf dtype ({send_buf.dtype})"
+                    )
+                if tuple(recv_buf.shape) != recv_shape:
+                    raise EPTransportError(
+                        f"recv_buf shape {tuple(recv_buf.shape)} != expected {recv_shape}"
+                    )
+                if not recv_buf.is_contiguous():
+                    raise EPTransportError("recv_buf must be contiguous")
+                try:
+                    _validate_writable_out_tensor(recv_buf, "recv_buf")
+                except Exception as exc:
+                    raise EPTransportError(str(exc)) from exc
+                if _tensors_overlap(send_buf, recv_buf):
+                    raise EPTransportBufferInUseError(
+                        "send_buf and recv_buf must not overlap in memory"
+                    )
+
+            if (
+                self._buffer_pool is not None
+                and send_buf.numel() > 0
+                and self._buffer_pool._has_overlapping_cached_block(
+                    send_buf.device, _tensor_byte_span(send_buf)
+                )
+            ):
+                raise EPTransportBufferInUseError(
+                    "send_buf aliases cached EPBufferPool storage; pass an active lease "
+                    "or an external tensor"
+                )
+
+            # Same-pool recv_buf views must not bypass lease isolation: bind the backing
+            # FREE lease so it stays in flight until wait/release completes.
+            if (
+                recv_buf is not None
+                and self._buffer_pool is not None
+                and recv_buf.numel() > 0
+            ):
+                derived_lease = self._buffer_pool._resolve_recv_buf_lease(recv_buf)
+                if derived_lease is not None:
+                    recv_lease = derived_lease
+                    recv_lease_from_recv_buf = True
+
+            if recv_lease is not None:
+                if not isinstance(recv_lease, EPBufferLease):
+                    raise EPTransportError(
+                        f"recv_lease must be an EPBufferLease; got {type(recv_lease)!r}"
+                    )
+                if recv_lease.device != self._device:
+                    raise EPTransportError(
+                        f"recv_lease device ({recv_lease.device}) != transport device "
+                        f"({self._device})"
+                    )
+                if recv_lease.state is not EPBufferLeaseState.FREE or recv_lease.in_flight:
+                    raise EPTransportBufferInUseError(
+                        f"recv_lease {recv_lease.lease_id} must be FREE; "
+                        f"got {recv_lease.state.value}"
+                    )
+                if recv_lease.capacity_bytes < recv_bytes:
+                    raise EPTransportCapacityError(
+                        f"recv_lease {recv_lease.lease_id} capacity "
+                        f"({recv_lease.capacity_bytes} bytes) < required {recv_bytes} bytes"
+                    )
+                if send_buf.numel() > 0 and recv_lease.capacity_bytes > 0:
+                    if _spans_overlap(
+                        send_buf.device,
+                        _tensor_byte_span(send_buf),
+                        recv_lease.device,
+                        recv_lease.byte_span(),
+                    ):
+                        raise EPTransportBufferInUseError(
+                            "send_buf and recv_lease must not overlap in memory"
+                        )
+
+            if self._world_size == 1 and s_counts != r_counts:
+                raise EPTransportMismatchError(
+                    f"world_size=1 requires send_counts == recv_counts; "
+                    f"got send_counts={s_counts}, recv_counts={r_counts}"
+                )
+
+            with self._lock:
+                if self._poisoned:
+                    raise EPTransportError(
+                        f"HCCLEPTransport is poisoned: {self._poison_reason}"
+                    )
+                if len(self._inflight_handles) + self._reserved_ops >= self.config.max_inflight_ops:
+                    raise EPTransportCapacityError(
+                        f"max_inflight_ops ({self.config.max_inflight_ops}) exceeded"
+                    )
+                # Check overlap on ORIGINAL send_buf BEFORE any contiguous/device staging copy.
+                self._check_inflight_collisions_locked(send_buf, recv_buf, recv_lease)
+                local_active_bytes = self._active_buffer_bytes + self._reserved_bytes
+                local_recv_req_bytes = (
+                    recv_lease.capacity_bytes if recv_lease is not None else recv_bytes
+                )
+                local_req_bytes = local_recv_req_bytes + input_staging_bytes
+                if (
+                    self.config.max_buffer_bytes is not None
+                    and local_active_bytes + local_req_bytes > self.config.max_buffer_bytes
+                ):
+                    raise EPTransportCapacityError(
+                        f"max_buffer_bytes ({self.config.max_buffer_bytes}) exceeded: "
+                        f"active={local_active_bytes}, requested={local_req_bytes}"
+                    )
+                transfer_id = self._next_transfer_id
+                self._next_transfer_id += 1
+                pending_send: list[tuple[torch.device, tuple[int, int]]] = []
+                if send_buf.numel() > 0:
+                    pending_send.append(
+                        (send_buf.device, _tensor_byte_span(send_buf))
+                    )
+                pending_recv: list[tuple[torch.device, tuple[int, int]]] = []
+                if recv_lease is not None and recv_lease.capacity_bytes > 0:
+                    pending_recv.append((recv_lease.device, recv_lease.byte_span()))
+                elif recv_buf is not None and recv_buf.numel() > 0:
+                    pending_recv.append((recv_buf.device, _tensor_byte_span(recv_buf)))
+                self._pending_send_spans[transfer_id] = pending_send
+                self._pending_recv_spans[transfer_id] = pending_recv
+                pending_spans_reserved = True
+                self._reserved_ops += 1
+                self._reserved_bytes += local_req_bytes
+                reserved_op = True
+                reserved_bytes = local_req_bytes
+
+            # Prepare staged send_buf, recv_lease view/writability, event, and stream
+            # BEFORE cross-rank handshake so any unilateral failure aborts all ranks atomically.
+            if input_staging_bytes > 0:
+                effective_send_buf = send_buf.to(device=self._device).contiguous()
+            else:
+                effective_send_buf = send_buf
+
+            if recv_lease is not None and not recv_lease_from_recv_buf:
+                prepared_recv_tensor = recv_lease.view_as(recv_shape, effective_send_buf.dtype)
+                try:
+                    _validate_writable_out_tensor(prepared_recv_tensor, "recv_lease")
+                except Exception as exc:
+                    raise EPTransportError(str(exc)) from exc
+
+            completion_event = _create_completion_event(self._device)
+            caller_stream = _current_device_stream(self._device)
+        except EPTransportError as exc:
+            local_exc = exc
+        except Exception as exc:
+            local_exc = EPTransportError(str(exc))
+
+        all_send_counts: list[tuple[int, ...]] | None = None
+        all_recv_counts: list[tuple[int, ...]] | None = None
+
+        if self._world_size > 1:
+            with self._lock:
+                cur_active_bytes = max(
+                    0, self._active_buffer_bytes + self._reserved_bytes - reserved_bytes
+                )
+            cur_recv_req = (
+                recv_lease.capacity_bytes
+                if isinstance(recv_lease, EPBufferLease)
+                else recv_bytes
+            ) + input_staging_bytes
+            local_msg = (
+                "meta",
+                order_seq,
+                self._rank,
+                None if local_exc is None else type(local_exc).__name__,
+                None if local_exc is None else str(local_exc),
+                None if resolved_mode is None else resolved_mode.value,
+                bool(self.config.strict),
+                safe_tag,
+                dtype_str,
+                trailing_shape,
+                s_counts,
+                r_counts,
+                self.config.max_buffer_bytes,
+                cur_active_bytes,
+                cur_recv_req,
+                row_bytes,
+            )
+            gathered: list[Any] = [None] * self._world_size
+            try:
+                dist.all_gather_object(gathered, local_msg, group=self._group)
+            except BaseException:
+                _rollback_attempt()
+                raise
+
+            meta_mismatch: str | None = None
+            for item in gathered:
+                if (
+                    not isinstance(item, (tuple, list))
+                    or len(item) != 16
+                    or item[0] != "meta"
+                ):
+                    meta_mismatch = (
+                        "malformed or cross-phase metadata handshake envelope"
+                    )
+                    break
+                if int(item[1]) != order_seq:
+                    meta_mismatch = (
+                        f"concurrent initiation order mismatch: local seq {order_seq}, "
+                        f"rank {item[2]} seq {item[1]}"
+                    )
+                    break
+            if meta_mismatch is not None:
+                _rollback_attempt()
+                raise EPTransportMismatchError(meta_mismatch)
+
+            if local_exc is not None:
+                _rollback_attempt()
+                raise local_exc
+
+            peer_errors: list[tuple[int, str, str]] = []
+            for item in gathered:
+                r_idx, err_cls, err_msg = item[2], item[3], item[4]
+                if err_cls is not None:
+                    peer_errors.append((int(r_idx), str(err_cls), str(err_msg)))
+            if peer_errors:
+                _rollback_attempt()
+                detail = "; ".join(f"rank {r}: {cls}: {msg}" for r, cls, msg in peer_errors)
+                err_type = _EP_ERROR_CLASS_MAP.get(peer_errors[0][1], EPTransportError)
+                raise err_type(f"EP transfer aborted due to peer validation error: {detail}")
+
+            modes = {item[5] for item in gathered}
+            if len(modes) != 1:
+                _rollback_attempt()
+                raise EPTransportMismatchError(f"Cross-rank EP mode mismatch: {sorted(modes)}")
+
+            stricts = {item[6] for item in gathered}
+            if len(stricts) != 1:
+                _rollback_attempt()
+                raise EPTransportMismatchError(
+                    f"Cross-rank EP strict config mismatch: {sorted(stricts)}"
+                )
+
+            tags = {item[7] for item in gathered}
+            if len(tags) != 1:
+                _rollback_attempt()
+                raise EPTransportMismatchError(f"Cross-rank EP tag mismatch: {list(tags)}")
+
+            dtypes = {item[8] for item in gathered}
+            if len(dtypes) != 1:
+                _rollback_attempt()
+                raise EPTransportMismatchError(f"Cross-rank EP dtype mismatch: {sorted(dtypes)}")
+
+            shapes = {item[9] for item in gathered}
+            if len(shapes) != 1:
+                _rollback_attempt()
+                raise EPTransportMismatchError(
+                    f"Cross-rank EP trailing_shape mismatch: {list(shapes)}"
+                )
+
+            by_rank = {int(item[2]): item for item in gathered}
+            all_send_counts = [tuple(by_rank[r][10]) for r in range(self._world_size)]
+            all_recv_counts = [tuple(by_rank[r][11]) for r in range(self._world_size)]
+            for src in range(self._world_size):
+                for dst in range(self._world_size):
+                    if all_send_counts[src][dst] != all_recv_counts[dst][src]:
+                        _rollback_attempt()
+                        raise EPTransportMismatchError(
+                            f"Cross-rank EP count mismatch: rank {src} sends "
+                            f"{all_send_counts[src][dst]} to rank {dst}, but rank {dst} "
+                            f"expects {all_recv_counts[dst][src]}"
+                        )
+
+            global_all_empty = all(sum(row) == 0 for row in all_send_counts)
+            global_any_zero = any(c == 0 for row in all_send_counts for c in row)
+            cap_failures: list[str] = []
+            for r in range(self._world_size):
+                r_max_buf = by_rank[r][12]
+                if r_max_buf is None:
+                    continue
+                r_active = int(by_rank[r][13])
+                r_recv_req = int(by_rank[r][14])
+                r_row_bytes = int(by_rank[r][15])
+                r_staging = 0
+                if (
+                    not global_all_empty
+                    and resolved_mode is EPTransportMode.ALL_TO_ALL
+                    and global_any_zero
+                ):
+                    p_s = sum(c if c > 0 else 1 for c in all_send_counts[r])
+                    p_r = sum(c if c > 0 else 1 for c in all_recv_counts[r])
+                    r_staging = (p_s + p_r) * r_row_bytes
+                if r_active + r_recv_req + r_staging > int(r_max_buf):
+                    cap_failures.append(
+                        f"rank {r}: active={r_active}, requested={r_recv_req + r_staging}, "
+                        f"max_buffer_bytes={r_max_buf}"
+                    )
+            if cap_failures:
+                _rollback_attempt()
+                raise EPTransportCapacityError(
+                    "EP transfer exceeds max_buffer_bytes: " + "; ".join(cap_failures)
+                )
+        elif local_exc is not None:
+            _rollback_attempt()
+            raise local_exc
+
+        assert resolved_mode is not None
+        assert s_counts is not None
+        assert r_counts is not None
+        assert trailing_shape is not None
+        assert effective_send_buf is not None
+
+        total_recv = sum(r_counts)
+        recv_shape = (total_recv, *trailing_shape)
+        all_empty = (
+            all(sum(row) == 0 for row in all_send_counts)
+            if all_send_counts is not None
+            else (sum(s_counts) == 0 and total_recv == 0)
+        )
+        any_zero_split = (
+            any(c == 0 for row in all_send_counts for c in row)
+            if all_send_counts is not None
+            else False
+        )
+        need_padding = (
+            self._world_size > 1
+            and not all_empty
+            and resolved_mode is EPTransportMode.ALL_TO_ALL
+            and any_zero_split
+        )
+        padded_s_counts: list[int] | None = None
+        padded_r_counts: list[int] | None = None
+        padding_staging_bytes = 0
+        if need_padding:
+            padded_s_counts = [c if c > 0 else 1 for c in s_counts]
+            padded_r_counts = [c if c > 0 else 1 for c in r_counts]
+            padding_staging_bytes = (
+                sum(padded_s_counts) + sum(padded_r_counts)
+            ) * row_bytes
+        actual_staging_bytes = input_staging_bytes + padding_staging_bytes
+        base_recv_req_bytes = (
+            recv_lease.capacity_bytes if recv_lease is not None else recv_bytes
+        )
+        tracked_buffer_bytes = base_recv_req_bytes + actual_staging_bytes
+
+        # Reserve the post-handshake staging bytes before allocating them so concurrent
+        # launches cannot oversubscribe max_buffer_bytes.
+        prep_exc: EPTransportError | None = None
+        with self._lock:
+            if padding_staging_bytes > 0:
+                self._reserved_bytes += padding_staging_bytes
+                reserved_bytes += padding_staging_bytes
+            if self.config.max_buffer_bytes is not None:
+                own_reserved = reserved_bytes
+                other_bytes = max(
+                    0, self._active_buffer_bytes + self._reserved_bytes - own_reserved
+                )
+                if other_bytes + own_reserved > self.config.max_buffer_bytes:
+                    prep_exc = EPTransportCapacityError(
+                        f"max_buffer_bytes ({self.config.max_buffer_bytes}) exceeded: "
+                        f"active={other_bytes}, requested={own_reserved}"
+                    )
+
+        send_refs: list[torch.Tensor] = [effective_send_buf]
+        if effective_send_buf is not send_buf:
+            send_refs.append(send_buf)
+        staging_refs: list[torch.Tensor] = []
+        post_wait_fn: Callable[[], None] | None = None
+        launch_event: Any = None
+        recv_tensor: torch.Tensor | None = None
+        padded_send: torch.Tensor | None = None
+        padded_recv: torch.Tensor | None = None
+
+        if prep_exc is None:
+            try:
+                if recv_buf is not None:
+                    recv_tensor = recv_buf
+                elif prepared_recv_tensor is not None:
+                    recv_tensor = prepared_recv_tensor
+                else:
+                    recv_tensor = torch.empty(
+                        recv_shape, dtype=effective_send_buf.dtype, device=self._device
+                    )
+
+                if need_padding:
+                    assert padded_s_counts is not None
+                    assert padded_r_counts is not None
+                    padded_send = torch.zeros(
+                        (sum(padded_s_counts), *trailing_shape),
+                        dtype=effective_send_buf.dtype,
+                        device=self._device,
+                    )
+                    padded_recv = torch.empty(
+                        (sum(padded_r_counts), *trailing_shape),
+                        dtype=effective_send_buf.dtype,
+                        device=self._device,
+                    )
+                    src_off = 0
+                    pad_off = 0
+                    for c, pc in zip(s_counts, padded_s_counts, strict=True):
+                        if c > 0:
+                            padded_send[pad_off : pad_off + c].copy_(
+                                effective_send_buf[src_off : src_off + c]
+                            )
+                        src_off += c
+                        pad_off += pc
+                    staging_refs.extend([padded_send, padded_recv])
+
+                # Pin any pool-owned active lease whose bytes are being sent so it cannot
+                # be released or recycled back into EPBufferPool while this transfer is
+                # in flight.
+                if self._buffer_pool is not None and effective_send_buf.numel() > 0:
+                    matched_leases = self._buffer_pool._find_overlapping_active_leases(
+                        effective_send_buf.device, _tensor_byte_span(effective_send_buf)
+                    )
+                    for send_lease in matched_leases:
+                        send_lease._pin_in_flight_send()
+                        pinned_send_leases.append(send_lease)
+
+                with self._lock:
+                    if recv_lease is not None:
+                        recv_lease._bind_in_flight(
+                            EPBufferLeaseState.IN_FLIGHT_RECV, transfer_id, recv_tensor
+                        )
+                        lease_bound = True
+
+                if (
+                    self._comm_stream is not None
+                    and self._device.type in ("npu", "cuda")
+                    and caller_stream is not None
+                ):
+                    launch_event = _create_completion_event(self._device)
+            except Exception as exc:
+                prep_exc = (
+                    exc if isinstance(exc, EPTransportError) else EPTransportError(str(exc))
+                )
+
+        # Confirm final memory-preparation status across all ranks before submitting any
+        # real payload Work. A unilateral allocation failure aborts every rank atomically
+        # with no backend Work submitted, so peers neither hang nor lose retryability.
+        if self._world_size > 1:
+            prep_msg = (
+                "prep",
+                order_seq,
+                (
+                    self._rank,
+                    None if prep_exc is None else type(prep_exc).__name__,
+                    None if prep_exc is None else str(prep_exc),
+                ),
+            )
+            gathered_prep: list[Any] = [None] * self._world_size
+            try:
+                dist.all_gather_object(gathered_prep, prep_msg, group=self._group)
+            except BaseException:
+                _rollback_attempt()
+                raise
+            prep_mismatch: str | None = None
+            for item in gathered_prep:
+                if (
+                    not isinstance(item, (tuple, list))
+                    or len(item) != 3
+                    or item[0] != "prep"
+                ):
+                    prep_mismatch = (
+                        "malformed or cross-phase memory preparation envelope"
+                    )
+                    break
+                if int(item[1]) != order_seq:
+                    prep_mismatch = (
+                        f"concurrent memory preparation order mismatch: local seq "
+                        f"{order_seq}, peer seq {item[1]}"
+                    )
+                    break
+                status = item[2]
+                if not isinstance(status, (tuple, list)) or len(status) != 3:
+                    prep_mismatch = "malformed memory preparation status"
+                    break
+                if status[1] is not None and not isinstance(status[2], str):
+                    prep_mismatch = "malformed memory preparation error message"
+                    break
+            if prep_mismatch is not None:
+                _rollback_attempt()
+                raise EPTransportMismatchError(prep_mismatch)
+            peer_prep_errors = [
+                (int(item[2][0]), str(item[2][1]), str(item[2][2]))
+                for item in gathered_prep
+                if item[2][1] is not None
+            ]
+            if prep_exc is not None or peer_prep_errors:
+                _rollback_attempt()
+                if prep_exc is not None:
+                    raise prep_exc
+                detail = "; ".join(
+                    f"rank {r}: {cls}: {msg}" for r, cls, msg in peer_prep_errors
+                )
+                err_type = _EP_ERROR_CLASS_MAP.get(
+                    peer_prep_errors[0][1], EPTransportError
+                )
+                raise err_type(
+                    f"EP transfer aborted due to peer memory preparation error: {detail}"
+                )
+        elif prep_exc is not None:
+            _rollback_attempt()
+            raise prep_exc
+
+        assert recv_tensor is not None
+        if need_padding:
+            assert padded_send is not None
+            assert padded_recv is not None
+            assert padded_r_counts is not None
+
+            def _unpack_padded() -> None:
+                if total_recv == 0:
+                    return
+                dst_off = 0
+                p_off = 0
+                for c, pc in zip(r_counts, padded_r_counts, strict=True):
+                    if c > 0:
+                        recv_tensor[dst_off : dst_off + c].copy_(
+                            padded_recv[p_off : p_off + c]
+                        )
+                    dst_off += c
+                    p_off += pc
+
+            post_wait_fn = _unpack_padded
+
+        works: list[Any] = []
+        p2p_wire_tag: int | None = None
+        if resolved_mode is EPTransportMode.P2P and p2p_tags_supported:
+            p2p_wire_tag = _P2P_WIRE_TAG_BASE + order_seq
+
+        try:
+            with self._lock:
+                self._pending_send_spans.pop(transfer_id, None)
+                self._pending_recv_spans.pop(transfer_id, None)
+                pending_spans_reserved = False
+                _release_reserved_bytes_locked()
+                send_spans: list[tuple[torch.device, tuple[int, int]]] = []
+                if effective_send_buf.numel() > 0:
+                    send_spans.append(
+                        (effective_send_buf.device, _tensor_byte_span(effective_send_buf))
+                    )
+                recv_spans: list[tuple[torch.device, tuple[int, int]]] = []
+                if recv_tensor.numel() > 0:
+                    recv_spans.append((recv_tensor.device, _tensor_byte_span(recv_tensor)))
+                elif recv_lease is not None and recv_lease.capacity_bytes > 0:
+                    recv_spans.append((recv_lease.device, recv_lease.byte_span()))
+                self._inflight_send_spans[transfer_id] = send_spans
+                self._inflight_recv_spans[transfer_id] = recv_spans
+                self._active_buffer_bytes += tracked_buffer_bytes
+                if self._active_buffer_bytes > self._peak_active_buffer_bytes:
+                    self._peak_active_buffer_bytes = self._active_buffer_bytes
+                bound_state = True
+
+            def _launch_on_stream() -> None:
+                assert recv_tensor is not None
+                assert effective_send_buf is not None
+                if all_empty:
+                    return
+                if self._world_size == 1:
+                    if recv_tensor.numel() > 0:
+                        recv_tensor.copy_(effective_send_buf)
+                    return
+
+                if resolved_mode is EPTransportMode.ALL_TO_ALL:
+                    if not any_zero_split:
+                        work = dist.all_to_all_single(
+                            recv_tensor,
+                            effective_send_buf,
+                            output_split_sizes=list(r_counts),
+                            input_split_sizes=list(s_counts),
+                            group=self._group,
+                            async_op=True,
+                        )
+                        if work is not None:
+                            works.append(work)
+                    else:
+                        assert padded_send is not None
+                        assert padded_recv is not None
+                        assert padded_s_counts is not None
+                        assert padded_r_counts is not None
+                        work = dist.all_to_all_single(
+                            padded_recv,
+                            padded_send,
+                            output_split_sizes=list(padded_r_counts),
+                            input_split_sizes=list(padded_s_counts),
+                            group=self._group,
+                            async_op=True,
+                        )
+                        if work is not None:
+                            works.append(work)
+                else:
+                    # P2P mode: local self-copy + canonical pair-ordered direct isend/irecv.
+                    # Direct isend/irecv avoids CANN 9.3.0 / torch_npu 2.10 batch_isend_irecv
+                    # silent zero-return bug while staying deadlock-free across all rank pairs.
+                    s_offs = _ep_prefix_sums(s_counts)
+                    r_offs = _ep_prefix_sums(r_counts)
+                    self_cnt = s_counts[self._rank]
+                    if self_cnt > 0:
+                        recv_tensor[r_offs[self._rank] : r_offs[self._rank + 1]].copy_(
+                            effective_send_buf[s_offs[self._rank] : s_offs[self._rank + 1]]
+                        )
+                    for lo in range(self._world_size):
+                        for hi in range(lo + 1, self._world_size):
+                            if self._rank == lo:
+                                s_cnt = s_counts[hi]
+                                r_cnt = r_counts[hi]
+                                if s_cnt == 0 and r_cnt == 0:
+                                    continue
+                                global_hi = dist.get_global_rank(self._group, hi)
+                                if s_cnt > 0:
+                                    s_slice = effective_send_buf[s_offs[hi] : s_offs[hi + 1]]
+                                    send_refs.append(s_slice)
+                                    if p2p_wire_tag is not None:
+                                        work = dist.isend(
+                                            s_slice,
+                                            dst=global_hi,
+                                            group=self._group,
+                                            tag=p2p_wire_tag,
+                                        )
+                                    else:
+                                        work = dist.isend(
+                                            s_slice, dst=global_hi, group=self._group
+                                        )
+                                    if work is not None:
+                                        works.append(work)
+                                if r_cnt > 0:
+                                    r_slice = recv_tensor[r_offs[hi] : r_offs[hi + 1]]
+                                    staging_refs.append(r_slice)
+                                    if p2p_wire_tag is not None:
+                                        work = dist.irecv(
+                                            r_slice,
+                                            src=global_hi,
+                                            group=self._group,
+                                            tag=p2p_wire_tag,
+                                        )
+                                    else:
+                                        work = dist.irecv(
+                                            r_slice, src=global_hi, group=self._group
+                                        )
+                                    if work is not None:
+                                        works.append(work)
+                            elif self._rank == hi:
+                                r_cnt = r_counts[lo]
+                                s_cnt = s_counts[lo]
+                                if s_cnt == 0 and r_cnt == 0:
+                                    continue
+                                global_lo = dist.get_global_rank(self._group, lo)
+                                if r_cnt > 0:
+                                    r_slice = recv_tensor[r_offs[lo] : r_offs[lo + 1]]
+                                    staging_refs.append(r_slice)
+                                    if p2p_wire_tag is not None:
+                                        work = dist.irecv(
+                                            r_slice,
+                                            src=global_lo,
+                                            group=self._group,
+                                            tag=p2p_wire_tag,
+                                        )
+                                    else:
+                                        work = dist.irecv(
+                                            r_slice, src=global_lo, group=self._group
+                                        )
+                                    if work is not None:
+                                        works.append(work)
+                                if s_cnt > 0:
+                                    s_slice = effective_send_buf[s_offs[lo] : s_offs[lo + 1]]
+                                    send_refs.append(s_slice)
+                                    if p2p_wire_tag is not None:
+                                        work = dist.isend(
+                                            s_slice,
+                                            dst=global_lo,
+                                            group=self._group,
+                                            tag=p2p_wire_tag,
+                                        )
+                                    else:
+                                        work = dist.isend(
+                                            s_slice, dst=global_lo, group=self._group
+                                        )
+                                    if work is not None:
+                                        works.append(work)
+
+            if self._comm_stream is not None and self._device.type in ("npu", "cuda"):
+                if caller_stream is not None and launch_event is not None:
+                    launch_event.record(caller_stream)
+                    self._comm_stream.wait_event(launch_event)
+                if caller_stream != self._comm_stream:
+                    if effective_send_buf.numel() > 0:
+                        effective_send_buf.record_stream(self._comm_stream)
+                    if recv_tensor.numel() > 0:
+                        recv_tensor.record_stream(self._comm_stream)
+                with _device_stream_ctx(self._device, self._comm_stream):
+                    _launch_on_stream()
+            else:
+                _launch_on_stream()
+        except Exception as exc:
+            if bound_state and len(works) > 0:
+                with self._lock:
+                    _release_reservation_locked()
+                    _drop_pending_spans_locked()
+                    self._transfers_failed += 1
+                    # Partial launch failure: unfinished backend Work handles may still
+                    # read/write bound memory. Quarantine spans, leases, and references,
+                    # and poison this transport so no memory can be prematurely recycled.
+                    self._quarantined_ops.append(
+                        (
+                            transfer_id,
+                            works,
+                            send_refs,
+                            staging_refs,
+                            recv_tensor,
+                            recv_lease,
+                            pinned_send_leases,
+                        )
+                    )
+                    self._poisoned = True
+                    self._poison_reason = (
+                        f"partial launch failure after {len(works)} submitted op(s): {exc}"
+                    )
+            else:
+                _rollback_attempt()
+            raise
+
+        assert recv_tensor is not None
+        handle = EPTransferHandle(
+            transport=self,
+            transfer_id=transfer_id,
+            mode=resolved_mode,
+            send_counts=s_counts,
+            recv_counts=r_counts,
+            dtype=effective_send_buf.dtype,
+            trailing_shape=trailing_shape,
+            device=self._device,
+            send_bytes=send_bytes,
+            recv_bytes=recv_bytes,
+            staging_bytes=actual_staging_bytes,
+            tracked_buffer_bytes=tracked_buffer_bytes,
+            tag=safe_tag,
+            recv_tensor=recv_tensor,
+            completion_event=completion_event,
+            comm_stream=self._comm_stream,
+            caller_stream=caller_stream,
+            works=works,
+            send_refs=send_refs,
+            staging_refs=staging_refs,
+            recv_lease=recv_lease,
+            pinned_send_leases=pinned_send_leases,
+            post_wait_fn=post_wait_fn,
+        )
+
+        with self._lock:
+            self._inflight_handles[transfer_id] = handle
+            _release_reservation_locked()
+            self._transfers_launched += 1
+            self._per_mode_counts[resolved_mode.value] = (
+                self._per_mode_counts.get(resolved_mode.value, 0) + 1
+            )
+            if len(self._inflight_handles) > self._peak_inflight_ops:
+                self._peak_inflight_ops = len(self._inflight_handles)
+
+        return handle
+
+    def _fail_transfer(self, handle: EPTransferHandle, exc: BaseException) -> None:
+        with self._lock:
+            self._inflight_handles.pop(handle.transfer_id, None)
+            self._transfers_failed += 1
+            # Keep potentially in-flight spans, works, tensor refs, and leases
+            # quarantined until group teardown so buffers can never be recycled
+            # while backend operations may still touch them.
+            self._quarantined_ops.append(
+                (
+                    handle.transfer_id,
+                    list(handle._works),
+                    list(handle._send_refs),
+                    list(handle._staging_refs),
+                    handle._recv_tensor,
+                    handle._recv_lease,
+                    list(handle._pinned_send_leases),
+                )
+            )
+            self._poisoned = True
+            if self._poison_reason is None:
+                self._poison_reason = (
+                    f"async transfer {handle.transfer_id} completion failed: {exc}"
+                )
+
+    def _complete_transfer(self, handle: EPTransferHandle, *, sync_ms: float) -> None:
+        with self._lock:
+            self._inflight_handles.pop(handle.transfer_id, None)
+            self._inflight_send_spans.pop(handle.transfer_id, None)
+            self._inflight_recv_spans.pop(handle.transfer_id, None)
+            self._active_buffer_bytes = max(
+                0, self._active_buffer_bytes - handle._tracked_buffer_bytes
+            )
+            self._transfers_completed += 1
+            self._bytes_sent += handle.send_bytes
+            self._bytes_received += handle.recv_bytes
+            self._total_sync_ms += sync_ms
+            self._history.append(
+                EPTransferRecord(
+                    transfer_id=handle.transfer_id,
+                    mode=handle.mode.value,
+                    send_bytes=handle.send_bytes,
+                    recv_bytes=handle.recv_bytes,
+                    staging_bytes=handle.staging_bytes,
+                    dtype=str(handle.dtype),
+                    trailing_shape=handle.trailing_shape,
+                    sync_ms=round(sync_ms, 6),
+                    tag=handle.tag,
+                )
+            )
+
+
 __all__ = [
     "AscendDeterministicCollective",
     "CollectiveAccounting",
     "CollectiveCallRecord",
+    "EPBufferLease",
+    "EPBufferLeaseState",
+    "EPBufferPool",
+    "EPTransferHandle",
+    "EPTransferRecord",
+    "EPTransportBufferInUseError",
+    "EPTransportCapacityError",
+    "EPTransportError",
+    "EPTransportMismatchError",
+    "EPTransportMode",
+    "EPTransportUnfinishedAccessError",
+    "HCCLEPTransport",
+    "HCCLEPTransportConfig",
+    "HCCLEPTransportStats",
     "fixed_tree_reduce",
     "fixed_tree_reduce_fp32_acc",
     "fixed_tree_reduce_per_add_round",
