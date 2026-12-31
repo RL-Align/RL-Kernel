@@ -45,12 +45,17 @@ def rms_norm(
     """``x / sqrt(mean(x**2) + eps) * weight * (1 + scale) + shift`` over the last dimension.
 
     It runs in FP32 and rounds once to the dtype of ``x``. ``scale``, ``shift`` and ``weight`` are
-    FP32. If they are a broadcast, PyTorch adds their gradients.
+    FP32. The gradient of a stored ``scale`` ``[N]`` adds the tokens of each sample, then the
+    samples. PyTorch adds that of any other broadcast.
     """
+    scale = 1.0 + scale
+    if scale.ndim == 1:
+        for size in x.shape[:-1]:
+            scale = _Broadcast.apply(scale[..., None], size).mT
     x_float = x.float()
     variance = _pair_sum(x_float.square()) / x.shape[-1]
     rstd = _Broadcast.apply(torch.rsqrt(variance + eps), x.shape[-1])
-    return (x_float * rstd * weight * (1.0 + scale) + shift).to(x.dtype)
+    return (x_float * rstd * weight * scale + shift).to(x.dtype)
 
 
 def adarms(
