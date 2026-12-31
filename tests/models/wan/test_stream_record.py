@@ -27,8 +27,8 @@ pytestmark = pytest.mark.unit
 @pytest.fixture
 def rollout():
     rng = torch.Generator().manual_seed(1354)
-    sigmas = torch.tensor([1.0, 0.9375, 0.8333333, 0.625, 0.0]).expand(2, -1)
-    timesteps = 1000 * sigmas[:, :-1]
+    sigma = torch.tensor([1.0, 0.9375, 0.8333333, 0.625, 0.0]).expand(2, -1)
+    timesteps = 1000 * sigma[:, :-1]
     adapter_version = np.str_("lora-1")  # a string that ``load`` rejects
 
     def make_entries(rotated, frames):
@@ -51,8 +51,8 @@ def rollout():
             all_latents=latents,
             all_timesteps=timesteps,
             model_timesteps=timesteps,
-            sigma=sigmas[:, :-1],
-            sigma_next=sigmas[:, 1:],
+            sigma=sigma[:, :-1],
+            sigma_next=sigma[:, 1:],
             velocity=torch.randn_like(latents[:, 1:]).bfloat16(),
             noise=torch.randn_like(latents[:, 2:]),
             all_log_probs=torch.randn(2, 3, generator=rng),
@@ -128,6 +128,9 @@ def test_first_changed_identity(rollout):
         changed = [*rollout[:2], replace(chunk, **changes)]
         place = (2, TrajectoryMismatch(field, None, sample))
         assert compare_streams(rollout, changed) == compare_streams(changed, rollout) == place
+    shorter = [replace(chunk, block_outputs=chunk.block_outputs[:, :, :1])]
+    place = (2, TrajectoryMismatch("block_outputs[1]", 0))
+    assert compare_streams([chunk], shorter) == compare_streams(shorter, [chunk]) == place
     skipped = [*rollout[:2], replace(chunk, index=3)]
     assert compare_streams(rollout, skipped) == (2, TrajectoryMismatch("index", None, 0))
     missing = (2, TrajectoryMismatch("index"))
@@ -141,14 +144,14 @@ def test_profile_replay(rollout):
     profile = WanBackendProfile(**environment.to_dict(), operators={"to_q": kernel})
     launch = WanKernelReadback(**kernel.to_dict(), fallback=False)
 
-    def run():
+    def provider():
         return environment, iter([("to_q", launch, 24)])
 
-    profile_id = WanBackendReadback(profile, run).profile_id
+    profile_id = WanBackendReadback(profile, provider).profile_id
     recorded = replace(rollout[1], profile_id=profile_id)
-    assert profile.compare(recorded, replace(recorded), run) is None
+    assert profile.compare(recorded, replace(recorded), provider) is None
     replay = replace(recorded, index=2)
-    assert profile.compare(recorded, replay, run) == TrajectoryMismatch("index", None, 0)
+    assert profile.compare(recorded, replay, provider) == TrajectoryMismatch("index", None, 0)
 
 
 def test_swapped_noise(rollout):

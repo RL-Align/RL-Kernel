@@ -119,6 +119,7 @@ class StreamChunk(WanTrajectory):
             if name == "velocity":
                 for block, output in enumerate(self.block_outputs[:, step].unbind(1)):
                     yield step, f"block_outputs[{block}]", digest(output)
+                yield step, f"block_outputs[{self.block_outputs.shape[2]}]", torch.empty(0)
             yield step, name, tensor
             if name == "velocity":
                 yield step, "clean_estimates", self.clean_estimates[:, step]
