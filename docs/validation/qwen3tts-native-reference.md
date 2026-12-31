@@ -121,12 +121,13 @@ python -m tools.validation.models.qwen3tts_layer_calibration time ROOT FOLDER
 ```
 
 `record` reads `rollouts.safetensors` of the native runs and writes the inputs of layer 14 for the
-longest sample of each of the seven texts, with the gradient of the recipe's loss at the output of
-the layer. `run` needs only these inputs. It computes the layer and the logits in BF16 and in FP32
-and writes `limits.json` for the GPU it runs on. The FP32 layer has the BF16 values of the weights,
-the input, the rotary tables and the gradient. For the logits, the FP32 model has the BF16 values of
-the weights and of the speaker embedding. `time` times the layer alone with the counts of the timing
-protocol: forward and backward of the longest input, and its last decode step with eight requests.
+longest sample of each of the seven texts in the first run, with the gradient of the recipe's loss
+at the output of the layer. `run` needs only these inputs. It computes the layer and the logits in
+BF16 and in FP32 and writes `limits.json` for the GPU it runs on. The FP32 layer has the BF16 values
+of the weights, the input, the rotary tables and the gradient. For the logits, the FP32 model has
+the BF16 values of the weights and of the speaker embedding. `time` times the layer alone with the
+counts of the timing protocol: forward and backward of the longest input, and its last decode step
+with eight requests.
 
 | File | Content |
 | --- | --- |
@@ -135,9 +136,9 @@ protocol: forward and backward of the longest input, and its last decode step wi
 | `limits.json` | for each tensor the limit in relative L2, then the limit of the largest error over the RMS of the reference |
 | `digests.json` | SHA-256 of each file above that holds tensors |
 
-A tensor has the name of the module that returns it, `self_attn.query` and `self_attn.key` are Q and
+The output of an operator has the name of its module, `self_attn.query` and `self_attn.key` are Q and
 K after the rotation, and `.input` marks a value that no module returns: the attention, the gated
-product and the residual sum.
+product and the residual sum. `output` is the output of the layer, `grad.NAME` a gradient.
 
 The [limits on the L40S](qwen3tts-limits-l40s.json), SM89, are 2 × the largest difference over the
 seven inputs. All are valid:

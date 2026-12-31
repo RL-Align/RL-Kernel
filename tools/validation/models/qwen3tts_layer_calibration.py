@@ -83,7 +83,7 @@ def capture(model: torch.nn.Module) -> Iterator[list[Tensors]]:
 
 
 def record_inputs(root: Path, folder: Path) -> None:
-    """The longest sample of each text, with the gradient of the recipe's loss."""
+    """The longest sample of each text in the first run, with the gradient of the recipe's loss."""
     with TemporaryDirectory() as scratch:
         trainer = start_trainer(root, Path(scratch))
     recorded = []
@@ -119,17 +119,17 @@ def causal_mask(hidden: torch.Tensor) -> torch.Tensor:
 @contextmanager
 def record_boundaries(layer: torch.nn.Module) -> Iterator[Tensors]:
     """Output of every operator. What no module returns is the input of the next one."""
-    seen: Tensors = {}
+    found: Tensors = {}
     rotate = native.apply_multimodal_rotary_pos_emb
 
     def on_forward(name: str, module: torch.nn.Module, args: tuple, output: torch.Tensor) -> None:
-        seen[name] = output
+        found[name] = output
         if name.endswith(("o_proj", "down_proj", "post_attention_layernorm")):
-            seen[f"{name}.input"] = args[0]
+            found[f"{name}.input"] = args[0]
 
     def record_rotation(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
-        seen["self_attn.query"], seen["self_attn.key"] = rotate(*args, **kwargs)
-        return seen["self_attn.query"], seen["self_attn.key"]
+        found["self_attn.query"], found["self_attn.key"] = rotate(*args, **kwargs)
+        return found["self_attn.query"], found["self_attn.key"]
 
     with (
         patch.object(native, "apply_multimodal_rotary_pos_emb", record_rotation),
@@ -138,7 +138,7 @@ def record_boundaries(layer: torch.nn.Module) -> Iterator[Tensors]:
         for name, module in layer.named_modules():
             if not list(module.children()):
                 hooks.enter_context(module.register_forward_hook(partial(on_forward, name)))
-        yield seen
+        yield found
 
 
 def load_inputs(path: Path, dtype: torch.dtype) -> tuple[torch.Tensor, dict, torch.Tensor]:
@@ -195,9 +195,10 @@ def run_inputs(root: Path, folder: Path) -> None:
             results.append(found)
         return results
 
-    bf16 = run_precision("bfloat16")
+    results = [run_precision("bfloat16")]
     model.float()
-    limits, invalid = calibrate(zip(bf16, run_precision("float32")))
+    results.append(run_precision("float32"))
+    limits, invalid = calibrate(zip(*results))
     report = {**environment(), "layer": LAYER, "limits": limits, "invalid": invalid}
     (folder / "limits.json").write_text(json.dumps(report, indent=1, allow_nan=False) + "\n")
     digests = {
@@ -228,7 +229,7 @@ def benchmark(root: Path, folder: Path) -> None:
     hidden, arguments, grad = load_inputs(path, torch.bfloat16)
     train = measure_rounds(partial(differentiate, layer, hidden, arguments, grad), *TRAIN_STEPS)
 
-    # The last row holds the end token, which the engine never reads.
+    # The last row scores no recorded token.
     length = hidden.shape[1] - 1
     requests = hidden.detach().expand(REQUESTS, -1, -1)
     tables = [x.expand(-1, REQUESTS, -1, -1) for x in arguments["position_embeddings"]]
