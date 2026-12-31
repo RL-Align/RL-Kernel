@@ -1506,7 +1506,8 @@ def test_hy41_i4_real_vllm_verl_mlite_live_sync_smoke_gpu(tmp_path: Path):
         assert len(w_infos) == 1
         assert w_infos[0]["rl_kernel_mode"] == "off"
         assert int(w_infos[0]["pid"]) != os.getpid()
-        assert 1 in w_infos[0]["installed_lora_ids"] and 2 in w_infos[0]["installed_lora_ids"]
+        # Active v1 (id=2) is installed and superseded v0 (id=1) was evicted after ACK.
+        assert w_infos[0]["installed_lora_ids"] == [2]
 
         # Weight-bound GPU slot ACK proof on REAL vLLM worker: load v0 into lora_int_id=1,
         # confirm rlk_verify_installed_adapter passes against v0_dir and FAILS against v1_dir
@@ -1845,3 +1846,198 @@ def test_hy41_i4_real_vllm_tp2_multirank_smoke_and_bad_rank_fault_injection_gpu(
         assert shift > 0.0, f"Expected nonzero v0->v1 TP=2 shift, got {shift}"
     finally:
         tp2_worker.shutdown()
+
+
+def test_hy41_i4_native_worker_unprefixed_keys_and_nonvacuous_mode_propagation(tmp_path: Path):
+    """Native worker accepts unprefixed safetensors keys & reports its own configured mode."""
+    from safetensors.torch import load_file, save_file
+
+    from rl_engine.integrations.hy41_flash.adapter_publish import AdapterPublishCoordinator
+    from rl_engine.integrations.hy41_flash.live_sync_smoke import NativeHy41RolloutWorker
+    from rl_engine.integrations.hy41_flash.lora_freeze_and_export import (
+        compute_base_model_digest,
+        export_unmerged_lora_adapter,
+    )
+    from rl_engine.integrations.hy41_flash.mlite_config import Hy41FlashConfig
+    from rl_engine.integrations.hy41_flash.mlite_model import Hy41FlashModel
+    from rl_engine.integrations.hy41_flash.mode_audit import (
+        ModePropagationError,
+        RLKernelMode,
+        scoped_rl_kernel_mode,
+        verify_cross_component_mode_propagation,
+    )
+
+    ckpt_dir = tmp_path / "ckpt_unprefixed"
+    raw_cfg = _write_reduced_checkpoint(ckpt_dir, layout="F4")
+    n_experts = int(raw_cfg["text_config"]["n_routed_experts"])
+    targets = ("model.layers.0.self_attn.q_a_proj",)
+
+    # 1. Construct worker with mode=AUDIT while ambient os.environ is OFF -> worker MUST report
+    #    AUDIT (not ambient OFF), making cross-component mode propagation checks non-vacuous!
+    with scoped_rl_kernel_mode(RLKernelMode.OFF):
+        worker = NativeHy41RolloutWorker(
+            rank=0,
+            hf_model_path=ckpt_dir,
+            dtype="float32",
+            device="cpu",
+            mode=RLKernelMode.AUDIT,
+        )
+        info = worker.query_runtime_info()
+        assert info["rl_kernel_mode"] == "audit"
+        with pytest.raises(ModePropagationError):
+            verify_cross_component_mode_propagation(
+                os.environ, {"RL_KERNEL_MODE": info["rl_kernel_mode"]}
+            )
+
+        # 2. Export a valid PEFT adapter, then strip `base_model.model.` prefixes from safetensors
+        #    (matching adapter_publish & PR #1470 optional-prefix regex) -> MUST pass both
+        #    coordinator validation and NativeHy41RolloutWorker ACK!
+        cfg = Hy41FlashConfig.from_hf(ckpt_dir)
+        ref_model = Hy41FlashModel(cfg)
+        from rl_engine.integrations.hy41_flash.mlite_checkpoint import load_hf_weights
+
+        load_hf_weights(ref_model, ckpt_dir, cfg)
+        base_digest = compute_base_model_digest(ref_model)
+        ref_model.attach_unmerged_lora(targets, rank=4, alpha=8.0, dtype=torch.float32)
+        prefixed_dir = tmp_path / "adapter_prefixed"
+        export_unmerged_lora_adapter(
+            ref_model,
+            prefixed_dir,
+            adapter_version=0,
+            lora_rank=4,
+            lora_alpha=8.0,
+            base_model_digest=base_digest,
+            config_fingerprint=cfg.config_fingerprint(),
+            global_step=0,
+            n_routed_experts=n_experts,
+            model_config=cfg,
+        )
+        unprefixed_dir = tmp_path / "adapter_unprefixed"
+        unprefixed_dir.mkdir(parents=True, exist_ok=True)
+        (unprefixed_dir / "adapter_config.json").write_text(
+            (prefixed_dir / "adapter_config.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        raw_t = load_file(str(prefixed_dir / "adapter_model.safetensors"))
+        stripped = {k.removeprefix("base_model.model."): v for k, v in raw_t.items()}
+        save_file(stripped, str(unprefixed_dir / "adapter_model.safetensors"))
+        from rl_engine.integrations.hy41_flash.adapter_publish import compute_adapter_digest
+
+        m_data = json.loads((prefixed_dir / "adapter_manifest.json").read_text(encoding="utf-8"))
+        m_data["adapter_digest"] = compute_adapter_digest(unprefixed_dir)
+        (unprefixed_dir / "adapter_manifest.json").write_text(
+            json.dumps(m_data, indent=2), encoding="utf-8"
+        )
+
+        coord = AdapterPublishCoordinator(expected_ranks=[0], base_model_digest=base_digest)
+        receipt = coord.publish_and_apply_to_workers(
+            [worker], unprefixed_dir, adapter_version=0, step=0
+        )
+        assert receipt.barrier_complete
+        assert receipt.acks[0].executed_mode == "audit"
+
+
+def test_hy41_i4_vllm_worker_evicts_superseded_lora_across_three_versions(tmp_path: Path):
+    """Publishing v0 -> v1 -> v2 with max_loras=2 evicts superseded adapters after ACK."""
+    from safetensors.torch import save_file
+
+    from rl_engine.integrations.hy41_flash.adapter_publish import (
+        AdapterPublishCoordinator,
+        compute_adapter_digest,
+        make_adapter_cache_salt,
+    )
+    from rl_engine.integrations.hy41_flash.live_sync_smoke import VllmHy41RolloutWorker
+    from rl_engine.integrations.hy41_flash.mode_audit import RLKernelMode, rl_kernel_mode_policy
+
+    base_digest = "a" * 64
+    targets = ["model.layers.0.self_attn.q_a_proj"]
+
+    def _make_adapter(ver: int) -> Path:
+        ad_dir = tmp_path / f"v{ver}"
+        ad_dir.mkdir(parents=True, exist_ok=True)
+        cfg = {
+            "peft_type": "LORA",
+            "r": 4,
+            "lora_alpha": 8.0,
+            "target_modules": targets,
+            "hy41_adapter_version": ver,
+            "hy41_unmerged": True,
+        }
+        (ad_dir / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        save_file(
+            {
+                f"base_model.model.{targets[0]}.lora_A.weight": torch.full(
+                    (4, 16), float(ver + 1), dtype=torch.bfloat16
+                ),
+                f"base_model.model.{targets[0]}.lora_B.weight": torch.full(
+                    (8, 4), float(ver + 1), dtype=torch.bfloat16
+                ),
+            },
+            str(ad_dir / "adapter_model.safetensors"),
+        )
+        return ad_dir
+
+    class _BoundedSlotEngine:
+        def __init__(self, max_loras: int = 2) -> None:
+            self.max_loras = max_loras
+            self.loaded: dict[int, str] = {}
+
+        def add_lora(self, req: Any) -> bool:
+            aid = int(req.lora_int_id)
+            if aid not in self.loaded and len(self.loaded) >= self.max_loras:
+                return False
+            self.loaded[aid] = str(req.lora_path)
+            return True
+
+        def remove_lora(self, lora_int_id: int) -> bool:
+            return self.loaded.pop(int(lora_int_id), None) is not None
+
+    class _BoundedSlotLLM:
+        def __init__(self) -> None:
+            self.llm_engine = _BoundedSlotEngine(max_loras=2)
+
+        def reset_prefix_cache(self) -> bool:
+            return True
+
+        def collective_rpc(self, method: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+            assert method == "rlk_verify_installed_adapter"
+            lid, ad_dir, ver, salt = args
+            digest = compute_adapter_digest(ad_dir)
+            return [
+                {
+                    "rank": 0,
+                    "pid": 1234,
+                    "installed": int(lid) in self.llm_engine.loaded,
+                    "weights_verified": True,
+                    "base_weights_intact": True,
+                    "worker_base_weights_digest": base_digest,
+                    "manifest_base_model_digest": base_digest,
+                    "checked_slices": 1,
+                    "installed_weights_digest": "b" * 64,
+                    "error": "",
+                    "lora_int_id": int(lid),
+                    "adapter_version": int(ver),
+                    "adapter_digest": digest,
+                    "cache_salt": make_adapter_cache_salt(digest),
+                    "rl_kernel_mode": "off",
+                    "unmerged": True,
+                }
+            ]
+
+    worker = VllmHy41RolloutWorker.__new__(VllmHy41RolloutWorker)
+    worker.llm = _BoundedSlotLLM()
+    worker.base_model_digest = base_digest
+    worker.policy = rl_kernel_mode_policy(RLKernelMode.OFF)
+    worker.ranks = (0,)
+    worker._boot_worker_base_digests = {0: base_digest}
+    worker._active_artifact = None
+    worker._active_lora_request = None
+    worker.cache_invalidation_count = 0
+
+    coord = AdapterPublishCoordinator(expected_ranks=[0], base_model_digest=base_digest)
+    for ver in (0, 1, 2, 3):
+        rec = coord.publish_and_apply_to_workers(
+            [worker], _make_adapter(ver), adapter_version=ver, step=ver
+        )
+        assert rec.barrier_complete
+        # Only the active adapter remains loaded after evicting superseded versions!
+        assert list(worker.llm.llm_engine.loaded.keys()) == [ver + 1]

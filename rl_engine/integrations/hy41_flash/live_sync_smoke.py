@@ -55,6 +55,40 @@ from rl_engine.runtime.policy import rl_kernel_mode_policy
 
 CONTRACT = "hy41-i4-live-sync-smoke-v1"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_LORA_SAFETENSORS_KEY_RE = re.compile(r"^(?:base_model\.model\.)?(.+)\.lora_([AB])\.weight$")
+
+
+def _parse_lora_safetensors_pairs(
+    tensors: Mapping[str, torch.Tensor], *, rank: int
+) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    """Parse ``lora_A``/``lora_B`` tensors with optional ``base_model.model.`` prefix.
+
+    Matches :func:`adapter_publish.compute_safetensors_pair_checksums` and PR #1470
+    ``lora_targets._split_key`` so coordinator, native rollout, and vLLM agree on key layout.
+    """
+    grouped: dict[str, dict[str, torch.Tensor]] = {}
+    for key, tensor in tensors.items():
+        m = _LORA_SAFETENSORS_KEY_RE.fullmatch(key)
+        if m is None:
+            raise PublishBarrierError(
+                f"Rank {rank} adapter safetensors contains non-LoRA key {key!r}."
+            )
+        target_name, ab = m.group(1), m.group(2)
+        bucket = grouped.setdefault(target_name, {})
+        if ab in bucket:
+            raise PublishBarrierError(
+                f"Rank {rank} duplicate LoRA {ab} weight for target {target_name!r} "
+                "(both prefixed and unprefixed keys present)."
+            )
+        bucket[ab] = tensor
+    pairs: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    for target_name, bucket in grouped.items():
+        if "A" not in bucket or "B" not in bucket:
+            raise PublishBarrierError(
+                f"Rank {rank} incomplete LoRA A/B pair for target {target_name!r}."
+            )
+        pairs[target_name] = (bucket["A"], bucket["B"])
+    return pairs
 
 
 class Hy41LiveSmokeError(RuntimeError):
@@ -513,11 +547,11 @@ class NativeHy41RolloutWorker:
         self.cache_invalidation_count = 0
 
     def query_runtime_info(self) -> dict[str, Any]:
-        """Collect actual executed kernel mode, PID, and active digest directly from this worker."""
+        """Collect configured/executed kernel mode, PID, and active digest for this worker."""
         return {
             "rank": self.rank,
             "pid": os.getpid(),
-            "rl_kernel_mode": os.environ.get("RL_KERNEL_MODE"),
+            "rl_kernel_mode": self.worker_env.get("RL_KERNEL_MODE"),
             "installed": self._active_artifact is not None,
             "adapter_digest": (
                 self._active_artifact.adapter_digest if self._active_artifact is not None else ""
@@ -620,17 +654,13 @@ class NativeHy41RolloutWorker:
                 "published artifact targets."
             )
         tensors = load_file(str(Path(artifact.adapter_dir) / "adapter_model.safetensors"))
-        expected_keys: set[str] = set()
-        for name in targets:
-            expected_keys.add(f"base_model.model.{name}.lora_A.weight")
-            expected_keys.add(f"base_model.model.{name}.lora_B.weight")
-        if set(tensors.keys()) != expected_keys:
+        parsed_pairs = _parse_lora_safetensors_pairs(tensors, rank=self.rank)
+        if set(parsed_pairs.keys()) != set(targets):
             raise PublishBarrierError(
                 f"Rank {self.rank} adapter safetensors keys do not match expected LoRA targets."
             )
         for name in sorted(targets):
-            t_a = tensors[f"base_model.model.{name}.lora_A.weight"]
-            t_b = tensors[f"base_model.model.{name}.lora_B.weight"]
+            t_a, t_b = parsed_pairs[name]
             if t_a.ndim != 2 or t_b.ndim != 2 or t_a.shape[0] != rank or t_b.shape[1] != rank:
                 raise PublishBarrierError(
                     f"Rank {self.rank} invalid LoRA shapes on {name!r}: "
@@ -650,8 +680,7 @@ class NativeHy41RolloutWorker:
                 )
             for name in sorted(targets):
                 delta_mod = self.model._attached_lora_targets[name]
-                t_a = tensors[f"base_model.model.{name}.lora_A.weight"]
-                t_b = tensors[f"base_model.model.{name}.lora_B.weight"]
+                t_a, t_b = parsed_pairs[name]
                 if (
                     int(delta_mod.rank) != rank
                     or not math.isclose(float(delta_mod.alpha), alpha, rel_tol=1e-6, abs_tol=1e-8)
@@ -672,10 +701,9 @@ class NativeHy41RolloutWorker:
         staged: list[tuple[str, Any, torch.Tensor, torch.Tensor]] = []
         for name in sorted(self.model._attached_lora_targets):
             delta_mod = self.model._attached_lora_targets[name]
-            key_a = f"base_model.model.{name}.lora_A.weight"
-            key_b = f"base_model.model.{name}.lora_B.weight"
-            exp_a = tensors[key_a].to(device=self.device, dtype=delta_mod.lora_a.dtype)
-            exp_b = tensors[key_b].to(device=self.device, dtype=delta_mod.lora_b.dtype)
+            raw_a, raw_b = parsed_pairs[name]
+            exp_a = raw_a.to(device=self.device, dtype=delta_mod.lora_a.dtype)
+            exp_b = raw_b.to(device=self.device, dtype=delta_mod.lora_b.dtype)
             if tuple(exp_a.shape) != tuple(delta_mod.lora_a.shape) or tuple(exp_b.shape) != tuple(
                 delta_mod.lora_b.shape
             ):
@@ -726,7 +754,7 @@ class NativeHy41RolloutWorker:
             cache_invalidated=True,
             cache_salt=derived_cache_salt,
             unmerged=True,
-            executed_mode=str(os.environ.get("RL_KERNEL_MODE", "")),
+            executed_mode=str(self.worker_env.get("RL_KERNEL_MODE", "")),
             installed_weights_digest=installed_weights_digest,
             worker_base_weights_digest=live_base_digest,
         )
@@ -777,7 +805,7 @@ class NativeHy41RolloutWorker:
         ledger_out: dict[str, WorkerLedgerEntry] = {}
 
         self.model.eval()
-        with torch.no_grad():
+        with scoped_rl_kernel_mode(self.policy.mode), torch.no_grad():
             for idx, prompt in enumerate(prompts):
                 req_id = f"hy41-r{self.rank}-v{art.adapter_version}-q{idx}-{uuid.uuid4().hex[:8]}"
                 capture_id = f"rollout-r{self.rank}-v{art.adapter_version}-{uuid.uuid4().hex[:12]}"
@@ -1168,6 +1196,8 @@ def _verify_vllm_worker_installed_adapter(
             lora_path=str(adapter_dir),
         )
         targets = lora_mgr._rlk_targets(verify_req)
+        # _load_adapter allocates a fresh CPU LoRAModel without registering it or touching GPU
+        # slots, and _create_merged_loras_inplace mutates ONLY that local CPU LoRAModel object.
         expected_lora = lora_mgr._load_adapter(verify_req)
         manager._validate_moe_lora_format(expected_lora)
         manager._create_merged_loras_inplace(expected_lora)
@@ -1193,6 +1223,8 @@ def _verify_vllm_worker_installed_adapter(
 
     def _wrapper_slice_buffers(wrapper: Any) -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
         if isinstance(wrapper, FusedMoEWithLoRA):
+            # Slice ordering matches PR #1470 vllm_lora._slots (gate=0 -> w13[0],
+            # down=1 -> w2, up=2 -> w13[1]) and lora_targets.EXPERT_PROJECTIONS.
             w13_a, w13_b = wrapper.w13_lora_a_stacked, wrapper.w13_lora_b_stacked
             return {
                 0: (w13_a[0][slot], w13_b[0][slot]),
@@ -1593,12 +1625,17 @@ class VllmHy41RolloutWorker:
         enable_expert_parallel: bool = False,
         language_model_only: bool = True,
         max_lora_rank: int = 8,
+        max_loras: int = 2,
         max_model_len: int = 1024,
         gpu_memory_utilization: float = 0.25,
         mode: str | RLKernelMode = RLKernelMode.OFF,
         worker_extension_cls: str = HY41_I4_WORKER_EXTENSION,
     ) -> VllmHy41RolloutWorker:
         """Start a real ``vllm.LLM`` engine with propagated ``RL_KERNEL_MODE`` & PR #1470."""
+        if isinstance(max_loras, bool) or not isinstance(max_loras, int) or max_loras < 2:
+            raise Hy41LiveSmokeError(
+                f"max_loras must be an integer >= 2 for atomic hot-swap, got {max_loras!r}."
+            )
         repo_root, plugin_dir = _ensure_vllm_plugin_path(Path(plugin_work_dir) / "vllm_plugin")
         prev_rollout = os.environ.get("RL_KERNEL_HY41_ROLLOUT")
         prev_mp = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD")
@@ -1625,8 +1662,8 @@ class VllmHy41RolloutWorker:
                     dtype="bfloat16",
                     enable_lora=True,
                     max_lora_rank=int(max_lora_rank),
-                    max_loras=2,
-                    max_cpu_loras=4,
+                    max_loras=int(max_loras),
+                    max_cpu_loras=max(4, int(max_loras) * 2),
                     max_model_len=int(max_model_len),
                     max_num_seqs=8,
                     enable_prefix_caching=True,
@@ -1833,9 +1870,18 @@ class VllmHy41RolloutWorker:
             _rollback_lora()
             raise
 
+        prev_lora_req = self._active_lora_request
         self.cache_invalidation_count += 1
         self._active_artifact = artifact
         self._active_lora_request = lora_req
+        # Evict superseded GPU LoRA slot AFTER the new version has passed ACK & cache reset so
+        # monotonic multi-version publishes (v0 -> v1 -> v2 -> ...) never exhaust max_loras slots.
+        if prev_lora_req is not None and int(prev_lora_req.lora_int_id) != int(
+            lora_req.lora_int_id
+        ):
+            remove_lora = getattr(self.llm.llm_engine, "remove_lora", None)
+            if callable(remove_lora):
+                remove_lora(int(prev_lora_req.lora_int_id))
         return acks
 
     def sample_batch(
