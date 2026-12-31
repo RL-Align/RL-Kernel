@@ -589,18 +589,19 @@ def repeat_gradients(trainer: Any, batch: TensorDict) -> dict[str, int]:
     return {"tensors": len(gradients[0]), "different": different}
 
 
+def measure(run: Callable[[], object]) -> float:
+    torch.cuda.synchronize()
+    start = perf_counter()
+    run()
+    torch.cuda.synchronize()
+    return 1000 * (perf_counter() - start)
+
+
 def time_training(trainer: Any, batch: TensorDict) -> dict[str, Any]:
     """Forward and backward of one mini-batch, and the optimizer step apart."""
     loss, (warmup, timed) = make_loss(), TRAIN_STEPS
     rounds: dict[str, list[list[float]]] = {"train_step": [], "optimizer_step": []}
     torch.cuda.reset_peak_memory_stats()
-
-    def measure(run: Callable[[], object]) -> float:
-        torch.cuda.synchronize()
-        start = perf_counter()
-        run()
-        torch.cuda.synchronize()
-        return 1000 * (perf_counter() - start)
 
     with trainer.train_mode():
         for _ in range(ROUNDS):

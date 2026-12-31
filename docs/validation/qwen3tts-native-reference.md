@@ -122,12 +122,12 @@ python -m tools.validation.models.qwen3tts_layer_calibration time ROOT FOLDER
 
 `record` reads `rollouts.safetensors` of the native runs and writes the inputs of layer 14 for the
 longest sample of each of the seven texts in the first run, with the gradient of the recipe's loss
-at the output of the layer. `run` needs only these inputs. It computes the layer and the logits in
-BF16 and in FP32 and writes `limits.json` for the GPU it runs on. The FP32 layer has the BF16 values
-of the weights, the input, the rotary tables and the gradient. For the logits, the FP32 model has
-the BF16 values of the weights and of the speaker embedding. `time` times the layer alone with the
-counts of the timing protocol: forward and backward of the longest input, and its last decode step
-with eight requests.
+at the output of the layer. From `FOLDER`, `run` needs only these inputs. It computes the layer and
+the logits in BF16 and in FP32 and writes `limits.json` for the GPU it runs on. The FP32 layer has
+the BF16 values of the weights, the input, the rotary tables and the gradient. For the logits, the
+FP32 model has the BF16 values of the weights and of the speaker embedding. `time` times the layer
+alone with the counts of the timing protocol: forward and backward of the longest input, and its
+last decode step with eight requests.
 
 | File | Content |
 | --- | --- |

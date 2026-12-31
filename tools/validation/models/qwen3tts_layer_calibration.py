@@ -15,7 +15,6 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import perf_counter
 from typing import Any
 from unittest.mock import patch
 
@@ -46,6 +45,7 @@ from tools.validation.models.qwen3tts_native_runs import (
     environment,
     make_loss,
     make_train_batch,
+    measure,
     score,
     start_trainer,
     summarize,
@@ -91,8 +91,9 @@ def record_inputs(root: Path, folder: Path) -> None:
         samples = load_samples(folder, name)
         batch = make_train_batch(samples, score(trainer, samples))
         lengths = torch.tensor([len(sample.token_ids) for sample in samples])
-        per_text = fixture(name)["samples_per_text"]
-        longest = lengths.view(-1, per_text).argmax(1) + torch.arange(0, len(samples), per_text)
+        samples_per_text = fixture(name)["samples_per_text"]
+        longest = lengths.view(-1, samples_per_text).argmax(1)
+        longest += torch.arange(0, len(samples), samples_per_text)
         with trainer.train_mode(), capture(trainer.module) as captured:
             trainer.forward_backward_batch(index_select_tensor_dict(batch, longest), make_loss())
         for index, inputs in zip(longest, captured):
@@ -211,14 +212,9 @@ def run_inputs(root: Path, folder: Path) -> None:
 def measure_rounds(run: Callable[[], object], warmup: int, timed: int) -> dict[str, Any]:
     rounds = []
     for _ in range(ROUNDS):
-        elapsed = []
-        for _ in range(warmup + timed):
-            torch.cuda.synchronize()
-            start = perf_counter()
+        for _ in range(warmup):
             run()
-            torch.cuda.synchronize()
-            elapsed.append(1000 * (perf_counter() - start))
-        rounds.append(elapsed[warmup:])
+        rounds.append([measure(run) for _ in range(timed)])
     return summarize(rounds)
 
 
