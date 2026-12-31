@@ -29,6 +29,7 @@ attn = kernel_registry.get_op("attention")
 out = attn(q, k, v, causal=True)                          # [B, 32, Sq, 128]
 out = attn(q, k, v, causal=True, scale=1.0 / 128 ** 0.5)  # explicit scale
 out = attn(q, k, v, causal=False, key_padding_mask=mask)  # mask: [B, Skv] bool, True = keep
+out = attn(q, k, v, causal=False, attention_mask=mask)    # CUDA only; mask: [B, Sq, Skv] bool
 ```
 
 The op exposes the WS1 dual-path contract:
@@ -61,6 +62,7 @@ The op exposes the WS1 dual-path contract:
 | `causal` | — | bool (kw, default `True`) | Upper-triangular mask at offset `Skv - Sq + 1`. |
 | `scale` | — | float or `None` (kw) | `None` → `1/sqrt(D)` = `1/√128`. An explicit value (incl. `0.0`) is used verbatim. |
 | `key_padding_mask` | `[B, Skv]` | bool or `None` (kw) | `True` = valid / keep, `False` = padding → that key column set to `-inf`. |
+| `attention_mask` | `[B, Sq, Skv]` | bool or `None` (kw) | Native CUDA op only: `True` = this query sees this key. See [Query mask](#query-mask-cuda-deterministic-backend). |
 | output | `[B, Hq, Sq, D]` | `forward`: input dtype · `forward_fp32`: float32 | Heads precede seq (`[B, H, S, D]`). |
 
 **GQA** (`Hq=32`, `Hkv=8`, group `g=4`): each KV head is replicated `g` times with
@@ -221,6 +223,23 @@ for local = 0 .. g-1:       # g = Hq / Hkv
 ```
 No cross-CTA atomics. No launch-order dependent accumulation.
 
+## Query Mask (CUDA Deterministic Backend)
+
+`attention_mask` gives each query its own set of keys. It needs `causal=False`, replaces
+`key_padding_mask`, and is the only path that accepts FP32 Q/K/V.
+
+- **Hidden keys**: a key that no query of its sample sees is moved behind the others, with K and V
+  set to zero, for forward and backward. Output, LSE and gradients therefore have the same bits
+  for any number, position or content (also NaN) of hidden keys, except the sign of a zero that
+  comes from underflow. Their dK and dV are zero.
+- **Keys that only some queries see** stay as they are: a NaN in one can reach every query.
+- **Query without a visible key**: its output and dQ are zero, and its LSE is -inf.
+- **Overflow**: these rules hold while the scores and every step of the backward are finite. The
+  kernels multiply by a zero weight instead of skipping the key, so an infinity gives NaN.
+- **Second order**: `create_graph=True` raises `RuntimeError`.
+- **Other backends**: ROCm and the Triton op raise `NotImplementedError`; the PyTorch reference
+  and the Ascend op do not have the argument.
+
 ## Prefill / Decode / KV-cache Shared Contract
 
 All inference modes use **the same standard attention kernels** (only Sq/Skv differ):
@@ -253,7 +272,8 @@ Hooks:
 | Chunked-prefill on/off at same position | bitwise | `batch_invariance` |
 | Prefill tail vs decode slice | bitwise | `batch_invariance` |
 | CUDA vs `forward_fp32` output/grad | tolerance | `accuracy.default.attention` |
-| Valid-only vs padded (reduction width differs) | near-equal | accuracy tolerance (NOT bitwise) |
+| Valid-only vs padded with `key_padding_mask` (reduction width differs) | near-equal | accuracy tolerance (NOT bitwise) |
+| Valid-only vs padded with `attention_mask` | bitwise | `batch_invariance` |
 
 ## Memory Tradeoff (First Version)
 
@@ -266,7 +286,7 @@ for measured peak memory at representative shapes.
 ## Known Limitations
 
 - First version: `D=128` only (Qwen3-8B alignment).
-- Supported dtypes: BF16, FP16.
+- Supported dtypes: BF16, FP16; FP32 only with `attention_mask`.
 - Full materialization of scores/P limits practical sequence length.
 - `Hq` must be divisible by `Hkv` (raises `ValueError` otherwise).
 - CUDA KV-cache op wrapper is not in scope (caller does cat + calls this op).
