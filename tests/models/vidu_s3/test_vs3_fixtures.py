@@ -122,7 +122,9 @@ def test_tp4_unshard_roundtrip_matches_source_weights(pro_root):
     for layer, w in zip(spec.layer_ids, blocks):
         for k, t in random_block_weights(cfg, layer, seed=3).items():
             assert torch.equal(w[k], t), k
-    assert set(globals_) == set(S.global_weight_shapes(cfg))
+    # the pinned fixtures leave the audio embed out (row 24): their inputs are hidden states
+    pinned = {k for k in S.global_weight_shapes(cfg) if k.startswith(fx.GLOBAL_PREFIXES)}
+    assert set(globals_) == pinned
     assert (
         any(not cfg.is_moe_layer(i) for i in spec.layer_ids)
         and "x_mlp.experts.linear_fc1.weight" in blocks[1]

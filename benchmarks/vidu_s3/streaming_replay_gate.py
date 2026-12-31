@@ -22,11 +22,15 @@ operator between decoy rows). Variations: window boundaries, more chunks than th
 holds (eviction), batch placement of every attention launch (strict arm),
 prompt and reference changes (cache rebuild), reference caching off. The strict
 arm also checks that two replays (and a batch-placed replay) give the same
-weight-gradient bytes; the full arm checks two plain replays, and only reports the
-packed one, because a weight gradient sums over the packed rows in other chunks.
+weight-gradient bytes (Q/K/V and output projections, patch embed, velocity head); the full
+arm checks two plain replays, and only reports the packed one, because a weight gradient sums
+over the packed rows in other chunks.
+
+``--audio-features`` feeds DAC + speech features through the audio embed (row 24) instead of
+random audio hidden states.
 
 Usage: ``python benchmarks/vidu_s3/streaming_replay_gate.py --out report.json
-[--weights <Vidu-S3 snapshot>]``
+[--weights <Vidu-S3 snapshot>] [--audio-features]``
 """
 
 from __future__ import annotations
@@ -63,6 +67,11 @@ GRAD_NAMES = (
 )
 
 
+def grad_digests(fx: S.AvatarFixture) -> dict[str, str | None]:
+    """Every gradient the gate compares: ``GRAD_NAMES`` per block, patch embed, velocity head."""
+    return {**S.grad_digests(fx, GRAD_NAMES), **S.embed_head_grad_digests(fx)}
+
+
 def grads_match(grads: dict, reference: dict) -> bool:
     """Equal digests for every name; a missing gradient is a failure, not a match."""
     return bool(grads) and None not in grads.values() and grads == reference
@@ -96,7 +105,7 @@ def real_mini_fixture(root: pathlib.Path, device: str) -> S.AvatarFixture:
     globals_ = {
         k: v
         for k, v in load_globals(ckpt, device=device).items()
-        if k.split(".")[0] in ("patch_embed", "final_layer", "timestep_embed")
+        if k.split(".")[0] in ("patch_embed", "a_embed", "final_layer", "timestep_embed")
     }
     return S.build_fixture(cfg, blocks, globals_, layer_ids=(0, 1), device=device)
 
@@ -126,12 +135,12 @@ def run_fixture(name: str, fx: S.AvatarFixture, sessions: dict, windows: dict, a
                     placements += [BatchPlacement(3, 1, seed=3), BatchPlacement(4, 3, seed=4)]
                 for placement in placements:
                     t1 = time.time()
-                    tfx = fx.trainable()
+                    tfx = fx.trainable(embed_head=True)
                     k = kernels_for(arm, cfg, replay=True, placement=placement)
                     rp = S.replay(tfx, inputs, ro.trace, window, kernels=k, keep=True)
                     report = S.parity_report(ro.ledger, rp.ledger, window)
                     S.probe_loss(rp.velocities).backward()
-                    grads = S.grad_digests(tfx, GRAD_NAMES)
+                    grads = grad_digests(tfx)
                     entry = {
                         **base,
                         "window": list(window),
@@ -146,7 +155,7 @@ def run_fixture(name: str, fx: S.AvatarFixture, sessions: dict, windows: dict, a
                     if arm != "golden" and window == windows[sname][-1]:
                         if grads_ref is None:
                             # second unplaced replay: gradient bytes must repeat
-                            tfx2 = fx.trainable()
+                            tfx2 = fx.trainable(embed_head=True)
                             rp2 = S.replay(
                                 tfx2,
                                 inputs,
@@ -155,7 +164,7 @@ def run_fixture(name: str, fx: S.AvatarFixture, sessions: dict, windows: dict, a
                                 kernels=kernels_for(arm, cfg, replay=True),
                             )
                             S.probe_loss(rp2.velocities).backward()
-                            grads_ref = S.grad_digests(tfx2, GRAD_NAMES)
+                            grads_ref = grad_digests(tfx2)
                         entry["grads_equal_to_unplaced_replay"] = grads_match(grads, grads_ref)
                         if arm == "strict" or placement is None:
                             entry["pass"] &= entry["grads_equal_to_unplaced_replay"]
@@ -174,6 +183,7 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--weights", default=None, help="Vidu-S3 snapshot root (real Mini slice arm)")
     ap.add_argument("--arms", default="golden,strict")
+    ap.add_argument("--audio-features", action="store_true", help="run the audio embed")
     ap.add_argument("--quick", action="store_true", help="2-block fixtures, two windows")
     args = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -187,6 +197,7 @@ def main() -> None:
         "torch": torch.__version__,
         "python": platform.python_version(),
         "deterministic_algorithms": True,
+        "audio_features": args.audio_features,
         "strict": readback() if arms != ["golden"] else None,
         "runs": [],
     }
@@ -217,6 +228,7 @@ def main() -> None:
                     seed=11,
                     prompt_changes=(4,),
                     reference_changes=(7,) if not args.quick else (),
+                    audio_features=args.audio_features,
                     device=dev,
                 ),
             }
@@ -228,7 +240,14 @@ def main() -> None:
             if not real and not args.quick:
                 windows["evict+prompt4+refs7"] = [(1, 2), (3, 5), (4, 4), (7, 8), (9, 9), (6, 9)]
                 sessions["no-ref-cache"] = replace(
-                    S.random_inputs(fx.cfg, chunks=4, grid=(3, 2), seed=12, device=dev),
+                    S.random_inputs(
+                        fx.cfg,
+                        chunks=4,
+                        grid=(3, 2),
+                        seed=12,
+                        audio_features=args.audio_features,
+                        device=dev,
+                    ),
                     cache_references=False,
                 )
                 windows["no-ref-cache"] = [(1, 4), (2, 3)]

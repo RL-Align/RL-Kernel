@@ -44,7 +44,9 @@ def test_pro_training_view_keeps_placement_and_clones_only_probe_weights():
         base.device,
         (torch.device("cpu"),) * 2,
     )
-    tr = fx.trainable()
+    assert not any(t.requires_grad for t in fx.trainable().globals.values())
+    tr = fx.trainable(embed_head=True)  # as ``run_fixture`` calls it
+    assert {k for k, t in tr.globals.items() if t.requires_grad} == set(S.GLOBAL_GRAD_NAMES)
     assert tr.layer_devices == fx.layer_devices
     for base_w, view in zip(fx.blocks, tr.blocks):
         for name, t in base_w.items():

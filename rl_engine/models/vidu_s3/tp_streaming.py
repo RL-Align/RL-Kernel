@@ -50,7 +50,7 @@ class TPFixture(AvatarFixture):
     def session_type(self) -> type[_Session]:
         return TPSession
 
-    def trainable(self) -> AvatarFixture:
+    def trainable(self, *, embed_head: bool = False) -> AvatarFixture:
         raise NotImplementedError("the TP / EP session is forward only")
 
 
