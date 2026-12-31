@@ -154,7 +154,7 @@ def freeze_limits(measurements: Mapping[str, Errors]) -> dict[str, FrozenLimit]:
 
 def verify_holdout(frozen: Mapping[str, FrozenLimit], observed: Errors) -> list[str]:
     """Report exceeded metrics without changing the frozen limits."""
-    if observed.keys() != frozen.keys():
+    if not frozen or observed.keys() != frozen.keys():
         raise ValueError("incomplete holdout results")
     exceeded = []
     for name, limit in frozen.items():

@@ -43,9 +43,11 @@ def source_revision(name: str) -> str:
         for root in path.parents:
             if root.name in {"site-packages", "dist-packages"}:
                 break  # A virtualenv inside a checkout does not belong to that checkout.
-            if (root / ".git").exists():
-                # Resolve both objects so an enclosing checkout cannot claim an unpacked archive.
-                relative = path.relative_to(root).as_posix()
+            if not (root / ".git").exists():
+                continue
+            # Resolve both objects so an enclosing checkout cannot claim an unpacked archive.
+            relative = path.relative_to(root).as_posix()
+            with suppress(FileNotFoundError):
                 git = subprocess.run(
                     ["git", "-C", str(root), "rev-parse", "HEAD", f"HEAD:{relative}"],
                     capture_output=True,
@@ -53,7 +55,7 @@ def source_revision(name: str) -> str:
                 )
                 if git.returncode == 0:
                     return git.stdout.splitlines()[0]
-                break
+            break
     if rev := os.getenv(name.upper() + "_REVISION"):
         return rev
     try:
@@ -89,13 +91,23 @@ def provenance(
     return info
 
 
-def environment(*, packages: tuple[str, ...], sources: tuple[str, ...]) -> dict:
+def environment(
+    *,
+    packages: tuple[str, ...],
+    sources: tuple[str, ...],
+    device: torch.device | str | int | None = None,
+) -> dict:
+    """Record the primary CUDA device used by measure_steps."""
+    if device is None:
+        device = torch.cuda.current_device()
+    # nvidia-smi repeats the host driver version for every GPU.
+    driver = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], text=True
+    )
     return {
-        "gpu": torch.cuda.get_device_name(),
-        "sm": torch.cuda.get_device_capability(),
-        "driver": subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], text=True
-        ).strip(),
+        "gpu": torch.cuda.get_device_name(device),
+        "sm": torch.cuda.get_device_capability(device),
+        "driver": driver.splitlines()[0].strip(),
         "cuda": torch.version.cuda,
         **provenance(*sources, packages=packages),
     }

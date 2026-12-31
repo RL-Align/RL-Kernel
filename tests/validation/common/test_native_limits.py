@@ -97,6 +97,8 @@ def test_freeze_limits_and_holdout():
     assert verify_holdout(frozen, observed) == ["x.max_abs_over_rms"]
     with pytest.raises(ValueError, match="incomplete"):
         verify_holdout(frozen, {"x": (0, 0)})
+    with pytest.raises(ValueError, match="incomplete"):
+        verify_holdout({}, {})
     with pytest.raises(ValueError, match="different tensors"):
         pair_errors({"x": ref}, reference)
     with pytest.raises(ValueError, match="different tensors"):

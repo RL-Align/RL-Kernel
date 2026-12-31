@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from rl_engine.validation.models.native_reference import (
     check_sdpa_backends,
     differences,
+    environment,
     measure_steps,
     profile_sdpa,
     provenance,
@@ -57,6 +58,8 @@ def test_source_only_provenance(tmp_path, monkeypatch):
     git.return_value = Mock(returncode=0, stdout="checkout\nblob\n")
     assert provenance(name, packages=())["revisions"] == {name: "checkout"}
     assert git.call_args.args[0][-1] == f"HEAD:src/{name}/__init__.py"
+    git.side_effect = FileNotFoundError("git")
+    assert provenance(name, packages=())["revisions"] == {name: "archive"}
 
 
 def test_measure_steps_uses_the_declared_devices(monkeypatch):
@@ -64,6 +67,12 @@ def test_measure_steps_uses_the_declared_devices(monkeypatch):
     cuda.memory_allocated.return_value = 30
     cuda.max_memory_allocated.return_value = 50
     monkeypatch.setattr(torch, "cuda", cuda)
+    monkeypatch.setattr("subprocess.check_output", Mock(return_value="620.70\n620.70\n"))
+    info = environment(packages=(), sources=(), device=1)
+    cuda.get_device_name.assert_called_once_with(1)
+    cuda.get_device_capability.assert_called_once_with(1)
+    assert info["driver"] == "620.70"
+
     timing = measure_steps(
         {"step": lambda: None}, device=1, extra_devices=(2,), warmup=0, repeats=2, rounds=1
     )

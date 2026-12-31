@@ -37,7 +37,11 @@ def test_shard_round_trip(tmp_path):
         load_shard(path, digest)
 
     report = tmp_path / "report.json"
+    pending = tmp_path / "report.json.tmp"
+    pending.write_text("another writer")
     write_json(report, {"sha256": digest})
     with pytest.raises(ValueError):
         write_json(report, {"error": float("nan")})
     assert json.loads(report.read_text()) == {"sha256": digest}
+    assert pending.read_text() == "another writer"
+    assert set(tmp_path.iterdir()) == {path, report, pending}

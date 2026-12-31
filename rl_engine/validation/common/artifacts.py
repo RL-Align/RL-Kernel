@@ -7,6 +7,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 from safetensors import safe_open
@@ -25,9 +26,10 @@ def sha256_file(path: Path) -> str:
 
 def write_json(path: Path, data: object) -> None:
     """Publish a complete, finite JSON report by replacing its previous version."""
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    with TemporaryDirectory(dir=path.parent) as staging:
+        tmp = Path(staging) / "report.tmp"
+        tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        tmp.replace(path)
 
 
 def save_shard(
