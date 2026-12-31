@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Unmodified RLinf on ``lingbot-ppo`` with five chunk sizes, RFC #1539 row 04 (a).
+"""RLinf on ``lingbot-ppo`` with five chunk sizes, RFC #1539 row 04 (a).
 
 Run it on one free GPU:
 ``python -m tools.validation.models.lingbot_native_runs ROOT QWEN LINGBOT RLINF FOLDER``.
@@ -24,6 +24,7 @@ from typing import Any
 from unittest.mock import patch
 
 import lingbotvla.models.vla.lingbot_vla.modeling_lingbot_vla_v2 as flow_model
+import lingbotvla.models.vla.lingbot_vla.qwen3vl_in_vla as vision_model
 import torch
 from omegaconf import DictConfig, OmegaConf
 from rlinf.algorithms.registry import policy_loss
@@ -308,10 +309,15 @@ def tap_operators(model: LingbotVLAV2ActionModel, tap: Callable[[str, Any], Any]
     rotate, attend = towers.apply_mrope, towers.attention_interface
     interpolate = towers.qwenvl.model.visual.fast_pos_embed_interpolate
     embed_time = flow_model.create_sinusoidal_pos_embedding
+    rotate_vision = vision_model.apply_rotary_pos_emb_vision
 
     def tap_mrope(*args: Any) -> tuple[torch.Tensor, ...]:
         parts = zip(("query", "key"), rotate(*args))
         return tuple(tap(f"{name_tower(args[0])}.mrope.{part}", x) for part, x in parts)
+
+    def tap_rope(*args: Any) -> tuple[torch.Tensor, ...]:
+        parts = zip(("query", "key"), rotate_vision(*args))
+        return tuple(tap(f"qwenvl.model.visual.rope.{part}", x) for part, x in parts)
 
     def tap_attention(*args: Any) -> torch.Tensor:
         return tap(f"{name_tower(args[0])}.attention", attend(*args))
@@ -324,6 +330,7 @@ def tap_operators(model: LingbotVLAV2ActionModel, tap: Callable[[str, Any], Any]
 
     with (
         patch.object(towers, "apply_mrope", tap_mrope),
+        patch.object(vision_model, "apply_rotary_pos_emb_vision", tap_rope),
         patch.object(towers, "attention_interface", tap_attention),
         patch.object(towers.qwenvl.model.visual, "fast_pos_embed_interpolate", tap_positions),
         patch.object(flow_model, "create_sinusoidal_pos_embedding", tap_time),

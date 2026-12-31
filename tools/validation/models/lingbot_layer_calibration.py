@@ -19,7 +19,6 @@ from statistics import median
 from typing import Any
 from unittest.mock import patch
 
-import lingbotvla.models.vla.lingbot_vla.qwen3vl_in_vla as vision_model
 import torch
 from lingbotvla.ops import fused_moe
 from rlinf.models.embodiment.lingbotvlav2 import lingbotvlav2_action_model as rlinf_model
@@ -212,17 +211,11 @@ def run_input(model: LingbotVLAV2ActionModel, inputs: Tensors) -> Tensors:
 
     def store(tower: str, operator: str, value: torch.Tensor) -> torch.Tensor:
         name = re.sub(
-            r"^.*(blocks|layers)\.\d+|^.*(?=\.(mrope|rotary_emb|attention$))", tower, operator
+            r"^.*(blocks|layers)\.\d+|^.*(?=\.(m?rope|rotary_emb|attention$))", tower, operator
         )
         # A copy, because RLinf adds the residual in place.
         found[name] = value.detach().cpu()
         return value
-
-    rotate = vision_model.apply_rotary_pos_emb_vision
-
-    def rotate_vision(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        parts = zip(("query", "key"), rotate(*args))
-        return tuple(store("vision", f"vision.rope.{part}", x) for part, x in parts)
 
     for tower, layer in tower_blocks(model).items():
         # The second norm reads the sum of the input and the attention.
@@ -234,7 +227,6 @@ def run_input(model: LingbotVLAV2ActionModel, inputs: Tensors) -> Tensors:
         with (
             tap_operators(model, partial(store, tower)),
             second.register_forward_pre_hook(on_sum),
-            patch.object(vision_model, "apply_rotary_pos_emb_vision", rotate_vision),
         ):
             found |= run_block(model, tower, inputs)
     prefix = "model."
