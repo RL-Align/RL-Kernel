@@ -278,7 +278,7 @@ def _reseal_ledger(raw: dict) -> None:
     """Recompute the step digest chain, so only the semantic check can fire."""
     ledger = StepLedger.from_dict(raw["ledger"], validate=False)
     previous = ledger.chain_seed()
-    for record, entry in zip(ledger.steps, _steps(raw)):
+    for record, entry in zip(ledger.steps, _steps(raw), strict=True):
         previous = entry["step_digest"] = record.compute_chained_digest(previous)
 
 
@@ -671,10 +671,24 @@ def test_accuracy_pass_needs_threshold_ref(report) -> None:
         entry.update(
             lhs_role="bf16_candidate",
             rhs_role="fp32_reference",
-            threshold={"threshold_id": "sana25.next_latent", "registry_version": 1},
+            threshold={
+                "threshold_id": "sana25.next_latent",
+                "registry_version": 1,
+                "kind": "ws1_tier",
+            },
         )
     assert parse_evidence(raw).report_kind == "forward_accuracy"
 
+    # The threshold kind, not the report kind, decides whether a count is needed.
+    raw["comparisons"][3]["metrics"]["violations"] = None
+    for kind in ("forward_accuracy", "gradient_accuracy"):
+        raw["report_kind"] = kind
+        with pytest.raises(EvidenceError, match="needs measured violations"):
+            parse_evidence(raw)
+    raw["report_kind"] = "forward_accuracy"
+    raw["comparisons"][3]["threshold"] = dict(raw["comparisons"][3]["threshold"], kind="measured")
+    assert parse_evidence(raw).verdict == "pass"
+    raw["comparisons"][3]["threshold"] = dict(raw["comparisons"][3]["threshold"], kind="ws1_tier")
     raw["comparisons"][3]["threshold"] = None
     with pytest.raises(
         EvidenceError, match=r"comparisons\[3\]\.threshold: forward_accuracy needs a threshold"
@@ -693,6 +707,81 @@ def test_accuracy_pass_needs_threshold_ref(report) -> None:
     raw["comparisons"][3]["metrics"].update(max_abs=0.0, rel_l2=0.0, cosine=1.0, violations=2)
     with pytest.raises(EvidenceError, match=r"comparisons\[3\]: verdict: 2 element\(s\) violate"):
         parse_evidence(raw)
+
+
+def test_accuracy_pass_follows_the_limit_kind(report) -> None:
+    """A rule 2 limit has no element count, and cosine is needed only where defined (§3)."""
+    raw = json.loads(report.to_json())
+    raw["report_kind"] = "official_drift"
+    for entry in raw["comparisons"]:
+        entry.update(
+            lhs_role="native_candidate",
+            rhs_role="official_reference",
+            threshold={
+                "threshold_id": "sana25.video.self_attn.out",
+                "registry_version": 2,
+                "kind": "measured",
+            },
+        )
+    metrics = raw["comparisons"][3]["metrics"]
+    # Rule 2: rel L2 and max abs / ref RMS, no element-wise violation count.
+    metrics.update(max_abs=0.3, rel_l2=0.01, cosine=0.9999, violations=None)
+    assert parse_evidence(raw).verdict == "pass"
+    missing_cosine = r"comparisons\[3\]\.metrics: official_drift needs measured cosine to pass"
+    # Equal but nonzero sides: max_abs is 0, yet cosine is 1 and must be recorded.
+    metrics.update(max_abs=0.0, rel_l2=0.0, cosine=None)
+    with pytest.raises(EvidenceError, match=missing_cosine):
+        parse_evidence(raw)
+    # Cosine is defined wherever both sides hold a nonzero element.
+    metrics.update(max_abs=0.3, rel_l2=0.01, cosine=None)
+    with pytest.raises(EvidenceError, match=missing_cosine):
+        parse_evidence(raw)
+    # Both sides all zero: cosine is 0/0, undefined; rule 6 still passes them.
+    side = raw["comparisons"][3]["rhs"]
+    zeros = TensorRecord.from_tensor(
+        torch.zeros(side["shape"], dtype=getattr(torch, side["dtype"]))
+    ).to_dict()
+    raw["comparisons"][3].update(lhs=dict(zeros), rhs=dict(zeros))
+    metrics.update(max_abs=0.0, rel_l2=0.0, cosine=None)
+    assert parse_evidence(raw).verdict == "pass"
+
+
+def test_signed_zero_claim_is_verified(tmp_path) -> None:
+    store = TensorStore(tmp_path)
+    zeros = store.put(torch.tensor([0.0, -0.0]))
+    assert TensorRecord.from_dict(zeros.to_dict()).all_zero
+    assert store.verify(zeros) is None
+    nonzero = store.put(torch.tensor([1.0, -0.0]))
+    assert store.verify(replace(nonzero, all_zero=True)) is not None
+    huge = TensorRecord(dtype="bfloat16", shape=(2**40,), sha256="0" * 64)
+    assert not huge.all_zero
+
+
+def test_tier_threshold_needs_a_count_in_any_report_kind(report) -> None:
+    """official_drift may use a WS1 tier, e.g. the FP32 reduction tier of rule 2."""
+    raw = json.loads(report.to_json())
+    raw["report_kind"] = "official_drift"
+    for entry in raw["comparisons"]:
+        entry.update(
+            lhs_role="native_candidate",
+            rhs_role="official_reference",
+            threshold={"threshold_id": "x", "registry_version": 2, "kind": "ws1_tier"},
+        )
+    raw["comparisons"][3]["metrics"]["violations"] = None
+    with pytest.raises(EvidenceError, match="official_drift needs measured violations"):
+        parse_evidence(raw)
+
+
+def test_threshold_ref_names_a_known_kind() -> None:
+    with pytest.raises(EvidenceError, match="kind"):
+        ThresholdRef("x", 1, "rule2")
+    with pytest.raises(EvidenceError, match="kind"):
+        ThresholdRef.from_dict({"threshold_id": "x", "registry_version": 1}, context="t")
+
+
+def test_all_zero_claim_reports_a_bad_count_first() -> None:
+    with pytest.raises(EvidenceError, match="nan_count"):
+        TensorRecord(dtype="bfloat16", shape=(2,), sha256="0" * 64, nan_count="0", all_zero=True)
 
 
 def test_negative_empty_comparison_rejected(report) -> None:
@@ -834,7 +923,7 @@ def test_operator_scope_report_without_ledger(tmp_path) -> None:
             violations=0,
         ),
         verdict="pass",
-        threshold=ThresholdRef("sana25.linear_attention.out", 1),
+        threshold=ThresholdRef("sana25.linear_attention.out", 1, "ws1_tier"),
     )
     report = EvidenceReport.create(
         report_kind="forward_accuracy", manifest=manifest, comparisons=[comparison]
@@ -943,3 +1032,9 @@ def test_negative_corrupt_tensors_rejected(report, store) -> None:
     store.path_for(inputs["text_mask"].sha256).unlink()
     with pytest.raises(EvidenceError, match=r"manifest\.inputs\.text_mask: no stored bytes"):
         verify_tensors(report, store)
+
+
+@pytest.mark.parametrize("field", ["max_abs", "rel_l2"])
+def test_negative_error_metrics_rejected(field) -> None:
+    with pytest.raises(EvidenceError, match="nonnegative"):
+        replace(ComparisonMetrics.identical(1), **{field: -0.01})

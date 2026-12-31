@@ -19,6 +19,8 @@ import torch
 from rl_engine.validation.cross_config._json import strict_json_loads
 
 SCHEMA_VERSION = "sana_video25.evidence.v1"
+# How a row 07 threshold judges a comparison; see ThresholdRef.
+THRESHOLD_KINDS = ("measured", "ws1_tier")
 STREAMS = ("video", "audio")
 SPLITS = ("synthetic", "calibration", "validation", "heldout")
 EVIDENCE_SCOPES = ("trajectory", "operator")
@@ -289,11 +291,16 @@ def canonical_bytes(tensor: torch.Tensor) -> bytes:
     return tensor.detach().unsqueeze(-1).view(torch.uint8).cpu().numpy().tobytes()
 
 
-def digest_bytes(payload: bytes, *, dtype: str, shape: Sequence[int]) -> str:
-    """SHA256 over a dtype/shape header and the canonical bytes of one tensor."""
+def _digest_hasher(*, dtype: str, shape: Sequence[int]) -> Any:
     shape_text = ",".join(str(int(d)) for d in shape)
     hasher = hashlib.sha256(_DIGEST_DOMAIN)
     hasher.update(f"{dtype}\x00{shape_text}\x00".encode("ascii"))
+    return hasher
+
+
+def digest_bytes(payload: bytes, *, dtype: str, shape: Sequence[int]) -> str:
+    """SHA256 over a dtype/shape header and the canonical bytes of one tensor."""
+    hasher = _digest_hasher(dtype=dtype, shape=shape)
     hasher.update(payload)
     return hasher.hexdigest()
 
@@ -327,6 +334,8 @@ class TensorRecord:
     posinf_count: int = 0
     neginf_count: int = 0
     uri: str | None = None
+    # Optional positive assertion for cosine. Older records make no such claim.
+    all_zero: bool = False
 
     def __post_init__(self) -> None:
         _require(
@@ -341,6 +350,8 @@ class TensorRecord:
         _require_sha256(self.sha256, "sha256")
         for name in ("nan_count", "posinf_count", "neginf_count"):
             _require_int(getattr(self, name), name)
+        _require_bool(self.all_zero, "all_zero")
+        _require(not self.all_zero or (self.finite and self.numel > 0), "invalid all_zero claim")
         _require(
             self.dtype in FLOATING_DTYPES or self.finite,
             f"a {self.dtype} tensor cannot hold non-finite values",
@@ -381,6 +392,7 @@ class TensorRecord:
             nan_count=nan,
             posinf_count=posinf,
             neginf_count=neginf,
+            all_zero=tensor.numel() > 0 and not bool(torch.count_nonzero(tensor).item()),
             uri=uri,
         )
 
@@ -393,11 +405,22 @@ class TensorRecord:
             "posinf_count": self.posinf_count,
             "neginf_count": self.neginf_count,
             "uri": self.uri,
+            **({"all_zero": True} if self.all_zero else {}),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], *, context: str = "tensor") -> "TensorRecord":
-        fields = ("dtype", "shape", "sha256", "nan_count", "posinf_count", "neginf_count", "uri")
+        fields: tuple[str, ...] = (
+            "dtype",
+            "shape",
+            "sha256",
+            "nan_count",
+            "posinf_count",
+            "neginf_count",
+            "uri",
+        )
+        if isinstance(data, Mapping) and "all_zero" in data:
+            fields = (*fields, "all_zero")
         _check_fields(data, fields=fields, context=context)
         values = {name: data[name] for name in fields}
         values["shape"] = tuple(_require_list(data["shape"], f"{context}.shape"))
@@ -448,6 +471,8 @@ class TensorStore:
         actual = digest_bytes(payload, dtype=record.dtype, shape=record.shape)
         if actual != record.sha256:
             return f"recomputed sha256 {actual}", payload
+        if record.all_zero and torch.count_nonzero(_tensor_from_bytes(payload, record)).item():
+            return "all_zero claim contradicts stored bytes", payload
         return None, payload
 
 
@@ -627,7 +652,7 @@ class Schedule:
             )
             values = tuple(_require_finite_float(v, f"{name}[{i}]") for i, v in enumerate(table))
             _require(
-                all(later <= earlier for earlier, later in zip(values, values[1:])),
+                all(later <= earlier for earlier, later in zip(values, values[1:], strict=False)),
                 f"{name} must be non-increasing",
             )
             object.__setattr__(self, name, values)
@@ -1400,6 +1425,8 @@ class ComparisonMetrics:
         _require_int(self.numel, "numel", minimum=1)
         for name in ("max_abs", "rel_l2", "cosine"):
             object.__setattr__(self, name, _optional_float(getattr(self, name), name))
+        for error in (self.max_abs, self.rel_l2):
+            _require(error is None or error >= 0, "error metrics must be nonnegative")
         for name in ("finite_lhs", "finite_rhs"):
             _require(
                 _require_int(getattr(self, name), name) <= self.numel,
@@ -1452,21 +1479,35 @@ _METRIC_FIELDS = (
 
 @dataclass(frozen=True)
 class ThresholdRef:
-    """Reference to an approved bound in the row 07 threshold registry."""
+    """Reference to an approved bound in the row 07 threshold registry.
+
+    ``kind`` says how the bound judges: a ``ws1_tier`` counts elements outside atol/rtol,
+    a ``measured`` rule 2 limit does not. The registry refuses a reference whose kind
+    differs from the entry it names.
+    """
 
     threshold_id: str
     registry_version: int
+    kind: str
 
     def __post_init__(self) -> None:
         _require_nonempty_str(self.threshold_id, "threshold_id")
         _require_int(self.registry_version, "registry_version", minimum=1)
+        _require(
+            self.kind in THRESHOLD_KINDS,
+            f"kind {self.kind!r} is not one of {list(THRESHOLD_KINDS)}",
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {"threshold_id": self.threshold_id, "registry_version": self.registry_version}
+        return {
+            "threshold_id": self.threshold_id,
+            "registry_version": self.registry_version,
+            "kind": self.kind,
+        }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], *, context: str) -> "ThresholdRef":
-        fields = ("threshold_id", "registry_version")
+        fields = ("threshold_id", "registry_version", "kind")
         _check_fields(data, fields=fields, context=context)
         return _build(cls, context, **{name: data[name] for name in fields})
 
@@ -1677,11 +1718,18 @@ class EvidenceReport:
                     f"{path}.threshold: {self.report_kind} needs a threshold reference to pass",
                 )
                 metrics = entry.metrics
+                # A WS1 tier counts violations, a rule 2 limit does not, whatever the
+                # report kind; a count, when present, must be 0 (Comparison). Cosine is
+                # recorded where defined (§3): only a side with no nonzero element leaves
+                # it undefined. Equal sides (max_abs == 0) are not enough, their cosine is 1.
                 unmeasured = [
-                    name
-                    for name in ("max_abs", "rel_l2", "cosine", "violations")
-                    if getattr(metrics, name) is None
+                    name for name in ("max_abs", "rel_l2") if getattr(metrics, name) is None
                 ]
+                if metrics.cosine is None and not (entry.lhs.all_zero or entry.rhs.all_zero):
+                    unmeasured.append("cosine")
+                tier = entry.threshold is not None and entry.threshold.kind == "ws1_tier"
+                if tier and metrics.violations is None:
+                    unmeasured.append("violations")
                 _require(
                     not unmeasured,
                     f"{path}.metrics: {self.report_kind} needs measured "
@@ -1880,7 +1928,7 @@ def verify_tensors(document: EvidenceDocument, store: TensorStore | str | Path) 
     store = store if isinstance(store, TensorStore) else TensorStore(store)
     checked: dict[tuple, tuple[str | None, tuple[int, int, int] | None]] = {}
     for path, record in document.tensor_records():
-        key = (record.sha256, record.dtype, record.shape)
+        key = (record.sha256, record.dtype, record.shape, record.all_zero)
         if key not in checked:
             reason, payload = store._read_verified(record)
             counts = None if reason else _nonfinite_counts(_tensor_from_bytes(payload, record))
@@ -1892,7 +1940,7 @@ def verify_tensors(document: EvidenceDocument, store: TensorStore | str | Path) 
             f"{path}: stored tensor {reason} ({record.dtype}{list(record.shape)})",
         )
         _require(reason is None, f"{path}: recorded {record.sha256}, {reason}")
-        for field, value in zip(("nan_count", "posinf_count", "neginf_count"), counts):
+        for field, value in zip(("nan_count", "posinf_count", "neginf_count"), counts, strict=True):
             _require(
                 getattr(record, field) == value,
                 f"{path}.{field}: records {getattr(record, field)}, stored bytes hold {value}",
