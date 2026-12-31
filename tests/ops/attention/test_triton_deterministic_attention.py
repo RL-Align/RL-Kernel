@@ -281,3 +281,13 @@ def test_triton_op_validation_mirrors_the_native_op(kwargs, message):
 
     with pytest.raises(ValueError, match=message):
         TritonDeterministicAttentionOp().forward(q, k, v, causal=True)
+
+
+@pytest.mark.parametrize("entry_point", ["__call__", "forward", "forward_with_lse"])
+def test_triton_op_refuses_the_query_mask_of_the_native_op(entry_point):
+    op = TritonDeterministicAttentionOp(require_bitwise_libm=False)
+    q, k, v = (torch.randn(1, 2, 8, D, device=DEVICE) for _ in range(3))
+    mask = torch.ones(1, 8, 8, device=DEVICE, dtype=torch.bool)
+
+    with pytest.raises(NotImplementedError, match="attention_mask"):
+        getattr(op, entry_point)(q, k, v, causal=False, attention_mask=mask)
