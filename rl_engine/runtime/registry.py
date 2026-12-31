@@ -791,8 +791,12 @@ class KernelRegistry:
     """
 
     def __init__(self):
-        self._instance_cache: Dict[str, Any] = {}
-        self._failed_backends: Set[str] = set()
+        # Keyed by (backend name, CUDA device index): an arch-gated backend that
+        # fails to instantiate on one device must not disable it on another in a
+        # mixed SM120/SM86 process. Non-CUDA / default dispatch uses key index
+        # None (resolved to the current CUDA index when CUDA is available).
+        self._instance_cache: Dict[tuple[str, Optional[int]], Any] = {}
+        self._failed_backends: Set[tuple[str, Optional[int]]] = set()
         self.semantic = SemanticOperatorCatalog(_default_semantic_descriptors())
 
         common_roles = frozenset({AttentionRole.TRAIN, AttentionRole.INFER})
@@ -1448,16 +1452,7 @@ class KernelRegistry:
         for backend in candidates:
             if not self._backend_runs_on_device(backend, device):
                 continue
-            # Construct the backend on the *requested* device. Backends such as
-            # the SM90/SM120 embedding/lm-head ops run a one-time launch probe in
-            # their constructor; that probe must target the device the op will
-            # run on, not the process current device. Otherwise a lower-capability
-            # current device (e.g. SM86) fails the probe and poisons the
-            # process-wide `_failed_backends` cache, silently disabling a usable
-            # SM120 device. (Full per-device instance/failure caching for mixed
-            # processes is tracked separately in #1715.)
-            with self._op_construction_context(device):
-                op_instance = self._get_or_create_backend(backend)
+            op_instance = self._get_or_create_backend(backend, device)
             if op_instance is not None:
                 return op_instance
 
@@ -1479,6 +1474,33 @@ class KernelRegistry:
         if resolved.type != "cuda":
             return contextlib.nullcontext()
         return torch.cuda.device(resolved)
+
+    @staticmethod
+    def _device_cache_key(device: torch.device | str | None) -> Optional[int]:
+        """Device dimension of the backend instance/failure cache key.
+
+        Returns the CUDA device index for a CUDA ``device`` (resolving
+        ``device=None`` to the current device), else ``None`` for non-CUDA.
+        """
+        if not torch.cuda.is_available():
+            return None
+        if device is None:
+            try:
+                return torch.cuda.current_device()
+            except Exception:
+                return None
+        try:
+            resolved = torch.device(device)
+        except (TypeError, RuntimeError):
+            return None
+        if resolved.type != "cuda":
+            return None
+        if resolved.index is not None:
+            return resolved.index
+        try:
+            return torch.cuda.current_device()
+        except Exception:
+            return None
 
     @staticmethod
     def _backend_runs_on_device(backend: OpBackend, device: torch.device | str | None) -> bool:
@@ -1789,23 +1811,30 @@ class KernelRegistry:
             return "musa"
         return "cpu"
 
-    def _get_or_create_backend(self, backend: OpBackend) -> Optional[Any]:
-        if backend.name in self._instance_cache:
-            return self._instance_cache[backend.name]
-        if backend.name in self._failed_backends:
+    def _get_or_create_backend(
+        self, backend: OpBackend, device: torch.device | str | None = None
+    ) -> Optional[Any]:
+        key = (backend.name, self._device_cache_key(device))
+        if key in self._instance_cache:
+            return self._instance_cache[key]
+        if key in self._failed_backends:
             return None
 
         op_class = self._load_backend(backend)
         if op_class is None:
-            self._failed_backends.add(backend.name)
+            self._failed_backends.add(key)
             return None
         try:
-            op = op_class()
+            # Construct on the target device so a constructor launch probe (e.g.
+            # the SM90/SM120 embedding/lm-head ops) probes the device the op will
+            # run on, not the process current device.
+            with self._op_construction_context(device):
+                op = op_class()
         except Exception as exc:
             logger.error(f"Failed to instantiate {backend.name}: {exc}")
-            self._failed_backends.add(backend.name)
+            self._failed_backends.add(key)
             return None
-        self._instance_cache[backend.name] = op
+        self._instance_cache[key] = op
         return op
 
     def _load_backend(self, backend: OpBackend) -> Optional[Type]:
