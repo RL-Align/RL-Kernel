@@ -34,6 +34,50 @@ on one NVIDIA L40S, SM89, instead of two GPUs.
   projection on the three header tokens, of the operators of all layers and of the final norm, each
   framework on its own inputs. The rotary embedding and the output head are not recorded.
 
+The gap is the absolute difference of the two log-probabilities of a token:
+
+| Fixture | Run | Frames | Tokens | Tokens that differ | Largest gap | Mean gap |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `tts-recipe` | 0 | 0 and 1 | 64 | 64 | 0.128 | 0.0273 |
+| `tts-recipe` | 0 | later | 1,656 | 1,655 | 0.533 | 0.0219 |
+| `tts-recipe` | 1 | 0 and 1 | 64 | 64 | 0.128 | 0.0214 |
+| `tts-recipe` | 1 | later | 1,617 | 1,615 | 0.328 | 0.0213 |
+| `tts-recipe` | 2 | 0 and 1 | 64 | 64 | 0.216 | 0.0212 |
+| `tts-recipe` | 2 | later | 2,014 | 2,011 | 0.571 | 0.0222 |
+| `tts-short` | 0 | 0 and 1 | 48 | 48 | 0.152 | 0.0197 |
+| `tts-short` | 0 | later | 364 | 362 | 0.232 | 0.0174 |
+| `tts-short` | 1 | 0 and 1 | 48 | 48 | 0.152 | 0.0212 |
+| `tts-short` | 1 | later | 658 | 656 | 0.603 | 0.0216 |
+| `tts-short` | 2 | 0 and 1 | 48 | 48 | 0.152 | 0.0186 |
+| `tts-short` | 2 | later | 303 | 300 | 0.358 | 0.0230 |
+| `tts-short`, first allowed end | 0 to 2 | 0 and 1 | 6 | 6 | 0.070 | 0.0184 |
+| `tts-short`, first allowed end | 0 to 2 | later | 3 | 3 | 0.167 | 0.1146 |
+
+The engine does not repeat its own samples, although every request has a seed:
+
+| Fixture | Runs | Equal samples | Tokens compared | Of these, with another log-probability |
+| --- | --- | ---: | ---: | ---: |
+| `tts-recipe` | 0 and 1 | 5 of 32 | 333 | 51 |
+| `tts-recipe` | 0 and 2 | 0 of 32 | 88 | 50 |
+| `tts-recipe` | 1 and 2 | 0 of 32 | 97 | 50 |
+| `tts-short` | 0 and 1 | 6 of 24 | 110 | 33 |
+| `tts-short` | 0 and 2 | 10 of 24 | 153 | 30 |
+| `tts-short` | 1 and 2 | 6 of 24 | 111 | 37 |
+
+The replays that end at the first allowed frame repeat in every bit. So do the scores of the trainer
+and its 312 gradients.
+
+The text embeddings are equal. The first operator that differs is the second linear of the text
+projection for `tts-recipe` and the first one for `tts-short`:
+
+| Relative L2 | `tts-recipe` | `tts-short` |
+| --- | ---: | ---: |
+| `text_projection.linear_fc1` | 0 | 0.18 % |
+| `text_projection.linear_fc2` | 0.15 % | 0.16 % |
+| Input of layer 0 | 0.25 % | 0.16 % |
+| Largest of all operators | 4.05 %, `down_proj` of layer 20 | 1.97 %, `act_fn` of layer 27 |
+| Final norm | 1.94 % | 1.67 % |
+
 ## Timing protocol
 
 One NVIDIA L40S, SM89, with no other process on it. The talker and the trainer run eagerly, the
@@ -57,3 +101,13 @@ engine compiles its code predictor. The engine uses vLLM's V1 runner without pre
 Report medians with the 90th percentile and the GPU model, and compare arms only by the ratio of
 medians within one job, with alternating rounds. Peak memory is what PyTorch allocated in the
 process of the talker or of the trainer.
+
+| Native, SM89 | Median | 90th percentile | Medians of the rounds | Peak memory |
+| --- | ---: | ---: | ---: | ---: |
+| Decode step, 8 requests, 147 tokens each | 33.2 ms | 61.9 ms | 33.2, 32.5, 40.5 ms | 8.9 GiB |
+| Prompt pass, 1 prompt, 6 passes | 14.6 ms | 23.5 ms | 14.4, 14.6, 19.1 ms |  |
+| Training step, 32 samples | 9,279 ms | 9,978 ms | 9,288, 9,464, 9,208 ms | 14.9 GiB |
+| Optimizer step | 106.1 ms | 106.6 ms | 106.1, 106.1, 105.9 ms |  |
+
+Decode steps spread widely, within a round and between rounds. The cause is not measured. The run
+used kernel driver 570.133.20 with the user-space driver 580.196.11, CUDA 13.0 and torch 2.14.0.
