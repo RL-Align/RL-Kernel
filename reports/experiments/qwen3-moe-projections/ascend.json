@@ -1,0 +1,168 @@
+{
+  "schema": "qwen3_moe.projections.v1",
+  "started_utc": "2026-12-25T02:01:08.875339+00:00",
+  "revision": "a50114bfbef4740a9edecc584fd85f9f015f79cc",
+  "dirty": false,
+  "command": [
+    "python",
+    "-m",
+    "benchmarks.operators.moe.benchmark_projections",
+    "--device",
+    "npu",
+    "--ranks",
+    "1",
+    "--output",
+    "artifacts/moe/ascend.json"
+  ],
+  "model": "Qwen3.6-35B-A3B",
+  "weights": {
+    "source": "synthetic",
+    "distribution": "randint(-1, 2) / 8",
+    "seed": 56364,
+    "dtype": "bfloat16"
+  },
+  "software": {
+    "python": "3.12.16",
+    "torch": "2.10.0+cpu",
+    "platform": "Linux-5.10.0-216.0.0.115.oe2203sp4.aarch64-aarch64-with-glibc2.35",
+    "torch_threads": 2
+  },
+  "device": "npu",
+  "topology": {
+    "nodes": 1,
+    "world_size": 1,
+    "mode": "independent replicas",
+    "tp": 1,
+    "cp": 1,
+    "ep": 1
+  },
+  "config": {
+    "seed": 56364,
+    "tokens": [
+      1,
+      8,
+      33
+    ],
+    "warmup": 2,
+    "iterations": 10
+  },
+  "projections": {
+    "router": {
+      "in": 2048,
+      "out": 256
+    },
+    "gate_up": {
+      "in": 2048,
+      "out": 1024
+    },
+    "down": {
+      "in": 512,
+      "out": 2048
+    }
+  },
+  "untested": [
+    "checkpoint inference",
+    "backward",
+    "top-k routing",
+    "grouped expert GEMM",
+    "expert dispatch and combine",
+    "TP/CP/EP communication",
+    "multi-node",
+    "training and rollout",
+    "multiple replicas"
+  ],
+  "ranks": [
+    {
+      "rank": 0,
+      "cases": [
+        {
+          "operator": "router",
+          "tokens": 1,
+          "output_sha256": "ab5fd4146af937bedbc41e0f573d11c62646d09c596bb85eaf983edfd23c30e0",
+          "accuracy_mismatches": 0,
+          "bit_mismatches": 0,
+          "mean_ms": 0.16522402875125408
+        },
+        {
+          "operator": "router",
+          "tokens": 8,
+          "output_sha256": "e17ffb68b10aa50d48040dff8e6da321187f7bf57607520339414b74446dcbf4",
+          "accuracy_mismatches": 0,
+          "bit_mismatches": 0,
+          "mean_ms": 0.16074399463832378
+        },
+        {
+          "operator": "router",
+          "tokens": 33,
+          "output_sha256": "f0f689892d00c12eeeb18bcd8b53eca04ee9f902f40f9f829e8175967e13d851",
+          "accuracy_mismatches": 0,
+          "bit_mismatches": 0,
+          "mean_ms": 0.31336299143731594
+        },
+        {
+          "operator": "gate_up",
+          "tokens": 1,
+          "output_sha256": "9fa7eebe746450d206098332bc89ba70279a9b5efbfab56b50ba4038bb6afffb",
+          "accuracy_mismatches": 0,
+          "bit_mismatches": 0,
+          "mean_ms": 0.15966198407113552
+        },
+        {
+          "operator": "gate_up",
+          "tokens": 8,
+          "output_sha256": "52fe21bf741b24196f13e1dc7b921d383e2db06fe790875ee86f38a6af36a49c",
+          "accuracy_mismatches": 0,
+          "bit_mismatches": 0,
+          "mean_ms": 0.3121230285614729
+        },
+        {
+          "operator": "gate_up",
+          "tokens": 33,
+          "output_sha256": "bdfc31cde6cd1e756c9d4f55b4345fc1bf97f20c626df2a0306011f15f6a0b84",
+          "accuracy_mismatches": 0,
+          "bit_mismatches": 0,
+          "mean_ms": 0.5494720302522182
+        },
+        {
+          "operator": "down",
+          "tokens": 1,
+          "output_sha256": "7494a92c6004508e15f95fc7e81e09b7a59fc5d4fd6c4a637e758f982c609515",
+          "accuracy_mismatches": 0,
+          "bit_mismatches": 0,
+          "mean_ms": 0.09616101160645485
+        },
+        {
+          "operator": "down",
+          "tokens": 8,
+          "output_sha256": "6a6a0e62d6342350c944a3086a44aa6bee5ae1f68684357a05cc8702994d9a0d",
+          "accuracy_mismatches": 0,
+          "bit_mismatches": 0,
+          "mean_ms": 0.10950998403131962
+        },
+        {
+          "operator": "down",
+          "tokens": 33,
+          "output_sha256": "3e64e360c6daedef95576aa92f0bb764e56a784edfc42b070c616b2e35ef8d0b",
+          "accuracy_mismatches": 0,
+          "bit_mismatches": 0,
+          "mean_ms": 0.2289359923452139
+        }
+      ],
+      "device": "npu:0",
+      "chip": "Ascend910B3",
+      "torch_npu": "2.10.0.post7",
+      "cann_version": "9.2.1",
+      "cann_home": "/usr/local/Ascend/cann-9.2.1",
+      "arch": "223",
+      "backend": "rlkernel.ascend.det_gemm.bf16_tree.v1",
+      "extension_sha256": "d4949253fc708a566712ee9705a8dabb080a70465744f2cecd88105fa112e2fd",
+      "tolerance": {
+        "contract": "ws1-c1-v2",
+        "atol": 0.05,
+        "rtol": 0.02
+      }
+    }
+  ],
+  "errors": [],
+  "passed": true
+}

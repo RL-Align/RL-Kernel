@@ -1,0 +1,6 @@
+{
+  "seed": 56364,
+  "tokens": [1, 8, 33],
+  "warmup": 2,
+  "iterations": 10
+}
