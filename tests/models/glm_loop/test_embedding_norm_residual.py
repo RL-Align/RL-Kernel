@@ -1324,16 +1324,20 @@ def test_glm54_canonical_embedding_validation_negative() -> None:
             )
         with pytest.raises(ValueError, match="parameter_id"):
             glm54_canonical_embedding(ids, weight, keys, spec=_TINY_SPEC, parameter_id="")
-        with pytest.raises(ValueError, match="no active"):
-            glm54_canonical_embedding(
-                torch.empty(0, dtype=torch.long),
-                weight,
-                torch.empty((0, 2), dtype=torch.long),
-                spec=_TINY_SPEC,
-            )
     with pytest.raises(RuntimeError, match="active backward session"):
         glm54_canonical_embedding(ids, weight, keys, spec=_TINY_SPEC)
 
+    with pytest.raises(ValueError, match="no active"):
+        validate_logical_keys(
+            torch.empty((0, 2), dtype=torch.long),
+            expected_rows=0,
+            require_active=True,
+        )
+    assert validate_logical_keys(
+        torch.empty((0, 2), dtype=torch.long),
+        expected_rows=0,
+        require_active=False,
+    ).shape == (0, 2)
     with pytest.raises(ValueError, match="expected rows"):
         validate_logical_keys(keys[:2], expected_rows=3, device=keys.device, require_active=True)
     with pytest.raises(TypeError, match="signed integer"):
@@ -1355,6 +1359,42 @@ def test_glm54_canonical_embedding_validation_negative() -> None:
         expected_rows=2,
         require_active=True,
     ).shape == (2, 2)
+
+
+@pytest.mark.parametrize(
+    ("token_shape", "key_shape"),
+    [((0,), (0, 2)), ((2, 0), (2, 0, 2)), ((2, 0), (0, 2))],
+)
+def test_glm54_canonical_embedding_empty_matches_native_cpu(
+    token_shape: tuple[int, ...], key_shape: tuple[int, ...]
+) -> None:
+    weight = _rand_bf16((_TINY_V, _TINY_H), seed=85)
+    ids = torch.empty(token_shape, dtype=torch.long)
+    keys = torch.empty(key_shape, dtype=torch.long)
+    native = NativeEmbeddingOp().forward(ids, weight)
+    assert tuple(native.shape) == (*token_shape, _TINY_H)
+    _assert_raw_equal(glm54_embedding(ids, weight, spec=_TINY_SPEC), native)
+
+    weight_leaf = weight.clone().requires_grad_(True)
+    with canonical_backward_session() as session:
+        out = glm54_canonical_embedding(ids, weight_leaf, keys, spec=_TINY_SPEC)
+        assert tuple(out.shape) == (*token_shape, _TINY_H)
+        assert out.dtype == torch.bfloat16
+        _assert_raw_equal(out.detach(), native)
+        assert session.uses == {}
+        out.backward(torch.empty_like(out))
+        session.validate_complete()
+    assert weight_leaf.grad is not None
+    assert tuple(weight_leaf.grad.shape) == (_TINY_V, _TINY_H)
+    assert int((weight_leaf.grad != 0).sum()) == 0
+
+    with canonical_backward_session() as session:
+        with torch.no_grad():
+            out_eval = glm54_canonical_embedding(ids, weight_leaf, keys, spec=_TINY_SPEC)
+        assert not out_eval.requires_grad and out_eval.grad_fn is None
+        assert session.uses == {}
+        session.validate_complete()
+    _assert_raw_equal(out_eval, native)
 
 
 def test_validate_logical_keys_valid_path_avoids_unique(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4033,13 +4073,16 @@ def test_lora_padding_gating_dense_and_attention(chain_kind: str) -> None:
         _assert_raw_equal(masked["grads"][key], active_only["grads"][key])
         _assert_raw_equal(unmasked["grads"][key], active_only["grads"][key])
 
-    # LoRA A/B reductions are plain row sums over the physical batch: a
-    # non-zero upstream on an unmasked padding row changes them, which proves
-    # the test's padding gating is real.
+    # LoRA A/B reductions are plain row sums over the physical batch: with a
+    # zero padding upstream the masked run matches the active-only chain
+    # bitwise, while a non-zero upstream on an unmasked padding row changes
+    # them, which proves the test's padding gating is real.
     for key in adapter_keys:
         masked_grad = masked["grads"][key]
         unmasked_grad = unmasked["grads"][key]
-        assert masked_grad is not None and unmasked_grad is not None
+        active_grad = active_only["grads"][key]
+        assert masked_grad is not None and unmasked_grad is not None and active_grad is not None
+        _assert_raw_equal(masked_grad, active_grad)
         assert not _raw_equal(masked_grad, unmasked_grad)
 
 
@@ -4058,10 +4101,18 @@ def _assert_sparse_embedding_grad_accuracy(
         judgment="gradient_accuracy",
         op_class=op_class,
     )
-    unused = [value for value in (0, 1) if value not in set(unique_ids.tolist())]
-    for row in unused:
-        assert int((candidate[row] != 0).sum()) == 0, f"{label}: unused row {row} nonzero"
-        assert int((reference[row] != 0).sum()) == 0, f"{label}: unused ref row {row}"
+    # Every vocab row outside the unique active ids must be exactly zero; a
+    # two-row spot check would miss leakage into the rest of the table.
+    for kind, tensor in (("candidate", candidate), ("reference", reference)):
+        assert tensor.ndim == 2
+        nonzero_rows = tensor.any(dim=1)
+        nonzero_rows[unique_ids.to(tensor.device)] = False
+        if bool(nonzero_rows.any()):
+            rows = torch.nonzero(nonzero_rows, as_tuple=False).flatten()
+            raise AssertionError(
+                f"{label}: {kind} has {int(rows.numel())} nonzero unused vocab rows "
+                f"(first row {int(rows[0].item())})"
+            )
 
 
 # --------------------------------------------------------------------------- #

@@ -93,6 +93,8 @@ rejected (`TypeError`/`ValueError`), so an implicit FP32 residual stream cannot 
   keys, all-padding calls, and malformed padding rows. Under `torch.no_grad()`
   or `torch.inference_mode()` it falls back to `glm54_embedding` and registers
   no canonical session use (such calls do not count toward `expect_uses`).
+  Empty token batches (`T=0`) take the same row-wise fallback and register no
+  session use, matching `glm54_embedding`/`NativeEmbeddingOp` empty outputs.
 - `glm54_rms_norm(x, weight, *, eps=GLM54_RMS_NORM_EPS, spec=GLM54_SPEC, op=None)` —
   accepts any `[..., H]` BF16 tensor, BF16/FP32 weight, enforces `eps == spec`
   (`1e-5`) and `T > 0`, flattens/copies non-contiguous input, and restores shape.

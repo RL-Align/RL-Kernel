@@ -296,7 +296,7 @@ def _validate_embedding_keys(token_ids: torch.Tensor, logical_keys: torch.Tensor
         keys_2d,
         expected_rows=numel,
         device=token_ids.device,
-        require_active=True,
+        require_active=numel > 0,
     )
     return keys_2d
 
@@ -333,7 +333,9 @@ def glm54_canonical_embedding(
     Requires an active ``canonical_backward_session``. Under ``torch.no_grad()``
     or ``torch.inference_mode()`` the wrapper falls back to ``glm54_embedding``
     and registers no session use, so grad-disabled calls do not count toward
-    ``expect_uses`` and cannot leave a dangling canonical submission.
+    ``expect_uses`` and cannot leave a dangling canonical submission. Empty
+    token batches take the same row-wise path because they have no logical rows
+    to reduce.
     """
 
     _validate_spec(spec)
@@ -355,10 +357,11 @@ def glm54_canonical_embedding(
         forward_op = _default_forward_op
     elif not callable(forward_op):
         raise TypeError("forward_op must be callable")
-    if not torch.is_grad_enabled():
+    if token_ids.numel() == 0 or not torch.is_grad_enabled():
         # ``autograd.Function.apply`` still runs forward under no_grad /
-        # inference_mode but never calls backward to submit the registered use;
-        # skip canonical registration and use the row-wise embedding path.
+        # inference_mode but never calls backward to submit the registered use,
+        # and empty batches have no logical rows to reduce; skip canonical
+        # registration and use the row-wise embedding path.
         return glm54_embedding(token_ids, weight, spec=spec, op=forward_op)
     output = canonical_embedding(
         token_ids,
