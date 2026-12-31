@@ -2746,6 +2746,8 @@ def expected_magi2_482b_tensor_spec(key: str) -> tuple[str, tuple[int, ...]] | N
 
 def magi2_482b_tensor_owner_row(key: str) -> int | None:
     """Return the single RFC #1654 owner row number for a 482B tensor key."""
+    if expected_magi2_482b_tensor_spec(key) is None:
+        return None
     if key in MAGI2_482B_ROOT_OWNER_ROWS:
         return MAGI2_482B_ROOT_OWNER_ROWS[key]
     m = _LAYER_KEY_RE.match(key)
@@ -2811,7 +2813,12 @@ def compute_checkpoint_tensor_digest(
     for key in sorted(selected):
         if key not in weight_map:
             raise KeyError(f"tensor key {key!r} not found in checkpoint index")
-        by_shard.setdefault(weight_map[key], []).append(key)
+        shard_name = weight_map[key]
+        if shard_name != "model.safetensors" and (
+            not _is_safe_relative_shard_name(shard_name) or not _SHARD_NAME_RE.match(shard_name)
+        ):
+            raise ValueError(f"unsafe or invalid shard filename {shard_name!r} for key {key!r}")
+        by_shard.setdefault(shard_name, []).append(key)
 
     per_tensor: dict[str, str] = {}
     total_bytes = 0
@@ -2881,26 +2888,85 @@ def validate_magi2_482b_checkpoint(
             )
         )
 
-    # Check LICENSE and NOTICE (required under MAGI Model Community License).
-    license_path = root / "LICENSE"
-    if not license_path.is_file():
-        issues.append(
-            ValidationIssue("missing_license", "LICENSE", f"LICENSE not found at {license_path}")
-        )
-    elif not detect_magi2_482b_license(license_path.read_text(encoding="utf-8", errors="replace")):
-        issues.append(
-            ValidationIssue(
-                "license_mismatch",
-                "LICENSE",
-                "LICENSE does not identify the MAGI Model Community License Agreement",
+    # Check LICENSE, NOTICE, README.md against pinned sizes/SHA-256 and required text.
+    for meta_name in ("LICENSE", "NOTICE", "README.md"):
+        meta_path = root / meta_name
+        expected_size, expected_sha = MAGI2_482B_PUBLISHED_METADATA_FILES[meta_name]
+        if not meta_path.is_file():
+            issues.append(
+                ValidationIssue(
+                    f"missing_{meta_name.split('.')[0].lower()}",
+                    meta_name,
+                    f"{meta_name} not found at {meta_path}",
+                )
             )
-        )
+            continue
+        raw_text = meta_path.read_text(encoding="utf-8", errors="replace")
+        if meta_name == "LICENSE" and not detect_magi2_482b_license(raw_text):
+            issues.append(
+                ValidationIssue(
+                    "license_mismatch",
+                    "LICENSE",
+                    "LICENSE does not identify the MAGI Model Community License Agreement",
+                )
+            )
+        if meta_name == "NOTICE" and MAGI2_482B_COPYRIGHT_LINE not in raw_text:
+            issues.append(
+                ValidationIssue(
+                    "notice_mismatch",
+                    "NOTICE",
+                    f"NOTICE is missing required copyright line {MAGI2_482B_COPYRIGHT_LINE!r}",
+                )
+            )
+        actual_meta_size = meta_path.stat().st_size
+        if actual_meta_size != expected_size:
+            issues.append(
+                ValidationIssue(
+                    "file_size_mismatch",
+                    meta_name,
+                    f"size {actual_meta_size} bytes does not match pinned {expected_size} bytes",
+                )
+            )
+        elif sha256_file(meta_path) != expected_sha:
+            issues.append(
+                ValidationIssue(
+                    "sha256_mismatch",
+                    meta_name,
+                    f"SHA-256 mismatch for {meta_name!r}",
+                )
+            )
 
-    notice_path = root / "NOTICE"
-    if not notice_path.is_file():
-        issues.append(
-            ValidationIssue("missing_notice", "NOTICE", f"NOTICE not found at {notice_path}")
-        )
+    # Check pinned extra artifacts (e.g. audio_latent_stats.safetensors).
+    for extra_name, (expected_size, expected_sha) in sorted(
+        MAGI2_482B_PUBLISHED_EXTRA_ARTIFACTS.items()
+    ):
+        extra_path = root / extra_name
+        if not extra_path.is_file():
+            issues.append(
+                ValidationIssue(
+                    "missing_extra_artifact",
+                    extra_name,
+                    f"expected extra artifact {extra_name!r} is missing",
+                )
+            )
+            continue
+        actual_size = extra_path.stat().st_size
+        if actual_size != expected_size:
+            issues.append(
+                ValidationIssue(
+                    "file_size_mismatch",
+                    extra_name,
+                    f"size {actual_size} bytes does not match pinned {expected_size} bytes",
+                )
+            )
+        elif hash_weights and sha256_file(extra_path) != expected_sha:
+            issues.append(
+                ValidationIssue(
+                    "sha256_mismatch",
+                    extra_name,
+                    f"SHA-256 mismatch for extra artifact {extra_name!r}",
+                )
+            )
 
     # Reject Preview checkpoints explicitly.
     if (root / "preview" / "model.safetensors.index.json").is_file():
@@ -2923,7 +2989,37 @@ def validate_magi2_482b_checkpoint(
         )
         return False, tuple(issues)
 
+    exp_idx_size, exp_idx_sha = MAGI2_482B_PUBLISHED_METADATA_FILES["model.safetensors.index.json"]
+    actual_idx_size = index_path.stat().st_size
+    if actual_idx_size != exp_idx_size:
+        issues.append(
+            ValidationIssue(
+                "file_size_mismatch",
+                "model.safetensors.index.json",
+                f"size {actual_idx_size} bytes does not match pinned {exp_idx_size} bytes",
+            )
+        )
+    elif sha256_file(index_path) != exp_idx_sha:
+        issues.append(
+            ValidationIssue(
+                "sha256_mismatch",
+                "model.safetensors.index.json",
+                "SHA-256 mismatch for 'model.safetensors.index.json'",
+            )
+        )
+
     index_data = json.loads(index_path.read_text(encoding="utf-8"))
+    index_meta = index_data.get("metadata")
+    total_size_meta = index_meta.get("total_size") if isinstance(index_meta, Mapping) else None
+    if total_size_meta != MAGI2_482B_TOTAL_SIZE_BYTES:
+        issues.append(
+            ValidationIssue(
+                "total_size_mismatch",
+                "metadata.total_size",
+                f"expected {MAGI2_482B_TOTAL_SIZE_BYTES}, got {total_size_meta!r}",
+            )
+        )
+
     weight_map: Mapping[str, str] = index_data.get("weight_map") or {}
     expected_keys = expected_magi2_482b_weight_keys()
     actual_keys = frozenset(weight_map.keys())
@@ -2959,7 +3055,23 @@ def validate_magi2_482b_checkpoint(
             )
         )
 
-    referenced_shards = set(weight_map.values())
+    keys_by_shard: dict[str, set[str]] = {}
+    unsafe_shards: set[str] = set()
+    for key, shard_name in weight_map.items():
+        if not _is_safe_relative_shard_name(shard_name) or not _SHARD_NAME_RE.match(shard_name):
+            if shard_name not in unsafe_shards:
+                unsafe_shards.add(shard_name)
+                issues.append(
+                    ValidationIssue(
+                        "invalid_shard_name",
+                        shard_name,
+                        f"unsafe or invalid shard filename {shard_name!r}",
+                    )
+                )
+            continue
+        keys_by_shard.setdefault(shard_name, set()).add(key)
+
+    referenced_shards = set(keys_by_shard.keys())
     for shard_name, (expected_size, expected_sha) in sorted(MAGI2_482B_PUBLISHED_SHARDS.items()):
         shard_path = root / shard_name
         if shard_name not in referenced_shards or not shard_path.is_file():
@@ -2994,10 +3106,41 @@ def validate_magi2_482b_checkpoint(
             shard_path = root / shard_name
             if not shard_path.is_file():
                 continue
-            header, _, _ = _read_safetensors_header_with_sizes(shard_path)
-            for key, entry in header.items():
-                if key == "__metadata__":
-                    continue
+            try:
+                header, _, _ = _read_safetensors_header_with_sizes(shard_path)
+            except (ValueError, OSError) as exc:
+                issues.append(
+                    ValidationIssue(
+                        "invalid_shard_header",
+                        shard_name,
+                        f"failed to read safetensors header: {exc}",
+                    )
+                )
+                continue
+            header_keys = {k for k in header if k != "__metadata__"}
+            expected_shard_keys = keys_by_shard[shard_name]
+            missing_in_header = sorted(expected_shard_keys - header_keys)
+            if missing_in_header:
+                issues.append(
+                    ValidationIssue(
+                        "missing_shard_tensor",
+                        shard_name,
+                        f"shard header missing {len(missing_in_header)} indexed tensor(s): "
+                        f"{missing_in_header[:5]}",
+                    )
+                )
+            extra_in_header = sorted(header_keys - expected_shard_keys)
+            if extra_in_header:
+                issues.append(
+                    ValidationIssue(
+                        "unexpected_shard_tensor",
+                        shard_name,
+                        f"shard header has {len(extra_in_header)} unindexed tensor(s): "
+                        f"{extra_in_header[:5]}",
+                    )
+                )
+            for key in sorted(header_keys & expected_shard_keys):
+                entry = header[key]
                 expected_spec = expected_magi2_482b_tensor_spec(key)
                 if expected_spec is None:
                     continue

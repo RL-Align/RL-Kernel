@@ -38,7 +38,11 @@ from typing import Any, Callable, Mapping, Sequence
 import torch
 from torch import Tensor
 
-from .checkpoint_identity import CheckpointIdentitySpec, ValidationIssue
+from .checkpoint_identity import (
+    CheckpointIdentitySpec,
+    ValidationIssue,
+    read_safetensors_header,
+)
 from .evidence import tensor_digest
 
 INDEX_NAME = "model.safetensors.index.json"
@@ -1096,6 +1100,14 @@ def ep_rank_slice_bounds(dim_size: int, *, ep_rank: int, ep_size: int) -> tuple[
     return start, start + chunk
 
 
+_MAGI2_482B_EP_SHARDED_SUFFIXES: tuple[str, ...] = (
+    ".moe_mlp.W_gate_up",
+    ".moe_mlp.W_down",
+    ".moe_mlp.router.weight",
+    ".moe_mlp.router.expert_bias",
+)
+
+
 def read_ep_rank_slice(
     reader: ShardedSafetensorsReader,
     key: str,
@@ -1104,17 +1116,39 @@ def read_ep_rank_slice(
     ep_size: int,
     device: str | torch.device = "cpu",
 ) -> Tensor:
-    """Read only one expert-parallel rank's dim-0 slice without loading the full tensor."""
+    """Read one evenly-divisible dim-0 EP rank slice for a 482B EP-sharded MoE tensor.
+
+    Rejects replicated (non-EP-sharded) keys with :class:`WeightLoadError`. For padded
+    Preview head topologies (e.g., 12 heads over EP8), use ``ep_head_plan.build_ep_head_plan``.
+    """
+    if not key.endswith(_MAGI2_482B_EP_SHARDED_SUFFIXES):
+        raise WeightLoadError(
+            [
+                ValidationIssue(
+                    "unsupported_ep_slice_key",
+                    key,
+                    f"key {key!r} is not an EP-sharded MoE tensor; cannot slice by EP rank",
+                )
+            ]
+        )
     if key not in reader.weight_map:
         raise WeightLoadError(
             [ValidationIssue("missing_weight_key", key, f"tensor {key!r} is absent from index")]
         )
-    # Use the existing header reader for shape lookup before slicing.
     shard_name = reader.weight_map[key]
-    from .checkpoint_identity import read_safetensors_header
-
-    header = read_safetensors_header(reader.root / shard_name)
-    shape = tuple(header[key]["shape"])
+    try:
+        header = read_safetensors_header(reader.root / shard_name)
+        shape = tuple(header[key]["shape"])
+    except (OSError, ValueError, KeyError) as exc:
+        raise WeightLoadError(
+            [
+                ValidationIssue(
+                    "invalid_shard_header",
+                    f"{shard_name}[{key!r}]",
+                    f"failed to read tensor header for EP slicing: {exc}",
+                )
+            ]
+        ) from exc
     if not shape:
         raise ValueError(f"cannot EP-slice scalar tensor {key!r}")
     start, stop = ep_rank_slice_bounds(shape[0], ep_rank=ep_rank, ep_size=ep_size)

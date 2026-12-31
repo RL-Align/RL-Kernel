@@ -30,6 +30,7 @@ from rl_engine.models.magi2.checkpoint_identity import (
 )
 from rl_engine.models.magi2.safetensors_loader import (
     ShardedSafetensorsReader,
+    WeightLoadError,
     ep_rank_slice_bounds,
     read_ep_rank_slice,
 )
@@ -55,6 +56,9 @@ def test_482b_pinned_manifest_counts_and_sizes():
     assert shard_total == MAGI2_482B_TOTAL_SHARD_FILE_BYTES
     # On-disk shard bytes include the 41 safetensors headers on top of metadata.total_size.
     assert shard_total > MAGI2_482B_TOTAL_SIZE_BYTES
+    digests = [digest for _, digest in MAGI2_482B_PUBLISHED_SHARDS.values()]
+    assert len(digests) == len(set(digests)) == MAGI2_482B_NUM_SHARDS
+    assert all(len(d) == 64 and all(c in "0123456789abcdef" for c in d) for d in digests)
     assert set(MAGI2_482B_PUBLISHED_METADATA_FILES) == {
         "LICENSE",
         "NOTICE",
@@ -174,6 +178,10 @@ def test_checkpoint_tensor_digest_deterministic_and_byte_sensitive(tmp_path: Pat
     assert d1.per_tensor_digests["b"] == hashlib.sha256(t_b.numpy().tobytes()).hexdigest()
     assert d1.overall_digest != d3.overall_digest
     assert d1.per_tensor_digests["a"] == d3.per_tensor_digests["a"]
+    assert (
+        d1.per_tensor_digests["a"]
+        == hashlib.sha256(t_a.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+    )
     assert d1.per_tensor_digests["b"] != d3.per_tensor_digests["b"]
 
 
@@ -211,3 +219,88 @@ def test_482b_fixtures_contract():
         assert "valid_tokens" in spec.required_packed_fields
     assert MAGI2_482B_FIXTURES["magi2-short"].frames < MAGI2_482B_FIXTURES["magi2-recipe"].frames
     assert MAGI2_482B_FIXTURES["magi2-longest"].includes_reference_video is True
+
+
+def test_owner_row_rejects_invalid_layer_and_wrong_layer_type():
+    from rl_engine.models.magi2.checkpoint_identity import magi2_482b_tensor_owner_row
+
+    assert magi2_482b_tensor_owner_row("block.layers.99.attention.pre_norm.weight") is None
+    assert magi2_482b_tensor_owner_row("block.layers.0.mlp.split_linear.weight") is None
+    assert magi2_482b_tensor_owner_row("block.layers.2.mlp.split_linear.weight") == 9
+
+
+def test_validator_enforces_metadata_extra_artifacts_header_keys_and_safe_paths(tmp_path: Path):
+    (tmp_path / "LICENSE").write_text(
+        "MAGI Model Community License Agreement v1.0 (tampered)", encoding="utf-8"
+    )
+    (tmp_path / "NOTICE").write_text("Wrong notice", encoding="utf-8")
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 123},
+                "weight_map": {
+                    "block.layers.0.mhc_attn.bias": "../escape.safetensors",
+                    "block.layers.0.mhc_mlp.bias": "model-00001-of-00041.safetensors",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Write a shard that omits the indexed key and includes an unindexed key.
+    save_file(
+        {"unexpected.extra": torch.zeros(1, dtype=torch.float32)},
+        str(tmp_path / "model-00001-of-00041.safetensors"),
+    )
+
+    ok, issues = validate_magi2_482b_checkpoint(tmp_path)
+    assert not ok
+    codes = {issue.code for issue in issues}
+    assert "notice_mismatch" in codes
+    assert "missing_readme" in codes
+    assert "missing_extra_artifact" in codes
+    assert "file_size_mismatch" in codes
+    assert "total_size_mismatch" in codes
+    assert "invalid_shard_name" in codes
+    assert "missing_shard_tensor" in codes
+    assert "unexpected_shard_tensor" in codes
+
+    # Corrupt shard header returns (False, issues) instead of raising.
+    (tmp_path / "model-00001-of-00041.safetensors").write_bytes(b"\x01\x02")
+    ok2, issues2 = validate_magi2_482b_checkpoint(tmp_path)
+    assert not ok2
+    assert any(issue.code == "invalid_shard_header" for issue in issues2)
+
+
+def test_digest_rejects_path_traversal(tmp_path: Path):
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {"a": "../secret.safetensors"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unsafe or invalid shard filename"):
+        compute_checkpoint_tensor_digest(tmp_path)
+
+
+def test_read_ep_rank_slice_rejects_replicated_key_and_wraps_header_errors(tmp_path: Path):
+    _write_synthetic_checkpoint(
+        tmp_path,
+        {
+            "model-00001-of-00001.safetensors": {
+                "block.layers.2.attention.linear_qkv.weight": torch.zeros(16, 4),
+                "block.layers.2.mlp.moe_mlp.W_down": torch.zeros(16, 4),
+            }
+        },
+    )
+    with ShardedSafetensorsReader(tmp_path) as reader:
+        with pytest.raises(WeightLoadError) as exc_rep:
+            read_ep_rank_slice(
+                reader, "block.layers.2.attention.linear_qkv.weight", ep_rank=0, ep_size=8
+            )
+        assert exc_rep.value.issues[0].code == "unsupported_ep_slice_key"
+
+        # Corrupt the shard after opening index so header read fails with WeightLoadError.
+        (tmp_path / "model-00001-of-00001.safetensors").write_bytes(b"bad")
+        with pytest.raises(WeightLoadError) as exc_hdr:
+            read_ep_rank_slice(
+                reader, "block.layers.2.mlp.moe_mlp.W_down", ep_rank=0, ep_size=8
+            )
+        assert exc_hdr.value.issues[0].code == "invalid_shard_header"
