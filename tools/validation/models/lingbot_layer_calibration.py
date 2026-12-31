@@ -1,0 +1,308 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 RL-Kernel Contributors
+
+"""RLinf for one layer of each tower, the velocity and the value, RFC #1539 row 04 (b).
+
+``record`` turns the rollouts of ``lingbot_native_runs.py`` into inputs. ``run`` computes them in
+the precision of RLinf and in FP32 and writes the limits. ``time`` times each layer.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from functools import partial
+from pathlib import Path
+from statistics import median
+from typing import Any
+from unittest.mock import patch
+
+import lingbotvla.models.vla.lingbot_vla.qwen3vl_in_vla as vision_model
+import torch
+from rlinf.models.embodiment.lingbotvlav2 import lingbotvlav2_action_model as rlinf_model
+from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import LingbotVLAV2ActionModel
+from safetensors.torch import load_file, save_file
+
+from rl_engine.models.lingbot_vla2.checkpoint_identity import (
+    verify_qwen_snapshot,
+    verify_snapshot,
+    verify_support_files,
+)
+from rl_engine.validation.common.native_limits import calibrate
+from tools.validation.models.lingbot_native_runs import (
+    ROUNDS,
+    environment,
+    load_config,
+    load_model,
+    make_batch,
+    measure_calls,
+    replay,
+    score_loss,
+    tap_operators,
+)
+
+VISION_LAYER, LANGUAGE_LAYER = 12, 18
+TOWERS = "vision", "prefix", "expert"
+# One sample each, with other images and noise. The four instructions come twice.
+INPUTS = 8
+Tensors = dict[str, torch.Tensor]
+
+
+def find_layers(model: LingbotVLAV2ActionModel) -> dict[str, Any]:
+    towers: Any = model.vla_model.model.qwenvl_with_expert
+    return {
+        "vision": towers.qwenvl.model.visual.blocks[VISION_LAYER],
+        "prefix": towers.qwenvl.model.language_model.layers[LANGUAGE_LAYER],
+        "expert": towers.qwen_expert.model.layers[LANGUAGE_LAYER],
+    }
+
+
+def record_input(
+    model: LingbotVLAV2ActionModel, index: int, batch: Tensors, rollout: Tensors, algorithm: Any
+) -> Tensors:
+    """What the three layers get, and the gradient of the loss at the output of the expert layer."""
+    layers = find_layers(model)
+    towers: Any = model.vla_model.model.qwenvl_with_expert
+    recorded: Tensors = {}
+    outputs: list[torch.Tensor] = []
+    forward = towers.forward
+
+    def on_vision(module: torch.nn.Module, args: tuple, kwargs: dict) -> None:
+        recorded["vision.hidden"] = args[0]
+        recorded["vision.offsets"] = kwargs["cu_seqlens"]
+        recorded["vision.cos"], recorded["vision.sin"] = kwargs["position_embeddings"]
+
+    def on_language(tower: str, module: torch.nn.Module, args: tuple, kwargs: dict) -> None:
+        if kwargs.get("compute_kqv"):
+            recorded[f"{tower}.hidden"] = args[0]
+
+    def on_expert(module: torch.nn.Module, args: tuple, kwargs: dict, output: tuple) -> None:
+        if kwargs.get("output_atten"):
+            outputs.append(output[0])
+
+    def store_call(**kwargs: Any) -> Any:
+        tower = "prefix" if kwargs["past_key_values"] is None else "expert"
+        recorded[f"{tower}.mask"] = kwargs["attention_mask"]
+        recorded[f"{tower}.positions"] = kwargs["position_ids"]
+        if tower == "expert":
+            cache = kwargs["past_key_values"][LANGUAGE_LAYER]
+            recorded["expert.keys"], recorded["expert.values"] = cache.values()
+            recorded["expert.condition"] = kwargs["ada_cond"]
+        return forward(**kwargs)
+
+    with (
+        patch.object(towers, "forward", store_call),
+        layers["vision"].register_forward_pre_hook(on_vision, with_kwargs=True),
+        layers["prefix"].register_forward_pre_hook(
+            partial(on_language, "prefix"), with_kwargs=True
+        ),
+        layers["expert"].register_forward_pre_hook(
+            partial(on_language, "expert"), with_kwargs=True
+        ),
+        layers["expert"].register_forward_hook(on_expert, with_kwargs=True),
+    ):
+        loss = score_loss(model, batch, rollout, algorithm, slice(index, index + 1))
+    recorded["expert.grad"] = torch.autograd.grad(loss, outputs)[0]
+    names = "sde_states", "sde_steps"
+    recorded |= {
+        f"model.{name}": x[index : index + 1]
+        for name, x in (batch | {key: rollout[key] for key in names}).items()
+    }
+    return {name: x.detach().cpu().contiguous() for name, x in recorded.items()}
+
+
+def run_language(
+    model: LingbotVLAV2ActionModel, layer: torch.nn.Module, given: Tensors
+) -> torch.Tensor:
+    """One pass of the loop over the layers in ``QwenvlWithExpertV2Model.forward``."""
+    towers: Any = model.vla_model.model.qwenvl_with_expert
+    hidden = given["hidden"]
+    condition = {"ada_cond": given["condition"]} if "condition" in given else {}
+    query, key, value = (x.float() for x in layer(hidden, compute_kqv=True, **condition))
+    query, key = towers.apply_mrope(query, key, given["positions"])
+    if "keys" in given:
+        key = torch.cat([given["keys"], key], 1)
+        value = torch.cat([given["values"], value], 1)
+    attention = towers.attention_interface(query, key, value, given["mask"])
+    output = layer(hidden, attention, 0, hidden.shape[1], output_atten=True, **condition)
+    return output[0] if isinstance(output, tuple) else output
+
+
+def run_layer(model: LingbotVLAV2ActionModel, tower: str, inputs: Tensors) -> Tensors:
+    """The output in the precision of the model, and all gradients of the expert layer.
+
+    Of the three towers the recipe trains only the expert, without its routers.
+    """
+    layer = find_layers(model)[tower]
+    dtype = next(layer.parameters()).dtype
+    prefix = f"{tower}."
+    given = {name.removeprefix(prefix): x for name, x in inputs.items() if name.startswith(prefix)}
+    converted = "hidden", "cos", "sin", "condition", "grad"
+    given |= {name: given[name].to(dtype) for name in converted if name in given}
+    if tower == "vision":
+        with torch.no_grad():
+            tables = given["cos"], given["sin"]
+            offsets = given["offsets"]
+            length = int(offsets.diff().max())
+            output = layer(
+                given["hidden"],
+                cu_seqlens=offsets,
+                position_embeddings=tables,
+                max_seqlen=length,
+            )
+        return {"vision.output": output}
+    if tower == "prefix":
+        with torch.no_grad():
+            return {"prefix.output": run_language(model, layer, given)}
+    leaves = {name: given[name].detach().requires_grad_() for name in ("hidden", "condition")}
+    output = run_language(model, layer, given | leaves)
+    leaves |= {name: x for name, x in layer.named_parameters() if x.requires_grad}
+    grads = torch.autograd.grad(output, list(leaves.values()), given["grad"])
+    return {"expert.output": output} | {
+        f"expert.grad.{name}": grad for name, grad in zip(leaves, grads)
+    }
+
+
+@contextmanager
+def fix_experts(choices: Iterable[torch.Tensor]) -> Iterator[None]:
+    """The routers take these experts in turn. Their scores still come from the running model."""
+    remaining = iter(choices)
+
+    def choose(scores: torch.Tensor, count: int, dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+        chosen = next(remaining).to(scores.device)
+        return scores.gather(dim, chosen), chosen
+
+    with patch.object(torch, "topk", choose):
+        yield
+
+
+def run_input(model: LingbotVLAV2ActionModel, inputs: Tensors) -> Tensors:
+    """Every boundary, the gradients, the velocity, the value and the expert choices."""
+    found: Tensors = {}
+    calls: Counter = Counter()
+
+    def store(tower: str, operator: str, value: torch.Tensor) -> torch.Tensor:
+        name = re.sub(r"^.*(blocks|layers)\.\d+|^.*(?=\.(mrope|rotary_emb))", tower, operator)
+        # A copy, because RLinf adds the residual in place.
+        found[f"{name}.{calls[name]}"] = value.detach().cpu()
+        calls[name] += 1
+        return value
+
+    rotate = vision_model.apply_rotary_pos_emb_vision
+
+    def rotate_vision(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        parts = zip(("query", "key"), rotate(*args))
+        return tuple(store("vision", f"vision.rope.{part}", x) for part, x in parts)
+
+    for tower, layer in find_layers(model).items():
+        # The second norm reads the sum of the input and the attention.
+        second = layer.norm2 if tower == "vision" else layer.post_attention_layernorm
+
+        def store_sum(module: torch.nn.Module, args: tuple, tower: str = tower) -> None:
+            store(tower, f"{tower}.attention_sum", args[0])
+
+        with (
+            tap_operators(model, partial(store, tower)),
+            second.register_forward_pre_hook(store_sum),
+            patch.object(vision_model, "apply_rotary_pos_emb_vision", rotate_vision),
+        ):
+            found |= run_layer(model, tower, inputs)
+    prefix = "model."
+    batch = {name.removeprefix(prefix): x for name, x in inputs.items() if name.startswith(prefix)}
+    scores = replay(model, batch, batch, 1)
+    found |= {name: scores[name] for name in ("velocity", "values", "experts")}
+    return {name: x.cpu().contiguous() for name, x in found.items()}
+
+
+def record_inputs(model: LingbotVLAV2ActionModel, args: argparse.Namespace) -> None:
+    recorded = load_file(args.folder / "rollouts.safetensors")
+    prefix = "1."
+    rollout = {
+        name.removeprefix(prefix): x for name, x in recorded.items() if name.startswith(prefix)
+    }
+    algorithm = load_config(args.root, args.qwen, args.lingbot, args.rlinf).algorithm
+    batch = make_batch(model)
+    for index in range(INPUTS):
+        inputs = record_input(model, index, batch, rollout, algorithm)
+        save_file(inputs, args.folder / f"{index}-inputs.safetensors")
+
+
+def run_inputs(model: LingbotVLAV2ActionModel, args: argparse.Namespace) -> None:
+    """The same weight values in both precisions, and in FP32 the experts that BF16 chose.
+
+    FP32 runs without TF32. FlashAttention takes no FP32, so there the vision attention is
+    PyTorch's.
+    """
+    folder = args.folder
+    results: list[list[Tensors]] = [[], []]
+    native = environment()
+    for index in range(INPUTS):
+        inputs = load_file(folder / f"{index}-inputs.safetensors", device="cuda")
+        results[0].append(run_input(model, inputs))
+    model.float()
+    towers: Any = model.vla_model.model.qwenvl_with_expert
+    towers.qwenvl.model.visual.config._attn_implementation = "sdpa"
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cudnn.allow_tf32 = False
+    for index, found in enumerate(results[0]):
+        inputs = load_file(folder / f"{index}-inputs.safetensors", device="cuda")
+        choices = [found["expert.mlp.experts.selected_experts.0"], *found["experts"]]
+        with patch.object(rlinf_model, "_COMPUTE_DTYPE", torch.float32), fix_experts(choices):
+            results[1].append(run_input(model, inputs))
+    for name, runs in zip(("bfloat16", "float32"), results):
+        for index, found in enumerate(runs):
+            save_file(found, folder / f"{index}-{name}.safetensors")
+    limits, invalid = calibrate(zip(*results))
+    report = {
+        "bfloat16": native,
+        "float32": environment(),
+        "vision_layer": VISION_LAYER,
+        "language_layer": LANGUAGE_LAYER,
+        "limits": limits,
+        "invalid": invalid,
+    }
+    (folder / "limits.json").write_text(json.dumps(report, indent=1, allow_nan=False) + "\n")
+    digests = {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(folder.glob("*.safetensors"))
+    }
+    (folder / "digests.json").write_text(json.dumps(digests, indent=1) + "\n")
+
+
+def time_layers(model: LingbotVLAV2ActionModel, args: argparse.Namespace) -> None:
+    """The forward of each layer for one input, and the backward of the expert."""
+    inputs = load_file(args.folder / "0-inputs.safetensors", device="cuda")
+    elapsed = {
+        tower: [
+            value
+            for _ in range(ROUNDS)
+            for value in measure_calls(partial(run_layer, model, tower, inputs))["ms"]
+        ]
+        for tower in TOWERS
+    }
+    print(json.dumps(environment() | {f"{x}_ms": median(times) for x, times in elapsed.items()}))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = {"record": record_inputs, "run": run_inputs, "time": time_layers}
+    parser.add_argument("command", choices=commands)
+    parser.add_argument("root", type=Path, help="snapshot of the pinned checkpoint")
+    parser.add_argument("qwen", type=Path, help="tokenizer and configuration of Qwen3-VL-4B")
+    parser.add_argument("lingbot", type=Path, help="checkout of RLinf/lingbot-vla-v2 c1a56c5968d3")
+    parser.add_argument("rlinf", type=Path, help="checkout of RLinf 926e01daf04e")
+    parser.add_argument("folder", type=Path, help="directory of the recorded files")
+    args = parser.parse_args()
+    verify_snapshot(args.root)
+    verify_qwen_snapshot(args.qwen)
+    verify_support_files(args.lingbot)
+    recipe = load_config(args.root, args.qwen, args.lingbot, args.rlinf)
+    model = load_model(recipe.actor.model, torch.bfloat16)
+    commands[args.command](model.cuda(), args)
+
+
+if __name__ == "__main__":
+    main()
