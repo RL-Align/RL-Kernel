@@ -55,12 +55,6 @@ def run(function, weights, grad):
     return [values.detach(), *torch.autograd.grad(values, list(weights.values()), grad)]
 
 
-def round_bf16(x):
-    """FP64 to BF16 without the first rounding to FP32 of a cast."""
-    significand, exponent = torch.frexp(x)
-    return torch.ldexp((significand * 256).round(), exponent - 8)
-
-
 def reference(mean, state, weights):
     """The MLP in FP64. Its casts round to BF16 after every layer, forward and backward."""
     hidden = torch.cat([mean, state], dim=-1)
@@ -72,23 +66,26 @@ def reference(mean, state, weights):
             weights[f"value_head.mlp.{index}.{kind}"].bfloat16() for kind in ("weight", "bias")
         )
         hidden = F.linear(hidden.double(), weight.double(), bias.double()).bfloat16()
-    return hidden.double()
+    return hidden
 
 
-def within_tier(actual, expected, judgment="gradient_accuracy"):
-    """Both are scaled by a power of two, which BF16 does exactly, to an RMS near 1."""
+def is_outside(actual, expected, dtype=torch.bfloat16, judgment="gradient_accuracy"):
+    """The elements over the limit, with both tensors scaled by a power of two to an RMS near 1.
+
+    The layers return BF16, so its tier also holds for the values and gradients stored in FP32.
+    """
     scale = torch.exp2(-expected.double().square().mean().sqrt().log2().round())
-    tier = resolve_tolerance(
-        load_contract(), judgment=judgment, op_class="reduction", dtype=torch.bfloat16
-    )
+    tier = resolve_tolerance(load_contract(), judgment=judgment, op_class="reduction", dtype=dtype)
     actual, expected = (scale * t.double() for t in (actual, expected))
-    return bool(((actual - expected).abs() <= tier.atol + tier.rtol * expected.abs()).all())
+    return (actual - expected).abs() > tier.atol + tier.rtol * expected.abs()
 
 
 def test_reference(weights):
     prefix_out, mask, state = make_inputs(4)
     assert mask[0].sum() == 283
-    total = round_bf16((prefix_out.double() * mask[..., None]).sum(1))
+    # FP64 to BF16 without the first rounding to FP32 of a cast.
+    significand, exponent = torch.frexp((prefix_out.double() * mask[..., None]).sum(1))
+    total = (significand * 256).round() * torch.exp2((exponent - 8).double())
     count = mask.sum(1, keepdim=True)
     mean = (total / count.bfloat16()).bfloat16()
     assert bits_equal(prefix_mean(prefix_out, mask), mean)
@@ -97,24 +94,26 @@ def test_reference(weights):
 
     grad = torch.randn(4, 1, generator=torch.Generator("cuda").manual_seed(1), device="cuda")
     actual = run(partial(value_head, prefix_out, mask, state), weights, grad)
-    expected = run(partial(reference, mean, state), weights, grad.double())
+    expected = run(partial(reference, mean, state), weights, grad)
     assert actual[0].dtype == torch.float32
-    assert within_tier(actual[0], expected[0], "forward_accuracy")
-    assert all(map(within_tier, actual[1:], expected[1:]))
+    assert not is_outside(actual[0], expected[0], judgment="forward_accuracy").any()
+    assert not any(is_outside(*pair).any() for pair in zip(actual[1:], expected[1:]))
+    # In FP32 only the few gradients differ that follow another BF16 rounding.
+    fine = [is_outside(*pair, torch.float32).ravel() for pair in zip(actual[1:], expected[1:])]
+    assert torch.cat(fine).double().mean() < 1e-3
 
 
 def test_chunk_size(weights):
     """One sample has the same bits alone and in a chunk, and so have all its gradients."""
     inputs = make_inputs(16)
-    values = value_head(*inputs, weights)
-    for size in (1, 7):
-        parts = zip(*(t.split(size) for t in inputs))
-        assert bits_equal(torch.cat([value_head(*part, weights) for part in parts]), values)
     first = torch.zeros(16, 1, device="cuda")
     first[0] = 1
     together = run(partial(value_head, *inputs), weights, first)
     alone = run(partial(value_head, *(t[:1] for t in inputs)), weights, first[:1])
     assert all(map(bits_equal, alone[1:], together[1:]))
+    for size in (1, 7):
+        parts = zip(*(t.split(size) for t in inputs))
+        assert bits_equal(torch.cat([value_head(*part, weights) for part in parts]), together[0])
 
 
 def test_padding(weights):
@@ -143,4 +142,5 @@ def test_rlinf(weights):
     pooled = (prefix_out * valid).sum(1) / valid.sum(1).clamp_min(1)
     assert bits_equal(prefix_mean(prefix_out, mask), pooled)
     expected = head(torch.cat((pooled, state), dim=-1)).float()
-    assert within_tier(value_head(prefix_out, mask, state, weights), expected, "forward_accuracy")
+    values = value_head(prefix_out, mask, state, weights)
+    assert not is_outside(values, expected, judgment="forward_accuracy").any()
