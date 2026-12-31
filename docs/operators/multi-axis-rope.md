@@ -112,7 +112,9 @@ extension is present.
   FP32 working dtype. The `cos` and `sin` storage shapes `(..., 64)` are exposed only as
   supplementary `table_shape` metadata, not as separate operators. The readback reports
   the actual storage device and dtype, so a table moved off CPU or cast to another dtype
-  is visible to row 03 rather than being misattributed. The shared `rope` readback reports
+  is visible to row 03 rather than being misattributed; `prepare_rope_table` threads the
+  requested device through `table.trace()`, and a non-CPU or non-FP32 table sets
+  `fallback=True` with a reason. The shared `rope` readback reports
   `dtype` as the FP32 working dtype and also exposes `working_dtype`, `input_dtype`, and
   `output_dtype` explicitly.
 

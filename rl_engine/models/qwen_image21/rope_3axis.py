@@ -179,9 +179,15 @@ class Rope3AxisTable:
     cos: torch.Tensor
     sin: torch.Tensor
     positions: torch.Tensor
+    requested_architecture: str = "cpu"
 
     def trace(self) -> dict:
-        return rope_table_readback(self.positions, self.cos, self.sin)
+        return rope_table_readback(
+            self.positions,
+            self.cos,
+            self.sin,
+            requested_device=self.requested_architecture,
+        )
 
     def readback(self) -> dict:
         return self.trace()
@@ -191,30 +197,57 @@ def rope_table_readback(
     positions: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
+    *,
+    requested_device: torch.device | str = "cpu",
 ) -> dict:
     """Stable row-03 readback for the CPU table construction."""
     if cos.shape != sin.shape:
         raise ValueError("cos and sin table shapes must match")
     if cos.device != sin.device:
         raise ValueError("cos and sin table devices must match")
+    if positions.ndim not in (2, 3) or positions.shape[-1] != len(AXES_DIMS):
+        raise ValueError(
+            f"positions must be [S, {len(AXES_DIMS)}] or [B, S, {len(AXES_DIMS)}], "
+            f"got {tuple(positions.shape)}"
+        )
+    if cos.ndim not in (2, 3) or cos.shape[-1] != HEAD_WIDTH // 2:
+        raise ValueError(
+            f"cos/sin table must be [S, {HEAD_WIDTH // 2}] or "
+            f"[B, S, {HEAD_WIDTH // 2}], got {tuple(cos.shape)}"
+        )
+    if cos.shape[:-1] != positions.shape[:-1]:
+        raise ValueError(
+            f"cos/sin leading shape {tuple(cos.shape[:-1])} does not match "
+            f"positions leading shape {tuple(positions.shape[:-1])}"
+        )
     actual_architecture = cos.device.type
     actual_dtype = str(cos.dtype).replace("torch.", "")
+    requested_architecture = torch.device(requested_device).type
+    fallback_reason = None
+    if requested_architecture != "cpu":
+        fallback_reason = f"requested rope_table device {requested_architecture!r} is not cpu"
+    elif actual_architecture != "cpu":
+        fallback_reason = f"rope_table must reside on cpu, got {actual_architecture}"
+    elif actual_dtype != "float32":
+        fallback_reason = f"rope_table must be float32, got {actual_dtype}"
+    fallback = fallback_reason is not None
     return {
         "operator": OPERATOR_TABLE,
         "kernel": TABLE_KERNEL_ID,
         "kernel_id": TABLE_KERNEL_ID,
         "dtype": actual_dtype,
         "working_dtype": actual_dtype,
-        "shape": (2 * int(cos.shape[-1]),) if cos.ndim else (0,),
+        "shape": (2 * int(cos.shape[-1]),),
         "table_shape": tuple(int(dim) for dim in cos.shape),
         "positions_shape": tuple(int(dim) for dim in positions.shape),
         "architecture": actual_architecture,
-        "requested_architecture": "cpu",
+        "requested_architecture": requested_architecture,
         "actual_architecture": actual_architecture,
         "topology": (f"axes={AXES_DIMS},theta={THETA}," f"range=[{MIN_POSITION},{MAX_POSITION}]"),
         "compiled": False,
         "prefix_cache": False,
-        "fallback": False,
+        "fallback": fallback,
+        "fallback_reason": fallback_reason,
         "table_revision": UPSTREAM_REVISION,
     }
 
@@ -243,7 +276,13 @@ def prepare_rope_table(
     """Build a fixed table once for one sequence; reuse it across Q/K and layers."""
     positions = rope_positions(segments)
     cos, sin = build_rope_table(positions, device=device)
-    return Rope3AxisTable(cos=cos, sin=sin, positions=positions)
+    requested_architecture = "cpu" if device is None else torch.device(device).type
+    return Rope3AxisTable(
+        cos=cos,
+        sin=sin,
+        positions=positions,
+        requested_architecture=requested_architecture,
+    )
 
 
 def prepare_rope_table_batch(
@@ -255,7 +294,13 @@ def prepare_rope_table_batch(
     """Build per-sample tables once for a padded or shared-length batch."""
     positions = rope_positions_batch(segments_batch, attention_mask=attention_mask)
     cos, sin = build_rope_table(positions, device=device)
-    return Rope3AxisTable(cos=cos, sin=sin, positions=positions)
+    requested_architecture = "cpu" if device is None else torch.device(device).type
+    return Rope3AxisTable(
+        cos=cos,
+        sin=sin,
+        positions=positions,
+        requested_architecture=requested_architecture,
+    )
 
 
 def apply_rope(
@@ -266,6 +311,12 @@ def apply_rope(
     backend: str = "auto",
 ) -> torch.Tensor:
     """Rotate already-normalized Q or K ``[B, S, H, 128]`` tensors."""
+    if not isinstance(x, torch.Tensor):
+        raise TypeError("x must be a torch.Tensor")
+    if x.ndim != 4:
+        raise ValueError(f"x must be [B, S, H, {HEAD_WIDTH}], got {tuple(x.shape)}")
+    if x.shape[-1] != HEAD_WIDTH:
+        raise ValueError(f"x head width must be {HEAD_WIDTH}, got {x.shape[-1]}")
     if isinstance(cos, Rope3AxisTable):
         if sin is not None:
             raise TypeError("apply_rope takes either a Rope3AxisTable or cos/sin, not both")
@@ -274,6 +325,19 @@ def apply_rope(
         if sin is None:
             raise TypeError("apply_rope requires sin when cos is a tensor")
         cos_tensor, sin_tensor = cos, sin
+    if not isinstance(cos_tensor, torch.Tensor) or not isinstance(sin_tensor, torch.Tensor):
+        raise TypeError("cos and sin must be torch.Tensor values")
+    if cos_tensor.ndim not in (2, 3) or cos_tensor.shape[-1] != HEAD_WIDTH // 2:
+        raise ValueError(
+            f"cos/sin table must be [S, {HEAD_WIDTH // 2}] or "
+            f"[B, S, {HEAD_WIDTH // 2}], got {tuple(cos_tensor.shape)}"
+        )
+    if cos_tensor.shape[-2] != x.shape[1]:
+        raise ValueError(
+            f"table sequence length {cos_tensor.shape[-2]} != x sequence length {x.shape[1]}"
+        )
+    if cos_tensor.ndim == 3 and cos_tensor.shape[0] != x.shape[0]:
+        raise ValueError(f"table batch size {cos_tensor.shape[0]} != x batch size {x.shape[0]}")
     return multi_axis_rope(x, cos_tensor, sin_tensor, backend=backend)
 
 

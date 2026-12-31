@@ -8,6 +8,7 @@ import torch
 from rl_engine.models.qwen_image21.rope_3axis import (
     AXES_DIMS,
     HEAD_WIDTH,
+    apply_rope,
     build_rope_table,
     prepare_rope_table,
     prepare_rope_table_batch,
@@ -188,10 +189,34 @@ def test_table_readback_reports_actual_storage():
     assert trace["architecture"] == "meta"
     assert trace["dtype"] == "float32"
     assert trace["shape"] == (HEAD_WIDTH,)
+    assert trace["fallback"] is True
+    assert "cpu" in trace["fallback_reason"]
+    trace = rope_table_readback(positions, meta_cos, meta_sin, requested_device="meta")
+    assert trace["requested_architecture"] == "meta"
+    assert trace["actual_architecture"] == "meta"
+    assert trace["fallback"] is True
     bf16_cos, bf16_sin = cos.to(torch.bfloat16), sin.to(torch.bfloat16)
     trace = rope_table_readback(positions, bf16_cos, bf16_sin)
     assert trace["dtype"] == "bfloat16"
     assert trace["architecture"] == "cpu"
+    assert trace["fallback"] is True
+    assert "float32" in trace["fallback_reason"]
+    meta_table = prepare_rope_table([("text", 2), ("image", 2, 2)], device="meta")
+    meta_trace = meta_table.trace()
+    assert meta_trace["requested_architecture"] == "meta"
+    assert meta_trace["actual_architecture"] == "meta"
+    assert meta_trace["fallback"] is True
+    for bad_cos, bad_sin in (
+        (cos[:0], sin[:0]),
+        (cos[:, :32], sin[:, :32]),
+        (cos[0], sin[0]),
+    ):
+        try:
+            rope_table_readback(positions, bad_cos, bad_sin)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"malformed table accepted: {tuple(bad_cos.shape)}")
 
 
 def test_position_range_is_enforced():
@@ -279,6 +304,38 @@ def test_prepared_table_readback_and_rope_readback():
     mismatched = rope_readback(x, backend="reference", requested_backend="cuda")
     assert mismatched["requested_backend"] == "cuda"
     assert mismatched["fallback"] is True
+
+
+def test_apply_rope_validates_x_and_table_alignment():
+    table = prepare_rope_table([("text", 2), ("image", 2, 2)], device="cpu")
+    x = torch.randn(1, table.cos.shape[0], 2, HEAD_WIDTH)
+    for bad_x, message in (
+        (x[0], "x must be"),
+        (torch.randn(1, table.cos.shape[0], 2, 64), "head width"),
+    ):
+        try:
+            apply_rope(bad_x, table, backend="reference")
+        except ValueError as error:
+            assert message in str(error)
+        else:
+            raise AssertionError(f"malformed x accepted: {tuple(bad_x.shape)}")
+    try:
+        apply_rope(x[:, :1], table, backend="reference")
+    except ValueError as error:
+        assert "table sequence length" in str(error)
+    else:
+        raise AssertionError("mismatched table sequence length accepted")
+    batch_table = prepare_rope_table_batch(
+        [[("text", 2), ("image", 2, 2)], [("text", 2), ("image", 2, 2)]]
+    )
+    try:
+        apply_rope(x, batch_table, backend="reference")
+    except ValueError as error:
+        assert "table batch size" in str(error)
+    else:
+        raise AssertionError("mismatched table batch size accepted")
+    valid = apply_rope(x, table, backend="reference")
+    assert valid.shape == x.shape
 
 
 def test_rope_3axis_requires_prepared_table():
