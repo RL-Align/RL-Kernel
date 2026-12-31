@@ -81,19 +81,15 @@ def test_reference(index, device):
 @pytest.mark.parametrize("index", STEPS)
 def test_deterministic(index):
     x_t, v_t, noise, grid = make_inputs([index] * 2, "cpu")
+    # A noise of zero would change the sign of a zero, and its correction would overflow.
+    x_t[0, 0, 0], v_t[0, 0, 0], noise[0, 0, 0] = -0.0, 0.0, 1.0
+    x_t[0, 0, 1] = v_t[0, 0, 1] = 2e38
     v_t.requires_grad_()
     step = flow_sde_step(x_t, v_t, *grid, noise_level=0, noise=noise)
     assert_tier(step.x_next, reference(x_t, v_t, *grid[:2], 0)[0], "elementwise")
+    assert bits_equal(step.x_next[0, 0, 0], x_t[0, 0, 0])
     (gradient,) = torch.autograd.grad(step.log_prob.sum(), v_t)
     assert not step.std.any() and not step.log_prob.any() and not gradient.any()
-    # Adding a noise of zero would change the sign of a zero.
-    zero = torch.zeros_like(x_t)
-    step = flow_sde_step(-zero, zero, *grid, noise_level=0, noise=zero + 1)
-    assert bits_equal(step.x_next, -zero)
-    # The correction for the noise would overflow here and give NaN.
-    large = zero + 2e38
-    step = flow_sde_step(large, large, *grid, noise_level=0, noise=noise)
-    assert step.x_next.isfinite().all()
 
 
 @pytest.mark.parametrize("index", STEPS)
@@ -105,10 +101,9 @@ def test_velocity_gradient(index):
     wide = v_t.detach().double().requires_grad_()
     mean, std = reference(x_t, wide, *grid[:2])
     log_prob = torch.distributions.Normal(mean, std).log_prob(x_next)[..., grid[2]]
-    (actual,) = torch.autograd.grad(score.log_prob.sum(), v_t)
     (expected,) = torch.autograd.grad(log_prob.sum(), wide)
     rms = expected.square().mean().sqrt()
-    actual = (actual.double() / rms).float()
+    (actual,) = torch.autograd.grad(score.log_prob.sum() / rms, v_t)
     assert_tier(actual, expected / rms, "elementwise", judgment="gradient_accuracy")
 
 
