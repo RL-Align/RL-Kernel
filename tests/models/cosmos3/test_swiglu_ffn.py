@@ -80,8 +80,10 @@ def test_reference(tokens):
 def test_one_matrix():
     """The same bits as with two matrices, which one product for both would not give."""
     x, gate_up, down, dy = make_inputs(390)
-    output, dx, *grad_gate_up, grad_down = run(swiglu_ffn, x, *gate_up.chunk(2), down, dy=dy)
-    two = output, dx, torch.cat(grad_gate_up), grad_down
+    output, dx, grad_gate_weight, grad_up_weight, grad_down_weight = run(
+        swiglu_ffn, x, *gate_up.chunk(2), down, dy=dy
+    )
+    two = output, dx, torch.cat([grad_gate_weight, grad_up_weight]), grad_down_weight
 
     def split_matrix(x, gate_up, down):
         return swiglu_ffn(x, *gate_up.chunk(2), down)
