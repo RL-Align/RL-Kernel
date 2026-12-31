@@ -326,6 +326,7 @@ class ChunkTrace:
     chunk: int
     commit_step: int
     committed_latent: Tensor  # the evaluation input whose KV was committed
+    adapter_version: int | None = None  # adapter that generated the chunk (set by the provider)
 
 
 @dataclass
@@ -334,6 +335,7 @@ class RolloutResult:
     trace: list[ChunkTrace]
     latents: list[Tensor]  # final latent per chunk (head = its clean latent)
     evicted: list[int]
+    cache: BlockCausalKVCache | None = None  # final KV window (identity evidence, row 07)
 
 
 @dataclass
@@ -654,7 +656,7 @@ def rollout(
             latent, tr = s.evaluate_chunk(chunk, noise)
             latents.append(latent)
             trace.append(tr)
-    return RolloutResult(ledger, trace, latents, list(s.cache.evicted))
+    return RolloutResult(ledger, trace, latents, list(s.cache.evicted), s.cache)
 
 
 def replay(
