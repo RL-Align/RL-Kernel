@@ -96,3 +96,23 @@ def test_training_actor_still_builds_the_optimizer(native):
     assert "setup_model_and_optimizer" in calls
     assert not any(isinstance(call, tuple) and call[0] == "get_model" for call in calls)
     assert (optimizer, scheduler) == ("optimizer", "scheduler")
+
+
+def test_policy_overrides_replace_the_pinned_profile_and_skip_its_check(native, monkeypatch):
+    def refuse(args):
+        raise AssertionError("the pinned-profile check must not run with overrides")
+
+    monkeypatch.setattr(runtime, "require_policy_configuration", refuse)
+    args, _, _, _ = runtime.create_actor(
+        "ckpt", training=True, policy={"use_rollout_logprobs": False, "use_tis": True}
+    )
+    assert args.use_rollout_logprobs is False and args.use_tis is True
+    assert args.lr == runtime.OPTIMIZER_SETTINGS["lr"]
+
+
+def test_fp16_is_a_stock_only_switch():
+    stock = runtime.runtime_argv("/ckpt", training=True, providers=False, tp=2, ep=4, fp16=True)
+    assert "--fp16" in stock
+    assert "--fp16" not in runtime.runtime_argv("/ckpt", training=True, providers=False, tp=2, ep=4)
+    with pytest.raises(ValueError, match="BF16"):
+        runtime.runtime_argv("/ckpt", training=True, fp16=True)
