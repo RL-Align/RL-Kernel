@@ -224,8 +224,8 @@ def _cp_swa_worker(rank: int, world_size: int, init_method: str, total_len: int,
         (out_1 * dy_full).sum().backward()
 
         # Negative controls on rank 1: (1) local position reset; (2) stale/missing halo.
-        neg_local_reset_diff = True
-        neg_stale_halo_diff = True
+        neg_local_reset_diff: bool | None = None
+        neg_stale_halo_diff: bool | None = None
         if rank == 1:
             local_pos_buggy = torch.arange(plan_cp.local_len, device=dev, dtype=torch.int32)
             zero_start = torch.zeros_like(local_pos_buggy)
@@ -372,7 +372,7 @@ def _cp_indexpool_worker(
         )
 
         # Negative control on rank >= 1 (when at least one local query has a cross-rank candidate).
-        neg_rank_local_diff = True
+        neg_rank_local_diff: bool | None = None
         if rank >= 1:
             has_cross_rank_cand = bool((s_start_all[s0:s1] < s0).any())
             if has_cross_rank_cand:
@@ -405,7 +405,7 @@ def _cp_indexpool_worker(
         (out_1 * dy_full).sum().backward()
 
         # Packed isolation check on rank 0: sample 1 inside packed run must match standalone!
-        packed_iso_match = True
+        packed_iso_match: bool | None = None
         if rank == 0 and cu_seqlens is not None and len(cu_seqlens) >= 3:
             a1, b1 = cu_seqlens[1], cu_seqlens[2]
             plan_s1 = Hy41CPShardPlan.even(b1 - a1, 0, 1)
@@ -590,7 +590,12 @@ def test_hy41_cp2_swa_512_halo_fwd_bwd_bitwise_equal_to_cp1():
         assert r["ok"], r.get("traceback")
         assert r["out_match"] and r["lse_match"]
         assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
-        assert r["neg_local_reset_diff"] and r["neg_stale_halo_diff"]
+        if r["rank"] == 1:
+            assert r["neg_local_reset_diff"] is True and r["neg_stale_halo_diff"] is True
+        else:
+            assert r["neg_local_reset_diff"] is None and r["neg_stale_halo_diff"] is None
+    assert any(r["neg_local_reset_diff"] is True for r in results)
+    assert any(r["neg_stale_halo_diff"] is True for r in results)
 
 
 @_requires_gpus(4)
@@ -602,7 +607,12 @@ def test_hy41_cp4_swa_512_multi_hop_halo_and_packed_samples_bitwise_equal_to_cp1
         assert r["ok"], r.get("traceback")
         assert r["out_match"] and r["lse_match"]
         assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
-        assert r["neg_local_reset_diff"] and r["neg_stale_halo_diff"]
+        if r["rank"] == 1:
+            assert r["neg_local_reset_diff"] is True and r["neg_stale_halo_diff"] is True
+        else:
+            assert r["neg_local_reset_diff"] is None and r["neg_stale_halo_diff"] is None
+    assert any(r["neg_local_reset_diff"] is True for r in results)
+    assert any(r["neg_stale_halo_diff"] is True for r in results)
 
 
 @_requires_gpus(2)
@@ -612,9 +622,11 @@ def test_hy41_cp2_indexpool_4tok_and_global_top511_sparse_mla_bitwise_equal_to_c
     for r in results:
         assert r["ok"], r.get("traceback")
         assert r["gk_match"] and r["idx_match"] and r["no_cross_sample_leak"]
-        assert r["neg_rank_local_diff"]
+        if r["neg_rank_local_diff"] is not None:
+            assert r["neg_rank_local_diff"] is True
         assert r["out_match"] and r["lse_match"]
         assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
+    assert any(r["neg_rank_local_diff"] is True for r in results)
 
 
 @_requires_gpus(4)
@@ -624,9 +636,11 @@ def test_hy41_cp4_indexpool_4tok_and_global_top511_sparse_mla_bitwise_equal_to_c
     for r in results:
         assert r["ok"], r.get("traceback")
         assert r["gk_match"] and r["idx_match"] and r["no_cross_sample_leak"]
-        assert r["neg_rank_local_diff"]
+        if r["neg_rank_local_diff"] is not None:
+            assert r["neg_rank_local_diff"] is True
         assert r["out_match"] and r["lse_match"]
         assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
+    assert any(r["neg_rank_local_diff"] is True for r in results)
 
 
 @_requires_gpus(4)
@@ -638,9 +652,16 @@ def test_hy41_cp4_indexpool_packed_non_mult4_zero_leak_and_bitwise_cp1():
     for r in results:
         assert r["ok"], r.get("traceback")
         assert r["gk_match"] and r["idx_match"] and r["no_cross_sample_leak"]
-        assert r["packed_iso_match"] and r["neg_rank_local_diff"]
+        if r["rank"] == 0:
+            assert r["packed_iso_match"] is True
+        else:
+            assert r["packed_iso_match"] is None
+        if r["neg_rank_local_diff"] is not None:
+            assert r["neg_rank_local_diff"] is True
         assert r["out_match"] and r["lse_match"]
         assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
+    assert any(r["packed_iso_match"] is True for r in results)
+    assert any(r["neg_rank_local_diff"] is True for r in results)
 
 
 @_requires_gpus(4)
@@ -651,9 +672,11 @@ def test_hy41_cp4_indexpool_16h_128d_near_ties_bitwise_equal_to_cp1():
     for r in results:
         assert r["ok"], r.get("traceback")
         assert r["gk_match"] and r["idx_match"] and r["no_cross_sample_leak"]
-        assert r["neg_rank_local_diff"]
+        if r["neg_rank_local_diff"] is not None:
+            assert r["neg_rank_local_diff"] is True
         assert r["out_match"] and r["lse_match"]
         assert r["dq_match"] and r["dk_match"] and r["dv_match"] and r["dsink_match"]
+    assert any(r["neg_rank_local_diff"] is True for r in results)
 
 
 @_requires_gpus(1)
@@ -1020,6 +1043,103 @@ def _cp2_none_grad_worker(rank: int, world_size: int, init_method: str, q_out):
 def test_hy41_cp2_backward_none_grad_rank_no_deadlock_and_exact_cross_rank_dkv():
     """CP=2 backward must not deadlock and must match CP=1 bitwise when rank 0 has grad_out=None."""
     results = _run_mp(_cp2_none_grad_worker, 2, ())
+    for r in results:
+        assert r["ok"], r.get("traceback")
+        assert r["swa_ok"] and r["sparse_ok"]
+
+
+def _cp2_asymmetric_requires_grad_worker(rank: int, world_size: int, init_method: str, q_out):
+    """Verify CP=2 backward does not deadlock when rank 0 needs dK/dV/dsink and rank 1 only dQ."""
+    try:
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
+        torch.cuda.set_device(rank)
+        dev = torch.device(f"cuda:{rank}")
+        dist.init_process_group(
+            backend="nccl", init_method=init_method, world_size=world_size, rank=rank
+        )
+        torch.manual_seed(3201)
+        total_len, num_heads, d_qk, d_v = 640, 4, 64, 64
+        q_full = torch.randn(total_len, num_heads, d_qk, device=dev, dtype=torch.bfloat16)
+        k_full = torch.randn(total_len, num_heads, d_qk, device=dev, dtype=torch.bfloat16)
+        v_full = torch.randn(total_len, num_heads, d_v, device=dev, dtype=torch.bfloat16)
+        sinks = torch.linspace(0.3, 1.2, num_heads, device=dev, dtype=torch.float32)
+        dy_full = torch.randn(total_len, num_heads, d_v, device=dev, dtype=torch.bfloat16)
+
+        plan_cp = Hy41CPShardPlan.even(total_len, rank, world_size)
+        plan_1 = Hy41CPShardPlan.even(total_len, 0, 1)
+        s0, s1 = plan_cp.local_start, plan_cp.local_end
+
+        # 1) SWA Halo: rank 0 needs q/k/v/sinks grads; rank 1 only needs q grad (k/v/sinks frozen).
+        q_l = q_full[s0:s1].detach().clone().requires_grad_(True)
+        k_l = k_full[s0:s1].detach().clone().requires_grad_(rank == 0)
+        v_l = v_full[s0:s1].detach().clone().requires_grad_(rank == 0)
+        s_l = sinks.detach().clone().requires_grad_(rank == 0)
+        out_l = hy41_cp_swa_attention(q_l, k_l, v_l, s_l, plan=plan_cp, cp_group=dist.group.WORLD)
+        (out_l * dy_full[s0:s1]).sum().backward()
+
+        q_1 = q_full.detach().clone().requires_grad_(True)
+        k_1 = k_full.detach().clone().requires_grad_(True)
+        v_1 = v_full.detach().clone().requires_grad_(True)
+        s_1 = sinks.detach().clone().requires_grad_(True)
+        out_1 = hy41_cp_swa_attention(q_1, k_1, v_1, s_1, plan=plan_1)
+        (out_1 * dy_full).sum().backward()
+
+        swa_ok = torch.equal(_bits(q_l.grad), _bits(q_1.grad[s0:s1])) and (
+            (
+                torch.equal(_bits(k_l.grad), _bits(k_1.grad[s0:s1]))
+                and torch.equal(_bits(v_l.grad), _bits(v_1.grad[s0:s1]))
+                and torch.equal(_bits(s_l.grad), _bits(s_1.grad))
+            )
+            if rank == 0
+            else (k_l.grad is None and v_l.grad is None and s_l.grad is None)
+        )
+
+        # 2) Sparse MLA: same asymmetric requires_grad across CP ranks.
+        idx_full = torch.full((total_len, 16), -1, device=dev, dtype=torch.int32)
+        for qi in range(total_len):
+            n_att = min(8, qi + 1)
+            idx_full[qi, :n_att] = torch.arange(n_att, device=dev, dtype=torch.int32)
+            if qi >= 8:
+                idx_full[qi, 8] = qi
+
+        q_ls = q_full[s0:s1].detach().clone().requires_grad_(True)
+        k_ls = k_full[s0:s1].detach().clone().requires_grad_(rank == 0)
+        v_ls = v_full[s0:s1].detach().clone().requires_grad_(rank == 0)
+        s_ls = sinks.detach().clone().requires_grad_(rank == 0)
+        out_ls = hy41_cp_sparse_attention(
+            q_ls, k_ls, v_ls, s_ls, idx_full[s0:s1], plan=plan_cp, cp_group=dist.group.WORLD
+        )
+        (out_ls * dy_full[s0:s1]).sum().backward()
+
+        q_1s = q_full.detach().clone().requires_grad_(True)
+        k_1s = k_full.detach().clone().requires_grad_(True)
+        v_1s = v_full.detach().clone().requires_grad_(True)
+        s_1s = sinks.detach().clone().requires_grad_(True)
+        out_1s = hy41_cp_sparse_attention(q_1s, k_1s, v_1s, s_1s, idx_full, plan=plan_1)
+        (out_1s * dy_full).sum().backward()
+
+        sparse_ok = torch.equal(_bits(q_ls.grad), _bits(q_1s.grad[s0:s1])) and (
+            (
+                torch.equal(_bits(k_ls.grad), _bits(k_1s.grad[s0:s1]))
+                and torch.equal(_bits(v_ls.grad), _bits(v_1s.grad[s0:s1]))
+                and torch.equal(_bits(s_ls.grad), _bits(s_1s.grad))
+            )
+            if rank == 0
+            else (k_ls.grad is None and v_ls.grad is None and s_ls.grad is None)
+        )
+
+        dist.destroy_process_group()
+        q_out.put({"rank": rank, "ok": True, "swa_ok": swa_ok, "sparse_ok": sparse_ok})
+    except Exception:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        q_out.put({"rank": rank, "ok": False, "traceback": traceback.format_exc()})
+
+
+@_requires_gpus(2)
+def test_hy41_cp2_backward_asymmetric_requires_grad_no_deadlock():
+    """CP=2 backward must not deadlock when only one rank requires dK/dV/dsink."""
+    results = _run_mp(_cp2_asymmetric_requires_grad_worker, 2, ())
     for r in results:
         assert r["ok"], r.get("traceback")
         assert r["swa_ok"] and r["sparse_ok"]

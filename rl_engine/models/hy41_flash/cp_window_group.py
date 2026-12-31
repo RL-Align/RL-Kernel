@@ -351,11 +351,22 @@ class _Hy41CPSwaHaloFn(torch.autograd.Function):
         need_dk = ctx.needs_input_grad[1]
         need_dv = ctx.needs_input_grad[2]
         need_dsink = ctx.needs_input_grad[3]
-        if not (need_dq or need_dk or need_dv or need_dsink):
+        any_need_dkv = need_dk or need_dv
+        any_need_dsink = need_dsink
+        if plan.cp_world_size > 1 and ctx.cp_group is not None and dist.is_initialized():
+            flags = torch.tensor(
+                [int(any_need_dkv), int(any_need_dsink)],
+                device=out_local.device,
+                dtype=torch.int32,
+            )
+            dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=ctx.cp_group)
+            any_need_dkv = bool(flags[0].item())
+            any_need_dsink = bool(flags[1].item())
+        if not (need_dq or any_need_dkv or any_need_dsink):
             return None, None, None, None, None, None, None, None
         local_has_grad = grad_out_local is not None
         if not local_has_grad:
-            if plan.cp_world_size == 1 or not (need_dk or need_dv or need_dsink):
+            if plan.cp_world_size == 1 or not (any_need_dkv or any_need_dsink):
                 return None, None, None, None, None, None, None, None
             grad_out_local = torch.zeros_like(out_local)
 
@@ -392,7 +403,7 @@ class _Hy41CPSwaHaloFn(torch.autograd.Function):
             if s_q_local > 0 and h_size > 0:
                 launched.append(CP_SWA_BWD_DQ_KERNEL_ID)
 
-        if need_dk or need_dv:
+        if any_need_dkv:
             q_ext_end = min(plan.total_len, plan.local_end + (ctx.window_size - 1))
             if plan.cp_world_size == 1:
                 q_ext = q_local
@@ -412,29 +423,31 @@ class _Hy41CPSwaHaloFn(torch.autograd.Function):
                 delta_ext = _all_gather_varlen_dim0(
                     delta_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
                 )[plan.local_start : q_ext_end].contiguous()
-            dk, dv = cp_swa_bwd_dkv_triton(
-                q_ext,
-                k_local,
-                v_local,
-                do_ext,
-                lse_ext,
-                delta_ext,
-                k_global_pos=g_pos_all[plan.local_start : plan.local_end],
-                k_sample_end=s_end_all[plan.local_start : plan.local_end],
-                q_ext_start=plan.local_start,
-                scale=ctx.scale,
-                window_size=ctx.window_size,
-            )
-            if s_k_local > 0 and h_size > 0:
-                launched.append(CP_SWA_BWD_DKV_KERNEL_ID)
+            if need_dk or need_dv:
+                dk, dv = cp_swa_bwd_dkv_triton(
+                    q_ext,
+                    k_local,
+                    v_local,
+                    do_ext,
+                    lse_ext,
+                    delta_ext,
+                    k_global_pos=g_pos_all[plan.local_start : plan.local_end],
+                    k_sample_end=s_end_all[plan.local_start : plan.local_end],
+                    q_ext_start=plan.local_start,
+                    scale=ctx.scale,
+                    window_size=ctx.window_size,
+                )
+                if s_k_local > 0 and h_size > 0:
+                    launched.append(CP_SWA_BWD_DKV_KERNEL_ID)
 
-        if need_dsink:
+        if any_need_dsink:
             dsink_tok_all = _all_gather_varlen_dim0(
                 dsink_tok_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
             )
-            dsink = cp_dsink_reduce_triton(dsink_tok_all)
-            if dsink_tok_all.shape[0] > 0 and h_size > 0:
-                launched.append(CP_DSINK_KERNEL_ID)
+            if need_dsink:
+                dsink = cp_dsink_reduce_triton(dsink_tok_all)
+                if dsink_tok_all.shape[0] > 0 and h_size > 0:
+                    launched.append(CP_DSINK_KERNEL_ID)
 
         if launched:
             record_backward(
@@ -525,7 +538,16 @@ def hy41_cp_swa_attention(
     window_size: int = HY41_SWA_WINDOW,
     return_lse: bool = False,
 ) -> Tensor | tuple[Tensor, Tensor]:
-    """Run deterministic CP SWA-512 attention with multi-rank halo exchange (31a)."""
+    """Run deterministic CP SWA-512 attention with multi-rank halo exchange (31a).
+
+    Contract for replicated ``sinks`` gradient: backward all-gathers per-token
+    ``dsink`` contributions and reduces them in canonical global-token order
+    (``cp_dsink_reduce_triton``) so every CP rank receives the exact global
+    ``dL/dsinks`` bit-for-bit identical to ``CP=1`` (avoiding non-associative
+    NCCL ``SUM`` across per-rank partials). Frameworks using ``ReduceOp.AVG``
+    over the CP group preserve this value unchanged; frameworks using
+    ``ReduceOp.SUM`` over the CP group must skip CP re-reduction on ``sinks``.
+    """
     _validate_cp_attention_inputs(q_local, k_local, v_local, sinks, plan, window_size=window_size)
     resolved_scale = q_local.shape[-1] ** (-0.5) if scale is None else float(scale)
     out, lse = _Hy41CPSwaHaloFn.apply(
@@ -617,6 +639,7 @@ def cp_indexpool_compress_fp32(
                 position_bias.detach(),
                 norm_weight.detach(),
                 eps=eps,
+                validate_starts=False,
             )
         else:
             with torch.no_grad(), torch.amp.autocast(device_type=dev.type, enabled=False):
@@ -787,7 +810,13 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
             v_local.detach(), plan.rank_lengths, cp_group, cp_rank=plan.cp_rank
         )
         out_local, lse_local = cp_sparse_fwd_triton(
-            q_local.detach(), k_global, v_global, sinks.detach(), indices_local, scale=scale
+            q_local.detach(),
+            k_global,
+            v_global,
+            sinks.detach(),
+            indices_local,
+            scale=scale,
+            validate_indices=False,
         )
         ctx.save_for_backward(
             q_local.detach(),
@@ -825,11 +854,22 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
         need_dk = ctx.needs_input_grad[1]
         need_dv = ctx.needs_input_grad[2]
         need_dsink = ctx.needs_input_grad[3]
-        if not (need_dq or need_dk or need_dv or need_dsink):
+        any_need_dkv = need_dk or need_dv
+        any_need_dsink = need_dsink
+        if plan.cp_world_size > 1 and ctx.cp_group is not None and dist.is_initialized():
+            flags = torch.tensor(
+                [int(any_need_dkv), int(any_need_dsink)],
+                device=out_local.device,
+                dtype=torch.int32,
+            )
+            dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=ctx.cp_group)
+            any_need_dkv = bool(flags[0].item())
+            any_need_dsink = bool(flags[1].item())
+        if not (need_dq or any_need_dkv or any_need_dsink):
             return None, None, None, None, None, None, None, None
         local_has_grad = grad_out_local is not None
         if not local_has_grad:
-            if plan.cp_world_size == 1 or not (need_dk or need_dv or need_dsink):
+            if plan.cp_world_size == 1 or not (any_need_dkv or any_need_dsink):
                 return None, None, None, None, None, None, None, None
             grad_out_local = torch.zeros_like(out_local)
 
@@ -859,11 +899,12 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
                 delta_local,
                 indices_local,
                 scale=ctx.scale,
+                validate_indices=False,
             )
             if s_q_local > 0 and h_size > 0:
                 launched.append(CP_SPARSE_BWD_DQ_KERNEL_ID)
 
-        if need_dk or need_dv:
+        if any_need_dkv:
             q_global = _all_gather_varlen_dim0(
                 q_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
             )
@@ -879,38 +920,42 @@ class _Hy41CPSparseMlaFn(torch.autograd.Function):
             idx_global = _all_gather_varlen_dim0(
                 indices_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
             )
-            dk, dv = cp_sparse_bwd_dkv_canonical_triton(
-                q_global,
-                k_local,
-                v_local,
-                do_global,
-                lse_global,
-                delta_global,
-                idx_global,
-                k_rank_start=plan.local_start,
-                scale=ctx.scale,
-            )
-            has_local_hits = (
-                s_k_local > 0
-                and h_size > 0
-                and q_global.shape[0] > 0
-                and bool(
-                    ((idx_global >= plan.local_start) & (idx_global < plan.local_end)).any().item()
+            if need_dk or need_dv:
+                dk, dv = cp_sparse_bwd_dkv_canonical_triton(
+                    q_global,
+                    k_local,
+                    v_local,
+                    do_global,
+                    lse_global,
+                    delta_global,
+                    idx_global,
+                    k_rank_start=plan.local_start,
+                    scale=ctx.scale,
                 )
-            )
-            if has_local_hits:
-                launched.append(
-                    "rl_engine.backends.shared.triton.hy41_flash.cp_attn."
-                    "_hy41_cp_sparse_bwd_dkv_canonical_kernel"
+                has_local_hits = (
+                    s_k_local > 0
+                    and h_size > 0
+                    and q_global.shape[0] > 0
+                    and bool(
+                        ((idx_global >= plan.local_start) & (idx_global < plan.local_end))
+                        .any()
+                        .item()
+                    )
                 )
+                if has_local_hits:
+                    launched.append(
+                        "rl_engine.backends.shared.triton.hy41_flash.cp_attn."
+                        "_hy41_cp_sparse_bwd_dkv_canonical_kernel"
+                    )
 
-        if need_dsink:
+        if any_need_dsink:
             dsink_tok_all = _all_gather_varlen_dim0(
                 dsink_tok_local, plan.rank_lengths, ctx.cp_group, cp_rank=plan.cp_rank
             )
-            dsink = cp_dsink_reduce_triton(dsink_tok_all)
-            if dsink_tok_all.shape[0] > 0 and h_size > 0:
-                launched.append(CP_DSINK_KERNEL_ID)
+            if need_dsink:
+                dsink = cp_dsink_reduce_triton(dsink_tok_all)
+                if dsink_tok_all.shape[0] > 0 and h_size > 0:
+                    launched.append(CP_DSINK_KERNEL_ID)
 
         if launched:
             record_backward(
@@ -943,7 +988,14 @@ def hy41_cp_sparse_attention(
     scale: float | None = None,
     return_lse: bool = False,
 ) -> Tensor | tuple[Tensor, Tensor]:
-    """Run deterministic CP sparse KV gather attention & canonical backward (31b)."""
+    """Run deterministic CP sparse KV gather attention & canonical backward (31b).
+
+    Contract for replicated ``sinks`` gradient: identical to
+    :func:`hy41_cp_swa_attention`, every CP rank receives the canonical global
+    ``dL/dsinks`` matching ``CP=1`` bit-for-bit (preserving ``ReduceOp.AVG``
+    semantics; frameworks performing ``ReduceOp.SUM`` across CP must not
+    re-reduce ``sinks``).
+    """
     _validate_cp_attention_inputs(q_local, k_local, v_local, sinks, plan)
     if indices_local.dtype not in (torch.int32, torch.int64):
         raise TypeError(f"indices_local must have dtype int32 or int64, got {indices_local.dtype}")

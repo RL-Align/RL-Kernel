@@ -209,19 +209,40 @@ if _TRITON_AVAILABLE:
         tl.store(dsink_tok_ptr + idx, -p_sink * delta)
 
     @triton.jit
-    def _hy41_cp_dsink_reduce_kernel(
+    def _hy41_cp_dsink_part_kernel(
         dsink_tok_ptr,
-        dsink_ptr,
+        partial_ptr,
         T_TOTAL,
+        H,
+        NUM_BLOCKS,
+        BLOCK_T: tl.constexpr,
+    ):
+        h = tl.program_id(0).to(tl.int64)
+        b = tl.program_id(1).to(tl.int64)
+        if h >= H or b >= NUM_BLOCKS:
+            return
+        h_i64 = tl.cast(H, tl.int64)
+        t_offs = b * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
+        mask = t_offs < T_TOTAL
+        vals = tl.load(dsink_tok_ptr + t_offs * h_i64 + h, mask=mask, other=0.0).to(tl.float32)
+        part = tl.sum(vals, axis=0)
+        tl.store(partial_ptr + h * tl.cast(NUM_BLOCKS, tl.int64) + b, part)
+
+    @triton.jit
+    def _hy41_cp_dsink_reduce_kernel(
+        partial_ptr,
+        dsink_ptr,
+        NUM_BLOCKS,
         H,
     ):
         h = tl.program_id(0).to(tl.int64)
         if h >= H:
             return
-        h_i64 = tl.cast(H, tl.int64)
+        nb_i64 = tl.cast(NUM_BLOCKS, tl.int64)
+        base = h * nb_i64
         acc = 0.0
-        for t in range(T_TOTAL):
-            acc = acc + tl.load(dsink_tok_ptr + tl.cast(t, tl.int64) * h_i64 + h).to(tl.float32)
+        for b in range(NUM_BLOCKS):
+            acc = acc + tl.load(partial_ptr + base + tl.cast(b, tl.int64)).to(tl.float32)
         tl.store(dsink_ptr + h, acc)
 
     @triton.jit
@@ -1077,11 +1098,27 @@ def cp_dsink_reduce_triton(dsink_tok_global: Tensor) -> Tensor:
     t_total, h_size = dsink_tok_global.shape
     dsink = torch.zeros((h_size,), device=dsink_tok_global.device, dtype=torch.float32)
     if t_total > 0 and h_size > 0:
+        block_t = 256
+        num_blocks = triton.cdiv(t_total, block_t)
+        partial = torch.empty(
+            (h_size, num_blocks), device=dsink_tok_global.device, dtype=torch.float32
+        )
+        tok_c = dsink_tok_global.to(torch.float32).contiguous()
         with torch.cuda.device(dsink_tok_global.device):
-            _hy41_cp_dsink_reduce_kernel[(h_size,)](
-                dsink_tok_global.to(torch.float32).contiguous(),
-                dsink,
+            _hy41_cp_dsink_part_kernel[(h_size, num_blocks)](
+                tok_c,
+                partial,
                 t_total,
+                h_size,
+                num_blocks,
+                BLOCK_T=block_t,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+            _hy41_cp_dsink_reduce_kernel[(h_size,)](
+                partial,
+                dsink,
+                num_blocks,
                 h_size,
                 num_warps=1,
                 enable_fp_fusion=False,
@@ -1433,6 +1470,7 @@ def cp_sparse_fwd_triton(
     indices_local: Tensor,
     *,
     scale: float,
+    validate_indices: bool = True,
 ) -> tuple[Tensor, Tensor]:
     _require_triton()
     _require_cuda(q_local, "q_local")
@@ -1466,7 +1504,8 @@ def cp_sparse_fwd_triton(
         ("sinks", sinks),
         ("indices_local", indices_local),
     )
-    _require_valid_sparse_indices(indices_local, s_k, "indices_local")
+    if validate_indices:
+        _require_valid_sparse_indices(indices_local, s_k, "indices_local")
     budget = indices_local.shape[1]
     qc, kc, vc = q_local.contiguous(), k_global.contiguous(), v_global.contiguous()
     ic = indices_local.to(torch.int64).contiguous()
@@ -1527,6 +1566,7 @@ def cp_sparse_bwd_dq_triton(
     indices_local: Tensor,
     *,
     scale: float,
+    validate_indices: bool = True,
 ) -> Tensor:
     _require_triton()
     _require_cuda(q_local, "q_local")
@@ -1568,7 +1608,8 @@ def cp_sparse_bwd_dq_triton(
         ("delta_local", delta_local),
         ("indices_local", indices_local),
     )
-    _require_valid_sparse_indices(indices_local, s_k, "indices_local")
+    if validate_indices:
+        _require_valid_sparse_indices(indices_local, s_k, "indices_local")
     budget = indices_local.shape[1]
     qc, kc, vc, doc = (
         q_local.contiguous(),
@@ -1778,6 +1819,7 @@ def cp_indexpool_compress_triton(
     norm_weight: Tensor,
     *,
     eps: float = 1e-5,
+    validate_starts: bool = True,
 ) -> Tensor:
     """Pinned-tile deterministic FP32 4-token gated IndexPool key compression."""
     _require_triton()
@@ -1821,12 +1863,13 @@ def cp_indexpool_compress_triton(
             raise ValueError(
                 f"k_all must have at least 4 rows when g_count={g_count} > 0, got {s_k}"
             )
-        lo = int(group_token_starts.min().item())
-        hi = int(group_token_starts.max().item())
-        if lo < 0 or hi > s_k - 4:
-            raise ValueError(
-                f"group_token_starts must be in [0, {s_k - 4}], got min={lo}, max={hi}"
-            )
+        if validate_starts:
+            lo = int(group_token_starts.min().item())
+            hi = int(group_token_starts.max().item())
+            if lo < 0 or hi > s_k - 4:
+                raise ValueError(
+                    f"group_token_starts must be in [0, {s_k - 4}], got min={lo}, max={hi}"
+                )
     out = torch.empty((g_count, d_idx), device=dev, dtype=torch.float32)
     if g_count == 0 or d_idx == 0:
         return out
