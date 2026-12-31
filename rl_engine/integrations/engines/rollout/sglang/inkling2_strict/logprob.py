@@ -26,8 +26,12 @@ from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.inkling2 import Inkling2LogitsProcessor
 
+from .recorder import count_compared
+
 EAGER = "rlk_strict_eager"  # set on eager outputs; a replayed graph's output lacks it
-_STRICT: dict = {}  # "head": the installed StrictHead, "replay_emit": readback for replays
+# "head": the installed StrictHead, "replay_emit": readback for replays,
+# "check_ranks": TensorParallel.check_same when env.CHECK_RANKS is on
+_STRICT: dict = {}
 
 
 class StrictHead:
@@ -177,11 +181,19 @@ class StrictLogitsProcessor(Inkling2LogitsProcessor):
         return output
 
 
-def swap_logits_processor(processor: Inkling2LogitsProcessor, head: StrictHead) -> None:
+def swap_logits_processor(
+    processor: Inkling2LogitsProcessor, head: StrictHead, *, tensor_parallel: bool = False
+) -> None:
+    """``tensor_parallel``: every rank's strict head computes the whole vocabulary, so the
+    processor's gather of vocabulary shards is switched off."""
     if type(processor) is not Inkling2LogitsProcessor:
         raise TypeError(f"expected Inkling2LogitsProcessor, got {type(processor)}")
-    if processor.do_tensor_parallel_all_gather or processor.do_tensor_parallel_all_gather_dp_attn:
-        raise RuntimeError("strict Inkling2 head is TP1 only")
+    if processor.do_tensor_parallel_all_gather_dp_attn:
+        raise RuntimeError("strict Inkling2 head does not serve attention data parallelism")
+    if processor.do_tensor_parallel_all_gather:
+        if not tensor_parallel:
+            raise RuntimeError("strict Inkling2 head got a vocabulary split over ranks")
+        processor.do_tensor_parallel_all_gather = False
     processor.__class__ = StrictLogitsProcessor
     set_head(processor, head)
 
@@ -189,6 +201,11 @@ def swap_logits_processor(processor: Inkling2LogitsProcessor, head: StrictHead) 
 def set_head(processor: "StrictLogitsProcessor", head: StrictHead) -> None:
     processor.rlk_head = head
     _STRICT["head"] = head
+
+
+def set_check_ranks(check: Callable[[torch.Tensor, str], None] | None) -> None:
+    """Diagnostics: compare every step's sampled ids and logprobs across the TP ranks."""
+    _STRICT["check_ranks"] = check
 
 
 _INSTALLED = False
@@ -259,6 +276,10 @@ def install_sampler_hook() -> None:
             positions,
             **kwargs,
         )
+        check_ranks = _STRICT.get("check_ranks")
+        if check_ranks is not None:
+            check_ranks(ids, "the sampled token ids")
+            count_compared("token_ids", ids)
         if return_logprob:
             # a replayed graph serves the first rows of the captured batch
             rows = hidden[: ids.shape[0]]
@@ -269,6 +290,9 @@ def install_sampler_hook() -> None:
                 rows, lse = unpack_lse(rows)
                 logprobs = head.sampled_logprob(rows, ids64, lse)
             logits_output.next_token_logprobs = logprobs
+            if check_ranks is not None:
+                check_ranks(logprobs, "the returned logprobs")
+                count_compared("logprobs", logprobs)
         if not getattr(logits_output, EAGER, False) and _STRICT.get("replay_emit") is not None:
             _STRICT["replay_emit"](ids.shape[0])
         return ids

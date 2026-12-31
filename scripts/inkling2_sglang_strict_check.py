@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """INK-54 / INK-56 P3: single-engine SGLang probe for the strict Inkling-2-Mini binding.
 
-Runs inside the Miles image (SGLang 99f0be56 + Miles partial-load patch), one GPU.
+Runs inside the Miles image (SGLang 99f0be56 + Miles partial-load patch), on one GPU,
+or on N GPUs with ``--extra --tp-size N``.
 
-``probe`` starts one TP1 SGLang server with the engine flags Miles uses and records,
+``probe`` starts one SGLang server with the engine flags Miles uses and records,
 for the first ``--n`` distinct prompts of a Miles rollout dump:
 
 * prefill scores of the dumped sequences, one request at a time and 16 concurrent;
@@ -138,6 +139,7 @@ class Server:
             except OSError as exc:
                 raise SystemExit(f"port {port} is in use, refusing to start: {exc}") from exc
         self.port = port
+        self.tp = int(extra[extra.index("--tp-size") + 1]) if "--tp-size" in extra else 1
         self.proc = subprocess.Popen(cmd, stdout=open(log, "w"), stderr=subprocess.STDOUT, env=env)
         t0 = time.time()
         while True:
@@ -268,7 +270,8 @@ def weight_update(server: Server, model: str) -> dict:
 
     The rescale runs on the CPU (IEEE FP32 multiply, round to BF16: the same bits as
     ``recompute``'s GPU version) and each tensor reaches the GPU only while its bucket
-    is sent, so the probe needs at most one tensor's memory next to the server.
+    is sent, so the probe needs at most one tensor's memory next to the server. As in Miles,
+    every rank of the server gets its own copy, on its own GPU.
     """
     from safetensors import safe_open
     from sglang.srt.utils import MultiprocessingSerializer
@@ -287,26 +290,30 @@ def weight_update(server: Server, model: str) -> dict:
         with safe_open(f"{model}/{index[name]}", "pt", device="cpu") as f:
             w = f.get_tensor(name)
         # deterministic elementwise rescale: identical bits in every run
-        named = [(name, (w.float() * 1.0625).to(w.dtype).cuda())]
-        bucket = FlattenedTensorBucket(named_tensors=named)
-        data = {
-            "flattened_tensor": bucket.get_flattened_tensor(),
-            "metadata": bucket.get_metadata(),
-        }
-        torch.cuda.synchronize()
+        new = (w.float() * 1.0625).to(w.dtype)
+        data = []
+        for rank in range(server.tp):
+            bucket = FlattenedTensorBucket(named_tensors=[(name, new.cuda(rank))])
+            data.append(
+                {
+                    "flattened_tensor": bucket.get_flattened_tensor(),
+                    "metadata": bucket.get_metadata(),
+                }
+            )
+            torch.cuda.synchronize(rank)
         results.append(
             server.post(
                 "/update_weights_from_tensor",
                 {
                     "serialized_named_tensors": [
-                        MultiprocessingSerializer.serialize(data, output_str=True)
+                        MultiprocessingSerializer.serialize(d, output_str=True) for d in data
                     ],
                     "load_format": "flattened_bucket",
                     "selector": "all",
                 },
             )
         )
-        del named, bucket, data
+        del bucket, data
         torch.cuda.empty_cache()
     results.append(server.post("/end_weight_update", {"expected_lora_checksums": None}))
     results.append(server.post("/continue_generation", {}))

@@ -70,11 +70,44 @@ does; the probes' recompute does). Readback lines record the ptxas used.
   response then carries `[tokens - 1, 48, 8]` IDs in execution and selection order.
   Native expert parallelism above 1 is refused when SGLang splits the MoE rows.
 
-Text only, TP1, no speculative decoding, no mixed prefill/decode chunks.
+* `parallel.py`: the supported tensor-parallel shape and the weights every rank keeps whole
+  (next section).
+
+Text only, no speculative decoding, no mixed prefill/decode chunks.
+
+## Tensor parallelism
+
+`--tp-size 2` or `4` (in Miles `--rollout-num-gpus-per-engine 2` or `4`) needs no other
+flag. SGLang splits this model's attention by heads and its experts by ID over the same
+ranks (EP = TP) and sizes the KV pool for one rank's heads; the strict model uses that split
+in place. A floating-point sum across ranks would add in another order than one GPU does, so
+there is none. Two exchanges per visit carry finished BF16 values:
+
+| Exchange | What | Why it keeps the bits |
+| --- | --- | --- |
+| all-gather of the attention output of every head, in head order | before the output projection | a head does not depend on the heads beside it; each rank then runs the projection on the whole row |
+| int32 all-reduce of the expert output of every `(token, slot)` | before the fixed-order combine | one rank computed the row and the others hold zero bits, so the integer sum is that rank's row |
+
+Every rank keeps the token table, the LM head and the output projections whole and computes
+all logits, so there is no logits gather and each rank samples the same token by itself. The
+copies are made as the tensors pass through `load_weights`, so an online update refreshes
+them together with SGLang's shard.
+
+Refused at start: attention, MoE and whole-model data parallelism, pipeline and context
+parallelism, and any EP size other than the TP size. SGLang refuses some of these itself, and on
+SM100 it sets the EP size to the TP size for this model whatever `--ep-size` says. An online
+update sends one payload per rank; `load_format=direct` updates stay refused.
+
+`RL_KERNEL_INKLING2_SGLANG_CHECK_RANKS=1` is a diagnostic: after every sampled step it
+compares the token ids and the returned logprobs across the ranks (synchronizes the host).
+Readback lines carry `tp` (rank and size) and `ranks_compared` (how many token ids and
+logprobs this rank has compared so far; 0 means nothing was checked), and every rank writes
+its own file.
 
 ## Check
 
-`scripts/inkling2_sglang_strict_check.py` runs inside the Miles image on one GPU:
+`scripts/inkling2_sglang_strict_check.py` runs inside the Miles image, on one GPU or, with
+`--extra --tp-size N` at the end of `probe`, on N:
 
 ```bash
 python scripts/inkling2_sglang_strict_check.py probe --mode strict --model <bf16 dir> \
@@ -91,6 +124,47 @@ time and 16 concurrent), measures throughput, applies one Miles-style weight upd
 including a packed `qkvr` shard and an AttnRes query, `end_weight_update`, continue)
 and repeats. `recompute` runs `forward_full` on every probed sequence (packed several
 per call) and counts FP32 bit mismatches against what SGLang returned.
+
+## Results at TP 1, 2 and 4, B200
+
+Same image and weights as below. Each v2 / v3 row: 16 prompts (49,285 scored positions), 64
+sampled tokens per prompt solo and 16 concurrent, before and after a weight update, 152,975
+logprobs in all. v1 is slow: 4 prompts (so at most 4 concurrent) and 8 tokens, 33,460 logprobs.
+
+| Strict arithmetic | Engine | Mismatches vs `forward_full`, TP2 | TP4 |
+| --- | --- | --- | --- |
+| v1 | eager | 0 | 0 |
+| v1, 512-token chunked prefill | eager | 0 | 0 |
+| v2 | eager | 0 | 0 |
+| v2 | decode CUDA graph | 0 | 0 |
+| v3 | eager | 0 | 0 |
+| v3 | decode CUDA graph | 0 | 0 |
+
+With the same prompts and seeds TP1, TP2 and TP4 return the same tokens and logprobs (v1 eager,
+v2 and v3 with graphs), and TP1 returns the bits it returned before tensor parallelism was added.
+In every run all ranks compared every sampled ID and logprob (up to 5,120 per rank) and recorded
+the same routes.
+
+Decode step in ms, v3 with decode CUDA graphs, against native SGLang with the same flags (memory
+fraction 0.55, at most 64 running requests), diagnostics off, 129 tokens per request. Median over
+8 / 4 / 3 runs at 1 / 16 / 64 concurrent requests:
+
+| | 1 request | 16 | 64 | Weights per GPU |
+| --- | --- | --- | --- | --- |
+| strict TP1 | 10.6 | 16.6 | 22.3 | 49.3 GB |
+| strict TP2 | 11.9 | 15.7 | 19.3 | 26.9 GB |
+| strict TP4 | 11.9 | 14.5 | 16.9 | 14.8 GB |
+| native TP1 | 8.5 | 14.9 | 21.0 | 48.6 GB |
+| native TP2 | 7.5 | 11.0 | 14.7 | 25.2 GB |
+| native TP4 | 7.5 | 9.1 | 11.8 | 13.0 GB |
+
+A 2-step Miles run on 8×B200 (strict trainer, v3, four engines of 2 GPUs, decode CUDA graphs)
+gave 0 mismatches between the trainer's recompute and the rollout logprobs over 1,485,294 tokens.
+The digests of both weight syncs, the initial one and the one after step 0, matched the trainer's
+on every rank of the four engines (text weights; SGLang does not report the vision tensors).
+
+Strict tensor parallelism saves memory first: a single request is slower than on one GPU, and 64
+concurrent requests take 0.87x (TP2) and 0.76x (TP4) of the TP1 step. H100 not run.
 
 ## Results, 1×B200 and 1×H100
 

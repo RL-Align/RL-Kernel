@@ -30,6 +30,9 @@ SGLang only (diagnostics):
     one file per eager forward with each request's ``[rows, 48, 8]`` routes.
 ``RL_KERNEL_INKLING2_SGLANG_DECODE_GRAPH``
     ``1``: keep SGLang's decode CUDA graphs (ARITH v2 or v3; prefill stays eager).
+``RL_KERNEL_INKLING2_SGLANG_CHECK_RANKS``
+    ``1`` with ``--tp-size`` > 1: after every sampled step compare the token ids and the
+    returned logprobs across the ranks, bitwise (synchronizes the host).
 
 SGLang loads this package through its own ``SGLANG_EXTERNAL_MODEL_PACKAGE``
 (value :data:`PACKAGE`).
@@ -48,6 +51,7 @@ SGLANG_MODE = PREFIX + "SGLANG_MODE"
 VERIFY_WEIGHTS = PREFIX + "SGLANG_VERIFY_WEIGHTS"
 ROUTES_DIR = PREFIX + "SGLANG_ROUTES_DIR"
 DECODE_GRAPH = PREFIX + "SGLANG_DECODE_GRAPH"
+CHECK_RANKS = PREFIX + "SGLANG_CHECK_RANKS"
 CAPTURE_DIR = PREFIX + "SGLANG_CAPTURE_DIR"  # diagnostics: per-visit residuals of eager forwards
 PACKAGE = "rl_engine.integrations.engines.rollout.sglang.inkling2_strict"
 MODES = ("passthrough", "strict")
