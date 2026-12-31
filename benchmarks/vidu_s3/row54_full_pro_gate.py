@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""RFC #1015 row 54 gate: full 29-layer Avatar-Pro BF16, streaming rollout == windowed replay.
+"""RFC #1015 row 54 gate: full 29-layer Pro BF16 backbones, streaming rollout == windowed replay.
 
-The row 53 gate (``row53_full_mini_gate.py``) on the **whole** released Avatar-Pro BF16 backbone:
-all 29 blocks (256-expert MoE) and the embed / timestep / final-layer tensors come from the released
-checkpoint (about 266 GB), a no-grad chunk rollout (KV cache with sink + window, eviction,
-prompt and reference changes) is compared with grad-enabled replays of several chunk windows, and
+The row 53 gate (``row53_full_mini_gate.py``) on a **whole** released Pro BF16 backbone,
+``--variant avatar-pro`` (default, about 266 GB) or ``editing-pro`` (about 250 GB): all 29 blocks
+(256-expert MoE) and the embed / timestep / final-layer tensors come from the released checkpoint,
+a no-grad chunk rollout (KV cache with sink + window, eviction,
+prompt and reference changes for Avatar; two references and a source frame per target frame for
+Editing) is compared with grad-enabled replays of several chunk windows, and
 every per-chunk, per-step, per-stream velocity / latent / hidden digest, every recomputed prefix
 KV digest and every noise draw must be equal (max abs diff 0). The strict arm also replays under
 batch placement and checks the weight-gradient bytes repeat.
@@ -13,7 +15,7 @@ batch placement and checks the weight-gradient bytes repeat.
 The backbone does not fit one card, so block ``i`` is placed on one of ``--gpus`` devices
 (contiguous split) and the activations move to it before the block runs. Every block is still
 computed on one device with the single-GPU arithmetic, so this is the TP1 reference of the model;
-the TP / EP layouts are covered by the WS2 gates (rows 34-36).
+the TP / EP layouts are compared with TP1 by ``row54_full_layout_gate.py``.
 
 Autograd runs one backward thread per device, and a tensor that gets three or more gradient
 contributions (the KV of an earlier chunk of the window, consumed by every later chunk) is summed
@@ -26,7 +28,7 @@ random tensors of the right shapes: the gate says nothing about the text, audio 
 (rows 30-32) or about image quality.
 
 Usage: ``python benchmarks/vidu_s3/row54_full_pro_gate.py --weights <root> --out report.json``
-where ``<root>`` holds ``avatar-pro/backbone/bf16/`` (``--layers N`` loads only the first N blocks,
+where ``<root>`` holds ``<variant>/backbone/bf16/`` (``--layers N`` loads only the first N blocks,
 a smoke arm that never counts as the row 54 result).
 """
 
@@ -46,14 +48,14 @@ from typing import Literal  # noqa: E402
 
 import torch  # noqa: E402
 
+from benchmarks.vidu_s3.row53_full_mini_gate import session_for  # noqa: E402
 from benchmarks.vidu_s3.streaming_replay_gate import GRAD_NAMES, run_fixture  # noqa: E402
 from rl_engine.models.vidu_s3 import streaming as S  # noqa: E402
 from rl_engine.models.vidu_s3.config import ViduS3Config  # noqa: E402
 from rl_engine.models.vidu_s3.joint_attention import readback  # noqa: E402
 
-VARIANT: Literal["avatar-pro"] = "avatar-pro"
-SESSION = "evict+prompt4+refs7"
-WINDOWS = [(1, 2), (3, 5), (6, 9)]
+Variant = Literal["avatar-pro", "editing-pro"]
+VARIANTS: tuple[Variant, ...] = ("avatar-pro", "editing-pro")
 
 
 def split_layers(layers: int, gpus: int) -> list[int]:
@@ -97,13 +99,13 @@ class ProFixture(S.AvatarFixture):
 
 
 def pro_fixture(
-    root: pathlib.Path, gpus: int, layers: int | None = None
+    root: pathlib.Path, gpus: int, layers: int | None = None, variant: Variant = "avatar-pro"
 ) -> tuple[ProFixture, float]:
-    """The released Avatar-Pro BF16 backbone (first ``layers`` blocks, all when ``None``)."""
+    """The released Pro BF16 backbone (first ``layers`` blocks, all when ``None``)."""
     from rl_engine.models.vidu_s3.loader import load_block, load_globals
 
-    ckpt = root / VARIANT / "backbone" / "bf16"
-    cfg = ViduS3Config.from_json(ckpt / "config.json", VARIANT)
+    ckpt = root / variant / "backbone" / "bf16"
+    cfg = ViduS3Config.from_json(ckpt / "config.json", variant)
     ids = tuple(range(cfg.num_layers if layers is None else layers))
     where = [torch.device("cuda", d) for d in split_layers(len(ids), gpus)]
     t0 = time.time()
@@ -133,21 +135,23 @@ def pro_fixture(
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
-    ap.add_argument("--weights", required=True, help="root holding avatar-pro/backbone/bf16/")
+    ap.add_argument("--weights", required=True, help="root holding <variant>/backbone/bf16/")
+    ap.add_argument("--variant", choices=VARIANTS, default="avatar-pro")
     ap.add_argument("--arms", default="golden,strict")
     ap.add_argument("--layers", type=int, default=None, help="smoke: first N blocks only")
     ap.add_argument("--gpus", type=int, default=None, help="cards to spread the blocks over")
-    ap.add_argument("--chunks", type=int, default=9)
+    ap.add_argument("--chunks", type=int, default=None, help="default: 9 Avatar, 10 Editing")
     args = ap.parse_args()
-    if args.chunks < 9:  # WINDOWS and the prompt / reference changes reach body chunk 9
-        ap.error(f"--chunks must be at least 9, got {args.chunks}")
+    floor = 10 if args.variant == "editing-pro" else 9  # the last window ends at chunk 9
+    if args.chunks is not None and args.chunks < floor:
+        ap.error(f"--chunks must be at least {floor}, got {args.chunks}")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     arms = args.arms.split(",")
     gpus = args.gpus or torch.cuda.device_count()
     if gpus > torch.cuda.device_count():
         raise SystemExit(f"--gpus {gpus} but {torch.cuda.device_count()} visible")
-    fx, load_seconds = pro_fixture(pathlib.Path(args.weights), gpus, args.layers)
+    fx, load_seconds = pro_fixture(pathlib.Path(args.weights), gpus, args.layers, args.variant)
     full = len(fx.layer_ids) == fx.cfg.num_layers
     placed = split_layers(len(fx.layer_ids), gpus)
     report: dict = {
@@ -158,33 +162,22 @@ def main() -> None:
         "python": platform.python_version(),
         "deterministic_algorithms": True,
         "strict": readback() if "strict" in arms else None,
-        "variant": VARIANT,
+        "variant": args.variant,
         "layers_loaded": len(fx.layer_ids),
         "layers_total": fx.cfg.num_layers,
         "full_model": full,
         "gpus": gpus,
         "layers_per_gpu": [placed.count(d) for d in range(max(placed) + 1)],
         "autograd_multithreading": False,
-        "weights": "released avatar-pro bf16; conditioning inputs are seeded random tensors",
+        "weights": f"released {args.variant} bf16; conditioning inputs are seeded random tensors",
         "load_seconds": load_seconds,
         "runs": [],
     }
     t1 = time.time()
     with S.deterministic_algorithms(), torch.autograd.set_multithreading_enabled(False):
-        inputs = {
-            SESSION: S.random_inputs(
-                fx.cfg,
-                chunks=args.chunks,
-                grid=(3, 4),
-                seed=11,
-                prompt_changes=(4,),
-                reference_changes=(7,),
-                device="cuda:0",
-            )
-        }
-        report["runs"] += run_fixture(
-            f"avatar-pro-real-{len(fx.layer_ids)}L", fx, inputs, {SESSION: WINDOWS}, arms
-        )
+        session, inputs, windows = session_for(fx.cfg, args.chunks, "cuda:0")
+        name = f"{args.variant}-real-{len(fx.layer_ids)}L"
+        report["runs"] += run_fixture(name, fx, {session: inputs}, {session: windows}, arms)
     report["seconds"] = round(time.time() - t1, 1)
     report["peak_memory_gib"] = [
         round(torch.cuda.max_memory_allocated(d) / 2**30, 1) for d in range(gpus)

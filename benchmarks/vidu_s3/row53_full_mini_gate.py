@@ -57,22 +57,22 @@ VARIANTS: tuple[Variant, ...] = ("avatar-mini", "editing-mini")
 
 
 def session_for(
-    cfg: ViduS3Config, chunks: int | None, device: str
+    cfg: ViduS3Config, chunks: int | None, device: str, grid: tuple[int, int] = (3, 4)
 ) -> tuple[str, S.AvatarInputs | S.EditingInputs, list[tuple[int, int]]]:
-    """The row 53 session of one Mini variant: name, inputs and replay windows.
+    """The row 53 / 54 session of one variant: name, inputs and replay windows.
 
     Editing chunk ``t`` is target frame ``t`` (there is no clean head), so its chunks and
     windows start at 0; ten frames fill the cache (1 sink + 6 window) and evict.
     """
-    if cfg.variant == "editing-mini":
+    if not cfg.is_avatar:
         editing = S.random_editing_inputs(
-            cfg, chunks=chunks or 10, grid=(3, 4), seed=11, references=2, device=device
+            cfg, chunks=chunks or 10, grid=grid, seed=11, references=2, device=device
         )
         return "evict+2refs", editing, [(0, 1), (3, 5), (6, 9)]
     avatar = S.random_inputs(
         cfg,
         chunks=chunks or 9,
-        grid=(3, 4),
+        grid=grid,
         seed=11,
         prompt_changes=(4,),
         reference_changes=(7,),

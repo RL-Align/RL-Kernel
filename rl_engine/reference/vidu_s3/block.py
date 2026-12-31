@@ -559,7 +559,7 @@ def mini_avatar_block(
     return video, current
 
 
-# ----------------------------------------------------------------------------- Mini Editing
+# ----------------------------------------------------------------------- Editing (shared), Mini
 
 # Segment ids of the full-head one-row rotation (``temporal_rotary(start=id, length=1)``):
 # the source stream's in-context frame is segment 1, the reference images segment 2.
@@ -592,9 +592,9 @@ class MiniEditingOutput(NamedTuple):
     current: tuple[Tensor, Tensor]  # K, V committed for the target frame
 
 
-def _require_editing_mini(cfg: ViduS3Config) -> None:
-    if cfg.variant != "editing-mini":
-        raise ValueError("the Editing golden covers Editing Mini (dense, un-fused rotation)")
+def _require_editing(cfg: ViduS3Config, variant: str | None = None) -> None:
+    if cfg.is_avatar or (variant is not None and cfg.variant != variant):
+        raise ValueError(f"this function covers {variant or 'the Editing variants'}")
 
 
 def editing_positions(
@@ -609,7 +609,7 @@ def editing_positions(
     The current frame sits at position ``cached``; the first ``sink`` entries keep
     their own positions and the rest are re-roped at ``sink..cached-1``.
     """
-    _require_editing_mini(cfg)
+    _require_editing(cfg)
     mode, d = cfg.numerics.rope_mode, cfg.head_dim
     h, w = grid
     sink = min(cfg.numerics.sink_frames, cached)
@@ -631,14 +631,33 @@ def editing_reference_positions(
     grids: Sequence[tuple[int, int, int]],
     device: torch.device | str = "cpu",
 ) -> EditingReferencePositions:
-    _require_editing_mini(cfg)
+    _require_editing(cfg)
     mode, d = cfg.numerics.rope_mode, cfg.head_dim
     if not 1 <= len(grids) <= 2:
-        raise ValueError("Editing Mini takes one or two reference images")
+        raise ValueError("Editing takes one or two reference images")
     return EditingReferencePositions(
         video_rotary(grids, 0, d, device, mode=mode, pinned=len(grids) > 1),
         temporal_rotary(REFERENCE_SEGMENT, 1, d, device, mode=mode, dtype=torch.bfloat16),
     )
+
+
+def editing_history_segments(
+    history: tuple[Sequence[Tensor], Sequence[Tensor]], sink: int
+) -> tuple[list[str], list[Tensor], list[Tensor]]:
+    """Name the cached frames as the ``sink`` and ``window`` KV segments (either may be absent)."""
+    names: list[str] = []
+    keys: list[Tensor] = []
+    values: list[Tensor] = []
+    hist_keys, hist_values = history
+    if sink:
+        names.append("sink")
+        keys.append(_cat(hist_keys[:sink]))
+        values.append(_cat(hist_values[:sink]))
+    if len(hist_keys) > sink:
+        names.append("window")
+        keys.append(_cat(hist_keys[sink:]))
+        values.append(_cat(hist_values[sink:]))
+    return names, keys, values
 
 
 def mini_editing_prefill(
@@ -653,7 +672,7 @@ def mini_editing_prefill(
     kernels: Kernels = GOLDEN,
 ) -> tuple[Tensor, Tensor, EditingConditions]:
     """``prefill_editing``: reference and caption streams at t=0, once per session."""
-    _require_editing_mini(cfg)
+    _require_editing(cfg, "editing-mini")
     last = layer == cfg.num_layers - 1
     rot = kernels.rotary
     p = "self_attention."
@@ -732,7 +751,7 @@ def mini_editing_block(
     them (sink K as stored, window K re-roped). ``current`` is the K the cache
     stores: roped for a sink chunk (``cache_sink``), normed and un-roped otherwise.
     """
-    _require_editing_mini(cfg)
+    _require_editing(cfg, "editing-mini")
     rot = kernels.rotary
     p = "self_attention."
     xs, xg, xms, xmg = tables["x"][step].unbind(0)
@@ -749,19 +768,7 @@ def mini_editing_block(
     sq = rot(sq, pos.source_segment, low_precision=True)
     sk = rot(sk, pos.source_segment, low_precision=True)
 
-    names: list[str] = []
-    keys: list[Tensor] = []
-    values: list[Tensor] = []
-    hist_keys, hist_values = history
-    sink = pos.sink_chunks
-    if sink:
-        names.append("sink")
-        keys.append(_cat(hist_keys[:sink]))
-        values.append(_cat(hist_values[:sink]))
-    if len(hist_keys) > sink:
-        names.append("window")
-        keys.append(_cat(hist_keys[sink:]))
-        values.append(_cat(hist_values[sink:]))
+    names, keys, values = editing_history_segments(history, pos.sink_chunks)
     names += ["ref", "caption", "target", "source"]
     keys += [conditions.reference[0], conditions.caption[0], k, sk]
     values += [conditions.reference[1], conditions.caption[1], v, sv]
@@ -778,6 +785,158 @@ def mini_editing_block(
     target = target + _norm(cfg, t_out) * xmg
     source = source + _norm(cfg, s_out) * nmg
     return MiniEditingOutput(target, source, (k, v) if cache_sink else (normed_k, v))
+
+
+# ----------------------------------------------------------------------------- Pro (MoE) Editing
+
+
+class ProEditingPrefill(NamedTuple):
+    refs: Tensor
+    caption: Tensor
+    conditions: EditingConditions
+    routing: dict[str, ops.Routing]
+
+
+class ProEditingSource(NamedTuple):
+    source: Tensor
+    kv: tuple[Tensor, Tensor]  # K roped (grid, then segment), V
+    routing: dict[str, ops.Routing]
+
+
+class ProEditingOutput(NamedTuple):
+    target: Tensor
+    current: tuple[Tensor, Tensor]  # K, V committed for the target frame
+    routing: dict[str, ops.Routing]
+
+
+def fused_rotary(kernels: Kernels) -> Callable[[Tensor, RotaryPhases], Tensor]:
+    """The grid rotation of Editing Pro: one fma per element (``fused=True``)."""
+
+    def rotate(x: Tensor, phases: RotaryPhases) -> Tensor:
+        return kernels.rotary(x, phases, fused=True)
+
+    return rotate
+
+
+def pro_editing_prefill(
+    cfg: ViduS3Config,
+    w: Weights,
+    layer: int,
+    tables: Mapping[str, Tensor],
+    refs: Tensor,
+    caption: Tensor,
+    pos: EditingReferencePositions,
+    *,
+    kernels: Kernels = GOLDEN,
+) -> ProEditingPrefill:
+    """``MoEBlock.prefill_editing`` without TP: reference and caption streams at t=0.
+
+    Unlike Mini, the last block updates neither stream (it only fills the KV).
+    """
+    _require_editing(cfg, "editing-pro")
+    last = layer == cfg.num_layers - 1
+    rot, grid_rot = kernels.rotary, fused_rotary(kernels)
+    p = "self_attention."
+    routing: dict[str, ops.Routing] = {}
+    rs, rg, rms, rmg = tables["x"][0].unbind(0)
+    cs, cg, cms, cmg = tables["c"].unbind(0)
+    rq, rk, rv = _qkv(cfg, _norm(cfg, refs) * rs, w[p + "x_qkv.weight"])
+    rq = grid_rot(_norm(cfg, rq, w[p + "q_layernorm.weight"]), pos.refs)
+    rk = grid_rot(_norm(cfg, rk, w[p + "k_layernorm.weight"]), pos.refs)
+    rq = rot(rq, pos.segment, low_precision=True)
+    rk = rot(rk, pos.segment, low_precision=True)
+    cq, ck, cv = _qkv(cfg, _norm(cfg, caption) * cs, w[p + "c_qkv.weight"])
+    cq = _norm(cfg, cq, w[p + "c_q_layernorm.weight"])
+    ck = _norm(cfg, ck, w[p + "c_k_layernorm.weight"])
+    conditions = EditingConditions((rk, rv), (ck, cv))
+    if last:
+        return ProEditingPrefill(refs, caption, conditions, routing)
+    rx = _attend(kernels, rq, ("ref", "caption"), (rk, ck), (rv, cv)).flatten(1)
+    cx = _attend(kernels, cq, ("caption",), (ck,), (cv,)).flatten(1)
+    refs = refs + _norm(cfg, F.linear(rx, w[p + "x_proj.weight"])) * rg
+    refs = refs + _norm(cfg, _pro_ffn(cfg, w, layer, _norm(cfg, refs) * rms, "refs", routing)) * rmg
+    caption = caption + _norm(cfg, F.linear(cx, w[p + "c_proj.weight"])) * cg
+    c_out = ops.gelu_mlp(
+        _norm(cfg, caption) * cms, w["c_mlp.linear_fc1.weight"], w["c_mlp.linear_fc2.weight"]
+    )
+    caption = caption + _norm(cfg, c_out) * cmg
+    return ProEditingPrefill(refs, caption, conditions, routing)
+
+
+def pro_editing_source(
+    cfg: ViduS3Config,
+    w: Weights,
+    layer: int,
+    tables: Mapping[str, Tensor],
+    source: Tensor,
+    pos: EditingPositions,
+    *,
+    kernels: Kernels = GOLDEN,
+) -> ProEditingSource:
+    """The in-context source frame: attends only itself, modulated at t=0.
+
+    Its K/V depend on neither the target nor the timestep. The released runtime computes
+    them in the first evaluation of a frame and reuses them in the later ones, so this
+    stream is its own function, called once per frame. The last block only fills the KV.
+    """
+    _require_editing(cfg, "editing-pro")
+    rot, grid_rot = kernels.rotary, fused_rotary(kernels)
+    p = "self_attention."
+    routing: dict[str, ops.Routing] = {}
+    ns, ng, nms, nmg = tables["x"][0].unbind(0)
+    q, k, v = _qkv(cfg, _norm(cfg, source) * ns, w[p + "x_qkv.weight"])
+    q = grid_rot(_norm(cfg, q, w[p + "q_layernorm.weight"]), pos.video)
+    k = grid_rot(_norm(cfg, k, w[p + "k_layernorm.weight"]), pos.video)
+    q = rot(q, pos.source_segment, low_precision=True)
+    k = rot(k, pos.source_segment, low_precision=True)
+    if layer < cfg.num_layers - 1:
+        out = _attend(kernels, q, ("source",), (k,), (v,)).flatten(1)
+        source = source + _norm(cfg, F.linear(out, w[p + "x_proj.weight"])) * ng
+        ffn = _pro_ffn(cfg, w, layer, _norm(cfg, source) * nms, "source", routing)
+        source = source + _norm(cfg, ffn) * nmg
+    return ProEditingSource(source, (k, v), routing)
+
+
+def pro_editing_block(
+    cfg: ViduS3Config,
+    w: Weights,
+    layer: int,
+    tables: Mapping[str, Tensor],
+    target: Tensor,
+    step: int,
+    source_kv: tuple[Tensor, Tensor],
+    conditions: EditingConditions,
+    history: tuple[Sequence[Tensor], Sequence[Tensor]],
+    pos: EditingPositions,
+    *,
+    cache_sink: bool,
+    kernels: Kernels = GOLDEN,
+) -> ProEditingOutput:
+    """``MoEBlock.editing`` for the target frame, without TP.
+
+    The target attends ``[sink, window, target, source, ref, caption]`` (Mini puts the
+    conditions before the target). ``history`` is ``(keys, values)`` from
+    :meth:`BlockCausalKVCache.editing_history` called with :func:`fused_rotary`.
+    ``current`` is the K the cache stores: roped for a sink frame, normed otherwise.
+    """
+    _require_editing(cfg, "editing-pro")
+    p = "self_attention."
+    routing: dict[str, ops.Routing] = {}
+    xs, xg, xms, xmg = tables["x"][step].unbind(0)
+    q, k, v = _qkv(cfg, _norm(cfg, target) * xs, w[p + "x_qkv.weight"])
+    normed_k = _norm(cfg, k, w[p + "k_layernorm.weight"])
+    grid_rot = fused_rotary(kernels)
+    q = grid_rot(_norm(cfg, q, w[p + "q_layernorm.weight"]), pos.video)
+    k = grid_rot(normed_k, pos.video)
+    names, keys, values = editing_history_segments(history, pos.sink_chunks)
+    names += ["target", "source", "ref", "caption"]
+    keys += [k, source_kv[0], conditions.reference[0], conditions.caption[0]]
+    values += [v, source_kv[1], conditions.reference[1], conditions.caption[1]]
+    out = _attend(kernels, q, names, keys, values).flatten(1)
+    target = target + _norm(cfg, F.linear(out, w[p + "x_proj.weight"])) * xg
+    ffn = _pro_ffn(cfg, w, layer, _norm(cfg, target) * xms, "target", routing)
+    target = target + _norm(cfg, ffn) * xmg
+    return ProEditingOutput(target, (k, v) if cache_sink else (normed_k, v), routing)
 
 
 # ----------------------------------------------------------------------------- embeds / final
@@ -826,7 +985,7 @@ def timestep_embeddings(
 def block_weight_shapes(
     cfg: ViduS3Config, layer: int
 ) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
-    """Checkpoint key -> (shape, dtype) for one Avatar or Editing-Mini block (BF16 backbone)."""
+    """Checkpoint key -> (shape, dtype) for one block of any BF16 backbone."""
     hd, d, bf = cfg.hidden_size, cfg.head_dim, torch.bfloat16
     last = layer == cfg.num_layers - 1
     p = "self_attention."
@@ -857,7 +1016,7 @@ def block_weight_shapes(
         else:
             s["x_mlp.linear_fc1.weight"] = ((cfg.ffn_hidden_size, hd), bf)
             s["x_mlp.linear_fc2.weight"] = ((hd, cfg.ffn_hidden_size), bf)
-        cond_streams: tuple[str, ...] = ("a", "c") if not last else ("a",)
+        cond_streams = (("a",) if avatar else ()) + (() if last else ("c",))
         for stream in cond_streams:
             s[f"{stream}_mlp.linear_fc1.weight"] = ((cf, hd), bf)
             s[f"{stream}_mlp.linear_fc2.weight"] = ((hd, cf), bf)

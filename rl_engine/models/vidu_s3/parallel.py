@@ -198,6 +198,16 @@ def sequence_to_heads(x: Tensor, total: int, tp: TPGroup) -> Tensor:
     return torch.cat(_all_to_all_tokens(chunks, counts, tp))
 
 
+def gather_heads(x: Tensor, tp: TPGroup) -> Tensor:
+    """``[T, H/tp, ...]`` -> ``[T, H, ...]``: every head on every rank (bitwise copy)."""
+    if tp.size == 1:
+        return x
+    x = x.contiguous()  # before the buffers: empty_like keeps the strides of its input
+    bufs = [torch.empty_like(x) for _ in range(tp.size)]
+    dist.all_gather(bufs, x, group=tp.group)
+    return torch.cat(bufs, dim=1)
+
+
 # ----------------------------------------------------------------------------- canonical sums
 
 
