@@ -680,9 +680,9 @@ void dsv4_compressor_backward(torch::Tensor score, torch::Tensor ape, torch::Ten
 std::vector<torch::Tensor> moe_swiglu_quant(torch::Tensor z, torch::Tensor p_s,
                                             c10::optional<torch::Tensor> z_add,
                                             c10::optional<torch::Tensor> token);
-// DSv4 MoE route plan (csrc/cuda/moe/moe_route_plan.cu)
+// DSv4 / GLM-5.4 MoE route plan (csrc/cuda/moe/moe_route_plan.cu)
 std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts);
-// DSv4 MoE combine / backward fan-in (csrc/cuda/moe/moe_slot_sum.cu)
+// DSv4 / GLM-5.4 MoE combine / backward fan-in (csrc/cuda/moe/moe_slot_sum.cu)
 void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Tensor> shared,
                   std::optional<torch::Tensor> residual, torch::Tensor out);
 // DSv4 indexer stable per-row top-k (csrc/cuda/topk/stable_topk.cu)
