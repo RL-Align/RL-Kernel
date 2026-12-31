@@ -58,7 +58,7 @@ def run_update(
     sample_map = [tuple(samples)]
     if dist.is_initialized():
         sample_map *= dist.get_world_size()
-        dist.all_gather_object(sample_map, tuple(samples))
+        dist.all_gather_object(sample_map, sample_map[0])
     gradients = []
     for sample in samples:
         model.zero_grad()
