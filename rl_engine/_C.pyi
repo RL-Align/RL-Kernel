@@ -2,6 +2,29 @@
 # This file is a type stub for the compiled C++ extension module.
 import torch
 
+# BAGEL SDE is exported by NVIDIA CUDA builds with fast math disabled.
+def bagel_flow_sde_forward(
+    sample: torch.Tensor,
+    velocity: torch.Tensor,
+    data: torch.Tensor,
+    lengths: torch.Tensor | None,
+    t: float,
+    next_t: float,
+    eta: float,
+    replay: bool,
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+def bagel_flow_sde_backward(
+    sample: torch.Tensor,
+    velocity: torch.Tensor,
+    action: torch.Tensor,
+    grad_logp: torch.Tensor,
+    lengths: torch.Tensor | None,
+    t: float,
+    next_t: float,
+    eta: float,
+    need_sample_grad: bool = True,
+    need_velocity_grad: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]: ...
 def deterministic_collective_ipc_meta(
     tensor: torch.Tensor,
 ) -> tuple[list[int], int]: ...
