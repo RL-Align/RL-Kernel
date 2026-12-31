@@ -13,7 +13,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
 
-from rl_engine.models.kandinsky.av_layout import KANDINSKY_LITE_VIDEO_SPEC as VIDEO
+from rl_engine.models.kandinsky.av_layout import KANDINSKY_LITE_VIDEO_SPEC
+from rl_engine.models.kandinsky.evidence import tensor_digest
 from rl_engine.models.kandinsky.fsdp_parity import compare_updates, run_update, shard_factors
 from rl_engine.models.kandinsky.lora_target_map import LORA_TARGETS, add_lora
 from rl_engine.models.kandinsky.objective import StreamInputs, joint_flow_objective
@@ -65,19 +66,22 @@ class PairedStack(nn.Module):
         self.blocks = nn.ModuleList(PairedBlock() for _ in range(2))
         self.video_head, self.audio_head = nn.Linear(WIDTH, 64), nn.Linear(WIDTH, 40)
         self.bfloat16()
-        names = [name for name, _ in self.named_modules() if LORA_TARGETS.fullmatch(name)]
-        add_lora(self, names, rank=8, alpha=8)
+        targets = [name for name, _ in self.named_modules() if LORA_TARGETS.fullmatch(name)]
+        add_lora(self, targets, rank=8, alpha=8)
         for name, factor in self.named_parameters():
             if "lora_b" in name:
                 nn.init.normal_(factor, std=0.02)
 
     def forward(self, video, audio):
         shape = video.shape
-        video = self.video_in(VIDEO.patchify_input(video.bfloat16()))
+        video = self.video_in(KANDINSKY_LITE_VIDEO_SPEC.patchify_input(video.bfloat16()))
         audio = self.audio_in(audio.bfloat16().mT)
         for block in self.blocks:
             video, audio = block(video, audio)
-        return VIDEO.unpatchify_output(self.video_head(video), shape), self.audio_head(audio).mT
+        return (
+            KANDINSKY_LITE_VIDEO_SPEC.unpatchify_output(self.video_head(video), shape),
+            self.audio_head(audio).mT,
+        )
 
 
 def sample_loss(model, sample, wrong_scale=1.0):
@@ -142,36 +146,65 @@ def layouts(tmp_path_factory):
     return run_layout([0, 1]), ranks
 
 
-def equal_bits(left, right):
-    tensors = [
-        [
-            update.norm,
-            *update.gradients.values(),
-            *update.clipped.values(),
-            *update.changes.values(),
-        ]
-        for update in (left, right)
-    ]
-    return all(map(torch.equal, *tensors))
+def digests(update):
+    fields = {name: getattr(update, name) for name in ("gradients", "clipped", "changes")}
+    fields["norm"] = {"": update.norm}
+    return {
+        (field, name): tensor_digest(tensor, layout="OI")
+        for field, tensors in fields.items()
+        for name, tensor in tensors.items()
+    }
 
 
-def test_parity(layouts):
+def test_two_gpus(layouts):
     one, ranks = layouts
     assert len(one.gradients) == 64 and one.norm > SETTINGS["max_norm"]
     for rank in ranks:
-        assert compare_updates(rank["right"], one, SAMPLE_MAP, LR) == []
+        assert compare_updates(rank["right"], one, SAMPLE_MAP, LR) == {}
     # A first AdamW step moves no value by much more than the learning rate.
     assert all(change.abs().max() < 2 * LR for change in one.changes.values())
-    wrong = replace(one, sample_map=SAMPLE_MAP, norm=1.01 * one.norm)
-    assert compare_updates(wrong, one, SAMPLE_MAP, LR) == ["norm"]
+
+
+def test_limits(layouts):
+    """A wrong norm, one small element over its limit, and a result other than zero."""
+    expected = replace(
+        layouts[0],
+        sample_map=SAMPLE_MAP,
+        gradients={"factor": torch.tensor([0.005, 1.633])},
+        clipped={"factor": torch.zeros(2)},
+        changes={"factor": torch.zeros(2)},
+    )
+    assert compare_updates(expected, expected, SAMPLE_MAP, LR) == {}
+    actual = replace(
+        expected,
+        norm=1.01 * expected.norm,
+        gradients={"factor": torch.tensor([0.004884029, 1.633])},
+        clipped={"factor": torch.tensor([0, 1e-9])},
+        changes={"factor": torch.tensor([0, 1e-9])},
+    )
+    failed = compare_updates(actual, expected, SAMPLE_MAP, LR)
+    assert list(failed) == ["norm", "gradients factor", "clipped factor", "changes factor"]
+    assert failed["changes factor"].first_mismatch.flat_index == 1
 
 
 def test_repeats(layouts):
-    """Each layout repeats its bits, and both ranks clip with the same norm."""
+    """Each layout repeats its bits, and both ranks return the same update."""
     one, ranks = layouts
-    assert equal_bits(run_layout([0, 1]), one)
+    assert digests(run_layout([0, 1])) == digests(one)
     for update in (ranks[0]["repeated"], ranks[1]["right"], ranks[1]["repeated"]):
-        assert equal_bits(update, ranks[0]["right"])
+        assert digests(update) == digests(ranks[0]["right"])
+
+
+def test_shared_norm(layouts):
+    """One ratio gives every clipped element, whichever rank holds it."""
+    one, ranks = layouts
+    for update in (one, ranks[0]["right"]):
+        clipped, gradients = (
+            torch.cat([tensor.ravel() for tensor in tensors.values()])
+            for tensors in (update.clipped, update.gradients)
+        )
+        ratio = (clipped / gradients).nanmedian()
+        assert ratio < 1 and torch.equal(clipped, ratio * gradients)
 
 
 def test_changed_map(layouts):

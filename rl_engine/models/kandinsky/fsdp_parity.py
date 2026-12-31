@@ -12,6 +12,7 @@ from torch import Tensor, nn
 from torch.distributed.fsdp import fully_shard
 
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+from rl_engine.models.kandinsky.comparators import TensorComparison, compare_tensors
 from rl_engine.models.kandinsky.optimizer_step import make_adamw, update_adapter
 
 SampleMap = tuple[tuple[int, ...], ...]
@@ -61,26 +62,28 @@ def run_update(
         model.zero_grad()
         loss(sample).backward()
         gradients.append({name: p.grad for name, p in factors.items() if p.grad is not None})
-    weights = [1 / len(samples)] * len(samples)
+    sample_weights = [1 / len(samples)] * len(samples)
     total = {}
     for name in factors:
-        first, *others = (weight * sample[name] for weight, sample in zip(weights, gradients))
+        first, *others = (
+            weight * sample[name] for weight, sample in zip(sample_weights, gradients)
+        )
         total[name] = _gather(sum(others, first))
-    starts = {name: _gather(p) for name, p in factors.items()}
-    norm = update_adapter(make_adamw(model, weights, **settings), gradients)
+    starts = {name: p.detach().clone() for name, p in factors.items()}
+    norm = update_adapter(make_adamw(model, sample_weights, **settings), gradients)
     return AdapterUpdate(
         sample_map=tuple(sample_map),
         gradients=total,
         norm=_gather(norm),
         clipped={name: _gather(p.grad) for name, p in factors.items() if p.grad is not None},
-        changes={name: _gather(p) - starts[name] for name, p in factors.items()},
+        changes={name: _gather(p.detach() - starts[name]) for name, p in factors.items()},
     )
 
 
 def compare_updates(
     actual: AdapterUpdate, expected: AdapterUpdate, sample_map: SampleMap, lr: float
-) -> list[str]:
-    """What misses the limits of RFC §3 against the update on one GPU, for example ``norm``.
+) -> dict[str, TensorComparison]:
+    """What misses the limits of RFC §3 against the update on one GPU, by name, with its errors.
 
     ``sample_map`` is the recorded one. Another map is an error, because it can give the same
     gradients.
@@ -89,22 +92,27 @@ def compare_updates(
         raise ValueError(f"samples of the ranks: {actual.sample_map}, recorded {sample_map}")
     reduction, elementwise = (
         resolve_tolerance(
-            load_contract(), judgment="gradient_accuracy", op_class=kind, dtype=torch.float32
+            load_contract(), judgment="gradient_accuracy", op_class=op_class, dtype=torch.float32
         )
-        for kind in ("reduction", "elementwise")
+        for op_class in ("reduction", "elementwise")
     )
-    failed = []
+    failed = {}
 
-    def check(name, value, reference, scale, tier):
-        value, reference = value.double() / scale, reference.double() / scale
-        if not ((value - reference).abs() <= tier.atol + tier.rtol * reference.abs()).all():
-            failed.append(name)
+    def check(boundary, value, reference, scale, tier, name=""):
+        error = (value - reference.double()).abs()
+        limit = tier.atol * scale + tier.rtol * reference.double().abs()
+        # Where the reference is all zeros, the result must be too.
+        if not (error <= limit * bool(reference.any())).all():
+            key = f"{boundary} {name}".strip()
+            failed[key] = compare_tensors(
+                value, reference, stream="adapter", boundary=boundary, name=key
+            )
 
     check("norm", actual.norm, expected.norm, expected.norm.double(), reduction)
     for field in ("gradients", "clipped"):
         for name, reference in getattr(expected, field).items():
             scale = reference.double().square().mean().sqrt()
-            check(f"{field} {name}", getattr(actual, field)[name], reference, scale, reduction)
+            check(field, getattr(actual, field)[name], reference, scale, reduction, name)
     for name, reference in expected.changes.items():
-        check(f"changes {name}", actual.changes[name], reference, lr, elementwise)
+        check("changes", actual.changes[name], reference, lr, elementwise, name)
     return failed
