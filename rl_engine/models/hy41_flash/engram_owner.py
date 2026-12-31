@@ -11,8 +11,9 @@ Complements row 30a (EP2..32 routed MoE experts, PR #1474) and builds on row 18a
 - Fail-closed plan validation rejecting missing owners, row gaps, duplicate
   or overlapping slots, invalid 1-based layer IDs, non-prime moduli, and
   mismatched ``prime_vocab_sizes`` lengths.
-- Cross-rank canonical plan digest validation (``validate_engram_ownership_group``)
-  executed once at setup so conflicting plans across ranks fail closed together.
+- Cross-rank canonical plan digest and local table setup error validation
+  (``validate_engram_ownership_group``) executed once at setup so conflicting
+  plans or bad local tables on any rank fail closed together without hanging.
 - ``FrozenHostEngramStore`` enforcing frozen CPU-offloaded tables (pinned host
   memory + compact H2D transfer when CUDA is available) and uniform OOB-to-zero
   bucket ID handling (``id < 0`` or ``id >= prime_vocab_size``) across both
@@ -20,12 +21,16 @@ Complements row 30a (EP2..32 routed MoE experts, PR #1474) and builds on row 18a
 - Compact owned-row collective communication (``dist.all_to_all_single``) and
   unique-owner direct scatter fan-in (``hy41_engram_canonical_fanin``) with zero
   shard summation (preserving ``-0.0`` bit-for-bit) and strict ``ple_mask``
-  zeroing.
+  zeroing. Distributed lookups require every rank in ``group`` to pass identical
+  ``hash_ids`` (same ``T`` and exact bucket IDs), enforced fail-closed with zero
+  extra collectives by piggybacking ``T`` and a 256-bit SHA-256 digest onto the
+  row-counts ``all_gather``.
 """
 
 from __future__ import annotations
 
 import hashlib
+import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -309,13 +314,14 @@ def validate_engram_ownership_group(
     group: dist.ProcessGroup,
     *,
     rank: int | None = None,
+    local_error: str | None = None,
 ) -> str:
-    """Compare the canonical plan digest across all ranks in ``group`` once at setup.
+    """Compare the canonical plan digest and setup status across all ranks in ``group``.
 
-    Every rank gathers every peer's digest and metadata before checking, so either
-    all ranks return the agreed digest or all ranks raise the exact same
-    ``ValueError`` (preventing silent missing-owner / duplicate-slot corruption
-    and collective hangs).
+    Every rank gathers every peer's digest, metadata, and any local table setup
+    error before checking, so either all ranks return the agreed digest or all
+    ranks raise ``ValueError`` together (preventing silent missing-owner /
+    duplicate-slot corruption and single-rank setup hangs).
     """
     if isinstance(store_or_plan, FrozenHostEngramStore):
         plan = store_or_plan.plan
@@ -326,12 +332,12 @@ def validate_engram_ownership_group(
 
     ws = dist.get_world_size(group)
     actual_rank = dist.get_rank(group)
-    local_err: str | None = None
+    plan_err: str | None = None
     try:
         validate_engram_ownership_plan(plan)
         digest = plan.plan_digest()
     except ValueError as exc:
-        local_err = str(exc)
+        plan_err = str(exc)
         digest = ""
 
     payload = {
@@ -341,17 +347,18 @@ def validate_engram_ownership_group(
         "mode": plan.mode,
         "layer_id_1based": plan.layer_id_1based,
         "digest": digest,
-        "local_err": local_err,
+        "plan_err": plan_err,
+        "local_error": local_error,
     }
     gathered: list[dict[str, object] | None] = [None] * ws
     dist.all_gather_object(gathered, payload, group=group)
 
     entries = [entry for entry in gathered if entry is not None]
     for entry in entries:
-        if entry["local_err"] is not None:
+        if entry["plan_err"] is not None:
             raise ValueError(
                 f"[plan_mismatch] Rank {entry['actual_rank']} has invalid plan: "
-                f"{entry['local_err']}"
+                f"{entry['plan_err']}"
             )
     bad_ws = [
         (entry["actual_rank"], entry["plan_world_size"])
@@ -384,6 +391,12 @@ def validate_engram_ownership_group(
             "[plan_mismatch] Conflicting EngramOwnershipPlan across ranks in group "
             f"(missing-owner / duplicate-slot conflict): {', '.join(summary)}."
         )
+    for entry in entries:
+        if entry["local_error"] is not None:
+            raise ValueError(
+                f"[engram_setup_error] Rank {entry['actual_rank']} failed local store setup: "
+                f"{entry['local_error']}"
+            )
     return ref_digest
 
 
@@ -399,46 +412,56 @@ class FrozenHostEngramStore:
         pin_memory: bool = False,
         group: dist.ProcessGroup | None = None,
     ) -> None:
-        validate_engram_ownership_plan(plan)
-        if rank < 0 or rank >= plan.world_size:
-            raise ValueError(f"[rank_out_of_range] rank={rank} for world_size={plan.world_size}.")
         self.plan = plan
         self.rank = rank
-        self.owned_shards = plan.shards_for_rank(rank)
+        self.owned_shards: tuple[EngramShardSpec, ...] = ()
         self.pin_memory = bool(pin_memory and torch.cuda.is_available())
         self._tables: dict[tuple[tuple[int, int, int], int], Tensor] = {}
         self._verified_groups: list[dist.ProcessGroup] = []
 
-        expected_keys = {(s.table_key, s.shard_id): s for s in self.owned_shards}
-        if set(local_tables.keys()) != set(expected_keys.keys()):
-            raise ValueError(
-                f"[ownership_mismatch] Rank {rank} local tables {sorted(local_tables.keys())} "
-                f"!= plan {sorted(expected_keys.keys())}."
-            )
-        for sk, spec in expected_keys.items():
-            t = local_tables[sk]
-            if t.requires_grad:
+        local_error: str | None = None
+        try:
+            validate_engram_ownership_plan(plan)
+            if rank < 0 or rank >= plan.world_size:
                 raise ValueError(
-                    f"[engram_not_frozen] Rank {rank} table {sk} has requires_grad=True."
+                    f"[rank_out_of_range] rank={rank} for world_size={plan.world_size}."
                 )
-            if t.device.type != "cpu":
+            self.owned_shards = plan.shards_for_rank(rank)
+            expected_keys = {(s.table_key, s.shard_id): s for s in self.owned_shards}
+            if set(local_tables.keys()) != set(expected_keys.keys()):
                 raise ValueError(
-                    f"[engram_not_on_host] Rank {rank} table {sk} must reside on CPU, "
-                    f"got {t.device}."
+                    f"[ownership_mismatch] Rank {rank} local tables {sorted(local_tables.keys())} "
+                    f"!= plan {sorted(expected_keys.keys())}."
                 )
-            expected_rows = spec.row_end - spec.row_start
-            if t.ndim != 2 or t.shape[0] != expected_rows:
-                raise ValueError(
-                    f"[engram_shape_mismatch] Rank {rank} table {sk} shape {tuple(t.shape)} "
-                    f"expected rows={expected_rows}."
-                )
-            stored = t.detach().contiguous()
-            if self.pin_memory and not stored.is_pinned():
-                stored = stored.pin_memory()
-            self._tables[sk] = stored
+            for sk, spec in expected_keys.items():
+                t = local_tables[sk]
+                if t.requires_grad:
+                    raise ValueError(
+                        f"[engram_not_frozen] Rank {rank} table {sk} has requires_grad=True."
+                    )
+                if t.device.type != "cpu":
+                    raise ValueError(
+                        f"[engram_not_on_host] Rank {rank} table {sk} must reside on CPU, "
+                        f"got {t.device}."
+                    )
+                expected_rows = spec.row_end - spec.row_start
+                if t.ndim != 2 or t.shape[0] != expected_rows:
+                    raise ValueError(
+                        f"[engram_shape_mismatch] Rank {rank} table {sk} shape {tuple(t.shape)} "
+                        f"expected rows={expected_rows}."
+                    )
+                stored = t.detach().contiguous()
+                if self.pin_memory and not stored.is_pinned():
+                    stored = stored.pin_memory()
+                self._tables[sk] = stored
+        except (ValueError, TypeError) as exc:
+            if group is None:
+                raise
+            local_error = str(exc)
 
         if group is not None:
-            self.verify_group_plan(group)
+            validate_engram_ownership_group(self, group, local_error=local_error)
+            self._verified_groups.append(group)
 
     @property
     def is_empty(self) -> bool:
@@ -694,14 +717,31 @@ def hy41_engram_canonical_fanin(
     return out
 
 
+def _hash_ids_digest_words(hash_ids: Tensor) -> tuple[int, int, int, int]:
+    """Return a deterministic 256-bit SHA-256 digest of ``hash_ids`` as 4 signed int64 words."""
+    ids_i64 = hash_ids.detach().to(device="cpu", dtype=torch.int64).contiguous()
+    h = hashlib.sha256()
+    h.update(f"{ids_i64.shape[0]}x{ids_i64.shape[1]}:".encode())
+    h.update(ids_i64.numpy().astype("<i8", copy=False).tobytes())
+    w0, w1, w2, w3 = struct.unpack("<4q", h.digest())
+    return (int(w0), int(w1), int(w2), int(w3))
+
+
 def _gather_compact_across_group(
     local_idx: Tensor,
     local_vals: Tensor,
     *,
+    num_tokens: int,
+    hash_digest: tuple[int, int, int, int],
     group: dist.ProcessGroup,
     target_dev: torch.device,
 ) -> tuple[Tensor, Tensor]:
     """Exchange only each rank's owned compact rows via ``all_to_all_single``.
+
+    Piggybacks ``num_tokens`` (``T``) and the 256-bit ``hash_ids`` digest onto
+    the single row-counts ``all_gather`` (zero extra collectives) and raises
+    ``ValueError("[hash_ids_mismatch] ...")`` on every rank if any peer passed
+    different ``T`` or bucket IDs.
 
     Total received rows across all ranks is ``sum(M_r) <= T * num_slots`` rather
     than ``world_size * T * num_slots``.
@@ -722,10 +762,26 @@ def _gather_compact_across_group(
     m_local = int(local_idx_c.shape[0])
     head_dim = int(local_vals_c.shape[1])
 
-    cnt_in = torch.tensor([m_local], dtype=torch.int64, device=comm_dev)
-    cnt_list = [torch.empty((1,), dtype=torch.int64, device=comm_dev) for _ in range(ws)]
-    dist.all_gather(cnt_list, cnt_in, group=group)
-    counts = [int(c.item()) for c in cnt_list]
+    h0, h1, h2, h3 = hash_digest
+    meta_in = torch.tensor(
+        [m_local, num_tokens, h0, h1, h2, h3], dtype=torch.int64, device=comm_dev
+    )
+    meta_list = [torch.empty((6,), dtype=torch.int64, device=comm_dev) for _ in range(ws)]
+    dist.all_gather(meta_list, meta_in, group=group)
+    metas = [m.tolist() for m in meta_list]
+
+    ref_t = metas[0][1]
+    ref_digest = tuple(metas[0][2:6])
+    if any(m[1] != ref_t or tuple(m[2:6]) != ref_digest for m in metas[1:]):
+        summary = ", ".join(
+            f"r{r}(T={m[1]},digest={m[2] & 0xFFFFFFFFFFFFFFFF:016x})" for r, m in enumerate(metas)
+        )
+        raise ValueError(
+            "[hash_ids_mismatch] All ranks in group must pass identical hash_ids "
+            f"(same T and bucket IDs): {summary}."
+        )
+
+    counts = [int(m[0]) for m in metas]
     total_rows = sum(counts)
 
     if total_rows == 0:
@@ -784,6 +840,14 @@ def hy41_distributed_engram_lookup(
     ``vocab_row_sharded`` modes. Every valid ``(token, slot)`` is supplied by
     its unique owner without summation (preserving ``-0.0`` bit-for-bit).
 
+    **Distributed input contract:** Every rank in ``group`` MUST pass identical
+    ``hash_ids`` (same token count ``T`` and identical bucket IDs). This
+    contract is enforced fail-closed with zero extra collectives by piggybacking
+    ``T`` and a 256-bit SHA-256 digest of ``hash_ids`` onto the existing
+    row-counts ``all_gather``; any mismatch raises
+    ``ValueError("[hash_ids_mismatch] ...")`` on every rank before
+    ``dist.all_to_all_single``.
+
     Supports both:
     - Real distributed execution (pass one ``FrozenHostEngramStore`` + ``group``),
       validating the canonical plan digest once per ``group`` and exchanging
@@ -814,7 +878,12 @@ def hy41_distributed_engram_lookup(
                 hash_ids, device=target_dev, head_dim=head_dim, dtype=dtype
             )
             all_idx, all_vals = _gather_compact_across_group(
-                local_idx, local_vals, group=group, target_dev=target_dev
+                local_idx,
+                local_vals,
+                num_tokens=num_tokens,
+                hash_digest=_hash_ids_digest_words(hash_ids),
+                group=group,
+                target_dev=target_dev,
             )
         else:
             if store.plan.world_size != 1:

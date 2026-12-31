@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import socket
+from datetime import timedelta
 
 import numpy as np
 import pytest
@@ -60,8 +61,8 @@ _REF_LAYER2_IDENTITY_BUCKETS = (
     (24, 40, 55, 52, 60, 35, 77, 84, 23, 83, 112, 32, 142, 84, 130, 117),
     (55, 55, 88, 106, 26, 26, 77, 6, 75, 53, 134, 95, 5, 70, 15, 28),
     (45, 60, 14, 34, 34, 87, 102, 24, 120, 141, 122, 23, 28, 136, 83, 64),
-    (6, 72, 83, 53, 33, 76, 77, 117, 38, 135, 139, 5, 41, 154, 113, 31),
-    (25, 1, 41, 31, 38, 21, 87, 54, 12, 76, 19, 141, 16, 74, 152, 93),
+    (93, 101, 24, 29, 77, 37, 55, 63, 58, 110, 147, 19, 37, 37, 149, 133),
+    (25, 1, 41, 31, 38, 21, 87, 54, 69, 62, 38, 107, 159, 4, 108, 138),
 )
 
 # Layer 12, seed=0, compressed lookup_table = ((arange(120003) * 31 + 7) % 65536) with pad -> 65536:
@@ -71,8 +72,8 @@ _REF_LAYER12_COMPRESSED_BUCKETS = (
     (69, 57, 17, 71, 110, 100, 76, 26, 38, 33, 20, 101, 115, 100, 48, 157),
     (4, 102, 52, 58, 69, 6, 77, 24, 131, 75, 79, 141, 142, 106, 154, 114),
     (45, 50, 6, 60, 105, 71, 74, 28, 110, 50, 102, 7, 24, 161, 0, 133),
-    (16, 37, 68, 56, 99, 126, 73, 104, 32, 89, 45, 129, 12, 18, 97, 172),
-    (88, 22, 57, 12, 4, 30, 125, 74, 119, 135, 75, 41, 132, 142, 60, 64),
+    (68, 18, 87, 87, 89, 7, 28, 60, 29, 119, 31, 13, 82, 126, 76, 163),
+    (88, 22, 57, 12, 4, 30, 125, 74, 35, 132, 27, 1, 62, 16, 56, 161),
 )
 
 
@@ -105,7 +106,7 @@ def _transformers_50903_reference_hash(
     pad_token_id: int = _REF_PAD_TOKEN_ID,
     seed: int = 0,
 ) -> tuple[tuple[int, ...], torch.Tensor]:
-    """Independent reference matching Transformers #50903 draw_hash_multipliers + hash_ngrams."""
+    """Independent reference matching Transformers #50903 build_ngram_tokens + hash_ngrams."""
     comp_vocab = int(lookup_table.max()) + 1
     half_bound = max(1, (np.iinfo(np.int64).max // comp_vocab) // 2)
     gen = np.random.default_rng(int(seed) + 10007 * int(layer_id_1based))
@@ -113,16 +114,9 @@ def _transformers_50903_reference_hash(
     windows: list[list[int]] = []
     hist = [pad_token_id, pad_token_id]
     for tok in tokens:
-        row = [int(tok)]
-        blocked = tok == pad_token_id or tok < 0
-        for prev in hist:
-            if blocked or prev == pad_token_id or prev < 0:
-                blocked = True
-                row.append(pad_token_id)
-            else:
-                row.append(prev)
-        windows.append(row)
-        hist = [int(tok), hist[0]]
+        cur = pad_token_id if int(tok) < 0 else int(tok)
+        windows.append([cur, *hist])
+        hist = [cur, hist[0]]
     w = np.asarray(windows, dtype=np.int64)
     compressed = lookup_table[w]
     mixed = compressed * mult[None, :]
@@ -499,6 +493,94 @@ def test_gloo_conflicting_plans_rejected_across_ranks(scenario: str, at_setup: b
     mp.spawn(
         _gloo_plan_conflict_worker,
         args=(2, _find_free_port(), scenario, at_setup),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _gloo_hash_ids_mismatch_worker(
+    rank: int, world_size: int, port: int, mode: str, t0: int, t1: int
+) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(
+        backend="gloo", rank=rank, world_size=world_size, timeout=timedelta(seconds=30)
+    )
+    try:
+        tables = _make_tables(seed=73, head_dim=16)
+        plan = build_engram_ownership_plan(
+            layer_id_1based=2, world_size=world_size, prime_vocab_sizes=_PRIMES_16, mode=mode
+        )
+        local_tables = {
+            (s.table_key, s.shard_id): tables[
+                (s.ngram_order - HY41_ENGRAM_ORDERS[0]) * plan.heads_per_order + s.head_id
+            ][s.row_start : s.row_end].contiguous()
+            for s in plan.shards_for_rank(rank)
+        }
+        store = FrozenHostEngramStore(plan, rank, local_tables, group=dist.group.WORLD)
+        num_tokens = t0 if rank == 0 else t1
+        hash_ids = _make_hash_ids(num_tokens, seed=101 + rank)
+        ple_mask = torch.ones(num_tokens, dtype=torch.bool)
+        with pytest.raises(ValueError, match=r"\[hash_ids_mismatch\]"):
+            hy41_distributed_engram_lookup(
+                store, hash_ids, ple_mask, device="cpu", head_dim=16, group=dist.group.WORLD
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    ("mode", "t0", "t1"),
+    [
+        ("table_sharded", 64, 64),
+        ("table_sharded", 64, 32),
+        ("vocab_row_sharded", 64, 64),
+    ],
+)
+def test_gloo_mismatched_hash_ids_rejected_across_ranks(mode: str, t0: int, t1: int) -> None:
+    """Ranks passing different hash_ids or different T all raise [hash_ids_mismatch] cleanly."""
+    mp.spawn(
+        _gloo_hash_ids_mismatch_worker,
+        args=(2, _find_free_port(), mode, t0, t1),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _gloo_bad_local_table_worker(rank: int, world_size: int, port: int) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(
+        backend="gloo", rank=rank, world_size=world_size, timeout=timedelta(seconds=30)
+    )
+    try:
+        tables = _make_tables(seed=89, head_dim=16)
+        plan = build_engram_ownership_plan(
+            layer_id_1based=2,
+            world_size=world_size,
+            prime_vocab_sizes=_PRIMES_16,
+            mode="table_sharded",
+        )
+        local_tables = {
+            (s.table_key, s.shard_id): tables[
+                (s.ngram_order - HY41_ENGRAM_ORDERS[0]) * plan.heads_per_order + s.head_id
+            ][s.row_start : s.row_end].contiguous()
+            for s in plan.shards_for_rank(rank)
+        }
+        if rank == 0:
+            first_key = next(iter(local_tables))
+            local_tables[first_key] = local_tables[first_key].clone().requires_grad_(True)
+        with pytest.raises(ValueError, match=r"\[engram_not_frozen\]"):
+            FrozenHostEngramStore(plan, rank, local_tables, group=dist.group.WORLD)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_gloo_single_rank_bad_table_raises_together() -> None:
+    """If only one rank passes requires_grad=True during grouped setup, all ranks raise cleanly."""
+    mp.spawn(
+        _gloo_bad_local_table_worker,
+        args=(2, _find_free_port()),
         nprocs=2,
         join=True,
     )
