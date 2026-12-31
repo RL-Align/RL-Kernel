@@ -32,10 +32,12 @@ def rollout():
     adapter_version = np.str_("lora-1")  # a string that ``load`` rejects
 
     def make_entries(rotated, frames):
-        positions = frames if rotated else tuple(range(len(frames)))
+        frames = np.array(frames)  # integers that ``load`` rejects too
+        positions = frames if rotated else np.arange(len(frames))
         pairs = torch.randn(2, 2, 2, 4 * len(frames), 2, 8, generator=rng).bfloat16()
         return tuple(
-            CacheEntry(frames, positions, rotated, adapter_version, *pair) for pair in pairs
+            CacheEntry(frames, positions, np.bool_(rotated), adapter_version, *pair)
+            for pair in pairs
         )
 
     def make_chunk(index, rotated, kept):
@@ -56,8 +58,8 @@ def rollout():
             velocity=torch.randn_like(latents[:, 1:]).bfloat16(),
             noise=torch.randn_like(latents[:, 2:]),
             all_log_probs=torch.randn(2, 3, generator=rng),
-            index=index,
-            start_frame=frames[0],
+            index=np.int64(index),
+            start_frame=np.int64(frames[0]),
             prompt_id=np.str_(f"prompt-{index}"),
             step_versions=(adapter_version,) * 4,
             history=make_entries(rotated, kept) if kept else (),
@@ -219,6 +221,22 @@ def test_shared_buffer(rollout):
                 is_shared = tensor.data_ptr() == source.data_ptr()
                 assert is_shared == (take_ownership and source is buffer)
                 assert tensor.untyped_storage().nbytes() == tensor.nbytes
+
+
+def test_invalid_tensor(rollout):
+    chunk = rollout[1]
+    entry = chunk.history[0]
+    broken = entry.values.clone()
+    broken[0, 0, 0, 0] = float("nan")
+    for changes, message in (
+        ({"block_outputs": chunk.block_outputs[:, [0, 1, 2, 3, 3]]}, "block_outputs"),
+        ({"block_outputs": chunk.block_outputs[:1]}, "block_outputs"),
+        ({"clean_estimates": chunk.clean_estimates[:, [0, 1, 2, 3, 3]]}, "clean_estimates"),
+        ({"history": (entry._replace(values=broken),)}, "finite"),
+        ({"clean_pass": (entry._replace(keys=broken),)}, "finite"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            replace(chunk, **changes)
 
 
 def test_adapter_version(rollout):

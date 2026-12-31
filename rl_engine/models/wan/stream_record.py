@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from itertools import zip_longest
@@ -79,27 +80,38 @@ class StreamChunk(WanTrajectory):
         super().__post_init__(take_ownership)
 
         def snapshot(tensor: Tensor) -> Tensor:
-            """As in the base class: no graph, and no copy of a buffer that is handed over."""
+            """As in the base class: finite, no graph, no copy of a buffer that is handed over."""
             tensor = tensor.detach()
             if not take_ownership or tensor.untyped_storage().nbytes() > tensor.nbytes:
                 tensor = tensor.clone()
+            if not all(map(math.isfinite, torch.aminmax(tensor))):
+                raise ValueError("keys and values must contain only finite values")
             return tensor
 
         for name in ("history", "clean_pass"):
             entries = tuple(
-                entry._replace(
-                    adapter_version=str(entry.adapter_version),
-                    keys=snapshot(entry.keys),
-                    values=snapshot(entry.values),
+                CacheEntry(
+                    tuple(map(int, entry.frames)),
+                    tuple(map(int, entry.positions)),
+                    bool(entry.rotated),
+                    str(entry.adapter_version),
+                    snapshot(entry.keys),
+                    snapshot(entry.values),
                 )
                 for entry in getattr(self, name)
             )
             object.__setattr__(self, name, entries)
-        # ``load`` rejects subclasses of ``str`` that are not registered.
+        # ``load`` rejects NumPy scalars.
+        object.__setattr__(self, "index", int(self.index))
+        object.__setattr__(self, "start_frame", int(self.start_frame))
         object.__setattr__(self, "prompt_id", str(self.prompt_id))
         object.__setattr__(self, "step_versions", tuple(map(str, self.step_versions)))
 
-        steps = self.all_timesteps.shape[1]
+        batch, steps = self.all_timesteps.shape
+        if self.block_outputs.shape[:2] != (batch, steps):
+            raise ValueError("block_outputs must have shape [B, T, ...]")
+        if self.clean_estimates.shape != self.velocity.shape:
+            raise ValueError("clean_estimates must have the shape of velocity")
         allowed = [(self.adapter_version,) * steps]
         if not self.clean_pass:
             # The KL forward of TempAct has no adapter, reads history built with one, writes no K/V.
