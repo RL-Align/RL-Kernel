@@ -128,6 +128,43 @@ def test_general_even_head_width_on_reference():
     torch.testing.assert_close(y.double(), complex_reference(x, cos, sin), atol=8e-7, rtol=8e-7)
 
 
+def test_table_builder_matches_independent_upstream_reference():
+    axes_dims = (8, 12, 16)
+    positions = torch.tensor(
+        [
+            [0, 0, 0],
+            [1, -1, -2],
+            [-1024, 4096, 8191],
+            [-17, 53, -42],
+        ],
+        dtype=torch.int64,
+    )
+    cos, sin = build_tables(positions, axes_dims=axes_dims)
+    cos_parts = []
+    sin_parts = []
+    for axis, dim in enumerate(axes_dims):
+        inv_freq = 1.0 / torch.pow(
+            torch.tensor(float(THETA)),
+            torch.arange(0, dim, 2, dtype=torch.float32).div(dim),
+        )
+        freqs = torch.outer(positions[:, axis].to(torch.float32), inv_freq)
+        cis = torch.polar(torch.ones_like(freqs), freqs)
+        cos_parts.append(cis.real)
+        sin_parts.append(cis.imag)
+    assert_bits(cos, torch.cat(cos_parts, dim=-1))
+    assert_bits(sin, torch.cat(sin_parts, dim=-1))
+    assert cos[0].tolist() == [1.0] * (sum(axes_dims) // 2)
+    assert sin[0].tolist() == [0.0] * (sum(axes_dims) // 2)
+
+
+def test_trace_keeps_requested_and_actual_architecture_distinct():
+    op = get_multi_axis_rope_op("reference")
+    trace = op.trace(architecture="sm90")
+    assert trace["requested_architecture"] == "sm90"
+    assert trace["actual_architecture"] == "cpu"
+    assert trace["architecture"] == "cpu"
+
+
 def test_shared_table_builder_requires_model_parameters():
     positions = torch.zeros((5, 3), dtype=torch.int64)
     with pytest.raises(TypeError):
