@@ -6,6 +6,7 @@
 import ast
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -138,25 +139,28 @@ def test_timesteps(device):
 
 @pytest.fixture(scope="module")
 def rlinf():
-    """The functions of the step, without the imports of the other helpers in that file."""
+    """The functions of the step and of its time grid, without the imports of their files."""
     if "RLINF" not in os.environ:
         pytest.skip("RLINF is not set")
-    path = Path(os.environ["RLINF"], "rlinf/models/embodiment/lingbotvlav2/utils.py")
+    folder = Path(os.environ["RLINF"], "rlinf/models/embodiment/lingbotvlav2")
     names = {"flow_sde_transition", "gaussian_logprob", "_denoise_step"}
-    names |= {"sample_with_one_sde_step", "score_sde_step"}
-    tree = ast.parse(path.read_text())
-    tree.body = [x for x in tree.body if isinstance(x, ast.FunctionDef) and x.name in names]
-    tree.body.insert(0, ast.parse("from __future__ import annotations").body[0])
+    names |= {"sample_with_one_sde_step", "score_sde_step", "_times"}
+    tree = ast.parse("from __future__ import annotations")
+    for file in ("utils.py", "lingbotvlav2_action_model.py"):
+        nodes = ast.walk(ast.parse((folder / file).read_text()))
+        tree.body += [x for x in nodes if isinstance(x, ast.FunctionDef) and x.name in names]
     functions = {"torch": torch}
-    exec(compile(tree, str(path), "exec"), functions)
+    exec(compile(tree, str(folder), "exec"), functions)
     return functions
 
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_rlinf(device, rlinf):
-    """Every bit of a rollout of RLinf with ten samples, one for each stochastic step, and of its
-    score with the gradient. Each sample takes the deterministic step at the other nine."""
+    """Every bit of the time grid of RLinf, of its rollout with ten samples, one for each
+    stochastic step, and of its score with the gradient. Each sample takes the deterministic
+    step at the other nine."""
     x_t, weight, _, (timesteps, sde_steps, mask) = make_inputs(list(STEPS), device)
+    assert bits_equal(timesteps, rlinf["_times"](SimpleNamespace(num_steps=NUM_STEPS), device))
 
     def velocity_fn(latent, time):
         return torch.tanh(latent * weight + time[:, None, None])
