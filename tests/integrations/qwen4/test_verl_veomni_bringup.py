@@ -1231,6 +1231,26 @@ def test_qw4_21_cuda_symbol_delegation_and_strict_fail_closed(monkeypatch):
         nvfp4_kv_fake_quant_with_scales(x, require_cuda_backend=True)
 
 
+def test_qw4_21_unbuilt_cuda_extension_fallback_and_strict_error(monkeypatch):
+    stub_mod = ModuleType("rl_engine.backends.cuda.quant.nvfp4_kv_quant")
+
+    def _missing_ext():
+        raise RuntimeError("Build the CUDA extension first.")
+
+    stub_mod._extension = _missing_ext  # type: ignore[attr-defined]
+    stub_mod.nvfp4_kv_quantize_cuda = nvfp4_kv_quantize_reference  # type: ignore[attr-defined]
+    stub_mod.nvfp4_kv_dequantize_cuda = nvfp4_kv_dequantize_reference  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "rl_engine.backends.cuda.quant.nvfp4_kv_quant", stub_mod)
+
+    # Non-strict mode must fall back cleanly instead of crashing at runtime.
+    _, _, backend = _resolve_qw4_21_ops("cuda", prefer_qw4_21=True, require_cuda_backend=False)
+    assert backend in ("qw4_21_pytorch", "standalone_pytorch")
+
+    # Strict mode must still fail closed.
+    with pytest.raises(RuntimeError, match="rl_engine._C is unavailable"):
+        _resolve_qw4_21_ops("cuda", prefer_qw4_21=True, require_cuda_backend=True)
+
+
 def test_qsa_kv_fake_quant_stage_enforcement_and_provenance():
     torch.manual_seed(11)
     k = torch.randn(2, 2, 4, 256, dtype=torch.bfloat16)

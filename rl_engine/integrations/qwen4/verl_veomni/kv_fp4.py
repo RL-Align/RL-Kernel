@@ -163,6 +163,17 @@ def _resolve_qw4_21_ops(
                 ) from exc
             cuda_mod = None
         if cuda_mod is not None:
+            ext_probe = getattr(cuda_mod, "_extension", None)
+            if callable(ext_probe):
+                try:
+                    ext_probe()
+                except Exception as exc:
+                    if require_cuda_backend:
+                        raise RuntimeError(
+                            "Strict QW4-21 CUDA backend requested, but rl_engine._C is unavailable."
+                        ) from exc
+                    cuda_mod = None
+        if cuda_mod is not None:
             q_cuda = getattr(cuda_mod, "nvfp4_kv_quantize_cuda", None)
             dq_cuda = getattr(cuda_mod, "nvfp4_kv_dequantize_cuda", None)
             if callable(q_cuda) and callable(dq_cuda):
