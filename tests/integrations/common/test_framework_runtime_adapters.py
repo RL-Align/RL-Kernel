@@ -288,6 +288,9 @@ def test_plan_environment_is_shared_by_both_framework_installers(monkeypatch, tm
 def test_vllm_rlkernel_attention_overrides_selected_flash_attn_backend(
     monkeypatch,
 ):
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.runtime._npu_available", lambda: False
+    )
     monkeypatch.delenv("VLLM_ATTENTION_BACKEND", raising=False)
     plan = IntegrationPlan.from_case_ids(attention="P/R")
 
@@ -298,6 +301,9 @@ def test_vllm_rlkernel_attention_overrides_selected_flash_attn_backend(
 
 
 def test_vllm_rocm_attention_selects_aiter_metadata_backend(monkeypatch):
+    monkeypatch.setattr(
+        "rl_engine.integrations.engines.rollout.vllm.runtime._npu_available", lambda: False
+    )
     monkeypatch.delenv("VLLM_ATTENTION_BACKEND", raising=False)
     monkeypatch.setattr(torch.version, "hip", "7.1")
     plan = IntegrationPlan.from_case_ids(attention="P/R")
@@ -652,6 +658,26 @@ def test_vllm_rocm_metadata_stays_on_device_and_is_reused_across_layers(monkeypa
     assert torch.equal(first[0]["kv_indptr"], torch.tensor([0, 1, 2], dtype=torch.int32))
     assert tolist_calls == 0
     assert summary["metadata_reused_across_layers"] is True
+
+
+def test_vllm_padded_graph_slots_read_inside_the_kv_cache():
+    # Two live decode requests in a graph captured for four, padded the way vLLM pads them.
+    query = torch.zeros(4, 2, 8, dtype=torch.bfloat16)
+    metadata = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
+        seq_lens=torch.tensor([3, 9, 0, 0], dtype=torch.int32),
+        max_seq_len=16,
+    )
+    block_table = torch.tensor([[4, 0], [5, 6], [-1, -1], [-1, -1]], dtype=torch.int32)
+
+    (group,), _ = VllmAttentionOperator()._materialization_groups(
+        metadata, query=query, block_table=block_table, block_size=8, num_actual=4
+    )
+
+    assert group["pages"].tolist() == [[4, 0], [5, 6], [0, 0], [0, 0]]
+    assert group["seqused_k"].tolist() == [3, 9, 1, 1]
+    assert group["pages"].is_contiguous()
+    assert block_table[2:].eq(-1).all()
 
 
 def test_vllm_current_flash_attention_kv_cache_layout_is_materialized():
