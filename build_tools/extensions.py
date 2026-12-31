@@ -190,9 +190,21 @@ def _cuda_arch_entries(cc_major: int, cc_minor: int) -> list[tuple[int, int, boo
     if not arch_list:
         return [(cc_major, cc_minor, False, False)]
     merged: dict[tuple[int, int], list[bool]] = {}
+    seen_special = False
     for token in arch_list.replace(";", " ").replace(",", " ").split():
         raw = token.strip()
-        named = _NAMED_CUDA_ARCH_TARGETS.get(raw.split("+")[0].strip().lower())
+        low = raw.split("+")[0].strip().lower()
+        if low in ("native", "all", "all-major"):
+            # PyTorch special tokens: "native" means the build-host GPU;
+            # "all"/"all-major" enumerate every arch (not expanded here). Handle
+            # "native" as the host target and never hard-fail on these.
+            seen_special = True
+            if low == "native":
+                cur = merged.setdefault((cc_major, cc_minor), [False, False])
+                if any(p.strip().upper() == "PTX" for p in raw.split("+")[1:]):
+                    cur[0] = True
+            continue
+        named = _NAMED_CUDA_ARCH_TARGETS.get(low)
         if named is not None:
             # Named aliases are words ("Ada", "Volta", "Hopper", ...); some of
             # them end in the letter "a" but never carry the arch-native 'a'
@@ -213,6 +225,10 @@ def _cuda_arch_entries(cc_major: int, cc_minor: int) -> list[tuple[int, int, boo
         cur[0] = cur[0] or ptx
         cur[1] = cur[1] or native
     if not merged:
+        if seen_special:
+            # Unsupported-but-valid torch token(s) (e.g. "all"/"all-major"):
+            # fall back to the build host rather than aborting at configure time.
+            return [(cc_major, cc_minor, False, False)]
         raise RuntimeError(f"TORCH_CUDA_ARCH_LIST={arch_list!r} contains no valid CUDA arch target")
     return [(major, minor, flags[0], flags[1]) for (major, minor), flags in merged.items()]
 
@@ -589,7 +605,7 @@ def get_extensions():
                 # arch-native 'a' image only. When the wgmma SM90 bundle is also
                 # enabled, restrict to Hopper so its sources are not forced onto a
                 # wider arch.
-                tc_native = {9} if enable_sm90 else {9, 10, 12}
+                tc_native = {9} if (enable_sm90 or enable_moe_sm90) else {9, 10, 12}
                 for flag in _native_gencode_flags(
                     cc_major, cc_minor, tc_native, "KERNEL_ALIGN_DET_GEMM_TC"
                 ):

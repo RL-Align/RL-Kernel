@@ -316,3 +316,33 @@ def test_package_data_real_json_is_not_reinterpreted(tmp_path) -> None:
 
     assert _resolve_package_data_source(source, project_root=tmp_path) == source
     assert "build_py" in get_cmdclass()
+
+
+def test_cuda_build_accepts_native_token(monkeypatch) -> None:
+    # TORCH_CUDA_ARCH_LIST=native is a valid PyTorch token; it must resolve to
+    # the build host instead of raising at configure time.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "native"}, capability=(9, 0)
+    )
+    joined = " ".join(extension["extra_compile_args"]["nvcc"])
+    assert "-gencode=arch=compute_90,code=sm_90" in joined
+
+
+def test_det_gemm_tc_with_moe_sm90_restricts_to_hopper(monkeypatch) -> None:
+    # KERNEL_ALIGN_DET_GEMM_TC + KERNEL_ALIGN_MOE_SM90 on a multi-arch list must
+    # restrict the tensor-core gencode to Hopper: the MoE wgmma PTX is
+    # unconditional and fails ptxas for sm_100a/sm_120a.
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={
+            "KERNEL_ALIGN_DET_GEMM_TC": "1",
+            "KERNEL_ALIGN_MOE_SM90": "1",
+            "TORCH_CUDA_ARCH_LIST": "9.0;12.0",
+        },
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    joined = " ".join(nvcc)
+    assert "-gencode=arch=compute_90a,code=sm_90a" in joined
+    assert "sm_120a" not in joined and "sm_100a" not in joined
