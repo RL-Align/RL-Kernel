@@ -458,7 +458,7 @@ def _attn_res_fwd_kernel(
             wm, wt = _gather_rows(W0, W1, W2, W3, 1.0, qi, NQ, H, QP, M, TL, TLS)
             om = mul_rn(om, wm)
             ot = mul_rn(ot, wt)
-    _store_rows(OUT, om, ot, qi, qmask, T * H, row_off, H, M, TL)
+    _store_rows(OUT, om, ot, qi, qmask, tl.to_tensor(T).to(tl.int64) * H, row_off, H, M, TL)
 
 
 @triton.jit
@@ -512,7 +512,7 @@ def _norm_bwd_kernel(
     )
     ss = row_tree(mul_rn(om, om), mul_rn(ot, ot), QP, M, TL)
     r = libdevice.rsqrt(add_rn(mul_rn(ss, INV_H), NEPS))
-    dym, dyt = _load_rows(DY, qi, qmask, T * H, row_off, H, M, TL)
+    dym, dyt = _load_rows(DY, qi, qmask, tl.to_tensor(T).to(tl.int64) * H, row_off, H, M, TL)
     gm = dym
     gt = dyt
     if HAS_W:
@@ -525,7 +525,7 @@ def _norm_bwd_kernel(
             dyt * ot * r[:, None],
             qi,
             qmask,
-            T * H,
+            tl.to_tensor(T).to(tl.int64) * H,
             row_off,
             H,
             M,
@@ -541,7 +541,7 @@ def _norm_bwd_kernel(
         add_rn(mul_rn(r[:, None], gt), -mul_rn(ot, coef[:, None])),
         qi,
         qmask,
-        T * H,
+        tl.to_tensor(T).to(tl.int64) * H,
         row_off,
         H,
         M,
@@ -575,7 +575,7 @@ def _attn_res_bwd_kernel(
     row_off = tl.program_id(0).to(tl.int64) * H
     qi = tl.arange(0, QP)
     qmask = qi < NQ
-    dom, dot_ = _load_rows(DO, qi, qmask, T * H, row_off, H, M, TL)
+    dom, dot_ = _load_rows(DO, qi, qmask, tl.to_tensor(T).to(tl.int64) * H, row_off, H, M, TL)
     if N == 1:
         vm, vt = _source(
             0,
@@ -783,7 +783,9 @@ def _attn_res_bwd_kernel(
             )
             dqm = add_rn(dqm, mul_rn((dl * inv)[:, None], vm[None, :]))
             dqt = add_rn(dqt, mul_rn((dl * inv)[:, None], vt[None, :]))
-        _store_rows(DQ_ROWS, dqm, dqt, qi, qmask, T * H, row_off, H, M, TL)
+        _store_rows(
+            DQ_ROWS, dqm, dqt, qi, qmask, tl.to_tensor(T).to(tl.int64) * H, row_off, H, M, TL
+        )
 
 
 @triton.jit

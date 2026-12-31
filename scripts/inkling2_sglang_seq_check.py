@@ -17,7 +17,9 @@
 ``compare`` checks the unrelated-row invariance inside one probe output and the
 chunk scores across several outputs. ``recompute`` runs the strict model's
 ``forward_full`` on every sequence a probe scored or sampled and counts FP32 bit
-mismatches, prefill and decode separately.
+mismatches, prefill and decode separately. ``--chunk N`` recomputes by chunked
+prefill over a windowed KV pool instead, for sequences whose ``forward_full``
+does not fit on the card (1M tokens).
 """
 
 import argparse
@@ -145,6 +147,28 @@ def compare(a) -> None:
     json.dump(report, open(a.out, "w"), indent=1)
 
 
+def _chunked_logprobs(strict, tokens: list[int], chunk: int) -> torch.Tensor:
+    """Logprob of every token after the first, as ``forward_full`` reports it."""
+    from rl_engine.models.inkling2.strict import StrictKVPool
+
+    seq = torch.tensor(tokens, device="cuda")
+    inputs, targets, page = seq[:-1], seq[1:], 128
+    pool = StrictKVPool(
+        strict.config,
+        num_pages=-(-len(inputs) // page) + 1,
+        page_size=page,
+        max_chunk=chunk,
+        max_sequences=1,
+    )
+    state = [strict.new_sequence(pool)]
+    return torch.cat(
+        [
+            strict.prefill_chunk(state, [x], targets=[t]).logprob
+            for x, t in zip(inputs.split(chunk), targets.split(chunk), strict=True)
+        ]
+    )
+
+
 def recompute(a) -> None:
     from rl_engine.integrations.engines.rollout.sglang.inkling2_strict.env import pin_ptxas
 
@@ -172,7 +196,10 @@ def recompute(a) -> None:
         torch.cuda.reset_peak_memory_stats()
         t0 = time.time()
         try:
-            ref = base._full_logprobs(strict, [(seq, 1)], a.pack_tokens)[0]
+            if a.chunk:
+                ref = _chunked_logprobs(strict, seq, a.chunk).tolist()
+            else:
+                ref = base._full_logprobs(strict, [(seq, 1)], a.pack_tokens)[0]
         except torch.OutOfMemoryError as exc:
             report[key] = {"error": f"OutOfMemoryError: {str(exc)[:200]}"}
             torch.cuda.empty_cache()
@@ -220,6 +247,7 @@ def main() -> None:
     r.add_argument("--model", required=True)
     r.add_argument("--out", required=True)
     r.add_argument("--pack-tokens", type=int, default=40000)
+    r.add_argument("--chunk", type=int, default=0, help="chunked prefill instead of forward_full")
     r.add_argument("probes", nargs="+")
     a = ap.parse_args()
     {"probe": probe, "compare": compare, "recompute": recompute}[a.cmd](a)
