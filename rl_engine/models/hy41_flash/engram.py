@@ -188,10 +188,12 @@ class Hy41EngramConfig:
 class Hy41EngramHashState:
     """Stateful chunked N-gram window builder with strict sample-boundary reset (18a).
 
-    Preserves the last ``ngram_size - 1`` (2) tokens per sample across chunks so
-    chunked prefill / decode produces bit-for-bit identical N-gram windows and
-    hash buckets as full-sequence hashing, while strictly resetting lookback at
-    every sample boundary and pad/skip token.
+    Preserves the last ``ngram_size - 1`` (2) raw token IDs per sample across chunks so
+    chunked prefill / decode produces bit-for-bit identical N-gram windows and hash
+    buckets as full-sequence hashing, matching Transformers #50903 ``build_ngram_tokens``
+    and vLLM ``ngram_hashes``. ``pad_token_id`` is used only before the start of a
+    sequence (sample boundary / reset) and for negative token IDs; masking skipped
+    tokens themselves stays with ``ple_mask``.
     """
 
     def __init__(
@@ -210,6 +212,8 @@ class Hy41EngramHashState:
         self.ngram_size = int(ngram_size)
         self.lookback_depth = self.ngram_size - 1
         self.pad_token_id = int(pad_token_id)
+        # Retained for caller compatibility (e.g. constructing ple_mask); skipped/pad tokens
+        # stay as raw IDs in lookback history to match Transformers #50903 & vLLM.
         self.skip_set = frozenset([self.pad_token_id, *(int(v) for v in skip_token_ids)])
         self.reset()
 
@@ -249,16 +253,9 @@ class Hy41EngramHashState:
             s0, s1 = cu[r], cu[r + 1]
             hist = list(self._history[r])  # [tok(-1), tok(-2), ...] most-recent first
             for tok in raw_list[s0:s1]:
-                row = [tok]
-                blocked = tok in self.skip_set or tok < 0
-                for prev in hist:
-                    if blocked or prev in self.skip_set or prev < 0:
-                        blocked = True
-                        row.append(self.pad_token_id)
-                    else:
-                        row.append(prev)
-                windows.append(row)
-                hist = [tok, *hist[:-1]]
+                cur = self.pad_token_id if tok < 0 else tok
+                windows.append([cur, *hist])
+                hist = [cur, *hist[:-1]]
             self._history[r] = hist
         if not windows:
             return torch.empty((0, self.ngram_size), dtype=torch.int64, device=token_ids.device)

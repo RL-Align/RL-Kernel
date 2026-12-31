@@ -197,6 +197,104 @@ def test_hy41_engram_18a_layer_mapping_primes_and_chunk_lookback_cpu():
     )
 
 
+def test_hy41_engram_18a_build_windows_matches_transformers_pad_and_image_span_cpu():
+    """Verify build_windows keeps raw IDs across interior pad/image spans (Transformers #50903).
+
+    ``pad_token_id`` is only used before sequence start (sample boundary / reset) and for
+    negative IDs; interior padding and skipped multimodal tokens stay intact in lookback
+    history while masking skipped tokens themselves remains the responsibility of ``ple_mask``.
+    """
+    pad = 2000
+    img_start, img, img_end, vid = 2001, 2002, 2003, 2004
+
+    # Sequence containing both an interior padding token AND a multimodal image span.
+    seq = torch.tensor(
+        [3, 7, pad, 512, img_start, img, img, img_end, 512, 513],
+        dtype=torch.int64,
+    )
+    # Fixed reference windows from Transformers #50903 ``build_ngram_tokens``:
+    expected = torch.tensor(
+        [
+            [3, pad, pad],
+            [7, 3, pad],
+            [pad, 7, 3],
+            [512, pad, 7],  # interior pad keeps real token 7 in trigram slot
+            [img_start, 512, pad],
+            [img, img_start, 512],
+            [img, img, img_start],
+            [img_end, img, img],  # image end sees [end, img, img]
+            [512, img_end, img],  # first text token after image sees [512, end, img]
+            [513, 512, img_end],
+        ],
+        dtype=torch.int64,
+    )
+
+    st_full = Hy41EngramHashState(1, pad_token_id=pad, skip_token_ids=(img, vid))
+    win_full = st_full.build_windows(seq)
+    assert torch.equal(win_full, expected)
+
+    # Chunked execution splitting right across pad & image boundaries must match bit-for-bit.
+    st_chunk = Hy41EngramHashState(1, pad_token_id=pad, skip_token_ids=(img, vid))
+    win_chunk = torch.cat(
+        [
+            st_chunk.build_windows(seq[:3]),  # ends on <pad>
+            st_chunk.build_windows(seq[3:6]),  # starts on 512, ends inside image span
+            st_chunk.build_windows(seq[6:8]),  # ends on img_end
+            st_chunk.build_windows(seq[8:]),  # starts on first text token after image
+        ],
+        dim=0,
+    )
+    assert torch.equal(win_chunk, expected)
+
+    # Distinct compressed IDs for pad vs img (as in released checkpoint: 91804 vs 91922) confirm
+    # all 16 hash buckets match build_ngram_tokens and catch the old pad-blocking regression.
+    lt = torch.arange(2048, dtype=torch.int32)
+    lt[pad] = 1804
+    lt[img] = 1922
+    m2 = draw_hy41_hash_multipliers(2, 2048)
+    primes = torch.tensor(_TEST_PRIMES, dtype=torch.int64)
+    h_actual = compute_hy41_engram_hashes(
+        win_full, lookup_table=lt, multipliers=m2, head_vocab_sizes=primes, pad_token_id=pad
+    )
+    h_expected = compute_hy41_engram_hashes(
+        expected, lookup_table=lt, multipliers=m2, head_vocab_sizes=primes, pad_token_id=pad
+    )
+    assert torch.equal(h_actual, h_expected)
+
+    # Negative control: replacing history after pad/img with pad diverges on 8/16 (trigram)
+    # for token 512 after pad, 16/16 for img_end, and 8/16 (trigram) for 512 after img_end.
+    buggy_windows = expected.clone()
+    buggy_windows[3] = torch.tensor([512, pad, pad], dtype=torch.int64)
+    buggy_windows[7] = torch.tensor([img_end, pad, pad], dtype=torch.int64)
+    buggy_windows[8] = torch.tensor([512, img_end, pad], dtype=torch.int64)
+    h_buggy = compute_hy41_engram_hashes(
+        buggy_windows, lookup_table=lt, multipliers=m2, head_vocab_sizes=primes, pad_token_id=pad
+    )
+    assert int((h_actual[3] != h_buggy[3]).sum().item()) == 8
+    assert int((h_actual[7] != h_buggy[7]).sum().item()) == 16
+    assert int((h_actual[8] != h_buggy[8]).sum().item()) == 8
+
+    # Negative token IDs use pad_token_id without wiping earlier non-negative tokens in history.
+    neg_seq = torch.tensor([5, 7, -1, 512], dtype=torch.int64)
+    expected_neg = torch.tensor(
+        [
+            [5, pad, pad],
+            [7, 5, pad],
+            [pad, 7, 5],
+            [512, pad, 7],
+        ],
+        dtype=torch.int64,
+    )
+    st_neg = Hy41EngramHashState(1, pad_token_id=pad, skip_token_ids=(img, vid))
+    assert torch.equal(st_neg.build_windows(neg_seq), expected_neg)
+
+    # Sample boundaries still strictly reset lookback to pad_token_id.
+    st_packed = Hy41EngramHashState(2, pad_token_id=pad, skip_token_ids=(img, vid))
+    win_packed = st_packed.build_windows(torch.cat([seq, neg_seq]), cu_seqlens=[0, 10, 14])
+    assert torch.equal(win_packed[:10], expected)
+    assert torch.equal(win_packed[10:], expected_neg)
+
+
 def test_hy41_engram_det_linear_does_not_touch_c_ext_under_cublaslt_cpu(monkeypatch):
     """_DetLinearFn must not eagerly dereference _C when cublaslt_nosplitk is active."""
     from rl_engine.models.hy41_flash import engram as eng_mod
