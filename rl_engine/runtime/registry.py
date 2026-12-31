@@ -274,6 +274,31 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             version_or_build_fingerprint="VocabParallelLogprobOp-fixed-tiles-v1",
         ),
         OperatorBackendDescriptor(
+            semantic_op="nope_gqa_attention",
+            backend_id="nemotron3.cuda.nope_gqa.fa4.v1",
+            supported_targets=frozenset({"rollout", "training"}),
+            supported_devices=frozenset({"cuda"}),
+            supported_dtypes=frozenset({"bfloat16"}),
+            supported_topologies={
+                "context_parallel_size": (1,),
+                "tensor_parallel_size": (1, 2, 4, 8),
+            },
+            determinism_or_alignment_properties={
+                "causal": True,
+                "head_dim": 128,
+                "rope": False,
+                "num_splits": 1,
+                "deterministic": True,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
+            implementation_class_or_factory=(
+                "rl_engine.backends.cuda.attention.nope_gqa.build_nope_fa4"
+            ),
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="nemotron3-fa4-suffix-v1",
+        ),
+        OperatorBackendDescriptor(
             semantic_op="attention",
             backend_id="rlkernel.attention.deterministic.v1",
             supported_targets=frozenset({"rollout", "training"}),
@@ -1245,7 +1270,10 @@ class KernelRegistry:
             capability = self._attention_capabilities.get(backend)
             if capability is None:
                 rejected.append(f"{backend.name}: no AttentionBackendCapability declared")
-                capability_rejections += 1
+                # A legacy entry cannot match an explicit WS2 id or kind.
+                # Keep the diagnostic and preserve auto selection's fallback flag.
+                if requested_backend == "auto":
+                    capability_rejections += 1
                 continue
             policy_mismatch = self._attention_policy_mismatch(requested_backend, capability)
             incompatibilities = list(capability.incompatibilities(contract))
