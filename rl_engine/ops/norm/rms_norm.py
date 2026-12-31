@@ -35,6 +35,14 @@ class _Broadcast(torch.autograd.Function):
         return _pair_sum(gradient), None
 
 
+def _token_factor(factor: Tensor, shape: torch.Size) -> Tensor:
+    """``[N]`` for each token. The gradient adds the tokens of a sample, then the samples."""
+    if factor.ndim == 1:
+        for size in shape[:-1]:
+            factor = _Broadcast.apply(factor[..., None], size).mT
+    return factor
+
+
 def rms_norm(
     x: Tensor,
     scale: Tensor,
@@ -44,14 +52,15 @@ def rms_norm(
 ) -> Tensor:
     """``x / sqrt(mean(x**2) + eps) * weight * (1 + scale) + shift`` over the last dimension.
 
-    It runs in FP32 and rounds once to the dtype of ``x``. ``scale``, ``shift`` and ``weight`` are
-    FP32. The gradient of a stored ``scale`` ``[N]`` adds the tokens of each sample, then the
-    samples. PyTorch adds that of any other broadcast.
+    It runs in FP32 and rounds once to the dtype of ``x``. ``scale`` and ``shift`` are FP32.
+    ``weight`` can also be BF16. Each is stored as ``[N]`` or has the shape of ``x``, and ``shift``
+    and ``weight`` can also be numbers.
     """
-    scale = 1.0 + scale
-    if scale.ndim == 1:
-        for size in x.shape[:-1]:
-            scale = _Broadcast.apply(scale[..., None], size).mT
+    scale = _token_factor(1.0 + scale, x.shape)
+    if isinstance(shift, Tensor):
+        shift = _token_factor(shift, x.shape)
+    if isinstance(weight, Tensor):
+        weight = _token_factor(weight.float(), x.shape)
     x_float = x.float()
     variance = _pair_sum(x_float.square()) / x.shape[-1]
     rstd = _Broadcast.apply(torch.rsqrt(variance + eps), x.shape[-1])
@@ -59,18 +68,14 @@ def rms_norm(
 
 
 def adarms(
-    x: Tensor, modulation: Tensor, eps: float = 1e-6, weight: Tensor | None = None
+    x: Tensor, modulation: Tensor, eps: float = 1e-6, weight: Tensor | float = 1.0
 ) -> tuple[Tensor, Tensor]:
     """The norm of the tokens ``[B, T, N]`` and the gate ``[B, 1, N]``, both in the dtype of ``x``.
 
     ``modulation`` ``[B, 3 * N]`` holds scale, shift and gate. With ``[B, 2 * N]`` the gate is
-    empty. The gradient of ``weight`` ``[N]`` adds the tokens of each sample, then the samples.
+    empty. ``weight`` is that of ``rms_norm``.
     """
-    samples, tokens, width = x.shape
-    factors, gate = modulation.tensor_split([2 * width], dim=-1)
-    factors = factors.float()
-    if weight is not None:
-        weights = _Broadcast.apply(weight.float()[:, None], samples).mT
-        factors = torch.cat([factors, weights], dim=-1)
-    scale, shift, *rest = _Broadcast.apply(factors[..., None], tokens).mT.split(width, dim=-1)
-    return rms_norm(x, scale, shift, eps, *rest), gate[:, None].to(x.dtype)
+    _, tokens, width = x.shape
+    scale_shift, gate = modulation.split((2 * width, modulation.shape[-1] - 2 * width), dim=-1)
+    scale, shift = _Broadcast.apply(scale_shift.float()[..., None], tokens).mT.chunk(2, dim=-1)
+    return rms_norm(x, scale, shift, eps, weight), gate[:, None].to(x.dtype)

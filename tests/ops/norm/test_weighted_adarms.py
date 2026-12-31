@@ -83,10 +83,14 @@ def test_defaults():
     expected = run(lambda x, *factors: apply_norm(x, ones, *factors), x, scale, shift, dy)
     actual = run(lambda x, *factors: adarms(x, torch.cat(factors, dim=-1))[0], x, scale, shift, dy)
     assert all(map(bits_equal, actual, expected))
-    unshifted = rms_norm(x, scale.float()[:, None], weight=weight.float())
+    unshifted = rms_norm(x, scale.float()[:, None], weight=weight)
     assert bits_equal(unshifted, apply_norm(x, weight, scale, torch.zeros_like(shift)))
-    gate = adarms(x, torch.cat([scale, shift, dy[:, 0]], dim=-1).float(), weight=weight)[1]
+    modulation = torch.cat([scale, shift, dy[:, 0]], dim=-1).float().requires_grad_()
+    y, gate = adarms(x, modulation, weight=weight)
     assert bits_equal(gate, dy[:, :1])
+    dgate = -torch.zeros_like(gate)
+    (dmodulation,) = torch.autograd.grad((y, gate), modulation, (dy, dgate))
+    assert bits_equal(dmodulation[:, 2 * WIDTH :], dgate[:, 0].float())
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -111,6 +115,7 @@ def test_chunk_size(dtype):
     assert all(map(bits_equal, run(apply_norm, x, weight, scale, shift, dy), expected))
 
 
+@pytest.mark.cuda_only
 def test_modulation_layers():
     """With the two layers that give scale and shift, in chunks of 1 and 64."""
     x, weight, condition, _, dy = make_inputs()
