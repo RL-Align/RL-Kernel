@@ -9,7 +9,6 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
-from torch.distributed.fsdp import fully_shard
 
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.models.kandinsky.comparators import TensorComparison, compare_tensors
@@ -34,6 +33,8 @@ def shard_factors(blocks: Iterable[nn.Module]) -> None:
 
     PyTorch 2.7 cannot shard BF16 weights and FP32 factors of one block together.
     """
+    from torch.distributed.fsdp import fully_shard  # absent in PyTorch 2.4
+
     for block in blocks:
         frozen = {p for p in block.parameters() if not p.requires_grad}
         fully_shard(block, ignored_params=frozen)
@@ -102,7 +103,8 @@ def compare_updates(
         error = (value - reference.double()).abs()
         limit = tier.atol * scale + tier.rtol * reference.double().abs()
         # Where the reference is all zeros, the result must be too.
-        if not (error <= limit * bool(reference.any())).all():
+        within = error <= limit * bool(reference.any())
+        if not (within & error.isfinite()).all():
             key = f"{boundary} {name}".strip()
             failed[key] = compare_tensors(
                 value, reference, stream="adapter", boundary=boundary, name=key

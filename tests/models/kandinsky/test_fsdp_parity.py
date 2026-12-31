@@ -3,7 +3,6 @@
 
 """One adapter update on one GPU against FSDP on two GPUs (RFC #1209 row 30)."""
 
-import socket
 from dataclasses import replace
 from functools import partial
 
@@ -126,9 +125,9 @@ CASES = {
 }
 
 
-def run_rank(rank, port, path):
+def run_rank(rank, path):
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    dist.init_process_group("nccl", (path / "nccl_init").as_uri(), rank=rank, world_size=2)
     torch.save({name: case(rank) for name, case in CASES.items()}, path / f"{rank}.pt")
     dist.destroy_process_group()
 
@@ -138,10 +137,7 @@ def layouts(tmp_path_factory):
     """The update on one GPU, and those of ``CASES`` as each of the two ranks has them."""
     ensure_deterministic_cublas_workspace()
     path = tmp_path_factory.mktemp("ranks")
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    mp.spawn(run_rank, (port, path), nprocs=2)
+    mp.spawn(run_rank, (path,), nprocs=2)
     ranks = [torch.load(path / f"{rank}.pt", weights_only=False) for rank in range(2)]
     return run_layout([0, 1]), ranks
 
@@ -158,6 +154,7 @@ def digests(update):
 
 def test_two_gpus(layouts):
     one, ranks = layouts
+    assert one.sample_map == ((0, 1),)
     assert len(one.gradients) == 64 and one.norm > SETTINGS["max_norm"]
     for rank in ranks:
         assert compare_updates(rank["right"], one, SAMPLE_MAP, LR) == {}
@@ -166,25 +163,35 @@ def test_two_gpus(layouts):
 
 
 def test_limits(layouts):
-    """A wrong norm, one small element over its limit, and a result other than zero."""
+    """A wrong norm, small elements next to their limit, and a zero or infinite reference."""
     expected = replace(
         layouts[0],
         sample_map=SAMPLE_MAP,
         gradients={"factor": torch.tensor([0.005, 1.633])},
         clipped={"factor": torch.zeros(2)},
-        changes={"factor": torch.zeros(2)},
+        changes={"factor": torch.tensor([4.84e-9, LR]), "unmoved": torch.zeros(2)},
     )
-    assert compare_updates(expected, expected, SAMPLE_MAP, LR) == {}
+    close = replace(
+        expected, changes={**expected.changes, "factor": torch.tensor([1.4840048e-8, LR])}
+    )
+    assert compare_updates(close, expected, SAMPLE_MAP, LR) == {}
+    infinite = replace(expected, norm=torch.tensor(torch.inf))
+    assert list(compare_updates(close, infinite, SAMPLE_MAP, LR)) == ["norm"]
     actual = replace(
         expected,
         norm=1.01 * expected.norm,
         gradients={"factor": torch.tensor([0.004884029, 1.633])},
         clipped={"factor": torch.tensor([0, 1e-9])},
-        changes={"factor": torch.tensor([0, 1e-9])},
+        changes={
+            "factor": torch.tensor([4.84e-9, 1.01 * LR]),
+            "unmoved": torch.tensor([0, 1e-9]),
+        },
     )
     failed = compare_updates(actual, expected, SAMPLE_MAP, LR)
-    assert list(failed) == ["norm", "gradients factor", "clipped factor", "changes factor"]
-    assert failed["changes factor"].first_mismatch.flat_index == 1
+    names = "gradients factor", "clipped factor", "changes factor", "changes unmoved"
+    assert list(failed) == ["norm", *names]
+    mismatch = failed["changes factor"].first_mismatch
+    assert (mismatch.name, mismatch.flat_index) == ("changes factor", 1)
 
 
 def test_repeats(layouts):
