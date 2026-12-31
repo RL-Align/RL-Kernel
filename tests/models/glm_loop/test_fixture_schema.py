@@ -313,6 +313,41 @@ def test_non_integer_size_fields_raise_fixture_error(field: str, value):
         fixture.validate_fixture_config(bad)
 
 
+def test_public_config_helpers_raise_fixture_error_on_missing_or_malformed_config():
+    with pytest.raises(fixture.FixtureError):
+        fixture.is_tiny_config({})
+    with pytest.raises(fixture.FixtureError):
+        fixture.is_tiny_config({"text_config": {}})
+    with pytest.raises(fixture.FixtureError):
+        fixture.is_tiny_config({"text_config": None})
+    with pytest.raises(fixture.FixtureError):
+        fixture.fixture_id({})
+    with pytest.raises(fixture.FixtureError):
+        fixture.fixture_id({"text_config": {}})
+    with pytest.raises(fixture.FixtureError) as excinfo:
+        fixture.is_tiny_config({"text_config": {"hidden_size": "not-an-int"}})
+    assert isinstance(excinfo.value.__cause__, ValueError)
+
+
+@pytest.mark.parametrize("helper", [fixture.is_tiny_config, fixture.fixture_id])
+@pytest.mark.parametrize("field", ["hidden_size", "vocab_size", "n_routed_experts"])
+@pytest.mark.parametrize("value", [None, [6144], "not-an-int"])
+def test_public_config_helpers_reject_non_integer_size_fields(helper, field: str, value):
+    bad = json.loads(json.dumps(fixture.fixture_config(format="bf16", tiny=True)))
+    bad["text_config"][field] = value
+    with pytest.raises(fixture.FixtureError, match="invalid size fields"):
+        helper(bad)
+
+
+def test_public_config_helpers_preserve_tiny_and_full_behavior():
+    tiny = fixture.fixture_config(format="bf16", tiny=True)
+    full = fixture.fixture_config(format="bf16")
+    assert fixture.is_tiny_config(tiny) is True
+    assert fixture.is_tiny_config(full) is False
+    assert fixture.fixture_id(tiny) == "glm54-15layer-e4-tiny"
+    assert fixture.fixture_id(full) == "glm54-15layer-e16"
+
+
 def test_schema_digest_and_config_digest_are_stable_and_distinct():
     bf16 = fixture.fixture_config(format="bf16")
     mxfp8 = fixture.fixture_config(format="mxfp8")

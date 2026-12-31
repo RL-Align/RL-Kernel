@@ -301,12 +301,15 @@ def fixture_config(
 
 
 def is_tiny_config(config: Mapping[str, Any]) -> bool:
-    tc = config["text_config"]
-    return (
-        int(tc["hidden_size"]) == TINY_DIMS["hidden_size"]
-        and int(tc["vocab_size"]) == TINY_DIMS["vocab_size"]
-        and int(tc["n_routed_experts"]) == TINY_EXPERTS
-    )
+    tc = text_config(config)
+    try:
+        return (
+            int(tc["hidden_size"]) == TINY_DIMS["hidden_size"]
+            and int(tc["vocab_size"]) == TINY_DIMS["vocab_size"]
+            and int(tc["n_routed_experts"]) == TINY_EXPERTS
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise FixtureError(f"fixture config has invalid size fields: {exc}") from exc
 
 
 def config_format(config: Mapping[str, Any]) -> str:
@@ -314,7 +317,11 @@ def config_format(config: Mapping[str, Any]) -> str:
 
 
 def fixture_id(config: Mapping[str, Any]) -> str:
-    experts = int(config["text_config"]["n_routed_experts"])
+    tc = text_config(config)
+    try:
+        experts = int(tc["n_routed_experts"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise FixtureError(f"fixture config has invalid size fields: {exc}") from exc
     suffix = "-tiny" if is_tiny_config(config) else ""
     return f"glm54-15layer-e{experts}{suffix}"
 
