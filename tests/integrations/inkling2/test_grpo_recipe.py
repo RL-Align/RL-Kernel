@@ -7,6 +7,7 @@ from rl_engine.integrations.orchestrators.miles.inkling2_recipe import (
     launch_environment,
     plan,
 )
+from rl_engine.validation.models.inkling2.e2e_acceptance import validate_pair
 
 
 def test_pinned_native_plan(tmp_path):
@@ -33,6 +34,75 @@ def test_cuda_strict_is_the_same_recipe_plus_environment(tmp_path):
     assert strict["manifest"]["environment"] == strict["env"]
     with pytest.raises(ValueError, match="environment only"):
         plan(*args, platform="cuda", mode="strict", steps=10, qualified_entry=tmp_path / "w.py")
+
+
+def test_expert_parallel_degree(tmp_path):
+    args = (tmp_path, tmp_path, tmp_path, tmp_path / "out")
+    default = plan(*args, platform="cuda", mode="strict", steps=1)
+    assert plan(*args, platform="cuda", mode="strict", steps=1, ep=8)["argv"] == default["argv"]
+    for ep in (2, 4):
+        for mode in ("native", "strict"):
+            run = plan(*args, platform="cuda", mode=mode, steps=1, ep=ep)
+            assert run["manifest"]["ep"] == ep and run["manifest"]["gpus"] == 8
+            extra = ["--expert-model-parallel-size", str(ep)]
+            assert run["argv"] == default["argv"] + extra
+    for ep in (0, 1, 3, 16):
+        with pytest.raises(ValueError, match="divide"):
+            plan(*args, platform="cuda", mode="strict", steps=1, ep=ep)
+    with pytest.raises(ValueError, match="one expert group"):
+        plan(*args, platform="rocm", mode="strict", steps=200, ep=4, qualified_entry="w.py")
+
+
+def run_reports(platform, gpus, ep):
+    """A native and a strict report of one step, as ``validate_pair`` reads them."""
+    step = dict(step=1, replay_sha256="d" * 64, selected_tokens=16, bit_mismatches=0)
+    step.update(loss=0.2, reward=0.5, kl=0.01, logical_visits=48, fallback_free=True)
+    report = dict(platform=platform, hardware="B200" if platform == "cuda" else "MI355X")
+    report.update(gpu_count=gpus, ep=ep, rollout_tp=1, steps=1, precision="bf16-dequant")
+    report.update({f"{k}_sha256": "a" * 64 for k in ("checkpoint", "dataset", "recipe")})
+    report.update(miles_revision="miles", sglang_revision="sglang", capture_mode="real-weight")
+    return [{**report, "mode": mode, "step_metrics": [step]} for mode in ("native", "strict")]
+
+
+@pytest.mark.parametrize(
+    "platform, gpus, ep, accepted",
+    [
+        ("cuda", 8, 8, True),
+        ("cuda", 8, 4, True),
+        ("cuda", 8, 2, True),
+        ("rocm", 8, 8, True),
+        ("rocm", 4, 4, True),
+        ("rocm", 8, 4, False),
+        ("rocm", 8, 2, False),
+        ("rocm", 4, 2, False),
+    ],
+)
+def test_recipe_and_report_check_accept_the_same_topologies(tmp_path, platform, gpus, ep, accepted):
+    args = (tmp_path, tmp_path, tmp_path, tmp_path / "out")
+    kwargs = dict(platform=platform, mode="strict", steps=1, gpus=gpus, ep=ep)
+    if platform == "rocm":
+        kwargs["qualified_entry"] = tmp_path / "worker.py"
+    reports = run_reports(platform, gpus, ep)
+    if accepted:
+        assert plan(*args, **kwargs)["manifest"]["ep"] == ep
+        assert validate_pair(*reports, platform=platform, steps=1)["strict_zero_mismatch"]
+        return
+    with pytest.raises(ValueError, match="one expert group"):
+        plan(*args, **kwargs)
+    with pytest.raises(ValueError, match="one expert group"):
+        validate_pair(*reports, platform=platform, steps=1)
+
+
+def test_both_arms_route_round_robin(tmp_path):
+    args = (tmp_path, tmp_path, tmp_path, tmp_path / "out")
+    for mode in ("native", "strict"):
+        for ep in (2, 4, 8):
+            run = plan(*args, platform="cuda", mode=mode, steps=10, ep=ep)
+            # argv: python -c ENTRY gpus steps model data output, then the extra Miles arguments
+            extra = run["argv"][8:]
+            assert extra[:2] == ["--sglang-router-policy", "round_robin"]
+            assert extra.count("--sglang-router-policy") == 1
+            assert run["manifest"]["router_policy"] == "round_robin"
 
 
 def test_launch_environment_drops_inherited_strict_variables():
