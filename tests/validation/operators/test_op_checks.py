@@ -8,7 +8,7 @@ import argparse
 import pytest
 import torch
 
-from rl_engine.contracts.numerical import BackendProvenance, ContractResolveError
+from rl_engine.contracts.numerical import BackendProvenance, ContractResolveError, load_contract
 from rl_engine.reference.embedding.embedding import NativeEmbeddingOp
 from rl_engine.reference.embedding.lm_head import NativeLMHeadOp
 from rl_engine.reference.logprob.logp import NativeLogpOp
@@ -427,6 +427,48 @@ def test_backward_suite_reports_failure_for_bad_gradient():
     assert not report.passed
     assert gradient_output.message == "gradient:logits"
     assert gradient_output.max_abs_error > 0.0
+
+
+def _identity_gradient_report(*, mode, atol, rtol):
+    contract = load_contract()
+    cell = contract["judgments"]["gradient_accuracy"]["by_op_class"]["reduction"]["bfloat16"]
+    cell.update(atol=atol, rtol=rtol)
+    # With a token mean, the correct gradient is 1/2048, well below atol=0.1.
+    case = OperatorCase(
+        name="identity",
+        op_class="reduction",
+        dtype=torch.bfloat16,
+        inputs={"x": torch.ones(2048, dtype=torch.bfloat16)},
+        gold_fn=lambda x: x,
+        grad_input_names=("x",),
+        grad_output_mode=mode,
+    )
+    return run_operator_suite(
+        "identity",
+        candidates=[
+            CandidateSpec("correct", lambda x: x),
+            CandidateSpec("zero-gradient", lambda x: x.detach() + x * 0),
+        ],
+        cases=[case],
+        contract=contract,
+        check_grad=True,
+        grad_mode="ones",
+    )
+
+
+@pytest.mark.parametrize("rtol", [0.0, -0.01, float("nan"), float("inf")])
+def test_token_mean_rejects_invalid_relative_tolerance(rtol):
+    with pytest.raises(ValueError, match="token_mean.*rtol > 0"):
+        _identity_gradient_report(mode="token_mean", atol=0.1, rtol=rtol)
+
+
+@pytest.mark.parametrize(("mode", "atol"), [("token_mean", 0.0), ("unit", 0.1)])
+def test_zero_rtol_allowed_for_exact_or_unscaled_gradients(mode, atol):
+    report = _identity_gradient_report(mode=mode, atol=atol, rtol=0.0)
+    correct, broken = report.candidates
+    assert correct.passed
+    forward, gradient = broken.cases[0].outputs
+    assert forward.passed and not gradient.passed
 
 
 def test_random_grad_mode_catches_nonuniform_upstream_gradient_bug():
