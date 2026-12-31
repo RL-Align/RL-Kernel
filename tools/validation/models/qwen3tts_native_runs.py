@@ -24,8 +24,6 @@ from time import perf_counter
 from typing import Any, NamedTuple
 
 import torch
-import verl_omni.pipelines.qwen3_tts.talker_training_adapter  # noqa: F401
-import verl_omni.workers.engine.fsdp.omni_impl  # noqa: F401
 import yaml
 from safetensors.torch import save_file
 from tensordict import TensorDict
@@ -56,7 +54,14 @@ REQUESTS, REPEATS, ROUNDS = 8, 3, 3
 DECODE_STEPS = 20, 200
 TRAIN_STEPS = 5, 20
 RECIPE_SEED = 42
+FRAME_SECONDS = 1920 / 24000
 FIRST_NORM = "layers.0.input_layernorm"
+PROJECTION = (
+    "text_embedding",
+    "text_projection.linear_fc1",
+    "text_projection.act_fn",
+    "text_projection.linear_fc2",
+)
 FRAMES = {"frames_0_1": slice(0, 2), "later_frames": slice(2, None)}
 
 
@@ -74,16 +79,29 @@ class EngineProbe:
 
     model_runner: Any
 
-    def start_recording(self) -> None:
+    def start_recording(self, header: list[int]) -> None:
+        """Keep the output of each operator. The text is projected in parts, first the header."""
         self.calls: list[tuple[str, torch.Tensor]] = []
         self.hooks = []
+        projects_header = False
+
+        def on_projection(name: str, module: Any, args: tuple, output: torch.Tensor) -> None:
+            nonlocal projects_header
+            if name == "text_embedding":
+                projects_header = args[0].flatten().tolist() == header
+            if projects_header:
+                self.calls.append((name, output[0].cpu()))
 
         def on_forward(name: str, module: Any, args: tuple, kwargs: dict, output: Any) -> None:
             if name == FIRST_NORM:
                 self.calls.append(("input_embedding", (*args, *kwargs.values())[0].cpu()))
             self.calls.append((name, (output[0] if isinstance(output, tuple) else output).cpu()))
 
-        for name, module in self.model_runner.model.model.named_modules():
+        talker = self.model_runner.model
+        for name in PROJECTION:
+            hook = partial(on_projection, name)
+            self.hooks.append(talker.get_submodule(name).register_forward_hook(hook))
+        for name, module in talker.model.named_modules():
             if is_operator(name):
                 hook = partial(on_forward, name)
                 self.hooks.append(module.register_forward_hook(hook, with_kwargs=True))
@@ -148,7 +166,6 @@ class EngineProbe:
         runner.model.code_predictor.register_forward_hook(replace_codes)
         runner.model.register_forward_pre_hook(on_start, with_kwargs=True)
         runner.model.register_forward_hook(on_stop)
-        torch.cuda.reset_peak_memory_stats()
 
     def read_replay(self) -> tuple[list[float], list[tuple[int, float]], float]:
         """Milliseconds between decode steps of all requests, and of each prompt pass."""
@@ -156,6 +173,7 @@ class EngineProbe:
         steps = [1000 * (end - start) for (n, start), (m, end) in pairs if n == m == REQUESTS]
         result = steps, self.prompt_passes, torch.cuda.max_memory_allocated() / 2**30
         self.starts, self.prompt_passes = [], []
+        torch.cuda.reset_peak_memory_stats()
         return result
 
 
@@ -205,15 +223,18 @@ def start_engine(root: Path, folder: Path) -> AsyncOmni:
 
 
 async def generate_samples(
-    engine: AsyncOmni, name: str, jobs: Iterable[tuple[Mapping[str, Any], int]], ids: count
+    engine: AsyncOmni, name: str, jobs: Iterable[tuple[Mapping[str, Any], int | None]], ids: count
 ) -> list[Sample]:
-    """One sample for each case and seed, with at most eight requests in flight."""
+    """One sample for each case and seed, with at most eight requests in flight.
+
+    The recipe has no seeds. A seed gives a request its own random generators, which costs time.
+    """
     settings = fixture(name)
     speaker = make_speaker_embedding().tolist()
     gate = asyncio.Semaphore(REQUESTS)
 
-    async def generate(case: Mapping[str, Any], seed: int) -> Sample:
-        information = {
+    async def generate(case: Mapping[str, Any], seed: int | None) -> Sample:
+        additional_information = {
             "task_type": ["Base"],
             "text": [case["text"]],
             "language": ["Auto"],
@@ -224,7 +245,7 @@ async def generate_samples(
         }
         prompt = {
             "prompt_token_ids": [1] * prompt_length(case["text_ids"]),
-            "additional_information": information,
+            "additional_information": additional_information,
         }
         talker, decoder = map(copy.copy, engine.default_sampling_params_list)
         talker.temperature = settings["temperature"]
@@ -233,7 +254,8 @@ async def generate_samples(
         talker.min_tokens = settings["min_tokens"]
         talker.repetition_penalty = 1.0
         talker.logprobs = 0
-        talker.seed, talker.extra_args = seed, {"tts_local_seed": seed}
+        if seed is not None:
+            talker.seed, talker.extra_args = seed, {"tts_local_seed": seed}
         async with gate:
             async for output in engine.generate(
                 prompt=prompt,
@@ -253,7 +275,7 @@ async def generate_samples(
 
 
 async def run_engine(root: Path, folder: Path) -> tuple[dict[str, dict[str, list]], dict]:
-    """The rollouts, the probed sample and the early ends of each fixture, and the decode times."""
+    """The rollouts and the probed sample of each fixture, the early ends, and the decode times."""
     engine, ids = start_engine(root, folder), count()
     generate = partial(generate_samples, engine, ids=ids)
 
@@ -270,28 +292,33 @@ async def run_engine(root: Path, folder: Path) -> tuple[dict[str, dict[str, list
             samples[name]["runs"].append(await generate(name, jobs))
     for name in FIXTURES:
         case = fixture(name)["cases"][1]
-        await call("start_recording")
+        await call("start_recording", case["text_ids"][:3])
         samples[name]["probed"] = await generate(name, [(case, case["seeds"][0])])
         await call("stop_recording", str(folder / f"{name}.pt"))
 
     await call("start_replay")
 
-    async def replay(name: str, case: Mapping[str, Any], seeds: list[int], x: Sample) -> list:
-        rows = prompt_length(x.text_ids)
-        await call("load_replay", x.token_ids, x.audio_codes[:-1].tolist(), rows)
-        replayed = await generate(name, [(case, seed) for seed in seeds])
-        if any(sample.token_ids != x.token_ids for sample in replayed):
+    async def replay(name: str, case: Mapping[str, Any], requests: int, recorded: Sample) -> list:
+        rows = prompt_length(recorded.text_ids)
+        codes = recorded.audio_codes[:-1].tolist()
+        await call("load_replay", recorded.token_ids, codes, rows)
+        replayed = await generate(name, [(case, None)] * requests)
+        if any(sample.token_ids != recorded.token_ids for sample in replayed):
             raise RuntimeError("the engine did not decode the recorded codes")
         return replayed
 
-    ends = []
-    for case in fixture("tts-short")["cases"]:
-        first = next(x for x in samples["tts-short"]["runs"][0] if x.text_ids == case["text_ids"])
-        length = fixture("tts-short")["min_tokens"]
-        tokens = [*first.token_ids[:length], END_TOKEN]
-        end = first._replace(token_ids=tokens, audio_codes=first.audio_codes[: length + 1])
-        ends += await replay("tts-short", case, case["seeds"][:1], end)
-    samples["tts-short"]["first_allowed_end"] = ends
+    short, runs = fixture("tts-short"), []
+    first_run = samples["tts-short"]["runs"][0]
+    for _ in range(REPEATS):
+        ends = []
+        for case in short["cases"]:
+            recorded = next(x for x in first_run if x.text_ids == case["text_ids"])
+            token_ids = [*recorded.token_ids[: short["min_tokens"]], END_TOKEN]
+            audio_codes = recorded.audio_codes[: len(token_ids)]
+            end = recorded._replace(token_ids=token_ids, audio_codes=audio_codes)
+            ends += await replay("tts-short", case, 1, end)
+        runs.append(ends)
+    samples["tts-short, first allowed end"] = {"runs": runs}
 
     longest = max(samples["tts-recipe"]["runs"][0], key=lambda sample: len(sample.token_ids))
     case = next(x for x in fixture("tts-recipe")["cases"] if x["text_ids"] == longest.text_ids)
@@ -301,16 +328,20 @@ async def run_engine(root: Path, folder: Path) -> tuple[dict[str, dict[str, list
     for _ in range(ROUNDS):
         steps: list[float] = []
         while len(steps) < warmup + timed:
-            await replay("tts-recipe", case, case["seeds"], longest)
-            step_ms, prompt_passes, peak = await call("read_replay")
-            steps += step_ms
+            await replay("tts-recipe", case, REQUESTS, longest)
+            durations, prompt_passes, allocated = await call("read_replay")
+            steps += durations
+            peak = max(peak, allocated)
             for requests, elapsed in prompt_passes:
                 prompts[requests].append(elapsed)
         rounds.append(steps[warmup : warmup + timed])
     engine.shutdown()
     timing = {
         "decode_step": summarize(rounds) | {"tokens": len(longest.token_ids), "requests": REQUESTS},
-        "prompt_pass_ms": {requests: sorted(prompts[requests]) for requests in sorted(prompts)},
+        "prompt_pass": {
+            requests: {"passes": len(prompts[requests])} | summarize([prompts[requests]])
+            for requests in sorted(prompts)
+        },
         "decode_peak_gib": peak,
     }
     return samples, timing
@@ -402,7 +433,7 @@ def make_batch(samples: list[Sample]) -> TensorDict:
         use_dynamic_bsz=False,
         micro_batch_size_per_gpu=1,
         global_batch_size=len(samples),
-        calculate_entropy=False,
+        calculate_entropy=True,
         use_fused_kernels=False,
         extra_fields=[{QWEN3_TTS_REPLAY_KEY: replay} for replay in replays],
     )
@@ -419,12 +450,13 @@ def score(trainer: Any, samples: list[Sample]) -> list[torch.Tensor]:
 def make_train_batch(samples: list[Sample], scores: list[torch.Tensor]) -> TensorDict:
     """One mini-batch of the recipe at its first update, where actor and reference are equal.
 
-    The reward is the length of the speech, as in the smoke test of VeRL-Omni.
+    The reward is the length of the speech in seconds, as in the smoke test of VeRL-Omni.
     """
     batch = make_batch(samples)
+    tensordict_utils.assign_non_tensor(batch, calculate_entropy=False)
     batch["old_log_probs"] = batch["ref_log_prob"] = make_nested_tensor(scores)
-    lengths = torch.tensor([float(len(x)) for x in scores])
-    rewards = lengths.view(-1, fixture("tts-recipe")["samples_per_text"])
+    durations = torch.tensor([(len(x) - 1) * FRAME_SECONDS for x in scores])
+    rewards = durations.view(-1, fixture("tts-recipe")["samples_per_text"])
     centered = rewards - rewards.mean(1, keepdim=True)
     advantages = (centered / (rewards.std(1, keepdim=True) + 1e-6)).flatten()
     batch["advantages"] = make_nested_tensor(x.expand(len(y)) for x, y in zip(advantages, scores))
@@ -454,8 +486,8 @@ def run_differences(runs: list[list[Sample]]) -> list[dict[str, int]]:
         for left, right in zip(first, second):
             pairs = zip(left.token_ids, right.token_ids)
             rows = zip(left.audio_codes.tolist(), right.audio_codes.tolist())
-            for index, ((x, y), (row, other)) in enumerate(zip(pairs, rows)):
-                if x != y:
+            for index, ((left_id, right_id), (row, other)) in enumerate(zip(pairs, rows)):
+                if left_id != right_id:
                     break
                 entry["common_tokens"] += 1
                 entry["different"] += bool(left.log_probs[index] != right.log_probs[index])
@@ -475,7 +507,8 @@ def relative_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
 def compare_operators(trainer: Any, sample: Sample, path: Path) -> list[dict[str, Any]]:
     """Output of each operator in the engine and in the trainer, in the order of the engine.
 
-    The first entry is the input of layer 0, the sum of the embeddings. The engine has one matrix
+    The text projection is compared on the three header tokens, where the prompt holds nothing else.
+    Then comes the input of layer 0, the sum of the embeddings. The engine has one matrix
     for query, key and value, and one for gate and up.
     """
     parts: dict[str, list[torch.Tensor]] = defaultdict(list)
@@ -492,11 +525,15 @@ def compare_operators(trainer: Any, sample: Sample, path: Path) -> list[dict[str
         trained[name] = output[0].cpu()
 
     hooks = []
-    for name, module in trainer.module.named_modules():
-        name = name.replace("_fsdp_wrapped_module.", "").replace("_checkpoint_wrapped_module.", "")
-        name = name.partition("talker.model.")[2]
-        if is_operator(name) and not name.endswith("act_fn"):
-            hooks.append(module.register_forward_hook(partial(on_forward, name)))
+    for path_name, module in trainer.module.named_modules():
+        path_name = re.sub(r"\.?_(fsdp|checkpoint)_wrapped_module", "", path_name)
+        name = path_name.partition("talker.model.")[2]
+        projection = path_name.partition("talker.")[2].removeprefix("model.")
+        if projection in PROJECTION:
+            name = projection
+        elif not is_operator(name) or name.endswith("act_fn"):
+            continue
+        hooks.append(module.register_forward_hook(partial(on_forward, name)))
     score(trainer, [sample])
     for hook in hooks:
         hook.remove()
@@ -511,7 +548,7 @@ def compare_operators(trainer: Any, sample: Sample, path: Path) -> list[dict[str
     result = []
     for name, outputs in parts.items():
         actual = torch.cat(outputs)[:length].flatten(1)
-        expected = trained[name][:length].flatten(1)
+        expected = trained[name][: len(actual)].flatten(1)
         changed = (actual != expected).double().mean().item()
         error = relative_l2(actual, expected)
         result.append({"operator": name, "different": changed, "relative_l2": error})
@@ -627,12 +664,11 @@ def main() -> None:
                 sum(not bits_equal(*pair) for pair in zip(*repeated)) for repeated in scores
             ],
         }
-        path = args.folder / f"{name}.pt"
-        report["operators"][name] = compare_operators(trainer, found["probed"][0], path)
-    ends = samples["tts-short"]["first_allowed_end"]
-    report["fixtures"]["tts-short"]["first_allowed_end"] = gaps(ends, score(trainer, ends))
-    rollouts = samples["tts-recipe"]["runs"][0]
-    batch = make_train_batch(rollouts, score(trainer, rollouts))
+        if name in FIXTURES:
+            path = args.folder / f"{name}.pt"
+            report["operators"][name] = compare_operators(trainer, found["probed"][0], path)
+        if name == "tts-recipe":
+            batch = make_train_batch(found["runs"][0], scores[0][0])
     report["gradient_repeat"] = repeat_gradients(trainer, batch)
     report["timing"] = timing | time_training(trainer, batch)
     (args.folder / "native_runs.json").write_text(json.dumps(report, indent=1) + "\n")

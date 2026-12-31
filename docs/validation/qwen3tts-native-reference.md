@@ -12,34 +12,36 @@ against the training forward of VeRL-Omni on `tts-recipe` and `tts-short`.
 0.33.0 and transformers 5.18.0. It needs a card of its own.
 
 ```bash
-python -m tools.validation.models.qwen3tts_native_runs ROOT FOLDER
+PYTHONHASHSEED=42 TOKENIZERS_PARALLELISM=false \
+  python -m tools.validation.models.qwen3tts_native_runs ROOT FOLDER
 ```
 
 ## Native runs
 
 Both frameworks run unmodified with the settings of the
 [public script](https://github.com/verl-project/verl-omni/blob/6b9b6c274fb8c388b5cd9ac451eb68d563858dba/examples/grpo_trainer/qwen3_tts/run_qwen3_tts_grpo.sh),
-on one GPU instead of two.
+on one NVIDIA L40S, SM89, instead of two GPUs.
 
 - **Gap.** The engine samples each fixture three times with the seeds of row 01 and at most eight
   requests in flight. The trainer scores the recorded codes. For each run, the report has the number
   of tokens whose log-probability differs and the largest and mean difference, frames 0 and 1 apart.
   For `tts-short`, the engine also replays codes that end at the first frame where the end token is
-  allowed.
+  allowed, three times.
 - **Repeat.** Two engine runs with equal seeds are compared token by token, as long as all 16 codes
   of every earlier frame agree. The trainer scores every run twice and computes one gradient twice.
-- **First operator.** For one sample of each fixture, the output of the operators of all layers and
-  of the final norm, each framework on its own inputs. The rotary embedding and the output head are
+- **First operator.** For one sample of each fixture, the output of the text projection on the
+  three header tokens, of the operators of all layers and of the final norm, each framework on its
+  own inputs. The rotary embedding and the output head are
   not recorded.
 
 ## Timing protocol
 
-One GPU, no other process on it. The talker and the trainer run eagerly, the engine compiles its
+One NVIDIA L40S, SM89, no other process on it. The talker and the trainer run eagerly, the engine compiles its
 code predictor. The engine uses vLLM's V1 runner without prefix caching.
 
 - **Decode step.** Eight requests decode the same recorded codes, the longest sample of the first
   `tts-recipe` run. The recorded codes replace what the engine samples, so that every arm does the
-  same work. A step is the time on the host from the start of one talker call with all eight
+  same work. As in the script, the requests have no seeds. A step is the time on the host from the start of one talker call with all eight
   requests to the start of the next. It includes sampling, the code predictor and the scheduler.
   Each of three rounds has 20 warm-up and 200 timed steps.
 - **Prompt pass.** One talker call that holds only prompts, from its start to the end of its work on
