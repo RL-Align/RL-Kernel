@@ -121,10 +121,14 @@ jobs:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
             tests/ops/moe/test_clamp_swiglu.py
 
-      - name: Run DSV4 RMSNorm Residual Contract Tests (CPU-safe)
+      - name: Run DSV4 RMSNorm Residual Contract and RMSNorm Row Index Tests (CPU-safe)
         run: |
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
-            tests/ops/norm/test_rmsnorm_residual.py
+            tests/ops/norm/test_rmsnorm_residual.py \
+            tests/ops/norm/test_rmsnorm_large.py
+
+      - name: Run Exact Gradient Norm Tests (CPU-safe)
+        run: python -m pytest -q tests/ops/norm/test_reproducible_norm.py
 
       - name: Run DSV4 mHC Contract and Batch-Invariance Check Tests (CPU-safe)
         run: |
@@ -140,6 +144,12 @@ jobs:
         run: |
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
             tests/ops/moe/test_route_weight_grad.py
+
+      - name: Run Canonical Linear and Backward Tests (CPU-safe)
+        run: |
+          python -m pytest -q \
+            tests/ops/autograd/test_canonical_order.py \
+            tests/ops/gemm/test_canonical_linear.py
 
       - name: Run WS2 Attention Cross-Configuration Tests (CPU-safe)
         run: |
@@ -202,6 +212,11 @@ jobs:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
             tests/models/deepseek_v4/test_expert_training.py \
             tests/backends/rocm/test_expert_training_binding.py
+
+      - name: Run vLLM Compile Cache Profile Tests (CPU-safe)
+        run: |
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
+            tests/integrations/engines/rollout/vllm/test_vllm_compile_cache_factors.py
 
   docs:
     runs-on: ubuntu-latest
