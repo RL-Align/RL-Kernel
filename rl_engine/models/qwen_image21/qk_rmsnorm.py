@@ -88,7 +88,7 @@ class QKRMSNormMetadata:
             "requested_architecture": requested_architecture,
             "actual_architecture": actual_architecture,
             "requested_backend": requested_backend,
-            "actual_backend": self.backend_id if backend_available else None,
+            "actual_backend": (self.backend_id if backend_available and not fallback else None),
             "topology": "per_head_two_bf16_roundings",
             "compiled": False,
             "prefix_cache": False,
