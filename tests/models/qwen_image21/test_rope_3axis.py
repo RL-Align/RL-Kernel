@@ -3,6 +3,7 @@
 
 """Qwen-Image 2.1 RoPE: positions, CPU tables and rotated Q/K."""
 
+import pytest
 import torch
 
 from rl_engine.models.qwen_image21.rope_3axis import (
@@ -313,6 +314,40 @@ def test_prepared_table_readback_and_rope_readback():
     mismatched = rope_readback(x, backend="reference", requested_backend="cuda")
     assert mismatched["requested_backend"] == "cuda"
     assert mismatched["fallback"] is True
+
+
+def test_prepared_table_caches_per_device_copies():
+    table = prepare_rope_table([("text", 2), ("image", 2, 2)])
+    cos_meta, sin_meta = table.tensors_for_device("meta")
+    assert cos_meta.device.type == sin_meta.device.type == "meta"
+    cos_again, sin_again = table.tensors_for_device(torch.device("meta"))
+    assert cos_again is cos_meta and sin_again is sin_meta
+    assert table.cos.device.type == "cpu" and table.sin.device.type == "cpu"
+    assert table.trace()["architecture"] == "cpu"
+    assert table.trace()["fallback"] is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_cpu_prepared_table_rotates_cuda_input():
+    table = prepare_rope_table([("text", 2), ("image", 2, 2)])
+    assert table.cos.device.type == "cpu"
+    x = torch.randn(
+        2,
+        table.cos.shape[0],
+        2,
+        HEAD_WIDTH,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=torch.Generator(device="cuda").manual_seed(17),
+    )
+    actual = rope_3axis(x, table, backend="reference")
+    cos_cuda, sin_cuda = table.tensors_for_device(x.device)
+    assert cos_cuda.device == sin_cuda.device == x.device
+    expected = apply_rope(x, cos_cuda, sin_cuda, backend="reference")
+    assert_bits(actual, expected)
+    assert table.cos.device.type == "cpu"
+    assert table.trace()["architecture"] == "cpu"
+    assert table.trace()["fallback"] is False
 
 
 def test_apply_rope_validates_x_and_table_alignment():

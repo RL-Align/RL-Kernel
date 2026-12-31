@@ -14,7 +14,7 @@ for odd sizes), and the text after an image block continues after
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -180,6 +180,21 @@ class Rope3AxisTable:
     sin: torch.Tensor
     positions: torch.Tensor
     requested_architecture: str = "cpu"
+    _device_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict, repr=False, compare=False, hash=False
+    )
+
+    def tensors_for_device(self, device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return cached cos/sin tensors on ``device`` without changing the CPU source."""
+        target = torch.device(device)
+        if self.cos.device == target and self.sin.device == target:
+            return self.cos, self.sin
+        key = str(target)
+        cached = self._device_cache.get(key)
+        if cached is None:
+            cached = (self.cos.to(target), self.sin.to(target))
+            self._device_cache[key] = cached
+        return cached
 
     def trace(self) -> dict:
         return rope_table_readback(
@@ -320,7 +335,7 @@ def apply_rope(
     if isinstance(cos, Rope3AxisTable):
         if sin is not None:
             raise TypeError("apply_rope takes either a Rope3AxisTable or cos/sin, not both")
-        cos_tensor, sin_tensor = cos.cos, cos.sin
+        cos_tensor, sin_tensor = cos.tensors_for_device(x.device)
     else:
         if sin is None:
             raise TypeError("apply_rope requires sin when cos is a tensor")

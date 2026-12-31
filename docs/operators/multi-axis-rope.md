@@ -19,6 +19,9 @@ y = rope_3axis(x, table, backend="reference")
 
 `prepare_rope_table` builds one recorded/fixed `rope_table`; reuse the returned
 `Rope3AxisTable` across Q, K, and layers instead of rebuilding it on every call.
+`apply_rope`/`rope_3axis` lazily move and cache the table tensors on `x.device` while
+keeping the source table on CPU, so a CPU-built `rope_table` can drive CUDA rotation
+without changing its row-03 readback.
 `rope_table_readback(positions, cos, sin)` and `table.trace()` expose the
 `rope_table` metadata (`architecture="cpu"`, FP32, logical width `(128,)`, storage
 shape `(S, 64)`), while `rope_readback(x, ...)` exposes the `rope` operation metadata
