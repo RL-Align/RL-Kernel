@@ -32,6 +32,7 @@ def make_operator_inputs(
         "pack": _make_pack_inputs,
         "matmul": _make_matmul_inputs,
         "det_gemm": _make_det_gemm_inputs,
+        "token_linear": _make_token_linear_inputs,
         "attention": _make_attention_inputs,
         "prefix_shared_attention": _make_prefix_shared_attention_inputs,
         "cp_attention": _make_cp_attention_inputs,
@@ -41,6 +42,7 @@ def make_operator_inputs(
         "rope": _make_rope_inputs,
         "silu": _make_silu_inputs,
         "swiglu": _make_swiglu_inputs,
+        "swiglu_two_roundings": _make_swiglu_inputs,
         "final_logit_softcap": _make_final_logit_softcap_inputs,
         "embedding": _make_embedding_inputs,
         "lm_head": _make_lm_head_inputs,
@@ -67,6 +69,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "pack": f"{batch}x{seq}x{_normalized_dim(args)}",
         "matmul": f"{batch}x{seq}x{_matmul_k(args)}x{_matmul_n(args)}",
         "det_gemm": f"{batch}x{seq}x{_matmul_k(args)}x{_matmul_n(args)}",
+        "token_linear": f"{batch}x{seq}x{_matmul_k(args)}x{_matmul_n(args)}",
         "attention": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
         "prefix_shared_attention": f"{batch}x{_arg_int(args, 'n_heads', DEFAULT_N_HEADS)}"
         f"x{seq}x{DEFAULT_HEAD_DIM}",
@@ -77,6 +80,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "rope": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
         "silu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "swiglu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
+        "swiglu_two_roundings": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "final_logit_softcap": f"{batch}x{seq}x{vocab}",
         "embedding": f"{batch}x{seq}x{vocab}x{_normalized_dim(args)}",
         "lm_head": f"{batch}x{seq}x{_normalized_dim(args)}x{vocab}",
@@ -153,6 +157,18 @@ def _make_det_gemm_inputs(
     return {
         "a": _floating_tensor((m_dim, k_dim), args, dtype, device, offset=0),
         "b": _floating_tensor((k_dim, n_dim), args, dtype, device, offset=1),
+    }
+
+
+def _make_token_linear_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    batch, seq = _batch_seq(args)
+    k, n = _matmul_k(args), _matmul_n(args)
+    return {
+        "x": _floating_tensor((batch, seq, k), args, dtype, device, offset=0),
+        "weight": _floating_tensor((n, k), args, dtype, device, offset=1) * (k**-0.5),
+        "bias": _floating_tensor((n,), args, dtype, device, offset=2),
     }
 
 

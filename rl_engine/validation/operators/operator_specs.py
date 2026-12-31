@@ -180,6 +180,17 @@ OP_SPECS = {
         },
         grad_input_names=("hidden", "weight"),
     ),
+    "token_linear": OperatorSpec(
+        name="token_linear",
+        op_class="reduction",
+        gold_path="rl_engine.reference.gemm.token_linear.TokenLinearReference",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.gemm.token_linear.TokenLinearReference",
+            "cuda": "rl_engine.backends.cuda.gemm.token_linear.TokenLinearOp",
+        },
+        grad_input_names=("x", "weight", "bias"),
+    ),
     "det_gemm": OperatorSpec(
         name="det_gemm",
         op_class="reduction",
@@ -233,6 +244,19 @@ OP_SPECS = {
             "triton": "rl_engine.kernels.ops.triton.activation.swiglu.TritonSwiGLUOp",
             "cuda": "rl_engine.kernels.ops.cuda.activation.swiglu.SwiGLUCudaOp",
             "ascend": "rl_engine.kernels.ops.ascend.activation.swiglu.SwiGLUAscendOp",
+        },
+        grad_input_names=("gate", "up"),
+    ),
+    "swiglu_two_roundings": OperatorSpec(
+        name="swiglu_two_roundings",
+        op_class="elementwise",
+        gold_path="rl_engine.reference.activation.swiglu_two_roundings.SwiGLUTwoRoundingsReference",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": (
+                "rl_engine.reference.activation.swiglu_two_roundings.SwiGLUTwoRoundingsReference"
+            ),
+            "cuda": "rl_engine.backends.cuda.activation.swiglu_two_roundings.SwiGLUTwoRoundingsOp",
         },
         grad_input_names=("gate", "up"),
     ),
