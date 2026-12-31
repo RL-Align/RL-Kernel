@@ -281,6 +281,7 @@ torch::Tensor swiglu_packed_forward_cuda(torch::Tensor gate_up);
 std::vector<torch::Tensor> swiglu_packed_backward_cuda(
     torch::Tensor dy,
     torch::Tensor gate_up);
+torch::Tensor swiglu_packed_backward_concat_cuda(torch::Tensor dy, torch::Tensor gate_up);
 
 // RMSNorm Declarations & Wrappers
 
@@ -786,6 +787,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Batch-invariant SwiGLU forward for [rows, 2 * intermediate]");
     m.def("swiglu_packed_backward", &swiglu_packed_backward,
           "Batch-invariant SwiGLU backward for [rows, 2 * intermediate]");
+    m.def("swiglu_packed_backward_concat", &swiglu_packed_backward_concat_cuda,
+          "Write both SwiGLU gradients directly to a single packed tensor");
 
     // Deterministic standard-softmax attention (issue #147)
     m.def(

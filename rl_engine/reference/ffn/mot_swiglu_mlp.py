@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from rl_engine.contracts.operators.mot_routes import MotRoutes
 from rl_engine.contracts.operators.mot_swiglu_mlp import validate_mot_swiglu_mlp_inputs
 
 
@@ -34,8 +35,10 @@ def mot_swiglu_mlp_fp64(
     und_down_weight: Tensor,
     gen_gate_up_weight: Tensor,
     gen_down_weight: Tensor,
-    und_indices: Tensor,
-    gen_indices: Tensor,
+    und_indices: Tensor | None = None,
+    gen_indices: Tensor | None = None,
+    *,
+    routes: MotRoutes | None = None,
 ) -> Tensor:
     """Evaluate the ideal MLP in FP64 and let PyTorch differentiate its formula.
 
@@ -50,6 +53,7 @@ def mot_swiglu_mlp_fp64(
         gen_down_weight,
         und_indices,
         gen_indices,
+        routes=routes,
         allowed_dtypes=(torch.bfloat16, torch.float32, torch.float64),
     )
     return _routed_mlp(
@@ -69,8 +73,10 @@ def native_mot_swiglu_mlp(
     und_down_weight: Tensor,
     gen_gate_up_weight: Tensor,
     gen_down_weight: Tensor,
-    und_indices: Tensor,
-    gen_indices: Tensor,
+    und_indices: Tensor | None = None,
+    gen_indices: Tensor | None = None,
+    *,
+    routes: MotRoutes | None = None,
 ) -> Tensor:
     """Benchmark baseline using eager BF16 linear, SiLU and multiplication."""
     und_indices, gen_indices = validate_mot_swiglu_mlp_inputs(
@@ -81,6 +87,7 @@ def native_mot_swiglu_mlp(
         gen_down_weight,
         und_indices,
         gen_indices,
+        routes=routes,
     )
     return _routed_mlp(
         x,

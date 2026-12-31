@@ -23,7 +23,7 @@ from rl_engine.contracts.operators.mot_swiglu_mlp import (
     BAGEL_INTERMEDIATE_SIZE,
     validate_mot_swiglu_mlp_inputs,
 )
-from rl_engine.ops.ffn import mot_swiglu_mlp
+from rl_engine.ops.ffn import MotRoutes, mot_swiglu_mlp
 from rl_engine.reference.ffn import mot_swiglu_mlp_fp64
 from rl_engine.runtime.registry import KernelRegistry
 from rl_engine.validation.operators.operator_specs import make_candidate, make_operator_case
@@ -92,6 +92,44 @@ def test_contract_normalizes_unsorted_mixed_indices(small_operands):
     assert gen64.tolist() == [1]
 
 
+def test_prevalidated_routes_snapshot_and_reuse(small_operands, monkeypatch):
+    with torch.inference_mode():
+        und = torch.tensor([2, 0], dtype=torch.int32)
+        gen = torch.tensor([1])
+        routes = MotRoutes(und, gen)
+        expected = mot_swiglu_mlp_fp64(*small_operands, und, gen)
+        und.zero_()
+        gen.zero_()
+
+    def unexpected_validation(*args, **kwargs):
+        pytest.fail("reusing routes must not repeat partition validation")
+
+    monkeypatch.setattr(
+        "rl_engine.contracts.operators.mot_routes._validate_partition", unexpected_validation
+    )
+    for _ in range(2):
+        actual = mot_swiglu_mlp_fp64(*small_operands, routes=routes)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    rows, _ = routes.indices_for(small_operands[0])
+    rows.zero_()
+    with pytest.raises(ValueError, match="modified in place"):
+        mot_swiglu_mlp_fp64(*small_operands, routes=routes)
+
+
+def test_prevalidated_routes_reject_invalid_or_ambiguous_inputs(small_operands):
+    und, gen = torch.tensor([0]), torch.tensor([2, 1])
+    with pytest.raises(ValueError, match="disjoint partition"):
+        MotRoutes(und, torch.tensor([0, 2]))
+    routes = MotRoutes(und, gen)
+    with pytest.raises(ValueError, match="either"):
+        validate_mot_swiglu_mlp_inputs(*small_operands, und, gen, routes=routes)
+    with pytest.raises(ValueError, match="both"):
+        validate_mot_swiglu_mlp_inputs(*small_operands, und)
+    for x in (small_operands[0][:2], small_operands[0].to("meta")):
+        with pytest.raises(ValueError, match="device and token count"):
+            routes.indices_for(x)
+
+
 @pytest.mark.parametrize("arg", range(5))
 def test_contract_rejects_bad_operand_rank_and_dtype(small_operands, arg):
     operands = list(small_operands)
@@ -154,7 +192,10 @@ def test_public_cuda_operator_and_registry_reject_cpu(small_operands):
 
 
 def test_split_k_guard_refuses_to_run_if_permission_stays_enabled(monkeypatch):
+    from contextlib import nullcontext
+
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
     mlp = importlib.import_module("rl_engine.backends.cuda.ffn.mot_swiglu_mlp")
     monkeypatch.setattr(mlp.gemm, "DetGemmOp", object)
     monkeypatch.setattr(
@@ -163,7 +204,7 @@ def test_split_k_guard_refuses_to_run_if_permission_stays_enabled(monkeypatch):
         SimpleNamespace(allow_bf16_reduced_precision_reduction_split_k=True),
     )
     with pytest.raises(RuntimeError, match="requires BF16 Split-K disabled"):
-        mlp._prepare_gemm("cublaslt_nosplitk")
+        mlp._prepare_gemm("cublaslt_nosplitk", torch.device("cuda:0"))
 
 
 def test_fp64_reference_forward_and_vjp():
@@ -250,6 +291,41 @@ def test_swiglu_single_cast_operation_order_and_double_rounding():
     op = KernelRegistry().get_op("mot_swiglu_mlp", x.device)
     assert isinstance(op, MotSwiGLUMLPCudaOp)
     _assert_same_bits(op(x, gate_up, down, gate_up, down, und, gen), expected)
+
+
+@pytest.mark.cuda_only
+@CUDA_BF16
+def test_prevalidated_routes_preserve_output_and_all_gradients(small_operands):
+    operands = tuple(t.cuda().requires_grad_() for t in small_operands)
+    und = torch.tensor([2, 0], dtype=torch.int32, device="cuda")
+    gen = torch.tensor([1], device="cuda")
+    routes = MotRoutes(und, gen)
+    expected = mot_swiglu_mlp(*operands, und, gen)
+    dy = torch.ones_like(expected)
+    expected_grads = torch.autograd.grad(expected, operands, dy)
+    for _ in range(2):
+        y = mot_swiglu_mlp(*operands, routes=routes)
+        _assert_same_bits(y, expected)
+        for actual, ref in zip(torch.autograd.grad(y, operands, dy), expected_grads, strict=True):
+            _assert_same_bits(actual, ref)
+
+
+@pytest.mark.cuda_only
+@HOPPER
+@pytest.mark.parametrize("rows,width", [(0, 7), (5, 257)])
+def test_packed_backward_matches_separate_outputs_bitwise(rows, width):
+    if mot_swiglu_mlp_backend() == "triton":
+        pytest.skip("comparison requires the compiled CUDA extension")
+    mlp = importlib.import_module("rl_engine.backends.cuda.ffn.mot_swiglu_mlp")
+    rng = torch.Generator(device="cuda").manual_seed(943)
+    gate_up = _sample((rows, width * 2), rng)
+    dy = _sample((rows, width), rng)
+    expected = torch.cat(_C.swiglu_packed_backward(dy, gate_up), dim=1)
+    actual = mlp._swiglu_packed_backward(dy, gate_up, mot_swiglu_mlp_backend())
+    assert actual.is_contiguous()
+    _assert_same_bits(actual, expected)
+    if mlp._TRITON_AVAILABLE:
+        _assert_same_bits(mlp._swiglu_packed_backward(dy, gate_up, "triton"), expected)
 
 
 @pytest.fixture(scope="module")
@@ -416,7 +492,7 @@ def test_empty_experts_and_noncontiguous_operands(t_und, t_gen):
         "det_gemm_fwd_rhs_transposed",
         "det_gemm_db_transposed",
         "swiglu_packed_forward",
-        "swiglu_packed_backward",
+        "swiglu_packed_backward_concat",
     ],
 )
 def test_missing_extension_symbol_fails_closed(small_operands, monkeypatch, symbol):
@@ -463,6 +539,7 @@ def test_non_sm90_rejects_hopper_backends(small_operands, monkeypatch, requested
 @CUDA_BF16
 def test_explicit_triton_backend_and_shared_env_isolation(small_operands, monkeypatch):
     from rl_engine.backends.cuda.gemm.det_gemm import det_gemm_backend
+    from rl_engine.ops.autograd.backward_runtime import snapshot_backward_runtime
 
     monkeypatch.delenv("RL_KERNEL_BAGEL_GEMM_BACKEND", raising=False)
     monkeypatch.setenv("RL_KERNEL_DET_GEMM_BACKEND", "triton")
@@ -479,6 +556,10 @@ def test_explicit_triton_backend_and_shared_env_isolation(small_operands, monkey
     y = mot_swiglu_mlp(*operands, und, gen)
     dy = (torch.ones_like(y).float() / y.shape[0]).to(BF16)
     grads = torch.autograd.grad(y, operands, dy)
+    snap = snapshot_backward_runtime()["mot_swiglu_mlp"]
+    assert snap["family"] == "triton"
+    assert snap["impl"] == "triton_mot_swiglu_mlp"
+    assert "triton.swiglu_packed_backward" in snap["kernel_ids"]
     ref_ops = tuple(t.detach().double().requires_grad_() for t in operands)
     y_ref = mot_swiglu_mlp_fp64(*ref_ops, und, gen)
     ref_grads = torch.autograd.grad(y_ref, ref_ops, dy.double())
@@ -503,6 +584,9 @@ def test_down_only_backward_telemetry_omits_unexecuted_swiglu(small_operands):
     torch.autograd.grad(y, (operands[2],), torch.ones_like(y))
     snap = snapshot_backward_runtime()["mot_swiglu_mlp"]
     assert "swiglu" not in snap["kernel_id"]
+    family = "triton" if mot_swiglu_mlp_backend() == "triton" else "cuda"
+    assert snap["family"] == family
+    assert snap["impl"] == f"{family}_mot_swiglu_mlp"
 
 
 @pytest.mark.cuda_only

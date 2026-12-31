@@ -17,6 +17,7 @@ except ImportError:
 
 from rl_engine.backends.cuda.gemm import bagel_strict_gemm as gemm
 from rl_engine.backends.extension import _C
+from rl_engine.contracts.operators.mot_routes import MotRoutes
 from rl_engine.contracts.operators.mot_swiglu_mlp import validate_mot_swiglu_mlp_inputs
 from rl_engine.ops.autograd.backward_runtime import record_backward
 
@@ -53,8 +54,7 @@ if _TRITON_AVAILABLE:
     def _swiglu_packed_bwd_triton_kernel(
         dy_ptr,
         gate_up_ptr,
-        d_gate_ptr,
-        d_up_ptr,
+        d_gate_up_ptr,
         n_elements,
         width,
         BLOCK: tl.constexpr,
@@ -75,15 +75,17 @@ if _TRITON_AVAILABLE:
         silu_grad = s * tl.fma(g, 1.0 - s, 1.0)
         d_up = dy * silu_g
         d_gate = (dy * u) * silu_grad
-        tl.store(d_gate_ptr + offs, d_gate.to(tl.bfloat16), mask=mask)
-        tl.store(d_up_ptr + offs, d_up.to(tl.bfloat16), mask=mask)
+        tl.store(d_gate_up_ptr + gate_idx, d_gate.to(tl.bfloat16), mask=mask)
+        tl.store(d_gate_up_ptr + gate_idx + width_i64, d_up.to(tl.bfloat16), mask=mask)
 
 
-def _prepare_gemm(backend: str) -> None:
+def _prepare_gemm(backend: str, device: torch.device) -> None:
     if backend == "triton" and not _TRITON_AVAILABLE:
         raise RuntimeError("mot_swiglu_mlp triton backend requires triton with CUDA libdevice")
     gemm.configure_strict_backend(
-        backend, required_symbols=("swiglu_packed_forward", "swiglu_packed_backward")
+        backend,
+        device=device,
+        required_symbols=("swiglu_packed_forward", "swiglu_packed_backward_concat"),
     )
 
 
@@ -102,23 +104,20 @@ def _swiglu_packed_forward(gate_up: Tensor, backend: str) -> Tensor:
     return _C.swiglu_packed_forward(gate_up)
 
 
-def _swiglu_packed_backward(d_act: Tensor, gate_up: Tensor, backend: str) -> tuple[Tensor, Tensor]:
+def _swiglu_packed_backward(d_act: Tensor, gate_up: Tensor, backend: str) -> Tensor:
     if backend == "triton":
         d_act_c = d_act.contiguous()
         gate_up_c = gate_up.contiguous()
-        rows, two_width = gate_up_c.shape
-        width = two_width // 2
-        d_gate = d_act_c.new_empty((rows, width))
-        d_up = d_act_c.new_empty((rows, width))
-        n = d_gate.numel()
+        d_gate_up = torch.empty_like(gate_up_c)
+        n = d_act_c.numel()
         if n == 0:
-            return d_gate, d_up
+            return d_gate_up
         grid = (triton.cdiv(n, _TRITON_ACT_BLOCK),)
         _swiglu_packed_bwd_triton_kernel[grid](
-            d_act_c, gate_up_c, d_gate, d_up, n, width, BLOCK=_TRITON_ACT_BLOCK
+            d_act_c, gate_up_c, d_gate_up, n, d_act_c.shape[1], BLOCK=_TRITON_ACT_BLOCK
         )
-        return d_gate, d_up
-    return _C.swiglu_packed_backward(d_act, gate_up)
+        return d_gate_up
+    return _C.swiglu_packed_backward_concat(d_act, gate_up)
 
 
 class _MotSwiGLUMLPFunction(torch.autograd.Function):
@@ -137,7 +136,7 @@ class _MotSwiGLUMLPFunction(torch.autograd.Function):
         saved = []
         with torch.cuda.device(x.device), torch.autocast("cuda", enabled=False):
             ctx.gemm_backend = mot_swiglu_mlp_backend(x.device)
-            _prepare_gemm(ctx.gemm_backend)
+            _prepare_gemm(ctx.gemm_backend, x.device)
             for indices, gate_up_weight, down_weight in (
                 (und_indices, und_gate_up_weight, und_down_weight),
                 (gen_indices, gen_gate_up_weight, gen_down_weight),
@@ -189,7 +188,7 @@ class _MotSwiGLUMLPFunction(torch.autograd.Function):
                 raise RuntimeError(
                     "mot_swiglu_mlp requires the same GEMM backend in forward and backward"
                 )
-            _prepare_gemm(backend)
+            _prepare_gemm(backend, grad_y.device)
             gemm_ran = False
             swiglu_ran = False
             for expert, need_gate_up, need_down in (
@@ -207,8 +206,7 @@ class _MotSwiGLUMLPFunction(torch.autograd.Function):
                         gemm_ran = True
                         swiglu_ran = True
                         d_act = gemm.input_gradient(grad_expert, down_weight, backend)
-                        d_gate, d_up = _swiglu_packed_backward(d_act, gate_up, backend)
-                        d_gate_up = torch.cat((d_gate, d_up), dim=-1).contiguous()
+                        d_gate_up = _swiglu_packed_backward(d_act, gate_up, backend)
                         if need_x:
                             dx.index_copy_(
                                 0,
@@ -230,14 +228,15 @@ class _MotSwiGLUMLPFunction(torch.autograd.Function):
                 parts.append(
                     "triton.swiglu_packed_backward"
                     if backend == "triton"
-                    else "rl_engine._C.swiglu_packed_backward"
+                    else "rl_engine._C.swiglu_packed_backward_concat"
                 )
             if parts:
+                family = "triton" if backend == "triton" else "cuda"
                 record_backward(
                     "mot_swiglu_mlp",
                     kernel_id="+".join(parts),
-                    impl="cuda_mot_swiglu_mlp",
-                    family="cuda",
+                    impl=f"{family}_mot_swiglu_mlp",
+                    family=family,
                 )
         return dx, *weight_grads, None, None
 
@@ -248,10 +247,12 @@ def mot_swiglu_mlp(
     und_down_weight: Tensor,
     gen_gate_up_weight: Tensor,
     gen_down_weight: Tensor,
-    und_indices: Tensor,
-    gen_indices: Tensor,
+    und_indices: Tensor | None = None,
+    gen_indices: Tensor | None = None,
+    *,
+    routes: MotRoutes | None = None,
 ) -> Tensor:
-    """Apply two BF16 expert MLPs and restore the original token order."""
+    """Apply two BF16 experts using raw indices or a prevalidated pack of routes."""
     if not x.is_cuda or torch.version.hip is not None:
         raise ValueError("mot_swiglu_mlp requires an NVIDIA CUDA tensor")
     if torch.cuda.get_device_capability(x.device)[0] < 8:
@@ -264,6 +265,7 @@ def mot_swiglu_mlp(
         gen_down_weight,
         und_indices,
         gen_indices,
+        routes=routes,
     )
     return _MotSwiGLUMLPFunction.apply(
         x,

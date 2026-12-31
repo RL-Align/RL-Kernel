@@ -12,7 +12,7 @@ from torch import Tensor
 
 from rl_engine.backends.cuda.ffn.mot_swiglu_mlp import mot_swiglu_mlp_backend
 from rl_engine.contracts.operators.mot_swiglu_mlp import BAGEL_HIDDEN_SIZE, BAGEL_INTERMEDIATE_SIZE
-from rl_engine.ops.ffn import mot_swiglu_mlp
+from rl_engine.ops.ffn import MotRoutes, mot_swiglu_mlp
 from rl_engine.reference.ffn import native_mot_swiglu_mlp
 
 WORKLOADS = (
@@ -64,14 +64,15 @@ def _benchmark(
         g = torch.randn(x.shape, device=rng.device, dtype=torch.float32, generator=rng)
         dy = (g.float() / tokens).to(torch.bfloat16)
         del g
-        operands = (x, *weights, und, gen)
+        routes = MotRoutes(und, gen)
+        operands = (x, *weights)
 
         @torch.no_grad()
-        def forward(operands=operands) -> None:
-            op(*operands)
+        def forward(operands=operands, routes=routes) -> None:
+            op(*operands, routes=routes)
 
-        def train(operands=operands, dy=dy) -> None:
-            y = op(*operands)
+        def train(operands=operands, routes=routes, dy=dy) -> None:
+            y = op(*operands, routes=routes)
             torch.autograd.grad(y, (operands[0], *weights[2:]), dy)
 
         for phase, step in (("forward", forward), ("forward+backward", train)):
@@ -111,14 +112,19 @@ def main() -> None:
         f"# {torch.cuda.get_device_name()} torch={torch.__version__} H={hidden} I={intermediate} "
         f"seed={args.seed} warmup={args.warmup} repeats={args.repeats}"
     )
-    print("# Eager synchronized wall time, incremental peak allocator bytes, frozen und")
+    print("# Eager synchronized wall time, incremental peak MiB, frozen und, prevalidated routes")
     print("implementation,workload,T_und,T_gen,phase,median_ms,peak_MiB")
     # Finish every native measurement before strict cuBLASLt can change process-wide settings.
     if args.implementation in ("both", "native"):
         _benchmark("native", native_mot_swiglu_mlp, weights, args.warmup, args.repeats, args.seed)
     if args.implementation in ("both", "strict"):
         _benchmark(
-            mot_swiglu_mlp_backend(), mot_swiglu_mlp, weights, args.warmup, args.repeats, args.seed
+            label=mot_swiglu_mlp_backend(rng.device),
+            op=mot_swiglu_mlp,
+            weights=weights,
+            warmup=args.warmup,
+            repeats=args.repeats,
+            seed=args.seed,
         )
 
 

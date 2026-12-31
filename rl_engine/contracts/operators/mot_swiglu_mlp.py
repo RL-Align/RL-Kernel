@@ -5,6 +5,8 @@
 import torch
 from torch import Tensor
 
+from rl_engine.contracts.operators.mot_routes import MotRoutes, resolve_mot_routes
+
 BAGEL_HIDDEN_SIZE = 3584
 BAGEL_INTERMEDIATE_SIZE = 18944
 
@@ -15,9 +17,10 @@ def validate_mot_swiglu_mlp_inputs(
     und_down_weight: Tensor,
     gen_gate_up_weight: Tensor,
     gen_down_weight: Tensor,
-    und_indices: Tensor,
-    gen_indices: Tensor,
+    und_indices: Tensor | None = None,
+    gen_indices: Tensor | None = None,
     *,
+    routes: MotRoutes | None = None,
     allowed_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16,),
 ) -> tuple[Tensor, Tensor]:
     """Validate operands and return the complete partition as int64 indices."""
@@ -41,7 +44,7 @@ def validate_mot_swiglu_mlp_inputs(
         if tensor.device != x.device:
             raise ValueError(f"{name} must be on {x.device}")
 
-    tokens, hidden = x.shape
+    hidden = x.shape[1]
     packed_width, gate_up_hidden = und_gate_up_weight.shape
     intermediate = packed_width // 2
     if hidden == 0 or intermediate == 0 or packed_width % 2:
@@ -53,17 +56,4 @@ def validate_mot_swiglu_mlp_inputs(
     if gate_up_hidden != hidden or und_down_weight.shape != (hidden, intermediate):
         raise ValueError("gate/up and down weights must have shapes [2I, H] and [H, I]")
 
-    for name, indices in (("und_indices", und_indices), ("gen_indices", gen_indices)):
-        if indices.ndim != 1:
-            raise ValueError(f"{name} must be 1-D")
-        if indices.dtype not in (torch.int32, torch.int64):
-            raise TypeError(f"{name} must have dtype torch.int32 or torch.int64")
-        if indices.device != x.device:
-            raise ValueError(f"{name} must be on {x.device}")
-
-    if und_indices.numel() + gen_indices.numel() != tokens:
-        raise ValueError("und_indices and gen_indices must cover every token")
-    sorted_indices = torch.cat((und_indices, gen_indices)).sort().values
-    if not (sorted_indices == torch.arange(tokens, device=x.device)).all().item():
-        raise ValueError("routing indices must be a disjoint partition of [0, T)")
-    return und_indices.to(torch.int64), gen_indices.to(torch.int64)
+    return resolve_mot_routes(x, und_indices, gen_indices, routes)
