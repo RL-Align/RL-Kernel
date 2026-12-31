@@ -11,7 +11,10 @@ small numerics. SGLang itself is not a CI dependency; the GPU evidence on SGLang
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -929,6 +932,66 @@ class _Runner:
 
     def sample(self, logits_output, forward_batch):
         return torch.tensor([1, 2])
+
+
+def _load_plugin(monkeypatch, env):
+    """Load the plugin as SGLang's ``load_plugins()`` does: an entry point that raises is logged
+    and dropped, and the engine goes on. Returns the hooks the plugin registered."""
+
+    for name in (*plugin.SETTINGS_ENV, *env):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    hooks = []
+    registry = types.ModuleType("sglang.srt.plugins.hook_registry")
+    registry.HookType = SimpleNamespace(AFTER="after")
+    registry.HookRegistry = SimpleNamespace(register=lambda *args: hooks.append(args))
+    monkeypatch.setitem(sys.modules, registry.__name__, registry)
+    with contextlib.suppress(Exception):
+        plugin.register_sglang_srt_plugin()
+    return hooks
+
+
+_BAD_SETTINGS = [
+    ({plugin.MODE_ENV: "partail"}, "mode must be one of"),
+    ({plugin.MODE_ENV: "partial", plugin.MODULES_ENV: "atention"}, "atention"),
+    ({plugin.MODE_ENV: "observe", plugin.MODULES_ENV: "attention"}, "observe binds no module"),
+    ({plugin.MODE_ENV: "partial", plugin.CAPTURE_ENV: "maybe"}, plugin.CAPTURE_ENV),
+    ({plugin.MODE_ENV: "strict", plugin.UNTESTED_ENV: "1"}, "refused in strict"),
+]
+
+
+@pytest.mark.parametrize(("env", "reason"), _BAD_SETTINGS)
+def test_settings_that_cannot_be_read_stop_the_worker(tmp_path, monkeypatch, env, reason):
+    """SGLang must not serve its own numerics because an adapter setting was misspelled."""
+
+    hooks = _load_plugin(monkeypatch, {**env, plugin.READBACK_ENV: str(tmp_path)})
+    assert [(target, kind) for target, _, kind in hooks] == [(plugin.TARGET, "after")]
+    model = _model()
+    worker = SimpleNamespace(model_runner=_Runner(model))
+    with pytest.raises(RuntimeError, match=f"invalid RL_KERNEL_SGLANG_.*{reason}"):
+        hooks[0][1](None, worker)
+    assert "forward" not in model.__dict__
+    report = json.loads((tmp_path / "sglang" / "rank0.json").read_text())
+    assert reason in report["refused"]
+    assert report["mode"] == env[plugin.MODE_ENV]
+    assert report["settings"] == {**env, plugin.READBACK_ENV: str(tmp_path)}
+
+
+@pytest.mark.parametrize("readback", [None, "file"])
+def test_bad_settings_stop_the_worker_without_a_report(tmp_path, monkeypatch, readback):
+    env = {plugin.MODE_ENV: "partial", plugin.MODULES_ENV: "atention"}
+    if readback is not None:
+        (tmp_path / readback).write_text("not a directory")
+        env[plugin.READBACK_ENV] = str(tmp_path / readback)
+    hooks = _load_plugin(monkeypatch, env)
+    with pytest.raises(RuntimeError, match="atention"):
+        hooks[0][1](None, SimpleNamespace(model_runner=_Runner(_model())))
+
+
+def test_a_disabled_plugin_ignores_the_other_settings(monkeypatch):
+    env = {plugin.MODE_ENV: "off", plugin.MODULES_ENV: "atention"}
+    assert _load_plugin(monkeypatch, env) == []
 
 
 def test_plugin_installs_captures_and_writes_reports(tmp_path, monkeypatch):

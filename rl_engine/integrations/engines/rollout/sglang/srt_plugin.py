@@ -17,6 +17,9 @@ captured yet. There :func:`install_in_model_runner`
 * feeds the capture: the backbone's output (``model.model``) and every ``ModelRunner.sample``;
 * guards the model forward: after each one the readback must show every site ran once.
 
+Settings that cannot be read (a misspelled mode, module or flag) stop the worker there too, because
+SGLang only logs an entry point that raises.
+
 Configuration crosses process boundaries as environment variables
 (:meth:`SGLangRolloutConfig.to_environment`): the orchestrator that starts SGLang engines
 (RFC #642 Task 44, miles) sets them in the engine actor's environment. Per-rank reports go to
@@ -50,6 +53,7 @@ CAPTURE_ENV = "RL_KERNEL_SGLANG_CAPTURE_LOGPROBS"
 SHADOW_ENV = "RL_KERNEL_SGLANG_SHADOW"
 UNTESTED_ENV = "RL_KERNEL_SGLANG_ALLOW_UNTESTED"
 MODULES_ENV = "RL_KERNEL_SGLANG_MODULES"
+SETTINGS_ENV = (MODE_ENV, READBACK_ENV, CAPTURE_ENV, SHADOW_ENV, UNTESTED_ENV, MODULES_ENV)
 TARGET = "sglang.srt.managers.tp_worker.TpModelWorker.init_attention_backends"
 HANDLE = "rl_kernel_sglang_handle"
 _OFF = {"", "0", "off", "false", "no", "none"}
@@ -196,18 +200,55 @@ class SGLangRolloutConfig:
 
 
 def register_sglang_srt_plugin() -> None:
-    """``sglang.srt.plugins`` entry point; inactive unless :data:`MODE_ENV` names a mode."""
+    """``sglang.srt.plugins`` entry point; inactive unless :data:`MODE_ENV` names a mode.
 
-    config = SGLangRolloutConfig.from_environment()
-    if config is None:
+    SGLang's ``load_plugins()`` logs and drops whatever an entry point raises, and the engine then
+    serves its own numerics. Settings that cannot be read are therefore refused by the hook, where
+    an error stops the worker.
+    """
+
+    config, invalid = None, None
+    try:
+        config = SGLangRolloutConfig.from_environment()
+    except ValueError as error:
+        invalid = error
+        logger.error("Qwen3.6 SGLang rollout: the engine will refuse to start: %s", error)
+    if config is None and invalid is None:
         return
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     def after_init_attention_backends(result, worker, *args, **kwargs):
+        if invalid is not None:
+            _refuse_settings(worker.model_runner, invalid)
         install_in_model_runner(worker.model_runner, config)
         return result
 
     HookRegistry.register(TARGET, after_init_attention_backends, HookType.AFTER)
+
+
+def _refuse_settings(model_runner: Any, error: ValueError) -> None:
+    """Stop the worker for settings that cannot be read; the rank report gives the reason."""
+
+    settings = {name: os.environ[name] for name in SETTINGS_ENV if name in os.environ}
+    message = f"Qwen3.6 SGLang rollout: invalid RL_KERNEL_SGLANG_* settings: {error}"
+    directory = settings.get(READBACK_ENV, "").strip()
+    if directory:
+        report = {
+            "contract": adapter.CONTRACT,
+            "mode": settings.get(MODE_ENV),
+            "tp": _tp_size(model_runner),
+            "refused": message,
+            "settings": settings,
+            "sglang": adapter.sglang_identity(),
+            "engine_config": _engine_config(model_runner),
+        }
+        path = Path(directory) / "sglang" / f"rank{_rank()}.json"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(report, indent=2) + "\n")
+        except OSError as failed:
+            logger.warning("Qwen3.6 SGLang rollout: refusal not written: %s", failed)
+    raise RuntimeError(message) from error
 
 
 def _rank() -> int:

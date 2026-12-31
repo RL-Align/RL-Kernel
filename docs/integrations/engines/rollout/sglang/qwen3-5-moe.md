@@ -188,6 +188,10 @@ worker.
 The adapter refuses all of the following before any forward changes. In the plugin, a refusal
 stops the TP worker and writes the reason to its report.
 
+- **Settings that cannot be read:** a misspelled mode, module or flag in the `RL_KERNEL_SGLANG_*`
+  variables. SGLang only logs a plugin entry point that raises and then serves its own numerics,
+  so the plugin keeps the error and raises it in the worker. The report lists the values under
+  `settings`.
 - **SGLang source digest not in `TESTED_SGLANG_SOURCES`.** This applies in every mode. In
   `observe`/`partial`, `allow_untested` overrides it and the override is recorded; `strict` never
   accepts the override. The miles recipe pins no SGLang commit (its image takes the
@@ -230,6 +234,12 @@ Each rank writes `<readback dir>/sglang/rank<r>.json` with the following fields:
 - `target_logprob`, and `capture_error` when an observed run's capture stopped.
 
 The captured rows go to `rank<r>-target-logprobs.jsonl`.
+
+A missing `rank<r>.json` means that the adapter is not installed on that rank. This happens when
+SGLang cannot find or import the entry point, or cannot find the method it hooks: SGLang logs the
+error and serves its own numerics, and no code of the adapter runs to stop it. Whoever sets
+`RL_KERNEL_SGLANG_ROLLOUT` and a readback directory must therefore check for one report per rank,
+as the evidence tool does.
 
 ## Interface with Task 44 (miles orchestrator)
 
