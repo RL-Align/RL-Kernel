@@ -105,35 +105,36 @@ def test_token_count():
     assert all_bits_equal(actual, [y[:, :50], gate, dx[:, :50], dmodulation])
 
 
-def test_stored_scale():
+def test_stored_factors():
     """The other form: reference, one rounding, batch size, token count and memory layout."""
     generator = torch.Generator("cuda").manual_seed(1)
     x, dy = torch.randn(2, 4, 968, 2048, generator=generator, device="cuda")
     x[0] *= 2**-10
-    dy /= 32  # The scale gradient adds 3,872 tokens.
-    stored = 0.3 * torch.randn(2048, generator=generator, device="cuda")
+    dy /= 32  # The gradients of scale and shift add 3,872 tokens.
+    stored = 0.3 * torch.randn(2, 2048, generator=generator, device="cuda")
 
-    def run_stored(function, x, dy, scale=stored):
-        scale = scale.detach().requires_grad_()
-        y = function(x, scale)
-        return [y.detach(), *torch.autograd.grad(y, scale, dy)]
+    def run_stored(function, x, dy, stored=stored):
+        factors = [factor.detach().requires_grad_() for factor in stored]
+        y = function(x, *factors)
+        return [y.detach(), *torch.autograd.grad(y, factors, dy)]
 
     x = x.bfloat16()
     expected = run_stored(rms_norm, x.float(), dy)
     exact = run_stored(reference, x.double(), dy.double(), stored.double())
-    assert exact[1].dtype == torch.float64
+    assert exact[1].dtype == exact[2].dtype == torch.float64
     assert all(e <= 1 for e in errors(expected, exact))
-    assert errors([rms_norm(x.float(), stored - 1)], exact[:1])[0] > 1  # without the one
-    assert bits_equal(rms_norm(x, stored), expected[0].bfloat16())
+    unscaled = rms_norm(x.float(), stored[0] - 1, stored[1])
+    assert errors([unscaled], exact[:1])[0] > 1
+    assert bits_equal(rms_norm(x, *stored), expected[0].bfloat16())
     assert all_bits_equal(run_stored(rms_norm, *map(reversed_strides, (x.float(), dy))), expected)
     parts = [run_stored(rms_norm, *part) for part in zip(x.float().split(1), dy.split(1))]
-    outputs, gradients = zip(*parts)
-    total = _pair_sum(torch.stack(gradients, dim=-1))[:, 0]
-    assert all_bits_equal([torch.cat(outputs), total], expected)
+    outputs, *gradients = zip(*parts)
+    totals = [_pair_sum(torch.stack(samples, dim=-1))[:, 0] for samples in gradients]
+    assert all_bits_equal([torch.cat(outputs), *totals], expected)
     actual = run_stored(rms_norm, x[:, :557].float(), dy[:, :557])
     dy[:, 557:] = 0
     masked = run_stored(rms_norm, x.float(), dy)
-    assert all_bits_equal(actual, [masked[0][:, :557], masked[1]])
+    assert all_bits_equal(actual, [masked[0][:, :557], *masked[1:]])
 
 
 def test_rlinf(monkeypatch):
