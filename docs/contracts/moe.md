@@ -142,3 +142,36 @@ Run the foundation tests without accelerator hardware:
 ```shell
 python -m pytest tests/contracts/operators/test_moe_contract.py tests/reference/test_moe_numerical_reference.py -q
 ```
+
+## Qwen3.6 operator regression (task 62)
+
+Run from the repository root. Both suites generate inputs from local seeds and
+the Qwen3.6-35B-A3B text dimensions in `rl_engine.models.qwen3_moe.spec`.
+Neither downloads a checkpoint.
+
+```shell
+python -m pytest -q tests/validation/operators/test_moe_regression.py
+# On a single Ascend device with torch_npu, CANN and rl_engine._C_npu built
+python -m pytest -q -rs tests/backends/ascend/test_moe_regression.py
+```
+
+| Case | Independent accuracy check | Exact check |
+| --- | --- | --- |
+| Router and expert projections | FP64 matrix products for output, dX and dW | BF16 midpoint tree for each product |
+| Expert SwiGLU | FP64 formula and analytic gradients | Same rows and gradients with and without padding |
+| Top-8 of 256 | FP64 selected weights and softmax gradient with IDs held fixed | IDs, per-token versus batched weights and gradients |
+| Combine | FP64 sums and analytic row and weight gradients | Canonical versus shuffled physical rows, with gradients aligned |
+
+The CPU suite exercises the layer's FP32 top-k on distinct scores. Ties use
+the fixed-tree profile because the layer's underlying `torch.topk` does not
+specify tie order. Combine tests exercise the CPU reference and mapping
+validation. The Ascend suite runs the native BF16 linear and SwiGLU operators.
+Skipped cases provide no device evidence. Native routing, dispatch, combine
+and grouped expert kernels require separate coverage as they become available.
+
+The checks use the shared WS1 tolerances for accuracy and compare element
+bytes for invariance. A failing numerical case writes a unique file under
+`artifacts/moe_regression/`. The pytest error includes the path. Inspect
+`torch.load(path, map_location="cpu", weights_only=True)` for the case name,
+original inputs (including the upstream gradient) and error. Rerun the failed
+pytest node ID on the same revision to regenerate the case.
