@@ -373,6 +373,31 @@ def _normalize_records(records: Sequence[Any]) -> tuple[SlotRecord, ...]:
     return tuple(out)
 
 
+def _slot_for_layer_visit(layer: int, visit: int, config: Mapping[str, Any]) -> int:
+    prelude, loop_layers, cycles, coda = _slot_layout(config)
+    if layer < prelude:
+        if visit != 0:
+            raise FixtureError(f"prelude layer {layer} has invalid visit {visit}")
+        return layer
+    if layer < prelude + loop_layers:
+        if not 0 <= visit < cycles:
+            raise FixtureError(f"loop layer {layer} has invalid visit {visit}")
+        return prelude + visit * loop_layers + (layer - prelude)
+    if layer < prelude + loop_layers + coda:
+        if visit != 0:
+            raise FixtureError(f"coda layer {layer} has invalid visit {visit}")
+        return prelude + loop_layers * cycles + (layer - prelude - loop_layers)
+    raise FixtureError(f"layer {layer} is out of range for the fixture layout")
+
+
+def _check_row03_slot_order(record: Any, idx: int, config: Mapping[str, Any]) -> None:
+    """Row 03 records have no ``slot`` field; their slot is the returned position."""
+    slot, layer, visit, _caches, _index_source, _dense, _gate = _normalize_record_fields(record)
+    declared = int(slot) if slot is not None else _slot_for_layer_visit(layer, visit, config)
+    if declared != idx:
+        raise FixtureError("row03 build_slot_records must return slot-ordered records")
+
+
 # Optional row 03 dependency (PR #1407). Only import; never modify.
 def _load_optional_module(name: str) -> Any | None:
     full_name = f"rl_engine.models.glm_loop.{name}"
@@ -391,7 +416,9 @@ HAS_ARCHITECTURE_FINGERPRINT = _arch_fp is not None
 def build_slot_records(config: Mapping[str, Any]) -> tuple[SlotRecord, ...]:
     """Use row 03 ``build_slot_records`` when importable, else the compat mirror."""
     if _arch_fp is not None and hasattr(_arch_fp, "build_slot_records"):
-        raw = _arch_fp.build_slot_records(dict(config))
+        raw = list(_arch_fp.build_slot_records(dict(config)))
+        for idx, record in enumerate(raw):
+            _check_row03_slot_order(record, idx, config)
         return _normalize_records(raw)
     return compat_build_slot_records(config)
 

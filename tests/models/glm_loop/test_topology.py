@@ -5,10 +5,62 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import pytest
 
 from rl_engine.models.glm_loop import topology
+from rl_engine.models.glm_loop.spec import FixtureError, fixture_config
+
+
+class _Row03SlotRecord(NamedTuple):
+    layer: int
+    visit: int
+    caches: tuple[int, ...]
+    index_source: int
+    dense: bool
+    gate: str | None
+
+
+def _row03_records(config):
+    return [
+        _Row03SlotRecord(r.layer, r.visit, r.caches, r.index_source, r.dense, r.gate)
+        for r in topology.compat_build_slot_records(config)
+    ]
+
+
+def test_build_slot_records_row03_normal_order_matches_golden(monkeypatch):
+    config = fixture_config(format="bf16")
+    golden = topology.compat_build_slot_records(config)
+    raw = _row03_records(config)
+    monkeypatch.setattr(
+        topology,
+        "_arch_fp",
+        SimpleNamespace(build_slot_records=lambda _config: list(raw)),
+    )
+    assert topology.build_slot_records(config) == golden
+
+
+@pytest.mark.parametrize(
+    "reorder",
+    [
+        lambda records: list(reversed(records)),
+        lambda records: sorted(records, key=lambda r: (r.layer, r.visit)),
+    ],
+    ids=["reversed", "layer-major"],
+)
+def test_build_slot_records_row03_rejects_non_slot_order(monkeypatch, reorder):
+    config = fixture_config(format="bf16")
+    golden_raw = _row03_records(config)
+    raw = reorder(golden_raw)
+    assert raw != golden_raw
+    monkeypatch.setattr(
+        topology,
+        "_arch_fp",
+        SimpleNamespace(build_slot_records=lambda _config: raw),
+    )
+    with pytest.raises(FixtureError, match="row03 build_slot_records must return slot-ordered"):
+        topology.build_slot_records(config)
 
 
 def test_load_optional_module_returns_none_for_absent_module():
