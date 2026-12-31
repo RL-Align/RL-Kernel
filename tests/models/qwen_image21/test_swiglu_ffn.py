@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from rl_engine.models.qwen_image21 import swiglu_ffn as ffn
-from rl_engine.reference.activation.swiglu_two_round import SwiGLUTwoRoundReference
+from rl_engine.reference.activation.swiglu_two_roundings import SwiGLUTwoRoundingsReference
 from rl_engine.reference.gemm.token_linear import token_linear_reference_fp32
 from tests.ops.gemm import test_token_linear
 from tests.ops.gemm.test_token_linear import _check, _same_bits
@@ -49,7 +49,7 @@ def _reference(x, gate, proj, out):
 def _check_ffn(inputs, dy, backend):
     with (
         patch.object(ffn, "token_linear", wraps=ffn.token_linear) as linear,
-        patch.object(ffn, "swiglu_two_round", wraps=ffn.swiglu_two_round) as activation,
+        patch.object(ffn, "swiglu_two_roundings", wraps=ffn.swiglu_two_roundings) as activation,
     ):
         y = ffn.swiglu_ffn(*inputs, backend=backend)
     # Row 03 counts three token_linear calls and one swiglu. Check the actual
@@ -91,17 +91,17 @@ def test_cpu_wiring(monkeypatch):
 
     def activation(gate, up, *, width):
         assert width == 192
-        return SwiGLUTwoRoundReference()(gate, up)
+        return SwiGLUTwoRoundingsReference()(gate, up)
 
     monkeypatch.setattr(ffn, "token_linear", linear)
-    monkeypatch.setattr(ffn, "swiglu_two_round", activation)
+    monkeypatch.setattr(ffn, "swiglu_two_roundings", activation)
     inputs, dy = _inputs(64, 64, 192, "cpu")
     _check_ffn(inputs, dy, "triton")
 
     def single_round(gate, up, *, width):
         return (F.silu(gate.float()) * up.float()).bfloat16()
 
-    monkeypatch.setattr(ffn, "swiglu_two_round", single_round)
+    monkeypatch.setattr(ffn, "swiglu_two_roundings", single_round)
     with pytest.raises(AssertionError, match="FFN activation mismatch"):
         _check_ffn(inputs, dy, "triton")
 

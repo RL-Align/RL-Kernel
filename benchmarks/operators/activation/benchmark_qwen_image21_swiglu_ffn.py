@@ -12,7 +12,7 @@ from statistics import median
 import torch
 import torch.nn.functional as F
 
-from rl_engine.backends.cuda.activation.swiglu_two_round import swiglu_two_round
+from rl_engine.backends.cuda.activation.swiglu_two_roundings import swiglu_two_roundings
 from rl_engine.models.qwen_image21.swiglu_ffn import HIDDEN, INTERMEDIATE, swiglu_ffn
 
 
@@ -69,7 +69,7 @@ def main():
     from torch.utils.collect_env import get_nvidia_driver_version, run
 
     torch.manual_seed(1475)
-    activation = {"native": _native, "triton": partial(swiglu_two_round, width=INTERMEDIATE)}
+    activation = {"native": _native, "triton": partial(swiglu_two_roundings, width=INTERMEDIATE)}
     ffn = {"native": _native_ffn, "triton": swiglu_ffn}
     if args.quack:
         ffn["quack"] = partial(swiglu_ffn, backend="quack")

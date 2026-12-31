@@ -6,7 +6,7 @@
 import torch
 from torch import Tensor
 
-from rl_engine.backends.cuda.activation.swiglu_two_round import swiglu_two_round
+from rl_engine.backends.cuda.activation.swiglu_two_roundings import swiglu_two_roundings
 from rl_engine.backends.cuda.gemm.token_linear import token_linear
 
 HIDDEN = 4096
@@ -37,7 +37,7 @@ def swiglu_ffn(
             raise TypeError(f"swiglu_ffn requires bfloat16 {name} weight")
 
     # Let inference release both projections before allocating the output.
-    hidden = swiglu_two_round(
+    hidden = swiglu_two_roundings(
         token_linear(x, gate_weight, backend=backend),
         token_linear(x, proj_weight, backend=backend),
         width=INTERMEDIATE,

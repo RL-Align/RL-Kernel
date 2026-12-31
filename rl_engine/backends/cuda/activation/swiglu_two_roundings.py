@@ -9,9 +9,9 @@ import torch
 from torch import Tensor
 
 from rl_engine.ops.autograd.backward_runtime import record_backward
-from rl_engine.reference.activation.swiglu_two_round import validate_swiglu_two_round
+from rl_engine.reference.activation.swiglu_two_roundings import validate_swiglu_two_roundings
 
-_KERNELS = "rl_engine.backends.cuda.activation.swiglu_two_round_kernels"
+_KERNELS = "rl_engine.backends.cuda.activation.swiglu_two_roundings_kernels"
 SWIGLU_FORWARD = f"{_KERNELS}._forward"
 SWIGLU_BACKWARD = f"{_KERNELS}._backward"
 _FWD_BLOCK = 2048
@@ -42,16 +42,16 @@ def _launch(kernel, block, *tensors):
 
 def _apply_forward(gate, up):
     try:
-        from rl_engine.backends.cuda.activation.swiglu_two_round_kernels import _forward
+        from rl_engine.backends.cuda.activation.swiglu_two_roundings_kernels import _forward
     except ImportError as exc:
-        raise RuntimeError(f"swiglu_two_round cannot load {SWIGLU_FORWARD}") from exc
+        raise RuntimeError(f"swiglu_two_roundings cannot load {SWIGLU_FORWARD}") from exc
 
     y = torch.empty_like(gate)
     _launch(_forward, _FWD_BLOCK, gate, up, y)
     return y
 
 
-class _SwiGLUTwoRound(torch.autograd.Function):
+class _SwiGLUTwoRoundings(torch.autograd.Function):
     @staticmethod
     def forward(ctx, gate, up):
         ctx.save_for_backward(gate, up)
@@ -59,29 +59,29 @@ class _SwiGLUTwoRound(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        from rl_engine.backends.cuda.activation.swiglu_two_round_kernels import _backward
+        from rl_engine.backends.cuda.activation.swiglu_two_roundings_kernels import _backward
 
         gate, up = ctx.saved_tensors
         dgate, dup = torch.empty_like(gate), torch.empty_like(up)
         _launch(_backward, _BWD_BLOCK, dy.contiguous(), gate, up, dgate, dup)
         record_backward(
-            "swiglu", kernel_id=SWIGLU_BACKWARD, impl="swiglu_two_round_bwd", family="triton"
+            "swiglu", kernel_id=SWIGLU_BACKWARD, impl="swiglu_two_roundings_bwd", family="triton"
         )
         return dgate, dup
 
 
-def swiglu_two_round(gate: Tensor, up: Tensor, *, width: int | None = None) -> Tensor:
+def swiglu_two_roundings(gate: Tensor, up: Tensor, *, width: int | None = None) -> Tensor:
     """Apply BF16 SiLU(gate) * up to equal-shaped [..., width] operands."""
-    validate_swiglu_two_round(gate, up, width)
+    validate_swiglu_two_roundings(gate, up, width)
     if not gate.is_cuda or torch.version.hip is not None:
-        raise ValueError("swiglu_two_round requires NVIDIA CUDA")
+        raise ValueError("swiglu_two_roundings requires NVIDIA CUDA")
     gate, up = gate.contiguous(), up.contiguous()
     if torch.is_grad_enabled() and (gate.requires_grad or up.requires_grad):
-        return _SwiGLUTwoRound.apply(gate, up)
+        return _SwiGLUTwoRoundings.apply(gate, up)
     return _apply_forward(gate, up)
 
 
-class SwiGLUTwoRoundOp:
+class SwiGLUTwoRoundingsOp:
     """Adapter for the WS1 operator harness."""
 
-    __call__ = staticmethod(swiglu_two_round)
+    __call__ = staticmethod(swiglu_two_roundings)

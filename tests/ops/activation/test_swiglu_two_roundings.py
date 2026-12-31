@@ -10,14 +10,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from rl_engine.backends.cuda.activation.swiglu_two_round import (
+from rl_engine.backends.cuda.activation.swiglu_two_roundings import (
     SWIGLU_BACKWARD,
     SWIGLU_FORWARD,
-    swiglu_two_round,
+    swiglu_two_roundings,
 )
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.ops.autograd.backward_runtime import snapshot_backward_runtime
-from rl_engine.reference.activation.swiglu_two_round import SwiGLUTwoRoundReference
+from rl_engine.reference.activation.swiglu_two_roundings import SwiGLUTwoRoundingsReference
 from rl_engine.validation.operators.operator_specs import make_candidate, make_operator_case
 
 pytestmark = pytest.mark.ws1
@@ -48,7 +48,11 @@ def _changed(actual, gold):
 def test_output_and_both_gradients(width, device):
     if device == "cuda" and (not torch.cuda.is_available() or torch.version.hip):
         pytest.skip("requires NVIDIA CUDA")
-    op = SwiGLUTwoRoundReference() if device == "cpu" else partial(swiglu_two_round, width=width)
+    op = (
+        SwiGLUTwoRoundingsReference()
+        if device == "cpu"
+        else partial(swiglu_two_roundings, width=width)
+    )
     gate, up, dy = _inputs(width, device)
     y = op(gate, up)
     grads = torch.autograd.grad(y, (gate, up), dy)
@@ -64,7 +68,7 @@ def test_output_and_both_gradients(width, device):
         assert _changed(actual, gold) <= 0.01
 
     if device == "cuda":
-        from rl_engine.backends.cuda.activation import swiglu_two_round_kernels as kernels
+        from rl_engine.backends.cuda.activation import swiglu_two_roundings_kernels as kernels
 
         assert SWIGLU_FORWARD == f"{kernels.__name__}.{kernels._forward.fn.__name__}"
         assert SWIGLU_BACKWARD == f"{kernels.__name__}.{kernels._backward.fn.__name__}"
@@ -83,7 +87,7 @@ def test_dgate_rounds_before_silu_backward(device):
     # https://github.com/RL-Align/RL-Kernel/pull/1718#issuecomment-8221781640
     if device == "cuda" and (not torch.cuda.is_available() or torch.version.hip):
         pytest.skip("requires NVIDIA CUDA")
-    op = SwiGLUTwoRoundReference() if device == "cpu" else swiglu_two_round
+    op = SwiGLUTwoRoundingsReference() if device == "cpu" else swiglu_two_roundings
     limit = resolve_tolerance(
         load_contract(), judgment="gradient_accuracy", op_class="elementwise", dtype=torch.bfloat16
     )
@@ -117,7 +121,7 @@ def test_cuda_launcher_reuse_and_unaligned_views():
 
     def run(g, u, dy):
         g, u = g.detach().requires_grad_(), u.detach().requires_grad_()
-        h = swiglu_two_round(g, u)
+        h = swiglu_two_roundings(g, u)
         return h, *torch.autograd.grad(h, (g, u), dy)
 
     # A contiguous slice can still have a two-byte offset. Reuse the same shape
@@ -135,7 +139,7 @@ def test_cuda_launcher_reuse_and_unaligned_views():
         cached = run(*aligned)
         regular = run(*views)
         with torch.no_grad():
-            inference = swiglu_two_round(*aligned[:2])
+            inference = swiglu_two_roundings(*aligned[:2])
     torch.cuda.current_stream().wait_stream(stream)
     for a, b in zip(cached, regular, strict=True):
         assert torch.equal(a.view(torch.int16), b.view(torch.int16))
@@ -152,7 +156,7 @@ def test_one_rounding_fails():
 
 def test_operator_harness():
     args = Namespace(
-        op="swiglu_two_round",
+        op="swiglu_two_roundings",
         batch=1,
         seq=2,
         input_mode="random",
@@ -174,14 +178,14 @@ def test_operator_harness():
 def test_rejects_unsupported_inputs():
     x = torch.ones(2, 16, dtype=torch.bfloat16)
     for gate, up, width in ((x, x[0], 16), (x[:0], x[:0], 16), (x, x, 8)):
-        with pytest.raises(ValueError, match="swiglu_two_round"):
-            swiglu_two_round(gate, up, width=width)
+        with pytest.raises(ValueError, match="swiglu_two_roundings"):
+            swiglu_two_roundings(gate, up, width=width)
     with pytest.raises(TypeError, match="bfloat16"):
-        swiglu_two_round(x, x.float(), width=16)
+        swiglu_two_roundings(x, x.float(), width=16)
     with pytest.raises(ValueError, match="device"):
-        swiglu_two_round(x, x.to("meta"), width=16)
+        swiglu_two_roundings(x, x.to("meta"), width=16)
     with pytest.raises(ValueError, match="NVIDIA CUDA"):
-        swiglu_two_round(x, x, width=16)
-    for op in (swiglu_two_round, SwiGLUTwoRoundReference()):
-        with pytest.raises(ValueError, match="swiglu_two_round"):
+        swiglu_two_roundings(x, x, width=16)
+    for op in (swiglu_two_roundings, SwiGLUTwoRoundingsReference()):
+        with pytest.raises(ValueError, match="swiglu_two_roundings"):
             op(x[0, 0], x[0, 0])

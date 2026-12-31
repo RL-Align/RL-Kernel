@@ -1,6 +1,6 @@
 # SwiGLU with Two BF16 Roundings
 
-`swiglu_two_round` computes `SiLU(gate) * up` with two BF16 roundings. It rounds
+`swiglu_two_roundings` computes `SiLU(gate) * up` with two BF16 roundings. It rounds
 the SiLU output before multiplication and rounds the product again.
 
 The existing [SwiGLU](activation.md) rounds only the product. Both implementations
@@ -14,12 +14,12 @@ combines it with three bias-free `token_linear` projections.
 ```python
 import torch
 
-from rl_engine.backends.cuda.activation.swiglu_two_round import swiglu_two_round
+from rl_engine.backends.cuda.activation.swiglu_two_roundings import swiglu_two_roundings
 
 gate = torch.randn(32, 12288, device="cuda", dtype=torch.bfloat16)
 up = torch.randn_like(gate)
 
-h = swiglu_two_round(gate, up, width=12288)
+h = swiglu_two_roundings(gate, up, width=12288)
 print(h.shape, h.dtype)  # torch.Size([32, 12288]) torch.bfloat16
 ```
 
@@ -38,7 +38,7 @@ y = swiglu_ffn(x, gate_weight, proj_weight, out_weight, backend="triton")
 
 | Function | Backend | Without CUDA |
 | --- | --- | --- |
-| `swiglu_two_round` | Triton | No fallback |
+| `swiglu_two_roundings` | Triton | No fallback |
 | `swiglu_ffn` | `token_linear` (Triton or Quack) and Triton SwiGLU | No fallback |
 
 The FFN uses Triton by default. On SM90 and SM100, `backend="quack"` selects
@@ -48,7 +48,7 @@ Quack for all three linear projections. The activation still uses Triton.
 
 | Function | Argument | Shape | Dtype | Requirements |
 | --- | --- | --- | --- | --- |
-| `swiglu_two_round` | `gate`, `up` | `[..., width]` | BF16 | Same shape, nonempty |
+| `swiglu_two_roundings` | `gate`, `up` | `[..., width]` | BF16 | Same shape, nonempty |
 | | output | `[..., width]` | BF16 | Same shape as `gate` |
 | `swiglu_ffn` | `x` | `[..., 4096]` | BF16 | Nonempty, at least two dimensions |
 | | `gate_weight`, `proj_weight` | `[12288, 4096]` | BF16 | |
@@ -104,11 +104,11 @@ the WS1 numerical tolerances.
 ## Tests
 
 ```bash
-python -m pytest -q tests/ops/activation/test_swiglu_two_round.py \
+python -m pytest -q tests/ops/activation/test_swiglu_two_roundings.py \
   tests/models/qwen_image21/test_swiglu_ffn.py
 
 python tools/validation/operators/check_operator.py \
-  --op swiglu_two_round --candidate cuda --device cuda \
+  --op swiglu_two_roundings --candidate cuda --device cuda \
   --dtype bf16 --batch 1 --seq 1024 --check-grad
 ```
 
