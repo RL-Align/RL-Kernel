@@ -335,6 +335,8 @@ def build_verl_grpo_batch(
     temperature: float = 1.0,
     response_masks: Sequence[Sequence[float]] | None = None,
     allow_zero_advantage: bool = False,
+    advantage_eps: float | None = None,
+    loss_cfg: GrpoLossConfig | None = None,
     device: str | torch.device = "cpu",
 ) -> Any:
     """Build a real ``verl`` jagged ``NO_PADDING`` ``TensorDict`` for ``MegatronLiteEngine``."""
@@ -370,9 +372,24 @@ def build_verl_grpo_batch(
         if prompt_group_ids is not None
         else [tuple(int(t) for t in p) for p in prompt_ids_list]
     )
+    resolved_adv_eps = (
+        float(loss_cfg.advantage_eps)
+        if advantage_eps is None and loss_cfg is not None
+        else (1e-6 if advantage_eps is None else advantage_eps)
+    )
+    if (
+        isinstance(resolved_adv_eps, bool)
+        or not isinstance(resolved_adv_eps, (int, float))
+        or not math.isfinite(float(resolved_adv_eps))
+        or float(resolved_adv_eps) <= 0.0
+    ):
+        raise Hy41TrainingIntegrationError(
+            f"advantage_eps must be finite and > 0, got {resolved_adv_eps!r}"
+        )
     adv_per_seq = compute_grpo_group_advantages(
         rewards,
         group_ids=resolved_group_ids,
+        eps=float(resolved_adv_eps),
         allow_zero_advantage=allow_zero_advantage,
     )
     if adv_per_seq.numel() != bsz:
@@ -498,16 +515,30 @@ def run_hy41_grpo_step(
         )
 
     cfg = loss_cfg or GrpoLossConfig()
-    model = engine.module
-    optimizer = engine.handle._optimizer
+    model = getattr(engine, "module", None)
+    handle = getattr(engine, "handle", None)
+    if model is None or handle is None:
+        raise Hy41TrainingIntegrationError(
+            "verl_mlite engine must expose initialized 'module' and 'handle' attributes."
+        )
+    optimizer = getattr(handle, "_optimizer", None)
+    if optimizer is None:
+        raise Hy41TrainingIntegrationError(
+            "verl_mlite engine.handle is missing '_optimizer'; verify MegatronLiteEngine contract."
+        )
+    handle_extras = getattr(handle, "_extras", None)
+    if handle_extras is not None and not isinstance(handle_extras, Mapping):
+        raise Hy41TrainingIntegrationError(
+            f"verl_mlite engine.handle._extras must be a Mapping, got {type(handle_extras)!r}."
+        )
     freeze_audit = audit_frozen_base_and_engram(
         model, optimizer, expected_targets=expected_lora_targets
     )
     frozen_before = snapshot_frozen_digests(model)
     lora_before = snapshot_lora_weights(model)
     resolved_base_digest = base_model_digest or compute_base_model_digest(model)
-    if not config_fingerprint:
-        mcfg = engine.handle._extras.get("model_cfg")
+    if not config_fingerprint and isinstance(handle_extras, Mapping):
+        mcfg = handle_extras.get("model_cfg")
         if mcfg is not None and callable(getattr(mcfg, "config_fingerprint", None)):
             config_fingerprint = mcfg.config_fingerprint()
 
@@ -606,7 +637,7 @@ def run_hy41_grpo_step(
                 )
             sample_idxs = [int(x) for x in raw_idx.tolist()]
 
-        captured_actor_lp.append((sample_idxs, actor_lp.detach().float().clone()))
+        captured_actor_lp.append((sample_idxs, actor_lp.detach().clone()))
         captured_metrics.append((tok_weight, metrics))
         captured_scaling_meta.append((bnt_f, dp_i))
         return scaled_loss, metrics
@@ -682,7 +713,7 @@ def run_hy41_grpo_step(
             )
         target_w = int(old_log_probs.shape[1])
         padded_chunks = [
-            F.pad(lp, (0, target_w - lp.shape[1])) if lp.shape[1] < target_w else lp
+            F.pad(lp.float(), (0, target_w - lp.shape[1])) if lp.shape[1] < target_w else lp.float()
             for _, lp in captured_actor_lp
         ]
         actor_log_probs = torch.cat(padded_chunks, dim=0)

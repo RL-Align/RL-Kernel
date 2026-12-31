@@ -232,7 +232,13 @@ def assert_dsv4_verl_engine_isolated() -> type[Any]:
     """Verify ``verl`` EngineRegistry binds ``mlite`` to ``MegatronLiteEngine``, not ``dsv4``."""
     from verl_mlite.engine.mlite_engine import EngineRegistry, MegatronLiteEngine
 
-    registered = EngineRegistry._engines.get("language_model", {}).get("mlite", {}).get("cuda")
+    engines_map = getattr(EngineRegistry, "_engines", None)
+    if not isinstance(engines_map, Mapping):
+        raise Hy41TrainingIntegrationError(
+            "verl EngineRegistry no longer exposes mapping '_engines'; "
+            "cannot verify dsv4 engine isolation."
+        )
+    registered = engines_map.get("language_model", {}).get("mlite", {}).get("cuda")
     if registered is not MegatronLiteEngine:
         raise Hy41TrainingIntegrationError(
             f"Expected verl EngineRegistry['language_model']['mlite']['cuda'] to be "

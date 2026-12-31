@@ -1348,3 +1348,357 @@ def test_hy41_i2_strongly_imbalanced_microbatch_per_param_grad_and_update_parity
         unregister_hy41_mlite_model()
         if started_pg and dist.is_initialized():
             dist.destroy_process_group()
+
+
+def test_hy41_i2_advantage_eps_wiring_fail_closed_internals_and_cross_pr_parity_cpu(tmp_path: Path):
+    """Verify advantage_eps plumbing, fail-closed handle checks, and canonical digest parity."""
+    import importlib
+    import math
+    import types
+
+    from rl_engine.integrations.hy41_flash.grpo_step_runner import (
+        GrpoLossConfig,
+        build_verl_grpo_batch,
+        run_hy41_grpo_step,
+    )
+    from rl_engine.integrations.hy41_flash.lora_freeze_and_export import (
+        compute_adapter_pair_checksum,
+        compute_peft_adapter_digest,
+        export_unmerged_lora_adapter,
+    )
+
+    # 1. GrpoLossConfig.advantage_eps MUST flow into build_verl_grpo_batch advantages!
+    prompts = [[1, 2, 3], [1, 2, 3]]
+    resps = [[4, 5], [6, 7]]
+    rewards = [1.0, 0.0]
+    b_small_eps = build_verl_grpo_batch(
+        prompts, resps, rewards, loss_cfg=GrpoLossConfig(advantage_eps=1e-6)
+    )
+    b_large_eps = build_verl_grpo_batch(
+        prompts, resps, rewards, loss_cfg=GrpoLossConfig(advantage_eps=1.0)
+    )
+    adv_small = float(b_small_eps["advantages"][0][0].item())
+    adv_large = float(b_large_eps["advantages"][0][0].item())
+    assert adv_small > adv_large > 0.0
+    assert math.isclose(adv_small / adv_large, (0.5 + 1.0) / (0.5 + 1e-6), rel_tol=1e-4)
+
+    # 2. Private engine handle internals missing -> fail closed with Hy41TrainingIntegrationError
+    #    (never a raw AttributeError).
+    bad_engine = types.SimpleNamespace(module=_ToyHy41FrozenModel(), handle=types.SimpleNamespace())
+    with pytest.raises(Hy41TrainingIntegrationError, match="missing '_optimizer'"):
+        run_hy41_grpo_step(bad_engine, b_small_eps)
+
+    # 3. Canonical parity against #1504 adapter_pair_checksum & #1470 prefix_cache.adapter_digest
+    #    whenever those sibling modules are co-installed on PYTHONPATH.
+    a_t = torch.randn(4, 8, dtype=torch.bfloat16)
+    b_t = torch.randn(6, 4, dtype=torch.bfloat16)
+    try:
+        lora_mod = importlib.import_module("rl_engine.models.hy41_flash.lora")
+        canon_pair_fn = getattr(lora_mod, "adapter_pair_checksum", None)
+    except ImportError:
+        canon_pair_fn = None
+    if callable(canon_pair_fn):
+        assert compute_adapter_pair_checksum(a_t, b_t) == canon_pair_fn(a_t, b_t)
+
+    export_dir = tmp_path / "parity_export"
+    toy = _ToyHy41FrozenModel()
+    export_unmerged_lora_adapter(
+        toy,
+        export_dir,
+        adapter_version=0,
+        lora_rank=4,
+        lora_alpha=8.0,
+        base_model_digest=compute_base_model_digest(toy),
+        config_fingerprint="cfg-parity",
+        global_step=0,
+    )
+    try:
+        pc_mod = importlib.import_module("rl_engine.integrations.hy41_flash.prefix_cache")
+        canon_digest_fn = getattr(pc_mod, "adapter_digest", None)
+    except ImportError:
+        canon_digest_fn = None
+    if callable(canon_digest_fn):
+        assert compute_peft_adapter_digest(export_dir) == canon_digest_fn(export_dir)
+
+
+def _dp2_grpo_worker(
+    rank: int,
+    world_size: int,
+    init_method: str,
+    ckpt_dir_str: str,
+    lora_targets: tuple[str, ...],
+    n_experts: int,
+    q_out: Any,
+) -> None:
+    """Run real 2-GPU (dp_size=2) MegatronLiteEngine GRPO step and return grads/weights."""
+    import os
+
+    import torch.distributed as dist
+
+    from rl_engine.integrations.hy41_flash.grpo_step_runner import (
+        GrpoLossConfig,
+        build_verl_grpo_batch,
+        run_hy41_grpo_step,
+    )
+    from rl_engine.integrations.hy41_flash.mlite_registry import unregister_hy41_mlite_model
+    from rl_engine.integrations.hy41_flash.verl_mlite_actor import (
+        Hy41VerlMliteActorConfig,
+        build_verl_mlite_actor_engine,
+    )
+
+    try:
+        os.environ["RANK"] = str(rank)
+        os.environ["LOCAL_RANK"] = str(rank)
+        os.environ["WORLD_SIZE"] = str(world_size)
+        torch.cuda.set_device(rank)
+        dist.init_process_group(
+            backend="nccl", init_method=init_method, world_size=world_size, rank=rank
+        )
+        actor_cfg = Hy41VerlMliteActorConfig(
+            hf_model_path=ckpt_dir_str,
+            lora_targets=lora_targets,
+            lora_rank=4,
+            lora_alpha=8.0,
+            lr=1e-2,
+            weight_decay=0.0,
+            clip_grad=100.0,
+            total_training_steps=4,
+            dtype="float32",
+            n_routed_experts=n_experts,
+        )
+        engine = build_verl_mlite_actor_engine(actor_cfg, initialize=True)
+        # Seed identical deterministic non-zero LoRA A/B weights on every rank.
+        torch.manual_seed(16202)
+        with torch.no_grad():
+            for _n, p in sorted(engine.module.named_parameters()):
+                if p.requires_grad:
+                    p.normal_(0.0, 0.05)
+
+        # Global 4-sample imbalanced batch split 2 samples per DP rank (2 ranks -> dp_size=2).
+        all_prompts = [[7, 19, 31], [7, 19, 31], [11, 23, 37, 53], [11, 23, 37, 53]]
+        all_resps = [
+            [101, 102],
+            [103, 104, 105, 106, 107, 108],
+            [109, 110, 111],
+            [112, 113, 114, 115, 116],
+        ]
+        all_rewards = [3.0, 1.0, 4.0, 0.0]
+        # Compute advantages on identical global groups, then shard rows cleanly across DP ranks.
+        full_batch = build_verl_grpo_batch(
+            all_prompts, all_resps, all_rewards, micro_batch_size=2, temperature=1.0
+        )
+        row_slice = [0, 1] if rank == 0 else [2, 3]
+        local_batch = full_batch[row_slice].clone(recurse=False)
+        from verl.utils import tensordict_utils as tu
+
+        tu.assign_non_tensor(local_batch, micro_batch_size=2, temperature=1.0)
+
+        captured_grads: dict[str, torch.Tensor] = {}
+        orig_step = engine.optimizer_step
+
+        def _cap_step() -> float:
+            for n, p in engine.module.named_parameters():
+                if p.requires_grad:
+                    captured_grads[n] = (
+                        torch.zeros_like(p, dtype=torch.float32).cpu()
+                        if p.grad is None
+                        else p.grad.detach().float().cpu().clone()
+                    )
+            return float(orig_step())
+
+        engine.optimizer_step = _cap_step
+        try:
+            res = run_hy41_grpo_step(
+                engine,
+                local_batch,
+                step=1,
+                lora_rank=actor_cfg.lora_rank,
+                lora_alpha=actor_cfg.lora_alpha,
+                n_routed_experts=n_experts,
+                loss_cfg=GrpoLossConfig(clip_ratio=0.2),
+                expected_lora_targets=lora_targets,
+            )
+        finally:
+            engine.optimizer_step = orig_step
+
+        post_weights = {
+            n: p.detach().float().cpu().clone()
+            for n, p in engine.module.named_parameters()
+            if p.requires_grad
+        }
+        q_out.put(
+            {
+                "ok": True,
+                "rank": rank,
+                "dp_size": int(engine.get_data_parallel_size()),
+                "grads": captured_grads,
+                "weights": post_weights,
+                "loss": float(res.loss),
+            }
+        )
+    except Exception:  # pragma: no cover
+        import traceback
+
+        q_out.put({"ok": False, "rank": rank, "traceback": traceback.format_exc()})
+    finally:
+        unregister_hy41_mlite_model()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_hy41_i2_dp2_vs_dp1_gradient_and_weight_parity_gpu(tmp_path: Path):
+    """Real 2-GPU (dp_size=2) GRPO step MUST match dp_size=1 gradients & updated weights.
+
+    Empirically verifies that ``scaled_loss = loss * (tok_weight / batch_num_tokens) * dp_size``
+    cancels Megatron-Lite's ``ReduceOp.AVG`` in ``_make_dp_finalize_grads`` with zero scale drift.
+    """
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        pytest.skip("requires >= 2 CUDA GPUs for real dp_size=2 parity test")
+    try:
+        import megatron.lite  # noqa: F401
+        import verl  # noqa: F401
+        import verl_mlite  # noqa: F401
+    except ImportError as exc:
+        pytest.skip(f"requires verl + megatron-lite + verl_mlite: {exc}")
+
+    import multiprocessing as mp
+    import os
+
+    import torch.distributed as dist
+
+    from rl_engine.integrations.hy41_flash.grpo_step_runner import (
+        GrpoLossConfig,
+        build_verl_grpo_batch,
+        run_hy41_grpo_step,
+    )
+    from rl_engine.integrations.hy41_flash.mlite_registry import unregister_hy41_mlite_model
+    from rl_engine.integrations.hy41_flash.verl_mlite_actor import (
+        Hy41VerlMliteActorConfig,
+        build_verl_mlite_actor_engine,
+    )
+
+    ckpt_dir = tmp_path / "ckpt_dp2"
+    raw_cfg = _write_reduced_f4_f12_checkpoint(ckpt_dir, layout="F4")
+    n_experts = int(raw_cfg["text_config"]["n_routed_experts"])
+    lora_targets = (
+        "model.layers.0.self_attn.q_a_proj",
+        "model.layers.0.self_attn.linear_gate",
+        "model.layers.1.mlp.routed_expert_down_proj",
+    )
+
+    # 1. Run real world_size=2 (dp_size=2) in spawned processes.
+    ctx = mp.get_context("spawn")
+    q_out = ctx.Queue()
+    init_method = f"tcp://127.0.0.1:{_free_port()}"
+    procs = [
+        ctx.Process(
+            target=_dp2_grpo_worker,
+            args=(r, 2, init_method, str(ckpt_dir), lora_targets, n_experts, q_out),
+        )
+        for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    dp2_results = [q_out.get(timeout=180) for _ in range(2)]
+    for p in procs:
+        p.join(timeout=30)
+        assert p.exitcode == 0
+    dp2_results.sort(key=lambda d: d["rank"])
+    for r in dp2_results:
+        assert r["ok"], r.get("traceback")
+        assert r["dp_size"] == 2
+
+    # 2. Run dp_size=1 reference on the exact same 4-sample global batch & initial LoRA weights.
+    started_pg = False
+    try:
+        if not dist.is_initialized():
+            os.environ["RANK"] = "0"
+            os.environ["LOCAL_RANK"] = "0"
+            os.environ["WORLD_SIZE"] = "1"
+            torch.cuda.set_device(0)
+            dist.init_process_group(
+                backend="nccl",
+                init_method=f"tcp://127.0.0.1:{_free_port()}",
+                world_size=1,
+                rank=0,
+            )
+            started_pg = True
+        actor_cfg = Hy41VerlMliteActorConfig(
+            hf_model_path=str(ckpt_dir),
+            lora_targets=lora_targets,
+            lora_rank=4,
+            lora_alpha=8.0,
+            lr=1e-2,
+            weight_decay=0.0,
+            clip_grad=100.0,
+            total_training_steps=4,
+            dtype="float32",
+            n_routed_experts=n_experts,
+        )
+        engine1 = build_verl_mlite_actor_engine(actor_cfg, initialize=True)
+        torch.manual_seed(16202)
+        with torch.no_grad():
+            for _n, p in sorted(engine1.module.named_parameters()):
+                if p.requires_grad:
+                    p.normal_(0.0, 0.05)
+
+        all_prompts = [[7, 19, 31], [7, 19, 31], [11, 23, 37, 53], [11, 23, 37, 53]]
+        all_resps = [
+            [101, 102],
+            [103, 104, 105, 106, 107, 108],
+            [109, 110, 111],
+            [112, 113, 114, 115, 116],
+        ]
+        all_rewards = [3.0, 1.0, 4.0, 0.0]
+        batch_dp1 = build_verl_grpo_batch(
+            all_prompts, all_resps, all_rewards, micro_batch_size=4, temperature=1.0
+        )
+
+        grads_dp1: dict[str, torch.Tensor] = {}
+        orig_step = engine1.optimizer_step
+
+        def _cap1() -> float:
+            for n, p in engine1.module.named_parameters():
+                if p.requires_grad:
+                    grads_dp1[n] = (
+                        torch.zeros_like(p, dtype=torch.float32).cpu()
+                        if p.grad is None
+                        else p.grad.detach().float().cpu().clone()
+                    )
+            return float(orig_step())
+
+        engine1.optimizer_step = _cap1
+        try:
+            run_hy41_grpo_step(
+                engine1,
+                batch_dp1,
+                step=1,
+                lora_rank=actor_cfg.lora_rank,
+                lora_alpha=actor_cfg.lora_alpha,
+                n_routed_experts=n_experts,
+                loss_cfg=GrpoLossConfig(clip_ratio=0.2),
+                expected_lora_targets=lora_targets,
+            )
+        finally:
+            engine1.optimizer_step = orig_step
+
+        weights_dp1 = {
+            n: p.detach().float().cpu().clone()
+            for n, p in engine1.module.named_parameters()
+            if p.requires_grad
+        }
+        # Both DP=2 ranks must have identical reduced grads & post-step weights matching DP=1!
+        for r in dp2_results:
+            for name, g_ref in grads_dp1.items():
+                g_got = r["grads"][name]
+                g_norm = float(torch.linalg.vector_norm(g_ref).item())
+                assert g_norm > 0.0, f"Expected non-zero grad on {name}"
+                rel_err = float(torch.linalg.vector_norm(g_got - g_ref).item()) / g_norm
+                assert rel_err < 1e-4, f"DP=2 rank {r['rank']} grad rel_err={rel_err:.3e} on {name}"
+                torch.testing.assert_close(
+                    r["weights"][name], weights_dp1[name], atol=1e-4, rtol=1e-3
+                )
+    finally:
+        unregister_hy41_mlite_model()
+        if started_pg and dist.is_initialized():
+            dist.destroy_process_group()
