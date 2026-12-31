@@ -403,3 +403,71 @@ def test_chained_model_entry_refuses_a_sequence_shorter_than_cp_on_every_rank(ra
             sp=False,
             shard=shard,
         )
+
+
+def _ops_calls(fn) -> dict[str, int]:
+    """How often ``fn`` calls each ``ops.<name>(...)`` (from its syntax tree)."""
+
+    import ast
+    import inspect
+    import textwrap
+
+    calls: dict[str, int] = {}
+    for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(fn)))):
+        f = node.func if isinstance(node, ast.Call) else None
+        if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "ops":
+            calls[f.attr] = calls.get(f.attr, 0) + 1
+    return calls
+
+
+def _references(source: str) -> set[str]:
+    """Every name the code in ``source`` refers to: names, attributes and imported names (not
+    comments or strings)."""
+
+    import ast
+    import textwrap
+
+    refs: set[str] = set()
+    for node in ast.walk(ast.parse(textwrap.dedent(source))):
+        if isinstance(node, ast.Name):
+            refs.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            refs.add(node.attr)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            refs.update(alias.name.rsplit(".", 1)[-1] for alias in node.names)
+    return refs
+
+
+def test_grid_block_runs_the_qk_norm_and_rope_rows_it_reports():
+    """The grid's ``kernels`` report lists ``CandidateOps``' ``qk_norm`` and ``rope``; the block
+    runs both for Q and K, and no longer the Diffusers rotation.
+
+    A wiring check: the rope row's forward is bitwise ``provider_apply_rotary`` (its parity and
+    backward are pinned in ``tests/ops/rope/test_h3_mm_rope.py``), so a block forward cannot
+    tell the two bindings apart."""
+
+    import inspect
+
+    calls = _ops_calls(h3_tp.run_tp_block_rows)
+    assert calls.get("qk_norm") == 2  # Q and K
+    assert calls.get("rope") == 2  # Q and K
+    assert "provider_apply_rotary" not in _references(inspect.getsource(h3_tp))
+
+
+def test_the_rotation_reference_check_sees_code_not_comments():
+    """The check above fails on the pre-row binding and ignores a comment or string naming it."""
+
+    before = (
+        "from rl_engine.validation.models import h3_provider as prov\n"
+        "q, k = prov.provider_apply_rotary(q, cos, sin), prov.provider_apply_rotary(k, cos, sin)\n"
+    )
+    assert "provider_apply_rotary" in _references(before)
+    assert "provider_apply_rotary" in _references(
+        "from rl_engine.validation.models.h3_provider import provider_apply_rotary\n"
+    )
+    after = (
+        "# bitwise provider_apply_rotary\n"
+        "q = ops.rope(q, cos, sin)\n"
+        "note = 'provider_apply_rotary'\n"
+    )
+    assert "provider_apply_rotary" not in _references(after)

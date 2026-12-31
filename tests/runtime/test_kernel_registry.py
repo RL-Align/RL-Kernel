@@ -63,6 +63,35 @@ def test_video_output_projection_rejects_unqualified_platforms(monkeypatch, plat
         registry.get_op("video_output_projection_fp32")
 
 
+def test_index_select_dispatch_and_fail_closed(monkeypatch):
+    registry = KernelRegistry()
+    descriptor = registry.semantic.backend_descriptor("index_select", "triton-index-select")
+    assert descriptor.supported_devices == frozenset({"cuda"})
+    assert descriptor.supported_dtypes == frozenset({"float32", "float16", "bfloat16"})
+    assert descriptor.determinism_or_alignment_properties["unique_indices_required"] is True
+    assert descriptor.fallback_policy.value == "error"
+    monkeypatch.setattr(registry, "_get_or_create_backend", lambda backend: backend)
+    # Triton is qualified on NVIDIA CUDA only; every other platform gets the PyTorch reference.
+    assert registry._priority_map["cuda"]["index_select"] == [OpBackend.TRITON_INDEX_SELECT]
+    for platform in ("rocm", "musa", "cpu"):
+        assert registry._priority_map[platform]["index_select"] == [
+            OpBackend.PYTORCH_NATIVE_INDEX_SELECT
+        ]
+    assert registry.get_op("index_select", device="cuda:0") is OpBackend.TRITON_INDEX_SELECT
+    for device in ("cpu", "xpu:0"):
+        assert registry.get_op("index_select", device=device) is (
+            OpBackend.PYTORCH_NATIVE_INDEX_SELECT
+        )
+    monkeypatch.setattr(registry_module.torch.version, "hip", "test")
+    assert registry.get_op("index_select", device="cuda:0") is (
+        OpBackend.PYTORCH_NATIVE_INDEX_SELECT
+    )
+    monkeypatch.setattr(registry_module.torch.version, "hip", None)
+    monkeypatch.setattr(registry, "_get_or_create_backend", lambda _backend: None)
+    with pytest.raises(RuntimeError, match="No functional backend"):
+        registry.get_op("index_select", device="cuda:0")
+
+
 def test_rocm_attention_defaults_to_flash_attention(monkeypatch):
     monkeypatch.delenv("RL_KERNEL_ROCM_ATTN_BACKEND", raising=False)
 
