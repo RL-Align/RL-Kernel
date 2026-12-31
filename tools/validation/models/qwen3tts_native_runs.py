@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Unmodified vLLM-Omni and VeRL-Omni on both P0 fixtures, RFC #1478 row 04 (a).
+"""Unmodified vLLM-Omni and VeRL-Omni on both P0 fixtures, RFC #1478 row 04, part a.
 
 Run it on one free GPU: ``python -m tools.validation.models.qwen3tts_native_runs ROOT FOLDER``.
 """
 
 import argparse
 import asyncio
+import copy
 import json
 import os
 import platform
@@ -37,7 +38,6 @@ from verl.workers.utils.losses import ppo_loss
 from verl_omni.pipelines.qwen3_tts.omni_rollout_adapter import Qwen3TTSRolloutAdapter
 from verl_omni.pipelines.qwen3_tts.rollout_utils import QWEN3_TTS_REPLAY_KEY, align_audio_codes
 from verl_omni.workers.config.omni.model import OmniModelConfig
-from vllm import SamplingParams
 from vllm_omni.entrypoints import AsyncOmni
 
 from rl_engine.models.qwen3tts.checkpoint_identity import (
@@ -56,14 +56,17 @@ REQUESTS, REPEATS, ROUNDS = 8, 3, 3
 DECODE_STEPS = 20, 200
 TRAIN_STEPS = 5, 20
 RECIPE_SEED = 42
+FIRST_NORM = "layers.0.input_layernorm"
 FRAMES = {"frames_0_1": slice(0, 2), "later_frames": slice(2, None)}
 
 
 class Sample(NamedTuple):
+    """One rollout, with the row of 16 codes that the trainer reads for each token."""
+
     text_ids: list[int]
-    tokens: list[int]
+    token_ids: list[int]
     log_probs: torch.Tensor
-    codes: torch.Tensor
+    audio_codes: torch.Tensor
 
 
 class EngineProbe:
@@ -71,82 +74,88 @@ class EngineProbe:
 
     model_runner: Any
 
-    def start_probe(self) -> None:
-        self.calls: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+    def start_recording(self) -> None:
+        self.calls: list[tuple[str, torch.Tensor]] = []
         self.hooks = []
 
-        def record(name: str, module: Any, args: tuple, kwargs: dict, output: Any) -> None:
-            tensors = [x for x in (*args, *kwargs.values()) if isinstance(x, torch.Tensor)]
-            result = output[0] if isinstance(output, tuple) else output
-            self.calls.append((name, tensors[0].cpu(), result.cpu()))
+        def on_forward(name: str, module: Any, args: tuple, kwargs: dict, output: Any) -> None:
+            if name == FIRST_NORM:
+                self.calls.append(("input_embedding", (*args, *kwargs.values())[0].cpu()))
+            self.calls.append((name, (output[0] if isinstance(output, tuple) else output).cpu()))
 
         for name, module in self.model_runner.model.model.named_modules():
             if is_operator(name):
-                hook = partial(record, name)
+                hook = partial(on_forward, name)
                 self.hooks.append(module.register_forward_hook(hook, with_kwargs=True))
 
-    def stop_probe(self, path: str) -> None:
+    def stop_recording(self, path: str) -> None:
         for hook in self.hooks:
             hook.remove()
         torch.save(self.calls, path)
 
-    def start_replay(self, codes: list[list[int]]) -> None:
+    def load_replay(
+        self, token_ids: list[int], audio_codes: list[list[int]], prompt_length: int
+    ) -> None:
+        self.token_ids, self.prompt_length = token_ids, prompt_length
+        self.audio_codes = torch.tensor(audio_codes, device="cuda")
+
+    def start_replay(self) -> None:
         """Recorded codes replace what the engine samples, and each talker call is timed."""
         runner = self.model_runner
-        recorded = torch.tensor(codes, device="cuda")
-        first_codes = [*(row[0] for row in codes), END_TOKEN]
         self.starts: list[tuple[int, float]] = []
-        self.prompt_ms: list[float] = []
+        self.prompt_passes: list[tuple[int, float]] = []
         sampled: dict[str, int] = defaultdict(int)
-        rows: list[str] = []
+        decoded_ids: list[str] = []
         forward, sample = runner._talker_mtp_forward, runner.sampler.sample
 
         def forward_rows(request_ids: list[str], *args: Any, **kwargs: Any) -> Any:
-            rows[:] = request_ids
+            decoded_ids[:] = request_ids
             return forward(request_ids, *args, **kwargs)
 
         def replace_codes(module: Any, args: tuple, output: torch.Tensor) -> torch.Tensor:
             output = output.clone()
-            for index, request_id in enumerate(rows):
+            for index, request_id in enumerate(decoded_ids):
                 request = runner.requests[request_id]
                 frame = request.num_computed_tokens - len(request.prompt_token_ids)
-                # The engine runs one more step after the end token.
-                if frame < len(recorded):
-                    output[index] = recorded[frame]
+                # The engine runs one more step after the last token.
+                if frame < len(self.audio_codes):
+                    output[index] = self.audio_codes[frame]
             return output
 
         def sample_recorded(*args: Any, **kwargs: Any) -> Any:
             tokens, log_probs = sample(*args, **kwargs)
             for index, request_id in enumerate(filter(None, runner.input_batch.req_ids)):
-                tokens[index] = first_codes[min(sampled[request_id], len(codes))]
+                tokens[index] = self.token_ids[min(sampled[request_id], len(self.token_ids) - 1)]
                 sampled[request_id] += 1
             return tokens, log_probs
 
-        def start_timer(module: Any, args: tuple, kwargs: dict) -> None:
-            tokens = kwargs["positions"].shape[-1]
-            if tokens > REQUESTS:
+        def on_start(module: Any, args: tuple, kwargs: dict) -> None:
+            rows = kwargs["positions"].shape[-1]
+            if rows > REQUESTS:
                 torch.cuda.synchronize()
-            self.starts.append((tokens, perf_counter()))
+            self.starts.append((rows, perf_counter()))
 
-        def stop_timer(module: Any, args: tuple, output: Any) -> None:
-            tokens, start = self.starts[-1]
-            if tokens > REQUESTS:
+        def on_stop(module: Any, args: tuple, output: Any) -> None:
+            rows, start = self.starts[-1]
+            # All prompts have the same length, so other row counts hold decode steps too.
+            if rows > REQUESTS and rows % self.prompt_length == 0:
                 torch.cuda.synchronize()
-                self.prompt_ms.append(1000 * (perf_counter() - start))
+                elapsed = 1000 * (perf_counter() - start)
+                self.prompt_passes.append((rows // self.prompt_length, elapsed))
 
         runner._talker_mtp_forward = forward_rows
         runner.sampler.sample = sample_recorded
         runner.model.code_predictor.register_forward_hook(replace_codes)
-        runner.model.register_forward_pre_hook(start_timer, with_kwargs=True)
-        runner.model.register_forward_hook(stop_timer)
+        runner.model.register_forward_pre_hook(on_start, with_kwargs=True)
+        runner.model.register_forward_hook(on_stop)
         torch.cuda.reset_peak_memory_stats()
 
-    def read_replay(self) -> tuple[list[float], list[float], float]:
+    def read_replay(self) -> tuple[list[float], list[tuple[int, float]], float]:
         """Milliseconds between decode steps of all requests, and of each prompt pass."""
         pairs = zip(self.starts, self.starts[1:])
         steps = [1000 * (end - start) for (n, start), (m, end) in pairs if n == m == REQUESTS]
-        result = steps, self.prompt_ms, torch.cuda.max_memory_allocated() / 2**30
-        self.starts, self.prompt_ms = [], []
+        result = steps, self.prompt_passes, torch.cuda.max_memory_allocated() / 2**30
+        self.starts, self.prompt_passes = [], []
         return result
 
 
@@ -154,6 +163,11 @@ def is_operator(name: str) -> bool:
     """Whether this path below the talker is an operator of a decoder layer or the final norm."""
     parent = name.endswith(("rotary_emb", "self_attn", "mlp"))
     return name == "norm" or name.startswith("layers.") and name.count(".") > 1 and not parent
+
+
+def prompt_length(text_ids: list[int]) -> int:
+    """Rows of the prompt: speaker, control and end rows come to the text."""
+    return len(text_ids) + 7
 
 
 def start_engine(root: Path, folder: Path) -> AsyncOmni:
@@ -176,6 +190,9 @@ def start_engine(root: Path, folder: Path) -> AsyncOmni:
         model=str(root),
         deploy_config=str(deploy),
         dtype="bfloat16",
+        load_format="safetensors",
+        distributed_executor_backend="mp",
+        enable_sleep_mode=True,
         gpu_memory_utilization=0.2,
         max_num_seqs=REQUESTS,
         enforce_eager=True,
@@ -205,24 +222,18 @@ async def generate_samples(
             "voice_clone_prompt": [{"ref_spk_embedding": speaker}],
             "max_new_tokens": [settings["max_response_tokens"]],
         }
-        # Seven rows of the prompt come before the text: the speaker, the language and the tags.
         prompt = {
-            "prompt_token_ids": [1] * (len(case["text_ids"]) + 7),
+            "prompt_token_ids": [1] * prompt_length(case["text_ids"]),
             "additional_information": information,
         }
-        talker = SamplingParams(
-            temperature=settings["temperature"],
-            top_p=settings["top_p"],
-            top_k=settings["top_k"],
-            max_tokens=settings["max_response_tokens"],
-            min_tokens=settings["min_tokens"],
-            logprobs=0,
-            stop_token_ids=[END_TOKEN],
-            detokenize=False,
-            seed=seed,
-            extra_args={"tts_local_seed": seed},
-        )
-        decoder = SamplingParams(temperature=0.0, max_tokens=65536)
+        talker, decoder = map(copy.copy, engine.default_sampling_params_list)
+        talker.temperature = settings["temperature"]
+        talker.top_p, talker.top_k = settings["top_p"], settings["top_k"]
+        talker.max_tokens = settings["max_response_tokens"]
+        talker.min_tokens = settings["min_tokens"]
+        talker.repetition_penalty = 1.0
+        talker.logprobs = 0
+        talker.seed, talker.extra_args = seed, {"tts_local_seed": seed}
         async with gate:
             async for output in engine.generate(
                 prompt=prompt,
@@ -234,17 +245,17 @@ async def generate_samples(
                     result = output
         completion = result.outputs[0]
         log_probs = [next(iter(x.values())).logprob for x in completion.logprobs]
-        codes = result.multimodal_output["codes"]["audio"].cpu()
-        return Sample(case["text_ids"], list(completion.token_ids), torch.tensor(log_probs), codes)
+        token_ids = list(completion.token_ids)
+        codes = align_audio_codes(result.multimodal_output["codes"]["audio"].cpu(), token_ids)
+        return Sample(case["text_ids"], token_ids, torch.tensor(log_probs), codes)
 
     return await asyncio.gather(*(generate(*job) for job in jobs))
 
 
-async def run_engine(
-    root: Path, folder: Path
-) -> tuple[dict[str, list[list[Sample]]], Sample, dict]:
-    """All rollouts of each fixture, the probed sample and the decode times."""
+async def run_engine(root: Path, folder: Path) -> tuple[dict[str, dict[str, list]], dict]:
+    """The rollouts, the probed sample and the early ends of each fixture, and the decode times."""
     engine, ids = start_engine(root, folder), count()
+    generate = partial(generate_samples, engine, ids=ids)
 
     async def call(method: str, *args: Any) -> Any:
         result = await engine.collective_rpc(method=method, args=args, stage_ids=[0])
@@ -252,40 +263,57 @@ async def run_engine(
             result = result[0]
         return result
 
-    rollouts: dict[str, list[list[Sample]]] = {name: [] for name in FIXTURES}
+    samples: dict[str, dict[str, list]] = {name: {"runs": []} for name in FIXTURES}
     for _ in range(REPEATS):
         for name in FIXTURES:
             jobs = [(case, seed) for case in fixture(name)["cases"] for seed in case["seeds"]]
-            rollouts[name].append(await generate_samples(engine, name, jobs, ids))
-    recipe = partial(generate_samples, engine, "tts-recipe", ids=ids)
-    case = fixture("tts-recipe")["cases"][1]
-    await call("start_probe")
-    probed = (await recipe([(case, case["seeds"][0])]))[0]
-    await call("stop_probe", str(folder / "calls.pt"))
+            samples[name]["runs"].append(await generate(name, jobs))
+    for name in FIXTURES:
+        case = fixture(name)["cases"][1]
+        await call("start_recording")
+        samples[name]["probed"] = await generate(name, [(case, case["seeds"][0])])
+        await call("stop_recording", str(folder / f"{name}.pt"))
 
-    longest = max(rollouts["tts-recipe"][0], key=lambda sample: len(sample.tokens))
+    await call("start_replay")
+
+    async def replay(name: str, case: Mapping[str, Any], seeds: list[int], x: Sample) -> list:
+        rows = prompt_length(x.text_ids)
+        await call("load_replay", x.token_ids, x.audio_codes[:-1].tolist(), rows)
+        replayed = await generate(name, [(case, seed) for seed in seeds])
+        if any(sample.token_ids != x.token_ids for sample in replayed):
+            raise RuntimeError("the engine did not decode the recorded codes")
+        return replayed
+
+    ends = []
+    for case in fixture("tts-short")["cases"]:
+        first = next(x for x in samples["tts-short"]["runs"][0] if x.text_ids == case["text_ids"])
+        length = fixture("tts-short")["min_tokens"]
+        tokens = [*first.token_ids[:length], END_TOKEN]
+        end = first._replace(token_ids=tokens, audio_codes=first.audio_codes[: length + 1])
+        ends += await replay("tts-short", case, case["seeds"][:1], end)
+    samples["tts-short"]["first_allowed_end"] = ends
+
+    longest = max(samples["tts-recipe"]["runs"][0], key=lambda sample: len(sample.token_ids))
     case = next(x for x in fixture("tts-recipe")["cases"] if x["text_ids"] == longest.text_ids)
-    codes = align_audio_codes(longest.codes, longest.tokens)[: len(longest.tokens) - 1]
-    await call("start_replay", codes.tolist())
+    await call("read_replay")
     warmup, timed = DECODE_STEPS
-    rounds, prompts, peak = [], [], 0.0
+    rounds, prompts, peak = [], defaultdict(list), 0.0
     for _ in range(ROUNDS):
         steps: list[float] = []
         while len(steps) < warmup + timed:
-            replayed = await recipe([(case, seed) for seed in case["seeds"]])
-            if any(sample.tokens != longest.tokens for sample in replayed):
-                raise RuntimeError("the engine did not decode the recorded codes")
-            step_ms, prompt_ms, peak = await call("read_replay")
+            await replay("tts-recipe", case, case["seeds"], longest)
+            step_ms, prompt_passes, peak = await call("read_replay")
             steps += step_ms
-            prompts += prompt_ms
+            for requests, elapsed in prompt_passes:
+                prompts[requests].append(elapsed)
         rounds.append(steps[warmup : warmup + timed])
     engine.shutdown()
     timing = {
-        "decode_step": summarize(rounds) | {"frames": len(codes), "requests": REQUESTS},
-        "prompt_pass": {"min_ms": min(prompts), "max_ms": max(prompts), "calls": len(prompts)},
+        "decode_step": summarize(rounds) | {"tokens": len(longest.token_ids), "requests": REQUESTS},
+        "prompt_pass_ms": {requests: sorted(prompts[requests]) for requests in sorted(prompts)},
         "decode_peak_gib": peak,
     }
-    return rollouts, probed, timing
+    return samples, timing
 
 
 def summarize(rounds: list[list[float]]) -> dict[str, Any]:
@@ -346,31 +374,26 @@ def start_trainer(root: Path, folder: Path) -> Any:
     return engine
 
 
+def make_nested_tensor(tensors: Iterable[torch.Tensor]) -> torch.Tensor:
+    return torch.nested.as_nested_tensor(list(tensors), layout=torch.jagged)
+
+
 def make_batch(samples: list[Sample]) -> TensorDict:
-    """The trainer's batch for these rollouts. The advantages are 1 and -1 in turn."""
-
-    def nest(tensors: Iterable[torch.Tensor]) -> torch.Tensor:
-        return torch.nested.as_nested_tensor(list(tensors), layout=torch.jagged)
-
-    codes = [align_audio_codes(sample.codes, sample.tokens) for sample in samples]
-    responses = [x[:, 0] for x in codes]
-    log_probs = nest(sample.log_probs[: len(x)] for sample, x in zip(samples, codes))
-    ones = nest(torch.ones(len(x)) for x in codes)
-    signs = [1.0 - 2.0 * (index % 2) for index in range(len(samples))]
+    """The trainer's batch for these rollouts, without the inputs of the loss."""
+    responses = [torch.tensor(sample.token_ids) for sample in samples]
+    ones = make_nested_tensor(torch.ones(len(x)) for x in responses)
     batch = TensorDict(
         {
-            "prompts": nest(torch.zeros(1, dtype=torch.long) for _ in samples),
-            "responses": nest(responses),
-            "input_ids": nest(torch.nn.functional.pad(x, (1, 0)) for x in responses),
-            "position_ids": nest(torch.arange(len(x) + 1) for x in codes),
+            "prompts": make_nested_tensor(torch.zeros(1, dtype=torch.long) for _ in samples),
+            "responses": make_nested_tensor(responses),
+            "input_ids": make_nested_tensor(torch.nn.functional.pad(x, (1, 0)) for x in responses),
+            "position_ids": make_nested_tensor(torch.arange(len(x) + 1) for x in responses),
             "loss_mask": ones,
             "response_mask": ones,
-            "old_log_probs": log_probs,
-            "ref_log_prob": log_probs,
-            "advantages": nest(torch.full((len(x),), sign) for x, sign in zip(codes, signs)),
         },
         batch_size=len(samples),
     )
+    replays = [{"text_ids": x.text_ids, "audio_codes": x.audio_codes} for x in samples]
     tensordict_utils.assign_non_tensor(
         batch,
         temperature=1.0,
@@ -381,13 +404,7 @@ def make_batch(samples: list[Sample]) -> TensorDict:
         global_batch_size=len(samples),
         calculate_entropy=False,
         use_fused_kernels=False,
-    )
-    extra = [
-        {QWEN3_TTS_REPLAY_KEY: {"text_ids": sample.text_ids, "audio_codes": x}}
-        for sample, x in zip(samples, codes)
-    ]
-    batch["extra_fields"] = tensordict_utils.NonTensorStack(
-        *(tensordict_utils.NonTensorData(x) for x in extra)
+        extra_fields=[{QWEN3_TTS_REPLAY_KEY: replay} for replay in replays],
     )
     return batch
 
@@ -399,12 +416,27 @@ def score(trainer: Any, samples: list[Sample]) -> list[torch.Tensor]:
     return [x[:-1].float().cpu() for x in output["model_output"]["log_probs"].unbind()]
 
 
-def gaps(rollout: Iterable[torch.Tensor], scores: Iterable[torch.Tensor]) -> dict[str, dict]:
+def make_train_batch(samples: list[Sample], scores: list[torch.Tensor]) -> TensorDict:
+    """One mini-batch of the recipe at its first update, where actor and reference are equal.
+
+    The reward is the length of the speech, as in the smoke test of VeRL-Omni.
+    """
+    batch = make_batch(samples)
+    batch["old_log_probs"] = batch["ref_log_prob"] = make_nested_tensor(scores)
+    lengths = torch.tensor([float(len(x)) for x in scores])
+    rewards = lengths.view(-1, fixture("tts-recipe")["samples_per_text"])
+    centered = rewards - rewards.mean(1, keepdim=True)
+    advantages = (centered / (rewards.std(1, keepdim=True) + 1e-6)).flatten()
+    batch["advantages"] = make_nested_tensor(x.expand(len(y)) for x, y in zip(advantages, scores))
+    return batch
+
+
+def gaps(rollouts: list[Sample], scores: list[torch.Tensor]) -> dict[str, dict]:
     """Differences of the log-probabilities, with frames 0 and 1 apart."""
-    pairs = list(zip(rollout, scores, strict=True))
+    differences = [(x.log_probs - y).abs() for x, y in zip(rollouts, scores)]
     result = {}
     for name, frames in FRAMES.items():
-        gap = torch.cat([(x[: len(y)][frames] - y[frames]).abs() for x, y in pairs])
+        gap = torch.cat([x[frames] for x in differences])
         result[name] = {
             "tokens": len(gap),
             "different": int(gap.count_nonzero()),
@@ -414,18 +446,23 @@ def gaps(rollout: Iterable[torch.Tensor], scores: Iterable[torch.Tensor]) -> dic
     return result
 
 
-def compare_runs(runs: list[list[Sample]]) -> list[dict[str, int]]:
-    """Two engine runs with equal seeds each. Tokens count until the first other one."""
+def run_differences(runs: list[list[Sample]]) -> list[dict[str, int]]:
+    """Two engine runs with equal seeds each. A token counts while all frames before it agree."""
     result = []
     for first, second in combinations(runs, 2):
         entry = {"samples": len(first), "equal_samples": 0, "common_tokens": 0, "different": 0}
-        for a, b in zip(first, second):
-            pairs = enumerate(zip(a.tokens, b.tokens))
-            length = next((i for i, (x, y) in pairs if x != y), min(len(a.tokens), len(b.tokens)))
-            entry["equal_samples"] += a.tokens == b.tokens
-            entry["common_tokens"] += length
-            changed = a.log_probs[:length] != b.log_probs[:length]
-            entry["different"] += int(changed.sum())
+        for left, right in zip(first, second):
+            pairs = zip(left.token_ids, right.token_ids)
+            rows = zip(left.audio_codes.tolist(), right.audio_codes.tolist())
+            for index, ((x, y), (row, other)) in enumerate(zip(pairs, rows)):
+                if x != y:
+                    break
+                entry["common_tokens"] += 1
+                entry["different"] += bool(left.log_probs[index] != right.log_probs[index])
+                if row != other:
+                    break
+            else:
+                entry["equal_samples"] += 1
         result.append(entry)
     return result
 
@@ -441,46 +478,40 @@ def compare_operators(trainer: Any, sample: Sample, path: Path) -> list[dict[str
     The first entry is the input of layer 0, the sum of the embeddings. The engine has one matrix
     for query, key and value, and one for gate and up.
     """
-    parts: dict[str, list[tuple[torch.Tensor, torch.Tensor]]] = defaultdict(list)
-    for name, *tensors in torch.load(path):
-        parts[name].append((tensors[0], tensors[1]))
-    first_norm = "layers.0.input_layernorm"
-    engine = {"input_embedding": torch.cat([x for x, _ in parts[first_norm]])}
-    engine |= {name: torch.cat([y for _, y in found]) for name, found in parts.items()}
+    parts: dict[str, list[torch.Tensor]] = defaultdict(list)
+    for name, output in torch.load(path):
+        parts[name].append(output)
     trained: dict[str, torch.Tensor] = {}
 
-    def record(name: str, module: Any, args: tuple, output: torch.Tensor) -> None:
-        if name == first_norm:
-            trained["input_embedding"] = args[0][0].cpu()
-        trained[name] = output[0].cpu()
+    def on_forward(name: str, module: Any, args: tuple, output: torch.Tensor) -> None:
         # The engine's activation multiplies by up too, and its attention module joins the heads.
-        for projection, operator in {"down_proj": "act_fn", "o_proj": "attn"}.items():
-            if name.endswith(projection):
-                trained[name.replace(projection, operator)] = args[0][0].cpu()
+        inputs = {"down_proj": "act_fn", "o_proj": "attn", FIRST_NORM: "input_embedding"}
+        for operator, source in inputs.items():
+            if name.endswith(operator):
+                trained[name.replace(operator, source)] = args[0][0].cpu()
+        trained[name] = output[0].cpu()
 
     hooks = []
     for name, module in trainer.module.named_modules():
         name = name.replace("_fsdp_wrapped_module.", "").replace("_checkpoint_wrapped_module.", "")
         name = name.partition("talker.model.")[2]
-        if is_operator(name):
-            hooks.append(module.register_forward_hook(partial(record, name)))
+        if is_operator(name) and not name.endswith("act_fn"):
+            hooks.append(module.register_forward_hook(partial(on_forward, name)))
     score(trainer, [sample])
     for hook in hooks:
         hook.remove()
-    for name in list(engine):
+    for name in parts:
         for joined, names in {"qkv_proj": "qkv", "gate_up_proj": ("gate", "up")}.items():
             if name.endswith(joined):
                 prefix = name.removesuffix(joined)
                 outputs = [trained[f"{prefix}{part}_proj"] for part in names]
                 trained[name] = torch.cat(outputs, -1)
+    # The last token is scored, but it is not an input of any other one.
+    length = prompt_length(sample.text_ids) + len(sample.token_ids) - 1
     result = []
-    for name, actual in engine.items():
-        if name not in trained:
-            continue
-        # The engine runs one more step after the end token.
-        expected = trained[name].flatten(1)
-        length = min(len(actual), len(expected))
-        actual, expected = actual[:length].flatten(1), expected[:length]
+    for name, outputs in parts.items():
+        actual = torch.cat(outputs)[:length].flatten(1)
+        expected = trained[name][:length].flatten(1)
         changed = (actual != expected).double().mean().item()
         error = relative_l2(actual, expected)
         result.append({"operator": name, "different": changed, "relative_l2": error})
@@ -505,13 +536,13 @@ def make_loss() -> Callable:
     return partial(ppo_loss, config)
 
 
-def repeat_gradients(trainer: Any, samples: list[Sample]) -> dict[str, int]:
+def repeat_gradients(trainer: Any, batch: TensorDict) -> dict[str, int]:
     """How many gradients differ between two equal training steps."""
     gradients, loss = [], make_loss()
     with trainer.train_mode():
         for _ in range(2):
             trainer.optimizer_zero_grad()
-            trainer.forward_backward_batch(make_batch(samples), loss)
+            trainer.forward_backward_batch(batch, loss)
             parameters = trainer.module.parameters()
             gradients.append([x.grad.cpu() for x in parameters if x.grad is not None])
         trainer.optimizer_zero_grad()
@@ -519,7 +550,7 @@ def repeat_gradients(trainer: Any, samples: list[Sample]) -> dict[str, int]:
     return {"tensors": len(gradients[0]), "different": different}
 
 
-def time_training(trainer: Any, samples: list[Sample]) -> dict[str, Any]:
+def time_training(trainer: Any, batch: TensorDict) -> dict[str, Any]:
     """Forward and backward of one mini-batch, and the optimizer step apart."""
     loss, (warmup, timed) = make_loss(), TRAIN_STEPS
     rounds: dict[str, list[list[float]]] = {"train_step": [], "optimizer_step": []}
@@ -536,27 +567,27 @@ def time_training(trainer: Any, samples: list[Sample]) -> dict[str, Any]:
         for _ in range(ROUNDS):
             elapsed = []
             for _ in range(warmup + timed):
-                batch = make_batch(samples)
                 trainer.optimizer_zero_grad()
                 step = measure(partial(trainer.forward_backward_batch, batch, loss))
                 elapsed.append((step, measure(trainer.optimizer_step)))
+                trainer.lr_scheduler_step()
             for times, values in zip(rounds.values(), zip(*elapsed[warmup:])):
                 times.append(list(values))
     result: dict[str, Any] = {name: summarize(times) for name, times in rounds.items()}
-    result["train_step"]["tokens"] = [len(sample.tokens) for sample in samples]
+    result["train_step"]["samples"] = len(batch)
     return result | {"train_peak_gib": torch.cuda.max_memory_allocated() / 2**30}
 
 
-def name_tensors(rollouts: Mapping[str, list[list[Sample]]]) -> dict[str, torch.Tensor]:
-    """``FIXTURE.RUN.SAMPLE.FIELD`` for each field, with the codes that the trainer reads."""
+def rollout_tensors(samples: Mapping[str, dict[str, list]]) -> dict[str, torch.Tensor]:
+    """``FIXTURE.RUN.SAMPLE.FIELD`` for tokens, log-probabilities and codes."""
     result = {}
-    for name, runs in rollouts.items():
-        for run, samples in enumerate(runs):
-            for index, sample in enumerate(samples):
+    for name, found in samples.items():
+        for run, rollouts in enumerate(found["runs"]):
+            for index, sample in enumerate(rollouts):
                 prefix = f"{name}.{run}.{index}"
-                result[f"{prefix}.tokens"] = torch.tensor(sample.tokens)
+                result[f"{prefix}.token_ids"] = torch.tensor(sample.token_ids)
                 result[f"{prefix}.log_probs"] = sample.log_probs
-                result[f"{prefix}.codes"] = align_audio_codes(sample.codes, sample.tokens)
+                result[f"{prefix}.audio_codes"] = sample.audio_codes
     return result
 
 
@@ -581,22 +612,27 @@ def main() -> None:
     verify_snapshot(args.root)
     args.folder.mkdir(parents=True)
     os.environ["VLLM_USE_FLASHINFER_SAMPLER"] = "0"
-    rollouts, probed, timing = asyncio.run(run_engine(args.root, args.folder))
-    save_file(name_tensors(rollouts), args.folder / "rollouts.safetensors")
+    samples, timing = asyncio.run(run_engine(args.root, args.folder))
+    save_file(rollout_tensors(samples), args.folder / "rollouts.safetensors")
 
     trainer = start_trainer(args.root, args.folder)
-    report: dict[str, Any] = {"environment": environment(), "fixtures": {}}
-    for name, runs in rollouts.items():
-        scores = [score(trainer, run) for run in runs]
-        repeated = score(trainer, runs[0])
+    report: dict[str, Any] = {"environment": environment(), "fixtures": {}, "operators": {}}
+
+    for name, found in samples.items():
+        scores = [[score(trainer, run) for _ in range(2)] for run in found["runs"]]
         report["fixtures"][name] = {
-            "runs": [gaps([x.log_probs for x in a], b) for a, b in zip(runs, scores)],
-            "engine_repeat": compare_runs(runs),
-            "scoring_repeat": gaps(scores[0], repeated),
+            "runs": [gaps(run, first) for run, (first, _) in zip(found["runs"], scores)],
+            "engine_repeat": run_differences(found["runs"]),
+            "scoring_repeat": [
+                sum(not bits_equal(*pair) for pair in zip(*repeated)) for repeated in scores
+            ],
         }
-    report["operators"] = compare_operators(trainer, probed, args.folder / "calls.pt")
-    per_text = fixture("tts-recipe")["samples_per_text"]
-    batch = rollouts["tts-recipe"][0][::per_text]
+        path = args.folder / f"{name}.pt"
+        report["operators"][name] = compare_operators(trainer, found["probed"][0], path)
+    ends = samples["tts-short"]["first_allowed_end"]
+    report["fixtures"]["tts-short"]["first_allowed_end"] = gaps(ends, score(trainer, ends))
+    rollouts = samples["tts-recipe"]["runs"][0]
+    batch = make_train_batch(rollouts, score(trainer, rollouts))
     report["gradient_repeat"] = repeat_gradients(trainer, batch)
     report["timing"] = timing | time_training(trainer, batch)
     (args.folder / "native_runs.json").write_text(json.dumps(report, indent=1) + "\n")
