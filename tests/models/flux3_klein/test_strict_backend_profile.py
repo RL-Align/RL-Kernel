@@ -96,6 +96,10 @@ def test_strict_run(profile, compiled, text_stream_cached):
 
 def test_approved_shapes():
     assert KLEIN_OPERATORS == {operator: (dtype, set(shapes)) for operator, dtype, *shapes in CALLS}
+    with pytest.raises(TypeError):
+        KLEIN_OPERATORS["swiglu"] = "float32", {(3072,)}
+    with pytest.raises(AttributeError):
+        KLEIN_OPERATORS["swiglu"][1].add((3072,))
 
 
 # Half of an approved name is not approved either.
@@ -136,6 +140,12 @@ def test_unapproved_kernel(profile, kernel):
     profile = replace(profile, kernels=profile.kernels | {"swiglu": kernel})
     with pytest.raises(ValueError, match=f"^swiglu.kernel: {kernel!r} requested, approved set"):
         check_run(profile, make_readbacks(profile), text_stream_cached=True)
+
+
+def test_unknown_operator(profile):
+    readback = replace(next(make_readbacks(profile)), operator="relu")
+    with pytest.raises(ValueError, match="^'relu' is not an approved operator$"):
+        check_run(profile, [readback], text_stream_cached=True)
 
 
 def test_missing_kernel(profile):

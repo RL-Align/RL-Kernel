@@ -9,6 +9,7 @@ reports for every call what the run requested and what ran.
 
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from rl_engine.models.flux3_klein.trajectory import (
     Flux3Trajectory,
@@ -17,7 +18,7 @@ from rl_engine.models.flux3_klein.trajectory import (
 )
 
 # Compute dtype and approved shapes of each operator. Row counts are not listed.
-KLEIN_OPERATORS: dict[str, tuple[str, set[tuple[int, ...]]]] = {
+_OPERATORS: dict[str, tuple[str, set[tuple[int, ...]]]] = {
     "timestep_features": ("float32", {(256,)}),
     # In the timestep MLP and before each modulation layer.
     "silu": ("bfloat16", {(3072,)}),
@@ -52,6 +53,10 @@ KLEIN_OPERATORS: dict[str, tuple[str, set[tuple[int, ...]]]] = {
     "flow_ode_step": ("float32", {(128,)}),
     "flow_sde_step": ("float32", {(128,)}),
 }
+# Read-only, so that no caller can approve another shape.
+KLEIN_OPERATORS = MappingProxyType(
+    {operator: (dtype, frozenset(shapes)) for operator, (dtype, shapes) in _OPERATORS.items()}
+)
 
 
 @dataclass(frozen=True)
@@ -99,6 +104,8 @@ def check_run(
     missing = set(operators)
     for readback in readbacks:
         operator = readback.operator
+        if operator not in KLEIN_OPERATORS:
+            raise ValueError(f"{operator!r} is not an approved operator")
         dtype, shapes = KLEIN_OPERATORS[operator]
         for name, values in (
             ("kernel", {profile.kernels.get(operator)} - {None, ""}),
