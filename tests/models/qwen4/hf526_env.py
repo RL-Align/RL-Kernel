@@ -2,22 +2,28 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 """Shared transformers>=5.26 venv switch for Qwen4 vision parity tests.
 
-Mutating ``sys.path`` / ``sys.modules`` is intentionally scoped: callers must
-install the module-scoped ``restore_hf526_after_module`` fixture so the
-interpreter is restored after the test module finishes. Failed switches restore
-immediately so a half-purged module cache cannot leak into later tests.
+Mutating ``sys.path`` / ``sys.modules`` is process-scoped. Callers still use the
+autouse ``_restore_hf526_after_module`` fixture for per-module teardown; this
+module also registers an idempotent ``atexit`` rollback when a switch is taken
+so a collection-time failure cannot leave the 5.26 venv sticky for later tests.
+Failed switches restore immediately so a half-purged module cache cannot leak.
 """
 
 from __future__ import annotations
 
+import atexit
 import sys
 from pathlib import Path
 
 import pytest
 
-_TF_ROOTS = ("transformers", "huggingface_hub", "tokenizers")
+# Venv-owned import roots only. Do not tear down torch/torchvision — their Meta
+# kernel registration is process-global and re-import blows up with
+# ``already a kernel registered ... roi_align``.
+_TF_ROOTS = ("transformers", "huggingface_hub", "tokenizers", "kernels", "hf_xet")
 _VENV_TF = Path(__file__).resolve().parents[3] / ".venv_hf526"
 _backup: dict[str, object] | None = None
+_atexit_registered = False
 
 
 def _purge_modules(*roots: str) -> None:
@@ -38,22 +44,41 @@ def _snapshot() -> dict[str, object]:
 
 
 def restore_interpreter() -> None:
-    """Restore ``sys.path`` and the transformers-related module cache.
+    """Restore ``sys.path`` and the ``transformers`` stack from the snapshot.
 
-    Only ``transformers`` / ``huggingface_hub`` / ``tokenizers`` are purged and
-    restored. Other packages imported from the 5.26 venv while it was on
-    ``sys.path`` (e.g. ``safetensors``, ``regex``) may remain in ``sys.modules``;
-    that residual is accepted for this parity harness (venv packages are
-    ABI-compatible with the ambient install on this job).
+    Only the venv-owned import roots are torn down. Unrelated modules that were
+    imported while the 5.26 venv was active (``torch``/``torchvision``, which
+    register C++/Meta kernels at import time) must stay cached: deleting them
+    makes the next import re-register kernels and blow up with
+    ``already a kernel registered ... roi_align``.
     """
     global _backup
     if _backup is None:
         return
     sys.path[:] = list(_backup["path"])  # type: ignore[arg-type]
+    # Names present at snapshot may still point at venv objects (TF roots were
+    # re-imported after purge). Force the snapshotted graphs back in.
     _purge_modules(*_TF_ROOTS)
     for name, mod in _backup["modules"].items():  # type: ignore[union-attr]
         sys.modules[name] = mod  # type: ignore[assignment]
     _backup = None
+
+
+def _register_atexit_restore() -> None:
+    global _atexit_registered
+    if _atexit_registered:
+        return
+    atexit.register(restore_interpreter)
+    _atexit_registered = True
+
+
+def _major_minor(version: str) -> tuple[int, int] | None:
+    """Parse ``major.minor``; return None for editorial/malformed strings."""
+    try:
+        parts = version.split(".")[:2]
+        return int(parts[0]), int(parts[1])
+    except (TypeError, ValueError, IndexError):
+        return None
 
 
 def ensure_transformers_526() -> None:
@@ -65,12 +90,13 @@ def ensure_transformers_526() -> None:
         transformers = None  # type: ignore[assignment]
 
     if transformers is not None:
-        major_minor = tuple(int(x) for x in transformers.__version__.split(".")[:2])
-        if major_minor >= (5, 26):
+        major_minor = _major_minor(transformers.__version__)
+        if major_minor is not None and major_minor >= (5, 26):
             # Missing symbol / broken 5.26 install must fail hard, not fall through.
             from transformers import Qwen4MoeVisionModel  # noqa: F401
 
             return
+        # Malformed / editorial version strings fall through to the venv attempt.
 
     py = f"python{sys.version_info.major}.{sys.version_info.minor}"
     site = _VENV_TF / "lib" / py / "site-packages"
@@ -79,6 +105,7 @@ def ensure_transformers_526() -> None:
 
     if _backup is None:
         _backup = _snapshot()
+        _register_atexit_restore()
 
     skip_msg: str | None = None
     try:
@@ -86,7 +113,8 @@ def ensure_transformers_526() -> None:
         sys.path.insert(0, str(site))
         import transformers
 
-        if tuple(int(x) for x in transformers.__version__.split(".")[:2]) < (5, 26):
+        major_minor = _major_minor(transformers.__version__)
+        if major_minor is None or major_minor < (5, 26):
             skip_msg = f"need transformers>=5.26, got {transformers.__version__}"
         else:
             from transformers import Qwen4MoeVisionModel  # noqa: F401

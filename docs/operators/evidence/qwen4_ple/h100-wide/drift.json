@@ -1,0 +1,1 @@
+{"residual": {"elements": 16384, "different": 2372, "max_abs": 0.015625, "mean_abs": 0.0004070169816259295}, "history": {"elements": 73728, "different": 5853, "max_abs": 0.03125, "mean_abs": 0.00025371467927470803}}

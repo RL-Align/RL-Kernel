@@ -561,6 +561,15 @@ std::vector<torch::Tensor> nvfp4_kv_quantize_forward(torch::Tensor x);
 torch::Tensor nvfp4_kv_dequantize_forward(torch::Tensor packed, torch::Tensor scales,
                                           int64_t out_dtype_code);
 torch::Tensor nvfp4_kv_roundtrip_forward(torch::Tensor x, int64_t out_dtype_code);
+// Qwen4 strict QSA indexer (csrc/cuda/indexer/qsa_indexer_score.cu).
+at::Tensor qsa_score_packed(at::Tensor q, at::Tensor k, at::Tensor qcu, at::Tensor kcu,
+                            at::Tensor vis, int64_t width);
+at::Tensor qsa_score_paged(at::Tensor q, at::Tensor k_cache, at::Tensor pages, at::Tensor counts,
+                           at::Tensor seq, at::Tensor vis, int64_t width);
+std::vector<at::Tensor> qsa_compress_mean4(at::Tensor raw, at::Tensor cu, at::Tensor pos,
+                                           at::Tensor old, at::Tensor lens, at::Tensor old_pos,
+                                           at::Tensor bcu, int64_t blocks);
+at::Tensor qsa_decode_bytes(at::Tensor bits);
 // DSv4 indexer query RoPE + FP8 quant (csrc/cuda/indexer/indexer_q_rope_fp8.cu)
 std::vector<torch::Tensor> indexer_q_rope_fp8_forward(torch::Tensor q, torch::Tensor positions,
                                                       torch::Tensor cos_sin_cache,
@@ -677,6 +686,11 @@ torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
 torch::Tensor mrope_apply_cuda(torch::Tensor x, torch::Tensor cos, torch::Tensor sin,
                                int64_t num_heads, int64_t seq_len, int64_t table_batch,
                                bool token_major, double sin_sign);
+// QW4-59 Qwen4 mRoPE vision position ids (csrc/cuda/rope/mrope_positions_cuda.cu)
+std::vector<torch::Tensor> mrope_vision_positions_cuda(
+    torch::Tensor input_ids, torch::Tensor cu_seqlens, torch::Tensor image_grid_thw,
+    torch::Tensor video_grid_thw, int64_t image_token_id, int64_t video_token_id,
+    int64_t spatial_merge_size);
 // DSv4 attention backward helpers (csrc/cuda/attention/dsv4_attn_bwd.cu)
 void dsv4_norm_rope_backward(torch::Tensor dy, c10::optional<torch::Tensor> src_rows,
                              c10::optional<torch::Tensor> x, c10::optional<torch::Tensor> w,
@@ -727,6 +741,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Qwen4 QSA NVFP4 (E2M1 + per-16 E4M3FN) KV dequantization");
     m.def("nvfp4_kv_roundtrip_forward", &nvfp4_kv_roundtrip_forward,
           "Qwen4 QSA fused single-pass NVFP4 KV fake-quant round-trip");
+    m.def("qsa_score_packed", &qsa_score_packed);
+    m.def("qsa_score_paged", &qsa_score_paged);
+    m.def("qsa_compress_mean4", &qsa_compress_mean4);
+    m.def("_qsa_decode_bytes", &qsa_decode_bytes);
     m.def("indexer_q_rope_fp8_forward", &indexer_q_rope_fp8_forward,
           "DSv4 indexer Q: RoPE + per-(token, head) FP8 quant, vLLM CuTe-DSL numerics");
     m.def("compress_indexer_fp8", &compress_indexer_fp8_cuda,
@@ -793,6 +811,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("x"), py::arg("cos"), py::arg("sin"), py::arg("num_heads"),
           py::arg("seq_len"), py::arg("table_batch"), py::arg("token_major"),
           py::arg("sin_sign"));
+    m.def("mrope_vision_positions_cuda", &mrope_vision_positions_cuda,
+          "Qwen4 mRoPE vision position ids for a packed batch (QW4-59); "
+          "returns {positions [3, T], deltas [B], error bits}",
+          py::arg("input_ids"), py::arg("cu_seqlens"), py::arg("image_grid_thw"),
+          py::arg("video_grid_thw"), py::arg("image_token_id"), py::arg("video_token_id"),
+          py::arg("spatial_merge_size"));
     m.def("dsv4_norm_rope_backward", &dsv4_norm_rope_backward,
           "DSv4 attention backward: (gathered) rows -> RoPE transpose -> RMSNorm backward",
           py::arg("dy"), py::arg("src_rows"), py::arg("x"), py::arg("w"), py::arg("positions"),
