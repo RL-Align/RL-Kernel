@@ -118,7 +118,7 @@ class EngineProbe:
         self.audio_codes = torch.tensor(audio_codes, device="cuda")
 
     def start_replay(self) -> None:
-        """Recorded codes replace what the engine samples, and the start of each talker call is recorded."""
+        """Replace what the engine samples by recorded codes, and record when each call starts."""
         runner = self.model_runner
         self.starts: list[tuple[int, float]] = []
         self.prompt_passes: list[tuple[int, float]] = []
