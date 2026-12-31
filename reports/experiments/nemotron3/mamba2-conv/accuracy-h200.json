@@ -1,0 +1,1990 @@
+{
+  "source_revision": "4b89a7bbcc9114b398fcd8a752c0ac2451ca9112",
+  "device": "NVIDIA H200",
+  "torch": "2.14.0+cu130",
+  "reference": "reference_mamba2_ssd",
+  "contract": "ws1-c1-v2",
+  "op_class": "reduction",
+  "tf32": false,
+  "description": "Max fraction is max(abs(measured - reference) / (atol + rtol * abs(reference))). Values above 1 exceed the bound.",
+  "checkpoint": "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+  "checkpoint_revision": "bf77c31",
+  "synthetic": "Tests use _case, _forward and _gradients from test_mamba2_ssd_nemotron3. Compare three outputs and eleven gradients.",
+  "layer0": "Embedding IDs (281 * i + offset) % 4096. Use offset 17 for the six output, final state, history and nine gradient probes. CUDA seed 434 + tokens, BF16 normal output cotangent scaled by 1/64. Check every decode token and irregular prefills bitwise. The state sweep includes these six inputs.",
+  "profiles": {
+    "float32": {
+      "synthetic": {
+        "fp32": {
+          "matching_conv_precision": true,
+          "cases": 6,
+          "cases_outside_tolerance": 0,
+          "elements_outside_tolerance": 0,
+          "max_tolerance_fraction": 0.1677305993901546,
+          "measurements": [
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 257,
+              "seed": 31,
+              "oracle": "recurrence",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.14401118073409974,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 4,
+              "batch": 2,
+              "tokens": 513,
+              "seed": 117,
+              "oracle": "recurrence",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.14913991871669002,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 8,
+              "batch": 4,
+              "tokens": 1025,
+              "seed": 708,
+              "oracle": "chunked",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.1587521540906978,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 2,
+              "batch": 2,
+              "tokens": 2049,
+              "seed": 1729,
+              "oracle": "chunked",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.16402554830582963,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 4097,
+              "seed": 8128,
+              "oracle": "chunked",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.16287937499439778,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 8193,
+              "seed": 434,
+              "oracle": "chunked",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.1677305993901546,
+              "outside_tolerance": {}
+            }
+          ]
+        },
+        "fp64_with_fp32_conv_store": {
+          "matching_conv_precision": true,
+          "cases": 6,
+          "cases_outside_tolerance": 0,
+          "elements_outside_tolerance": 0,
+          "max_tolerance_fraction": 0.16773069893988335,
+          "measurements": [
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 257,
+              "seed": 31,
+              "oracle": "recurrence",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.14400953176209255,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 4,
+              "batch": 2,
+              "tokens": 513,
+              "seed": 117,
+              "oracle": "recurrence",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.1491389122186542,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 8,
+              "batch": 4,
+              "tokens": 1025,
+              "seed": 708,
+              "oracle": "chunked",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.15875036184632427,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 2,
+              "batch": 2,
+              "tokens": 2049,
+              "seed": 1729,
+              "oracle": "chunked",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.16402673424737918,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 4097,
+              "seed": 8128,
+              "oracle": "chunked",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.16288064732486746,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 8193,
+              "seed": 434,
+              "oracle": "chunked",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.16773069893988335,
+              "outside_tolerance": {}
+            }
+          ]
+        },
+        "fp64": {
+          "matching_conv_precision": false,
+          "cases": 6,
+          "cases_outside_tolerance": 2,
+          "elements_outside_tolerance": 5,
+          "max_tolerance_fraction": 4.352348930334649,
+          "measurements": [
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 257,
+              "seed": 31,
+              "oracle": "recurrence",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 0.3168780990565545,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 4,
+              "batch": 2,
+              "tokens": 513,
+              "seed": 117,
+              "oracle": "recurrence",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 0.65054869868592,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 8,
+              "batch": 4,
+              "tokens": 1025,
+              "seed": 708,
+              "oracle": "chunked",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 0.7848117410768721,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 2,
+              "batch": 2,
+              "tokens": 2049,
+              "seed": 1729,
+              "oracle": "chunked",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 0.6952404378389131,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 4097,
+              "seed": 8128,
+              "oracle": "chunked",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 4.352348930334649,
+              "outside_tolerance": {
+                "dd": 3
+              }
+            },
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 8193,
+              "seed": 434,
+              "oracle": "chunked",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 1.5490583136721452,
+              "outside_tolerance": {
+                "dd": 2
+              }
+            }
+          ]
+        }
+      },
+      "layer0_probes": {
+        "fp32": {
+          "matching_conv_precision": true,
+          "cases": 6,
+          "cases_outside_tolerance": 0,
+          "elements_outside_tolerance": 0,
+          "max_tolerance_fraction": 0.1083003844938152,
+          "measurements": [
+            {
+              "layer": 0,
+              "tokens": 129,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129
+              ],
+              "all_decode_steps": 129,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "dgamma",
+              "max_tolerance_fraction": 0.05231349186834422,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 257,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                256,
+                257
+              ],
+              "all_decode_steps": 257,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "out",
+              "max_tolerance_fraction": 0.07114164106455312,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 550,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                549,
+                550
+              ],
+              "all_decode_steps": 550,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "out",
+              "max_tolerance_fraction": 0.07113678321062285,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 1024,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                1023,
+                1024
+              ],
+              "all_decode_steps": 1024,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "dgamma",
+              "max_tolerance_fraction": 0.08981820601163797,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 2049,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                2048,
+                2049
+              ],
+              "all_decode_steps": 2049,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "dgamma",
+              "max_tolerance_fraction": 0.10589158508941177,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 4096,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                4095,
+                4096
+              ],
+              "all_decode_steps": 4096,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "dgamma",
+              "max_tolerance_fraction": 0.1083003844938152,
+              "outside_tolerance": {}
+            }
+          ]
+        },
+        "fp64": {
+          "matching_conv_precision": false,
+          "cases": 6,
+          "cases_outside_tolerance": 3,
+          "elements_outside_tolerance": 70,
+          "max_tolerance_fraction": 2.653961445063193,
+          "measurements": [
+            {
+              "layer": 0,
+              "tokens": 129,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129
+              ],
+              "all_decode_steps": 129,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 2.4330840422057083,
+              "outside_tolerance": {
+                "state": 4
+              }
+            },
+            {
+              "layer": 0,
+              "tokens": 257,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                256,
+                257
+              ],
+              "all_decode_steps": 257,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 0.22565642474703834,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 550,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                549,
+                550
+              ],
+              "all_decode_steps": 550,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 0.5582212889736087,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 1024,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                1023,
+                1024
+              ],
+              "all_decode_steps": 1024,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 2.653961445063193,
+              "outside_tolerance": {
+                "state": 64
+              }
+            },
+            {
+              "layer": 0,
+              "tokens": 2049,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                2048,
+                2049
+              ],
+              "all_decode_steps": 2049,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 0.28128290030210495,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 4096,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                4095,
+                4096
+              ],
+              "all_decode_steps": 4096,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 1.1624761385914715,
+              "outside_tolerance": {
+                "state": 2
+              }
+            }
+          ]
+        },
+        "fp64_with_fp32_conv_store": {
+          "matching_conv_precision": true,
+          "cases": 6,
+          "cases_outside_tolerance": 0,
+          "elements_outside_tolerance": 0,
+          "max_tolerance_fraction": 0.10829257755522534,
+          "measurements": [
+            {
+              "layer": 0,
+              "tokens": 129,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129
+              ],
+              "all_decode_steps": 129,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "dgamma",
+              "max_tolerance_fraction": 0.05231441542154208,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 257,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                256,
+                257
+              ],
+              "all_decode_steps": 257,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "out",
+              "max_tolerance_fraction": 0.07114325917373816,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 550,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                549,
+                550
+              ],
+              "all_decode_steps": 550,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "out",
+              "max_tolerance_fraction": 0.07114325917373364,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 1024,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                1023,
+                1024
+              ],
+              "all_decode_steps": 1024,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "dgamma",
+              "max_tolerance_fraction": 0.08982109595770696,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 2049,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                2048,
+                2049
+              ],
+              "all_decode_steps": 2049,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "dgamma",
+              "max_tolerance_fraction": 0.10589151347072237,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 4096,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                4095,
+                4096
+              ],
+              "all_decode_steps": 4096,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "dgamma",
+              "max_tolerance_fraction": 0.10829257755522534,
+              "outside_tolerance": {}
+            }
+          ]
+        }
+      },
+      "layer0_final_states": {
+        "fp32_recurrence": {
+          "matching_conv_precision": true,
+          "cases": 60,
+          "cases_outside_tolerance": 0,
+          "elements_outside_tolerance": 0,
+          "max_tolerance_fraction": 0.34478989197810567,
+          "atol": 0.0001,
+          "rtol": 0.0001,
+          "tokens": [
+            129,
+            257,
+            550,
+            1024,
+            2049,
+            4096
+          ],
+          "by_first_token_id": {
+            "17": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "1019": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "2080": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "601": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "319": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "3500": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "4040": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "708": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "2682": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "106": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        },
+        "fp32_chunked": {
+          "matching_conv_precision": true,
+          "cases": 60,
+          "cases_outside_tolerance": 0,
+          "elements_outside_tolerance": 0,
+          "max_tolerance_fraction": 0.24189820376069818,
+          "atol": 0.0001,
+          "rtol": 0.0001,
+          "tokens": [
+            129,
+            257,
+            550,
+            1024,
+            2049,
+            4096
+          ],
+          "by_first_token_id": {
+            "17": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "1019": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "2080": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "601": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "319": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "3500": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "4040": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "708": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "2682": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "106": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        },
+        "fp64": {
+          "matching_conv_precision": false,
+          "cases": 60,
+          "cases_outside_tolerance": 38,
+          "elements_outside_tolerance": 918,
+          "max_tolerance_fraction": 85.35716283372659,
+          "atol": 0.0001,
+          "rtol": 0.0001,
+          "tokens": [
+            129,
+            257,
+            550,
+            1024,
+            2049,
+            4096
+          ],
+          "by_first_token_id": {
+            "17": [
+              4,
+              0,
+              0,
+              64,
+              0,
+              2
+            ],
+            "1019": [
+              0,
+              7,
+              2,
+              346,
+              44,
+              14
+            ],
+            "2080": [
+              0,
+              5,
+              0,
+              43,
+              0,
+              44
+            ],
+            "601": [
+              0,
+              32,
+              0,
+              0,
+              22,
+              2
+            ],
+            "319": [
+              0,
+              10,
+              6,
+              7,
+              1,
+              2
+            ],
+            "3500": [
+              0,
+              0,
+              6,
+              0,
+              3,
+              3
+            ],
+            "4040": [
+              1,
+              1,
+              39,
+              0,
+              0,
+              1
+            ],
+            "708": [
+              15,
+              2,
+              2,
+              13,
+              0,
+              2
+            ],
+            "2682": [
+              0,
+              0,
+              0,
+              2,
+              0,
+              13
+            ],
+            "106": [
+              8,
+              40,
+              44,
+              65,
+              0,
+              1
+            ]
+          }
+        }
+      }
+    },
+    "float64": {
+      "synthetic": {
+        "fp32": {
+          "matching_conv_precision": false,
+          "cases": 6,
+          "cases_outside_tolerance": 2,
+          "elements_outside_tolerance": 5,
+          "max_tolerance_fraction": 4.359486782850224,
+          "measurements": [
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 257,
+              "seed": 31,
+              "oracle": "recurrence",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 0.316726425591825,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 4,
+              "batch": 2,
+              "tokens": 513,
+              "seed": 117,
+              "oracle": "recurrence",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 0.6447306103142617,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 8,
+              "batch": 4,
+              "tokens": 1025,
+              "seed": 708,
+              "oracle": "chunked",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 0.7893353450269213,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 2,
+              "batch": 2,
+              "tokens": 2049,
+              "seed": 1729,
+              "oracle": "chunked",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 0.6937092180728719,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 4097,
+              "seed": 8128,
+              "oracle": "chunked",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 4.359486782850224,
+              "outside_tolerance": {
+                "dd": 3
+              }
+            },
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 8193,
+              "seed": 434,
+              "oracle": "chunked",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 1.547276540990866,
+              "outside_tolerance": {
+                "dd": 2
+              }
+            }
+          ]
+        },
+        "fp64_with_fp32_conv_store": {
+          "matching_conv_precision": false,
+          "cases": 6,
+          "cases_outside_tolerance": 2,
+          "elements_outside_tolerance": 5,
+          "max_tolerance_fraction": 4.3627565016218135,
+          "measurements": [
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 257,
+              "seed": 31,
+              "oracle": "recurrence",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 0.3168946013551313,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 4,
+              "batch": 2,
+              "tokens": 513,
+              "seed": 117,
+              "oracle": "recurrence",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 0.643781292072566,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 8,
+              "batch": 4,
+              "tokens": 1025,
+              "seed": 708,
+              "oracle": "chunked",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 0.7869082916672359,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 2,
+              "batch": 2,
+              "tokens": 2049,
+              "seed": 1729,
+              "oracle": "chunked",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 0.70370828212093,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 4097,
+              "seed": 8128,
+              "oracle": "chunked",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 4.3627565016218135,
+              "outside_tolerance": {
+                "dd": 3
+              }
+            },
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 8193,
+              "seed": 434,
+              "oracle": "chunked",
+              "worst_tensor": "dd",
+              "max_tolerance_fraction": 1.5508734532921122,
+              "outside_tolerance": {
+                "dd": 2
+              }
+            }
+          ]
+        },
+        "fp64": {
+          "matching_conv_precision": true,
+          "cases": 6,
+          "cases_outside_tolerance": 0,
+          "elements_outside_tolerance": 0,
+          "max_tolerance_fraction": 0.16773069894001688,
+          "measurements": [
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 257,
+              "seed": 31,
+              "oracle": "recurrence",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.14400953176309336,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 4,
+              "batch": 2,
+              "tokens": 513,
+              "seed": 117,
+              "oracle": "recurrence",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.1491389122186542,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 8,
+              "batch": 4,
+              "tokens": 1025,
+              "seed": 708,
+              "oracle": "chunked",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.15875040231700943,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 2,
+              "batch": 2,
+              "tokens": 2049,
+              "seed": 1729,
+              "oracle": "chunked",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.16402673424737918,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 4097,
+              "seed": 8128,
+              "oracle": "chunked",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.1628806830833875,
+              "outside_tolerance": {}
+            },
+            {
+              "local_tp": 1,
+              "batch": 1,
+              "tokens": 8193,
+              "seed": 434,
+              "oracle": "chunked",
+              "worst_tensor": "output",
+              "max_tolerance_fraction": 0.16773069894001688,
+              "outside_tolerance": {}
+            }
+          ]
+        }
+      },
+      "layer0_probes": {
+        "fp32": {
+          "matching_conv_precision": false,
+          "cases": 6,
+          "cases_outside_tolerance": 3,
+          "elements_outside_tolerance": 70,
+          "max_tolerance_fraction": 2.6532540614604376,
+          "measurements": [
+            {
+              "layer": 0,
+              "tokens": 129,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129
+              ],
+              "all_decode_steps": 129,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 2.4353283889059187,
+              "outside_tolerance": {
+                "state": 4
+              }
+            },
+            {
+              "layer": 0,
+              "tokens": 257,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                256,
+                257
+              ],
+              "all_decode_steps": 257,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 0.2255789378519534,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 550,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                549,
+                550
+              ],
+              "all_decode_steps": 550,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 0.5582422322018913,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 1024,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                1023,
+                1024
+              ],
+              "all_decode_steps": 1024,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 2.6532540614604376,
+              "outside_tolerance": {
+                "state": 64
+              }
+            },
+            {
+              "layer": 0,
+              "tokens": 2049,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                2048,
+                2049
+              ],
+              "all_decode_steps": 2049,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 0.28073758016746564,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 4096,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                4095,
+                4096
+              ],
+              "all_decode_steps": 4096,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 1.1656723022042046,
+              "outside_tolerance": {
+                "state": 2
+              }
+            }
+          ]
+        },
+        "fp64": {
+          "matching_conv_precision": true,
+          "cases": 6,
+          "cases_outside_tolerance": 0,
+          "elements_outside_tolerance": 0,
+          "max_tolerance_fraction": 0.10832574564924596,
+          "measurements": [
+            {
+              "layer": 0,
+              "tokens": 129,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129
+              ],
+              "all_decode_steps": 129,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "dgamma",
+              "max_tolerance_fraction": 0.052314415422334636,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 257,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                256,
+                257
+              ],
+              "all_decode_steps": 257,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "out",
+              "max_tolerance_fraction": 0.07114325911929811,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 550,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                549,
+                550
+              ],
+              "all_decode_steps": 550,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "out",
+              "max_tolerance_fraction": 0.07114325911929358,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 1024,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                1023,
+                1024
+              ],
+              "all_decode_steps": 1024,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "dgamma",
+              "max_tolerance_fraction": 0.0897535630050445,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 2049,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                2048,
+                2049
+              ],
+              "all_decode_steps": 2049,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "dgamma",
+              "max_tolerance_fraction": 0.10589292540472722,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 4096,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                4095,
+                4096
+              ],
+              "all_decode_steps": 4096,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "dgamma",
+              "max_tolerance_fraction": 0.10832574564924596,
+              "outside_tolerance": {}
+            }
+          ]
+        },
+        "fp64_with_fp32_conv_store": {
+          "matching_conv_precision": false,
+          "cases": 6,
+          "cases_outside_tolerance": 3,
+          "elements_outside_tolerance": 70,
+          "max_tolerance_fraction": 2.6532706927833294,
+          "measurements": [
+            {
+              "layer": 0,
+              "tokens": 129,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129
+              ],
+              "all_decode_steps": 129,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 2.4418677496023062,
+              "outside_tolerance": {
+                "state": 4
+              }
+            },
+            {
+              "layer": 0,
+              "tokens": 257,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                256,
+                257
+              ],
+              "all_decode_steps": 257,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 0.23046767026692597,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 550,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                549,
+                550
+              ],
+              "all_decode_steps": 550,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 0.5581845300983157,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 1024,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                1023,
+                1024
+              ],
+              "all_decode_steps": 1024,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 2.6532706927833294,
+              "outside_tolerance": {
+                "state": 64
+              }
+            },
+            {
+              "layer": 0,
+              "tokens": 2049,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                2048,
+                2049
+              ],
+              "all_decode_steps": 2049,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 0.28073036916832833,
+              "outside_tolerance": {}
+            },
+            {
+              "layer": 0,
+              "tokens": 4096,
+              "split_endpoints": [
+                1,
+                16,
+                17,
+                97,
+                127,
+                128,
+                129,
+                200,
+                250,
+                400,
+                512,
+                4095,
+                4096
+              ],
+              "all_decode_steps": 4096,
+              "cache_states_and_output_bits": true,
+              "output_projection_bits": true,
+              "worst_tensor": "state",
+              "max_tolerance_fraction": 1.1649036522962894,
+              "outside_tolerance": {
+                "state": 2
+              }
+            }
+          ]
+        }
+      },
+      "layer0_final_states": {
+        "fp32_recurrence": {
+          "matching_conv_precision": false,
+          "cases": 60,
+          "cases_outside_tolerance": 38,
+          "elements_outside_tolerance": 919,
+          "max_tolerance_fraction": 86.09244251784064,
+          "atol": 0.0001,
+          "rtol": 0.0001,
+          "tokens": [
+            129,
+            257,
+            550,
+            1024,
+            2049,
+            4096
+          ],
+          "by_first_token_id": {
+            "17": [
+              4,
+              0,
+              0,
+              64,
+              0,
+              2
+            ],
+            "1019": [
+              0,
+              7,
+              2,
+              346,
+              44,
+              14
+            ],
+            "2080": [
+              0,
+              5,
+              0,
+              43,
+              0,
+              45
+            ],
+            "601": [
+              0,
+              32,
+              0,
+              0,
+              22,
+              2
+            ],
+            "319": [
+              0,
+              10,
+              6,
+              7,
+              1,
+              2
+            ],
+            "3500": [
+              0,
+              0,
+              6,
+              0,
+              3,
+              3
+            ],
+            "4040": [
+              1,
+              1,
+              39,
+              0,
+              0,
+              1
+            ],
+            "708": [
+              15,
+              2,
+              2,
+              13,
+              0,
+              2
+            ],
+            "2682": [
+              0,
+              0,
+              0,
+              2,
+              0,
+              12
+            ],
+            "106": [
+              8,
+              40,
+              44,
+              65,
+              0,
+              2
+            ]
+          }
+        },
+        "fp32_chunked": {
+          "matching_conv_precision": false,
+          "cases": 60,
+          "cases_outside_tolerance": 38,
+          "elements_outside_tolerance": 918,
+          "max_tolerance_fraction": 86.09136742736668,
+          "atol": 0.0001,
+          "rtol": 0.0001,
+          "tokens": [
+            129,
+            257,
+            550,
+            1024,
+            2049,
+            4096
+          ],
+          "by_first_token_id": {
+            "17": [
+              4,
+              0,
+              0,
+              64,
+              0,
+              2
+            ],
+            "1019": [
+              0,
+              7,
+              2,
+              346,
+              44,
+              14
+            ],
+            "2080": [
+              0,
+              5,
+              0,
+              43,
+              0,
+              44
+            ],
+            "601": [
+              0,
+              32,
+              0,
+              0,
+              22,
+              2
+            ],
+            "319": [
+              0,
+              10,
+              6,
+              7,
+              1,
+              2
+            ],
+            "3500": [
+              0,
+              0,
+              6,
+              0,
+              3,
+              3
+            ],
+            "4040": [
+              1,
+              1,
+              39,
+              0,
+              0,
+              1
+            ],
+            "708": [
+              15,
+              2,
+              2,
+              13,
+              0,
+              2
+            ],
+            "2682": [
+              0,
+              0,
+              0,
+              2,
+              0,
+              13
+            ],
+            "106": [
+              8,
+              40,
+              44,
+              65,
+              0,
+              1
+            ]
+          }
+        },
+        "fp64": {
+          "matching_conv_precision": true,
+          "cases": 60,
+          "cases_outside_tolerance": 0,
+          "elements_outside_tolerance": 0,
+          "max_tolerance_fraction": 0.1444189766322996,
+          "atol": 0.0001,
+          "rtol": 0.0001,
+          "tokens": [
+            129,
+            257,
+            550,
+            1024,
+            2049,
+            4096
+          ],
+          "by_first_token_id": {
+            "17": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "1019": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "2080": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "601": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "319": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "3500": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "4040": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "708": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "2682": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "106": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        }
+      }
+    }
+  },
+  "disjoint_D_gradient_bounds": [
+    {
+      "tokens": 4097,
+      "head": 3,
+      "fp32": [
+        -1.0149662622451783,
+        -1.0145633092880249
+      ],
+      "fp64": [
+        -1.0140900176554157,
+        -1.013687239929657
+      ]
+    }
+  ]
+}
