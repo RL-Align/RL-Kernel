@@ -49,15 +49,28 @@ class QKRMSNormMetadata:
         requested_backend: str = "cuda",
         output: torch.Tensor | None = None,
     ) -> dict:
-        dtype = _dtype_name(x.dtype) if isinstance(x, torch.Tensor) else "unknown"
-        shape = (int(x.shape[-1]),) if isinstance(x, torch.Tensor) and x.ndim >= 1 else None
-        fallback = requested_backend not in ("auto", "cuda", "triton")
-        actual_architecture = x.device.type if isinstance(x, torch.Tensor) else "unknown"
+        is_tensor = isinstance(x, torch.Tensor)
+        dtype = _dtype_name(x.dtype) if is_tensor else "unknown"
+        shape = (int(x.shape[-1]),) if is_tensor and x.ndim >= 1 else None
+        actual_architecture = x.device.type if is_tensor else "unknown"
         requested_architecture = (
             None
             if requested_backend == "auto"
             else ("cuda" if requested_backend in ("cuda", "triton") else requested_backend)
         )
+        backend_available = is_tensor and x.is_cuda and _TRITON_AVAILABLE
+        fallback_reason = None
+        if requested_backend not in ("auto", "cuda", "triton"):
+            fallback_reason = (
+                f"requested backend {requested_backend!r} is not a CUDA/Triton backend"
+            )
+        elif not is_tensor:
+            fallback_reason = "qk_rmsnorm requires a torch.Tensor input"
+        elif not x.is_cuda:
+            fallback_reason = f"qk_rmsnorm requires CUDA tensors, got {x.device.type}"
+        elif not _TRITON_AVAILABLE:
+            fallback_reason = "qk_rmsnorm requires Triton"
+        fallback = fallback_reason is not None
         return {
             "operator": OPERATOR_NAME,
             "kernel": self.kernel_id,
@@ -75,16 +88,12 @@ class QKRMSNormMetadata:
             "requested_architecture": requested_architecture,
             "actual_architecture": actual_architecture,
             "requested_backend": requested_backend,
-            "actual_backend": self.backend_id,
+            "actual_backend": self.backend_id if backend_available else None,
             "topology": "per_head_two_bf16_roundings",
             "compiled": False,
             "prefix_cache": False,
             "fallback": fallback,
-            "fallback_reason": (
-                None
-                if not fallback
-                else f"requested backend {requested_backend!r} is not a CUDA/Triton backend"
-            ),
+            "fallback_reason": fallback_reason,
             "eps": float(eps),
         }
 

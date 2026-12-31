@@ -27,8 +27,11 @@ kernel.
 `qk_rmsnorm_readback(x, output=...)` and `QKRMSNormMetadata.trace/readback` expose stable
 row-03 metadata: operator `qk_rmsnorm`, FP32 working dtype, BF16 input/output dtype,
 logical shape `(128,)`, actual tensor architecture, forward/backward kernel IDs,
-requested/actual backend, and fallback state. The actual device type is reported rather
-than hard-coded as CUDA, so a non-CUDA or misplaced tensor is visible to row 03.
+requested/actual backend, and fallback state. `fallback` is true when the requested backend
+is not CUDA/Triton, the input is not a CUDA tensor, or Triton is unavailable; in that case
+`actual_backend` is `None` and `fallback_reason` names the failed requirement. The actual
+device type is reported rather than hard-coded as CUDA, so a non-CUDA or misplaced tensor is
+visible to row 03.
 
 ## Backends
 
@@ -71,8 +74,8 @@ change a row's bits.
 python -m pytest tests/ops/norm/test_rmsnorm_forms.py tests/models/qwen_image21/test_qk_rmsnorm.py -q
 ```
 
-The GPU tests skip without CUDA and Triton. CPU-only tests cover input validation and the
-explicit no-CUDA error.
+The GPU tests skip without CUDA and Triton. CPU-only tests cover input validation, the
+explicit no-CUDA error, and readback metadata for non-CUDA tensors.
 
 ## Known Limitations
 

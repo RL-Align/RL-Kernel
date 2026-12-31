@@ -8,7 +8,9 @@ import torch
 
 from rl_engine.backends.shared.triton.norm.rmsnorm import _TRITON_AVAILABLE
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+import rl_engine.models.qwen_image21.qk_rmsnorm as qk_rmsnorm_module
 from rl_engine.models.qwen_image21.qk_rmsnorm import (
+    BACKEND_ID,
     BACKWARD_KERNEL_ID,
     EPS,
     FORWARD_KERNEL_ID,
@@ -208,12 +210,36 @@ def test_readback_metadata_provider():
     assert info["architecture"] == "cpu"
     assert info["requested_architecture"] == "cuda"
     assert info["actual_architecture"] == "cpu"
-    assert info["fallback"] is False
-    assert info["fallback_reason"] is None
+    assert info["fallback"] is True
+    assert info["actual_backend"] is None
+    assert "CUDA" in info["fallback_reason"]
     assert info["topology"] == "per_head_two_bf16_roundings"
     mismatched = qk_rmsnorm_readback(x, requested_backend="cpu")
     assert mismatched["fallback"] is True
+    assert mismatched["actual_backend"] is None
     assert mismatched["requested_architecture"] == "cpu"
+    assert "not a CUDA/Triton backend" in mismatched["fallback_reason"]
     meta_info = qk_rmsnorm_readback(x.to("meta"))
     assert meta_info["actual_architecture"] == "meta"
     assert meta_info["architecture"] == "meta"
+    assert meta_info["fallback"] is True
+    assert meta_info["actual_backend"] is None
+    assert "CUDA tensors, got meta" in meta_info["fallback_reason"]
+
+
+@needs_gpu
+def test_readback_metadata_requires_device_and_triton(monkeypatch):
+    x, weight = make_inputs((2, 3, HEAD_WIDTH))
+    output = qk_rmsnorm(x, weight)
+    info = qk_rmsnorm_readback(x, output=output)
+    assert info["architecture"] == "cuda"
+    assert info["requested_architecture"] == "cuda"
+    assert info["actual_architecture"] == "cuda"
+    assert info["actual_backend"] == BACKEND_ID
+    assert info["fallback"] is False
+    assert info["fallback_reason"] is None
+    monkeypatch.setattr(qk_rmsnorm_module, "_TRITON_AVAILABLE", False)
+    unavailable = qk_rmsnorm_readback(x, output=output)
+    assert unavailable["fallback"] is True
+    assert unavailable["actual_backend"] is None
+    assert unavailable["fallback_reason"] == "qk_rmsnorm requires Triton"
