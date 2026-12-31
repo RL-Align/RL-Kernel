@@ -69,6 +69,12 @@ def _rand(*shape, seed=0):
 # 1.57M, 3 in 524K), so keep the contract tolerance as the primary gate and
 # allow the bounded envelope below for at most one output in 50K.
 _MAX_LEAF_ROUNDING_OUTLIER_FRACTION = 2.0e-5
+# Regardless of fixture size, never let more than this many outputs lean on the
+# leaf-rounding envelope. Without an absolute cap the proportional budget grows
+# with the tensor (~10 for a 128x4096 output, more for the big FFN fixtures), so
+# a localized kernel regression corrupting one tile edge could hide behind it.
+# The real suite has zero such outliers, so a small fixed cap is safe.
+_MAX_LEAF_ROUNDING_OUTLIER_ABS = 8
 
 
 def _k_tree_gemm_with_bound(
@@ -155,11 +161,13 @@ def _assert_tree_close(
     ``_k_tree_gemm_with_bound`` carries this, so the envelope is a valid
     worst-case cap for one differing leaf rather than an underestimate.
 
-    The count of beyond-tolerance (but within-envelope) outputs is strictly
-    proportional to the output size, never rounded up to one.  A small output
-    therefore demands zero outliers, so a single wrong element cannot hide
-    behind a per-tensor allowance; the envelope is the per-element cap and the
-    fraction gate below is the real bug detector.
+    The count of beyond-tolerance (but within-envelope) outputs is bounded two
+    ways: proportionally to the output size (never rounded up to one, so a small
+    output demands zero outliers) and by a small absolute cap independent of the
+    fixture size.  Without the absolute cap the proportional budget grows with
+    the tensor, so a localized corruption of one tile edge could hide behind it
+    on the large FFN fixtures; the cap keeps the count low enough that the gate
+    remains a real bug detector.
     """
     out_f, ref_f = out.float(), ref.float()
     assert (
@@ -174,9 +182,14 @@ def _assert_tree_close(
         f"BF16 leaf-rounding envelope; worst diff {float(diff.max()):.6g}"
     )
     strict = int((diff > tolerance).sum())
-    # Proportional only: no `max(1, ...)` floor, so sub-50K outputs (numel *
-    # fraction < 1) must have zero beyond-tolerance elements.
-    allowed = int(out.numel() * _MAX_LEAF_ROUNDING_OUTLIER_FRACTION)
+    # Proportional with an absolute cap: a small output demands zero outliers
+    # (numel * fraction < 1), and however large the fixture only up to
+    # _MAX_LEAF_ROUNDING_OUTLIER_ABS boundary elements may exceed the contract
+    # tolerance, so a localized (tile-edge) corruption is still caught.
+    allowed = min(
+        int(out.numel() * _MAX_LEAF_ROUNDING_OUTLIER_FRACTION),
+        _MAX_LEAF_ROUNDING_OUTLIER_ABS,
+    )
     assert strict <= allowed, (
         f"{strict} elements exceed the contract tolerance; expected at most "
         f"{allowed} BF16 leaf-rounding boundary cases for {out.numel()} outputs"
@@ -237,6 +250,30 @@ class TestAssertTreeCloseContract:
         out[0, 0] = _ATOL + 1e-3
         out[0, 1] = _ATOL + 1e-3
         assert int(n * _MAX_LEAF_ROUNDING_OUTLIER_FRACTION) == 2
+        _assert_tree_close(out, ref, self._leaf(), num_leaves=4)
+
+    def test_rejects_localized_corruption_on_large_output(self):
+        # A localized regression (e.g. one 16-column tile edge) that corrupts a
+        # handful of elements beyond the contract tolerance -- but still inside
+        # the leaf-rounding envelope -- must NOT slip through on a large fixture:
+        # the absolute cap keeps the outlier budget small no matter the size.
+        n = 1_000_000  # proportional budget would be 20; the abs cap clamps to 8
+        ref = torch.zeros(1, n)
+        out = ref.clone()
+        out[0, : _MAX_LEAF_ROUNDING_OUTLIER_ABS + 1] = _ATOL + 0.5  # 9, inside 1.0 envelope
+        assert int(n * _MAX_LEAF_ROUNDING_OUTLIER_FRACTION) > _MAX_LEAF_ROUNDING_OUTLIER_ABS
+        with pytest.raises(
+            AssertionError, match=f"expected at most {_MAX_LEAF_ROUNDING_OUTLIER_ABS}"
+        ):
+            _assert_tree_close(out, ref, self._leaf(), num_leaves=4)
+
+    def test_accepts_outliers_up_to_absolute_cap(self):
+        # Up to the absolute cap of within-envelope boundary elements is still
+        # accepted, even on a fixture large enough to hit the proportional cap.
+        n = 1_000_000
+        ref = torch.zeros(1, n)
+        out = ref.clone()
+        out[0, : _MAX_LEAF_ROUNDING_OUTLIER_ABS] = _ATOL + 0.5
         _assert_tree_close(out, ref, self._leaf(), num_leaves=4)
 
     def test_accepts_single_leaf_ulp_cancellation(self):
