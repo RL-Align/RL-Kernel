@@ -73,7 +73,7 @@ def test_torch_gemm_path_is_the_golden(kind):
 
 @cuda
 @pytest.mark.parametrize("kind", ["gelu", "swiglu"])
-@pytest.mark.parametrize("gemm", ["tc", "ieee"])
+@pytest.mark.parametrize("gemm", ["tma", "tc", "ieee"])
 def test_forward_invariance_and_accuracy(kind, gemm):
     dm = _dm()
     w1, w2 = _weights(kind)
@@ -123,7 +123,7 @@ def _run(dm, kind, gemm, x, w1, w2, l1, l2, cot):
 
 @cuda
 @pytest.mark.parametrize("kind", ["gelu", "swiglu"])
-@pytest.mark.parametrize("gemm", ["tc", "ieee"])
+@pytest.mark.parametrize("gemm", ["tma", "tc", "ieee"])
 def test_lora_backward_deterministic_invariant_accurate(kind, gemm):
     dm = _dm()
     w1, w2 = _weights(kind)
