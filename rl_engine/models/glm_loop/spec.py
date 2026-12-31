@@ -365,11 +365,14 @@ def validate_fixture_config(config: Mapping[str, Any], *, format: str | None = N
         experts = int(tc["n_routed_experts"])
     except (KeyError, TypeError, ValueError) as exc:
         raise FixtureError(f"fixture config missing/invalid loop fields: {exc}") from exc
-    tiny = (
-        int(tc.get("hidden_size", -1)) == TINY_DIMS["hidden_size"]
-        and int(tc.get("vocab_size", -1)) == TINY_DIMS["vocab_size"]
-        and experts == TINY_EXPERTS
-    )
+    try:
+        tiny = (
+            int(tc.get("hidden_size", -1)) == TINY_DIMS["hidden_size"]
+            and int(tc.get("vocab_size", -1)) == TINY_DIMS["vocab_size"]
+            and experts == TINY_EXPERTS
+        )
+    except (TypeError, ValueError) as exc:
+        raise FixtureError(f"fixture config has invalid size fields: {exc}") from exc
     try:
         expected = fixture_config(layout=layout, experts=experts, format=format, tiny=tiny)
     except FixtureError:

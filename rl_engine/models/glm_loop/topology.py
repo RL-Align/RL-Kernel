@@ -375,10 +375,13 @@ def _normalize_records(records: Sequence[Any]) -> tuple[SlotRecord, ...]:
 
 # Optional row 03 dependency (PR #1407). Only import; never modify.
 def _load_optional_module(name: str) -> Any | None:
+    full_name = f"rl_engine.models.glm_loop.{name}"
     try:
-        return importlib.import_module(f"rl_engine.models.glm_loop.{name}")
-    except ImportError:  # pragma: no cover
-        return None
+        return importlib.import_module(full_name)
+    except ModuleNotFoundError as exc:
+        if exc.name == full_name:
+            return None
+        raise
 
 
 _arch_fp = _load_optional_module("architecture_fingerprint")

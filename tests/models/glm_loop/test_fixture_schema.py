@@ -301,6 +301,16 @@ def test_tampered_configs_are_rejected():
         fixture.expand_modules_to_not_convert(tampered)
 
 
+@pytest.mark.parametrize("field", ["hidden_size", "vocab_size"])
+@pytest.mark.parametrize("value", [None, [6144], "not-an-int"])
+def test_non_integer_size_fields_raise_fixture_error(field: str, value):
+    # Tiny config matches hidden_size, so both size fields reach int() parsing.
+    bad = json.loads(json.dumps(fixture.fixture_config(format="bf16", tiny=True)))
+    bad["text_config"][field] = value
+    with pytest.raises(fixture.FixtureError, match="invalid size fields"):
+        fixture.validate_fixture_config(bad)
+
+
 def test_schema_digest_and_config_digest_are_stable_and_distinct():
     bf16 = fixture.fixture_config(format="bf16")
     mxfp8 = fixture.fixture_config(format="mxfp8")
