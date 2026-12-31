@@ -313,6 +313,22 @@ def test_non_integer_size_fields_raise_fixture_error(field: str, value):
         fixture.validate_fixture_config(bad)
 
 
+@pytest.mark.parametrize("quantization_config", [None, [], "not-a-mapping", 123])
+def test_expand_modules_to_not_convert_requires_mapping_quantization_config(quantization_config):
+    bad = json.loads(json.dumps(fixture.fixture_config(format="mxfp8")))
+    bad["quantization_config"] = quantization_config
+    with pytest.raises(fixture.FixtureError, match="quantization_config must be a mapping"):
+        fixture.expand_modules_to_not_convert(bad)
+
+
+@pytest.mark.parametrize("value", [None, 123, "not-a-list", {"a": 1}])
+def test_expand_modules_to_not_convert_requires_sequence_modules(value):
+    bad = json.loads(json.dumps(fixture.fixture_config(format="mxfp8")))
+    bad["quantization_config"]["modules_to_not_convert"] = value
+    with pytest.raises(fixture.FixtureError, match="modules_to_not_convert must be a sequence"):
+        fixture.expand_modules_to_not_convert(bad)
+
+
 def test_public_config_helpers_raise_fixture_error_on_missing_or_malformed_config():
     with pytest.raises(fixture.FixtureError):
         fixture.is_tiny_config({})

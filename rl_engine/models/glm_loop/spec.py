@@ -768,7 +768,13 @@ def expand_modules_to_not_convert(config: Mapping[str, Any], *, format: str = "m
     """Expand ``modules_to_not_convert`` to the exact unquantized tensor set."""
     if format != "mxfp8":
         raise FixtureError("modules_to_not_convert expansion is defined for mxfp8 only")
-    entries = list(config.get("quantization_config", {}).get("modules_to_not_convert", []))
+    quantization_config = config.get("quantization_config", {})
+    if not isinstance(quantization_config, Mapping):
+        raise FixtureError("quantization_config must be a mapping")
+    modules = quantization_config.get("modules_to_not_convert", [])
+    if not isinstance(modules, Sequence) or isinstance(modules, (str, bytes)):
+        raise FixtureError("modules_to_not_convert must be a sequence")
+    entries = list(modules)
     schema = tensor_schema(config, format)
     unquantized = {
         spec.name for spec in schema.values() if not spec.is_scale and not spec.is_qweight

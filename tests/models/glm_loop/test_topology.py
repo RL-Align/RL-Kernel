@@ -63,6 +63,29 @@ def test_build_slot_records_row03_rejects_non_slot_order(monkeypatch, reorder):
         topology.build_slot_records(config)
 
 
+@pytest.mark.parametrize(
+    ("index", "changes"),
+    [
+        (7, {"index_source": 7}),
+        (11, {"caches": (7,)}),
+        (10, {"gate": None}),
+        (3, {"dense": True}),
+    ],
+    ids=["index_source", "caches", "gate", "dense"],
+)
+def test_build_slot_records_row03_rejects_invalid_topology_fields(monkeypatch, index, changes):
+    config = fixture_config(format="bf16")
+    raw = _row03_records(config)
+    raw[index] = raw[index]._replace(**changes)
+    monkeypatch.setattr(
+        topology,
+        "_arch_fp",
+        SimpleNamespace(build_slot_records=lambda _config: raw),
+    )
+    with pytest.raises(FixtureError):
+        topology.build_slot_records(config)
+
+
 def test_load_optional_module_returns_none_for_absent_module():
     assert topology._load_optional_module("__definitely_absent_row03_module__") is None
 

@@ -419,7 +419,9 @@ def build_slot_records(config: Mapping[str, Any]) -> tuple[SlotRecord, ...]:
         raw = list(_arch_fp.build_slot_records(dict(config)))
         for idx, record in enumerate(raw):
             _check_row03_slot_order(record, idx, config)
-        return _normalize_records(raw)
+        normalized = _normalize_records(raw)
+        validate_slot_records(normalized, config)
+        return normalized
     return compat_build_slot_records(config)
 
 
