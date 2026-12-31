@@ -50,10 +50,13 @@ def digest(tensor: Tensor) -> Tensor:
     return torch.tensor(rows, dtype=torch.uint8)
 
 
+def _metadata_digest(value: object) -> Tensor:
+    return torch.tensor([hashlib.sha256(repr(value).encode()).digest()], dtype=torch.uint8)
+
+
 def _entry_digests(name: str, entries: Sequence[CacheEntry]) -> Iterator[tuple[None, str, Tensor]]:
     for block, entry in enumerate(entries):
-        metadata = hashlib.sha256(repr(entry[:3]).encode()).digest()
-        yield None, f"{name}[{block}]", torch.tensor([metadata], dtype=torch.uint8)
+        yield None, f"{name}[{block}]", _metadata_digest(entry[:3])
         yield None, f"{name}[{block}].keys", digest(entry.keys)
         yield None, f"{name}[{block}].values", digest(entry.values)
     yield None, f"{name}[{len(entries)}]", torch.empty(0)  # never equal to a further entry
@@ -92,7 +95,7 @@ class StreamChunk(WanTrajectory):
                 for entry in getattr(self, name)
             )
             object.__setattr__(self, name, entries)
-        # ``load`` accepts no subclass of ``str``.
+        # ``load`` rejects subclasses of ``str`` that are not registered.
         object.__setattr__(self, "prompt_id", str(self.prompt_id))
         object.__setattr__(self, "step_versions", tuple(map(str, self.step_versions)))
 
@@ -109,6 +112,8 @@ class StreamChunk(WanTrajectory):
             )
 
     def _observations(self) -> Iterator[tuple[int | None, str, Tensor]]:
+        for name in ("index", "start_frame", "prompt_id", "step_versions"):
+            yield None, name, _metadata_digest(getattr(self, name))
         yield from _entry_digests("history", self.history)
         for step, name, tensor in super()._observations():
             if name == "velocity":
@@ -125,10 +130,8 @@ def compare_streams(
 ) -> tuple[int, TrajectoryMismatch] | None:
     """The first chunk that differs and the first place in it. Its history precedes step zero."""
     for lhs, rhs in zip_longest(expected, actual):
-        index = (lhs or rhs).index
-        for field in ("index", "start_frame", "prompt_id", "step_versions"):
-            if getattr(lhs, field, None) != getattr(rhs, field, None):
-                return index, TrajectoryMismatch(field)
+        if lhs is None or rhs is None:
+            return (lhs or rhs).index, TrajectoryMismatch("index")
         if mismatch := compare_trajectories(lhs, rhs):
-            return index, mismatch
+            return lhs.index, mismatch
     return None

@@ -11,6 +11,13 @@ import numpy as np
 import pytest
 import torch
 
+from rl_engine.models.wan.backend_profile import (
+    WanBackendProfile,
+    WanBackendReadback,
+    WanEnvironment,
+    WanKernel,
+    WanKernelReadback,
+)
 from rl_engine.models.wan.stream_record import CacheEntry, StreamChunk, compare_streams, digest
 from rl_engine.models.wan.trajectory import TrajectoryMismatch
 
@@ -110,9 +117,9 @@ def test_first_mismatch(rollout):
 def test_first_changed_identity(rollout):
     chunk = rollout[2]
     for changes, field, sample in (
-        ({"start_frame": 0}, "start_frame", None),
-        ({"prompt_id": "prompt-1"}, "prompt_id", None),
-        ({"step_versions": ("none",) * 4, "clean_pass": ()}, "step_versions", None),
+        ({"start_frame": 0}, "start_frame", 0),
+        ({"prompt_id": "prompt-1"}, "prompt_id", 0),
+        ({"step_versions": ("none",) * 4, "clean_pass": ()}, "step_versions", 0),
         ({"history": chunk.history[:1]}, "history[1]", None),
         ({"history": make_variant(chunk, "history", 1, positions=(0, 1, 3))}, "history[1]", 0),
         ({"history": make_variant(chunk, "history", 1, rotated=True)}, "history[1]", 0),
@@ -121,9 +128,27 @@ def test_first_changed_identity(rollout):
         changed = [*rollout[:2], replace(chunk, **changes)]
         place = (2, TrajectoryMismatch(field, None, sample))
         assert compare_streams(rollout, changed) == compare_streams(changed, rollout) == place
+    skipped = [*rollout[:2], replace(chunk, index=3)]
+    assert compare_streams(rollout, skipped) == (2, TrajectoryMismatch("index", None, 0))
     missing = (2, TrajectoryMismatch("index"))
     assert compare_streams(rollout, rollout[:2]) == compare_streams(rollout[:2], rollout) == missing
-    assert compare_streams(rollout, [*rollout[:2], replace(chunk, index=3)]) == missing
+
+
+def test_profile_replay(rollout):
+    """A replay on the right kernels has to be the replay of the same chunk."""
+    environment = WanEnvironment("cuda", "sm89", {"torch": "2.7.1", "cuda": "12.8"}, "bf16")
+    kernel = WanKernel("gemm", (16, 16), "bf16", {"tp": 1}, compiled=False)
+    profile = WanBackendProfile(**environment.to_dict(), operators={"to_q": kernel})
+    launch = WanKernelReadback(**kernel.to_dict(), fallback=False)
+
+    def run():
+        return environment, iter([("to_q", launch, 24)])
+
+    profile_id = WanBackendReadback(profile, run).profile_id
+    recorded = replace(rollout[1], profile_id=profile_id)
+    assert profile.compare(recorded, replace(recorded), run) is None
+    replay = replace(recorded, index=2)
+    assert profile.compare(recorded, replay, run) == TrajectoryMismatch("index", None, 0)
 
 
 def test_swapped_noise(rollout):
@@ -165,6 +190,8 @@ def test_round_trip(rollout, tmp_path):
         loaded.append(StreamChunk.load(tmp_path / "chunk.pt"))
     assert compare_streams(rollout, loaded) is None
     actual, expected = loaded[1], rollout[1]
+    assert actual != expected  # and no error about the truth value of a tensor
+    assert not StreamChunk.__match_args__  # keywords only
     assert actual.prompt_id == "prompt-1"
     assert torch.equal(actual.block_outputs, expected.block_outputs)
     pairs = zip(actual.history + actual.clean_pass, expected.history + expected.clean_pass)
