@@ -9,21 +9,25 @@ each operator, and a provider reports for every call what the run requested and 
 
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, fields
-from typing import Generic, TypeVar
+from typing import Generic, Protocol, TypeVar
 
 # Dtype of the input tensors and approved shapes. Token, image and expert row counts are not listed.
+# Neither are exact operations such as ReLU and the text embedding, which have only one result.
 OPERATORS: dict[str, tuple[str, set[tuple[int, ...]]]] = {
     "patch_position_embed": ("bfloat16", {(1536, 1024)}),
-    # Vision tower and mergers, prefix model, action expert, action projections and value head.
-    # Q, K and V can share one matrix.
+    # Vision tower and mergers, prefix model with its queries, action expert, action projections and
+    # value head. Q, K and V can share one matrix.
     "token_linear": (
         "bfloat16",
-        {(1024, 1024), (1024, 3072), (1024, 4096), (4096, 1024), (4096, 4096), (4096, 2560)}
-        | {(2560, 4096), (2560, 1024), (2560, 6144), (2560, 9728), (9728, 2560), (5120, 2560)}
+        {(1536, 1024), (1024, 1024), (1024, 3072), (1024, 4096), (4096, 1024)}
+        | {(4096, 4096), (4096, 2560), (5120, 2560)}
+        | {(2560, 4096), (2560, 1024), (2560, 6144), (2560, 9728), (9728, 2560)}
         | {(768, 4096), (768, 1024), (768, 6144), (4096, 768), (768, 768), (768, 704), (704, 768)}
         | {(55, 768), (1536, 768), (768, 55), (2615, 512), (512, 128), (128, 1)},
     ),
     "time_features": ("float32", {(768,)}),
+    # The input of both tables is the frequency table.
+    "vision_rope_table": ("bfloat16", {(64,)}),
     "vision_rope": ("bfloat16", {(64,)}),
     "layer_norm": ("bfloat16", {(1024,), (4096,)}),
     # The tanh form in the layers, the exact form in the mergers.
@@ -31,11 +35,11 @@ OPERATORS: dict[str, tuple[str, set[tuple[int, ...]]]] = {
     "exact_gelu": ("bfloat16", {(4096,)}),
     "vision_attention": ("bfloat16", {(16, 16, 64)}),
     "query_mean": ("bfloat16", {(2560,)}),
-    # The input of the table is the frequency table.
     "mrope_table": ("bfloat16", {(128,)}),
     "mrope": ("float32", {(128,)}),
     "rms_norm": ("bfloat16", {(2560,), (128,), (768,)}),
     "adaptive_rms_norm": ("bfloat16", {(768,)}),
+    "silu": ("bfloat16", {(768,)}),
     "swiglu": ("bfloat16", {(9728,), (704,)}),
     "expert_router": ("bfloat16", {(768, 32, 4)}),
     "routed_experts": ("bfloat16", {(32, 768, 512)}),
@@ -83,8 +87,6 @@ class StrictProfile:
     architecture: str
     topology: str
     chunk_size: tuple[int, ...]
-    moe_backend: str = "differentiable"
-    tf32: bool = False
     prefix_cache: tuple[bool, ...] = (False, True)
 
 
@@ -112,9 +114,9 @@ def check_run(
             ("shape", shapes),
             ("architecture", {profile.architecture}),
             ("topology", {profile.topology}),
-            ("moe_backend", {profile.moe_backend}),
+            ("moe_backend", {"differentiable"}),
             ("chunk_size", profile.chunk_size),
-            ("tf32", {profile.tf32}),
+            ("tf32", {False}),
             ("prefix_cache", profile.prefix_cache),
         ):
             requested, actual = getattr(readback.requested, name), getattr(readback.actual, name)
@@ -129,7 +131,14 @@ def check_run(
         raise ValueError(f"no readback of {sorted(missing)}")
 
 
-Record = TypeVar("Record")
+class ProfiledRecord(Protocol):
+    """The part of a record that is needed here. It names the profile of its run."""
+
+    @property
+    def profile_id(self) -> str: ...
+
+
+Record = TypeVar("Record", bound=ProfiledRecord)
 Difference = TypeVar("Difference")
 
 
@@ -152,5 +161,10 @@ def compare_runs(
         if sent != own:
             raise ValueError(f"profile.{field.name}: {sent!r} in the rollout, {own!r} in training")
     for run in (rollout, trainer):
+        if run.record.profile_id != run.profile.profile_id:
+            raise ValueError(
+                f"the record names profile {run.record.profile_id!r}, "
+                f"the run {run.profile.profile_id!r}"
+            )
         check_run(run.profile, run.provider(), run.operators)
     return compare(rollout.record, trainer.record)

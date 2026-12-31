@@ -5,6 +5,7 @@
 
 import pickle
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,17 +28,26 @@ CALLS = [
         "token_linear",
         "bfloat16",
         # Vision tower and mergers.
-        *((VISION, VISION), (VISION, 3 * VISION), (VISION, 4096), (4096, VISION)),
+        *(
+            (3 * 2 * 16 * 16, VISION),
+            (VISION, VISION),
+            (VISION, 3 * VISION),
+            (VISION, 4096),
+            (4096, VISION),
+        ),
         *((MERGED, MERGED), (MERGED, PREFIX)),
-        # Prefix model and action expert, with Q, K and V apart or in one matrix.
+        # Queries of the prefix model, then its layers and those of the action expert, with Q, K
+        # and V apart or in one matrix.
+        (2 * PREFIX, PREFIX),
         *((PREFIX, 4096), (PREFIX, 1024), (PREFIX, 6144), (4096, PREFIX)),
         *((ACTION, 4096), (ACTION, 1024), (ACTION, 6144), (4096, ACTION)),
         *((PREFIX, 9728), (9728, PREFIX), (ACTION, 704), (704, ACTION), (ACTION, ACTION)),
         # Projections of state, action and time, then the value head.
-        *((55, ACTION), (2 * ACTION, ACTION), (ACTION, 55), (2 * PREFIX, PREFIX)),
+        *((55, ACTION), (2 * ACTION, ACTION), (ACTION, 55)),
         *((PREFIX + 55, 512), (512, 128), (128, 1)),
     ),
     ("time_features", "float32", (ACTION,)),
+    ("vision_rope_table", "bfloat16", (VISION // 16,)),
     ("vision_rope", "bfloat16", (VISION // 16,)),
     ("layer_norm", "bfloat16", (VISION,), (MERGED,)),
     ("tanh_gelu", "bfloat16", (4096,)),
@@ -48,6 +58,7 @@ CALLS = [
     ("mrope", "float32", (128,)),
     ("rms_norm", "bfloat16", (PREFIX,), (128,), (ACTION,)),
     ("adaptive_rms_norm", "bfloat16", (ACTION,)),
+    ("silu", "bfloat16", (ACTION,)),
     ("swiglu", "bfloat16", (9728,), (704,)),
     ("expert_router", "bfloat16", (ACTION, 32, 4)),
     ("routed_experts", "bfloat16", (32, ACTION, 512)),
@@ -74,9 +85,9 @@ def make_readbacks(profile, chunk_size=1, prefix_cache=True, operators=OPERATORS
                 shape,
                 profile.architecture,
                 profile.topology,
-                profile.moe_backend,
+                "differentiable",
                 chunk_size,
-                profile.tf32,
+                False,
                 prefix_cache,
             )
             yield OperatorReadback(operator, state, state, fallback=False)
@@ -96,7 +107,6 @@ def make_changed_readbacks(profile, operator, requested=None, actual=None, fallb
 @pytest.mark.parametrize("chunk_size", [1, 16])
 @pytest.mark.parametrize("prefix_cache", [False, True])
 def test_strict_run(profile, chunk_size, prefix_cache):
-    assert (profile.moe_backend, profile.tf32) == ("differentiable", False)
     check_run(profile, make_readbacks(profile, chunk_size, prefix_cache))
 
 
@@ -139,7 +149,7 @@ def test_requested_state(profile, name, value):
 
 
 def test_approved_setting(profile):
-    """Two approved chunk sizes are still two settings, so a run cannot switch between them."""
+    """Two approved chunk sizes are still two settings, so a call cannot mix them."""
     readbacks = make_changed_readbacks(profile, "swiglu", actual={"chunk_size": 16})
     with pytest.raises(ValueError, match="^swiglu.chunk_size: 16 ran, 1 requested$"):
         check_run(profile, readbacks)
@@ -161,16 +171,8 @@ def test_unknown_operator(profile):
         check_run(profile, [], ["relu", "swiglu"])
 
 
-def test_missing_readback(profile):
-    """Every operator is needed, unless the caller names the operators."""
-    operators = OPERATORS.keys() - {"value_pool"}
-    readbacks = list(make_readbacks(profile, operators=operators))
-    with pytest.raises(ValueError, match=r"^no readback of \['value_pool'\]$"):
-        check_run(profile, readbacks)
-    check_run(profile, readbacks, operators)
-
-
-def make_run(profile, record="record", **settings):
+def make_run(profile, **settings):
+    record = SimpleNamespace(profile_id=profile.profile_id)
     return Run(profile, record, lambda: make_readbacks(profile, **settings))
 
 
@@ -196,8 +198,8 @@ EXPERT_KERNEL = {"kernel": "lingbot.inference_experts", "moe_backend": "auto"}
 )
 def test_rejected_run(profile, side, change, message):
     """The cases of the row stop before the records are compared, on either side."""
-    runs = [make_run(profile)]
-    runs.insert(side, Run(profile, "record", lambda: make_changed_readbacks(profile, *change)))
+    runs = [make_run(profile), make_run(profile)]
+    runs[side] = replace(runs[side], provider=lambda: make_changed_readbacks(profile, *change))
     with pytest.raises(ValueError, match=f"^{message}$"):
         compare_runs(*runs, compare=pytest.fail)
 
@@ -206,17 +208,14 @@ def test_rejected_run(profile, side, change, message):
     "name, value",
     [
         ("profile_id", "other"),
-        ("kernels", {}),
+        ("kernels", {"swiglu": "other"}),
         ("architecture", "sm90"),
         ("topology", "two-gpus"),
         ("chunk_size", (1,)),
-        ("moe_backend", "auto"),
-        ("tf32", True),
         ("prefix_cache", (True,)),
     ],
 )
-def test_other_profile(profile, name, value):
-    """Two sides that are strict on their own still need the same profile."""
+def test_profile_mismatch(profile, name, value):
     runs = make_run(replace(profile, **{name: value})), make_run(profile)
     with pytest.raises(ValueError) as error:
         compare_runs(*runs, compare=pytest.fail)
@@ -224,15 +223,26 @@ def test_other_profile(profile, name, value):
     assert str(error.value) == f"profile.{name}: {value!r} in the rollout, {own!r} in training"
 
 
+@pytest.mark.parametrize("side", [0, 1], ids=["rollout", "trainer"])
+def test_other_record(profile, side):
+    """A record of the other platform is rejected, although both runs are strict."""
+    runs = [make_run(profile), make_run(profile)]
+    runs[side] = replace(runs[side], record=SimpleNamespace(profile_id="other"))
+    message = f"^the record names profile 'other', the run '{profile.profile_id}'$"
+    with pytest.raises(ValueError, match=message):
+        compare_runs(*runs, compare=pytest.fail)
+
+
 def test_comparison(profile):
     """The trainer gets the profile from another process. Chunk size and prefix cache can differ."""
-    sent = pickle.loads(pickle.dumps(profile))
-    rollout = make_run(sent, "rollout")
-    trainer = make_run(profile, "training", chunk_size=16, prefix_cache=False)
-    assert compare_runs(rollout, trainer, lambda *records: records) == ("rollout", "training")
+    rollout = make_run(pickle.loads(pickle.dumps(profile)))
+    trainer = make_run(profile, chunk_size=16, prefix_cache=False)
+    records = [rollout.record, trainer.record]
+    assert compare_runs(rollout, trainer, lambda *arguments: list(arguments)) == records
+    # A trainer without the value head names its operators.
     operators = OPERATORS.keys() - {"value_pool"}
-    policy = Run(profile, "training", lambda: make_readbacks(profile, operators=operators))
-    with pytest.raises(ValueError, match="^no readback of"):
+    policy = make_run(profile, operators=operators)
+    with pytest.raises(ValueError, match=r"^no readback of \['value_pool'\]$"):
         compare_runs(rollout, policy, compare=pytest.fail)
     policy = replace(policy, operators=operators)
-    assert compare_runs(rollout, policy, lambda *records: records) == ("rollout", "training")
+    assert compare_runs(rollout, policy, lambda *_: "difference") == "difference"
