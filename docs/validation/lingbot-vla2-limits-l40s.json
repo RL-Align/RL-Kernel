@@ -1,0 +1,363 @@
+{
+ "bfloat16": {
+  "gpu": "NVIDIA L40S",
+  "architecture": "sm89",
+  "driver": "580.196.07",
+  "cuda": "12.8",
+  "python": "3.11.16",
+  "matmul_precision": "high",
+  "torch": "2.11.0+cu128",
+  "transformers": "4.57.6",
+  "flash-attn": "2.8.3+cu12torch2.11cxx11abitrue",
+  "triton": "3.6.0"
+ },
+ "float32": {
+  "gpu": "NVIDIA L40S",
+  "architecture": "sm89",
+  "driver": "580.196.07",
+  "cuda": "12.8",
+  "python": "3.11.16",
+  "matmul_precision": "highest",
+  "torch": "2.11.0+cu128",
+  "transformers": "4.57.6",
+  "flash-attn": "2.8.3+cu12torch2.11cxx11abitrue",
+  "triton": "3.6.0"
+ },
+ "vision_layer": 12,
+ "language_layer": 18,
+ "limits": {
+  "vision.norm1.0": [
+   0.0033096436779715415,
+   0.055318922690384
+  ],
+  "vision.attn.qkv.0": [
+   0.004286298158462192,
+   0.042408691007233115
+  ],
+  "vision.rope.query.0": [
+   0.005153785983006143,
+   0.07707900511605519
+  ],
+  "vision.rope.key.0": [
+   0.0053145588846998555,
+   0.04940339901830409
+  ],
+  "vision.attn.attention.0": [
+   0.005154543469146877,
+   0.08272235113283403
+  ],
+  "vision.attn.proj.0": [
+   0.0058200982853208695,
+   0.06511067921184047
+  ],
+  "vision.attention_sum.0": [
+   0.00378726573133314,
+   0.10396321295841962
+  ],
+  "vision.norm2.0": [
+   0.004990492944293301,
+   0.16579392029504353
+  ],
+  "vision.mlp.linear_fc1.0": [
+   0.004313091803253343,
+   0.06401061720710928
+  ],
+  "vision.mlp.act_fn.0": [
+   0.007683229076309069,
+   0.43594156294244807
+  ],
+  "vision.mlp.linear_fc2.0": [
+   0.007057426413296985,
+   0.5566747568063197
+  ],
+  "vision.output": [
+   0.005181286099778301,
+   0.2711871592127062
+  ],
+  "prefix.input_layernorm.0": [
+   0.004711165363282758,
+   0.23645126621970125
+  ],
+  "prefix.self_attn.q_proj.0": [
+   0.004836784219334735,
+   0.08991627161428647
+  ],
+  "prefix.self_attn.q_norm.0": [
+   0.0068427898824471355,
+   0.14573158386221838
+  ],
+  "prefix.self_attn.k_proj.0": [
+   0.005283265498484492,
+   0.0835179648286221
+  ],
+  "prefix.self_attn.k_norm.0": [
+   0.007055822865776977,
+   0.15295054149503315
+  ],
+  "prefix.self_attn.v_proj.0": [
+   0.006001735628577645,
+   0.08176878498049375
+  ],
+  "prefix.rotary_emb.0": [
+   0,
+   0
+  ],
+  "prefix.mrope.query.0": [
+   0.006842789716031238,
+   0.14573158379717954
+  ],
+  "prefix.mrope.key.0": [
+   0.0070558222708278,
+   0.15295054114980813
+  ],
+  "prefix.self_attn.attention.0": [
+   0.01003008495334942,
+   0.19134452417497574
+  ],
+  "prefix.self_attn.o_proj.0": [
+   0.011340709973712183,
+   0.1710063228291683
+  ],
+  "prefix.attention_sum.0": [
+   0.002297363703715789,
+   0.824966089338184
+  ],
+  "prefix.post_attention_layernorm.0": [
+   0.006214611297393393,
+   0.11888033533580537
+  ],
+  "prefix.mlp.gate_proj.0": [
+   0.006387278298823796,
+   0.07075971544444595
+  ],
+  "prefix.mlp.act_fn.0": [
+   0.008342924453018227,
+   0.23257153932745006
+  ],
+  "prefix.mlp.up_proj.0": [
+   0.007130544522608964,
+   0.07688297215737029
+  ],
+  "prefix.mlp.gated_product.0": [
+   0.011175969799844948,
+   0.8049558078943782
+  ],
+  "prefix.mlp.down_proj.0": [
+   0.010925967319578008,
+   0.5425007127080542
+  ],
+  "prefix.output": [
+   0.003085030258928789,
+   1.0378081349870116
+  ],
+  "expert.input_layernorm.gamma.0": [
+   0.0033588357965166245,
+   0.0187471958954698
+  ],
+  "expert.input_layernorm.beta.0": [
+   0.0034819455629804437,
+   0.020547484393819652
+  ],
+  "expert.input_layernorm.0": [
+   0.00447264652370467,
+   0.09586278415924211
+  ],
+  "expert.self_attn.q_proj.0": [
+   0.005867473371898537,
+   0.07180947188370392
+  ],
+  "expert.self_attn.k_proj.0": [
+   0.005344812587997803,
+   0.0622686065384827
+  ],
+  "expert.self_attn.v_proj.0": [
+   0.004690065432554469,
+   0.041897952026577936
+  ],
+  "expert.rotary_emb.0": [
+   0,
+   0
+  ],
+  "expert.mrope.query.0": [
+   0.00586747409820693,
+   0.07013908311066071
+  ],
+  "expert.mrope.key.0": [
+   0.005344812154717655,
+   0.06226676787650867
+  ],
+  "expert.self_attn.attention.0": [
+   0.009888129382329101,
+   0.3928601650364514
+  ],
+  "expert.self_attn.o_proj.0": [
+   0.010786927139784665,
+   0.17160760147552023
+  ],
+  "expert.attention_sum.0": [
+   0.0034342082739505435,
+   0.06363922354592857
+  ],
+  "expert.post_attention_layernorm.gamma.0": [
+   0.0033491494222115184,
+   0.013162140268411272
+  ],
+  "expert.post_attention_layernorm.beta.0": [
+   0.0033779658861433845,
+   0.02797539843466707
+  ],
+  "expert.post_attention_layernorm.0": [
+   0.005176704243002327,
+   0.05011953208721667
+  ],
+  "expert.mlp.experts.selected_experts.0": [
+   0,
+   0
+  ],
+  "expert.mlp.experts.routing_weights.0": [
+   0.0041524491541688885,
+   0.015370505325350866
+  ],
+  "expert.mlp.experts.0": [
+   0.016109521808975603,
+   0.2914752171737962
+  ],
+  "expert.mlp.shared_expert.gate_proj.0": [
+   0.005179192266263866,
+   0.05206083239298638
+  ],
+  "expert.mlp.shared_expert.act_fn.0": [
+   0.006684393149846115,
+   0.12934953652303652
+  ],
+  "expert.mlp.shared_expert.up_proj.0": [
+   0.005884646182890006,
+   0.045074886374554646
+  ],
+  "expert.mlp.shared_expert.gated_product.0": [
+   0.009061366905107351,
+   0.6405791749887298
+  ],
+  "expert.mlp.shared_expert.down_proj.0": [
+   0.008907808112034645,
+   0.13477584143973714
+  ],
+  "expert.output": [
+   0.004754058909454735,
+   0.10996259332591796
+  ],
+  "expert.grad.hidden": [
+   0.006334156719854796,
+   0.4350923080508086
+  ],
+  "expert.grad.condition": [
+   0.016596958923822996,
+   0.06689235941634729
+  ],
+  "expert.grad.self_attn.q_proj.weight": [
+   0.019337554312355617,
+   1.9783637811449224
+  ],
+  "expert.grad.self_attn.q_proj.bias": [
+   0.012903987136387393,
+   0.2723166486717624
+  ],
+  "expert.grad.self_attn.k_proj.weight": [
+   0.012821417996963404,
+   0.7179398212512111
+  ],
+  "expert.grad.self_attn.k_proj.bias": [
+   0.01474728055182216,
+   0.2265525200499462
+  ],
+  "expert.grad.self_attn.v_proj.weight": [
+   0.008543909403428302,
+   0.4285919125423058
+  ],
+  "expert.grad.self_attn.v_proj.bias": [
+   0.007070034079195452,
+   0.06244620641746226
+  ],
+  "expert.grad.self_attn.o_proj.weight": [
+   0.009259942068254905,
+   0.9533814075884417
+  ],
+  "expert.grad.mlp.experts.gate_proj": [
+   0.02161028945160094,
+   6.112630167631328
+  ],
+  "expert.grad.mlp.experts.up_proj": [
+   0.016621078247101094,
+   7.159398143072691
+  ],
+  "expert.grad.mlp.experts.down_proj": [
+   0.017149557762825476,
+   8.187120556429619
+  ],
+  "expert.grad.mlp.shared_expert.gate_proj.weight": [
+   0.01479402057942081,
+   1.6312338382246778
+  ],
+  "expert.grad.mlp.shared_expert.up_proj.weight": [
+   0.015408557905413347,
+   1.1612172285471842
+  ],
+  "expert.grad.mlp.shared_expert.down_proj.weight": [
+   0.010891873837000339,
+   1.9973956556612669
+  ],
+  "expert.grad.input_layernorm.weight": [
+   0.01222218561381361,
+   0.2078907246523568
+  ],
+  "expert.grad.input_layernorm.gamma.weight": [
+   0.01314019708020166,
+   0.33532261613993786
+  ],
+  "expert.grad.input_layernorm.gamma.bias": [
+   0.01281658660363179,
+   0.18675552825049527
+  ],
+  "expert.grad.input_layernorm.beta.weight": [
+   0.01646680557885786,
+   0.3167016629451093
+  ],
+  "expert.grad.input_layernorm.beta.bias": [
+   0.016241374971006257,
+   0.19069747959440567
+  ],
+  "expert.grad.post_attention_layernorm.weight": [
+   0.015714798622441583,
+   0.12404786115680576
+  ],
+  "expert.grad.post_attention_layernorm.gamma.weight": [
+   0.01616081536474094,
+   0.20155168171155868
+  ],
+  "expert.grad.post_attention_layernorm.gamma.bias": [
+   0.01586702891876437,
+   0.1204000145076561
+  ],
+  "expert.grad.post_attention_layernorm.beta.weight": [
+   0.01613805250992836,
+   0.20753118745689927
+  ],
+  "expert.grad.post_attention_layernorm.beta.bias": [
+   0.015839597387923697,
+   0.12325998010795272
+  ],
+  "velocity": [
+   0.022936280487128795,
+   0.14867584716416496
+  ],
+  "values": [
+   0.02039407131335415,
+   0.02039407131335415
+  ],
+  "experts": [
+   0,
+   0
+  ]
+ },
+ "invalid": {}
+}

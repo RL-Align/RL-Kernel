@@ -104,3 +104,54 @@ optimizer only for the optimizer step.
 The times of this protocol are not measured yet. In a trial with one timed call for each arm, a
 training step of 16 samples fits on the L40S with a peak of 25.7 GiB, and the optimizer step with
 35.3 GiB. No precision or chunk size was reduced.
+
+## Limits
+
+A strict layer may round at other points or add in another order than the native one. These limits
+say by how much it may differ. They cover block 12 of the vision tower, layer 18 of the prefix and
+layer 18 of the action experts, in the denoising step that the loss scores, and the velocity and the
+value of the whole model.
+
+```bash
+python -m tools.validation.models.lingbot_layer_calibration record ROOT QWEN LINGBOT RLINF FOLDER
+python -m tools.validation.models.lingbot_layer_calibration run ROOT QWEN LINGBOT RLINF FOLDER
+python -m tools.validation.models.lingbot_layer_calibration time ROOT QWEN LINGBOT RLINF FOLDER
+```
+
+`record` reads `rollouts.safetensors` of the native runs from `FOLDER` and writes the inputs of the
+first eight samples of the rollout with chunk size 1. They have eight different images and noises,
+and each of the four instructions twice. The gradient at the output of the expert layer comes from
+the PPO loss of the recipe. `run` needs only these inputs. It computes them in BF16 and in FP32 and
+writes `limits.json` for the GPU it runs on. `time` times each layer alone with the counts of the
+timing protocol: the forward of the vision block and of the prefix layer, and forward and backward
+of the expert layer.
+
+The FP32 run has the BF16 values of the weights, inputs and gradient, and takes the experts that the
+BF16 run chose. TF32 is off. FlashAttention has no FP32, so the vision attention is PyTorch's there.
+
+| File | Content |
+| --- | --- |
+| `N-inputs.safetensors` | the inputs of the three layers and of the whole model, and the gradient |
+| `N-bfloat16.safetensors`, `N-float32.safetensors` | the tensors of the next table |
+| `limits.json` | for each tensor the limit in relative L2, then the limit of the largest error over the RMS of the reference |
+| `digests.json` | SHA-256 of each file above that holds tensors |
+
+A name starts with `vision`, `prefix` or `expert`, then has the module and the number of the call.
+`attention_sum` is the residual sum after the attention, `rope` and `mrope` are Q and K after the
+rotation, `output` is the output of the layer and `expert.grad.NAME` a gradient.
+
+The [limits on the L40S](lingbot-vla2-limits-l40s.json), SM89, are 2 × the largest difference over
+the eight inputs. All are valid:
+
+| Tensors | Relative L2 limits |
+| --- | ---: |
+| 12 boundaries of the vision block, with its output | 0.0033 to 0.0077 |
+| 18 boundaries of the prefix layer, with its output | 0.0023 to 0.0113 |
+| 22 boundaries of the expert layer, with its output | 0.0033 to 0.0161 |
+| 25 gradients of the expert layer, of its input, its condition and all weights | 0.0063 to 0.0216 |
+| Velocity | 0.0229 |
+| Value | 0.0204 |
+
+Four more limits are zero: the rotary tables of both language models, which are FP32 on both sides,
+and the experts, which are fixed. In BF16, each layer alone gives the bits that it gives inside the
+full model. A second run gives equal bits in every file.
