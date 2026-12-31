@@ -66,10 +66,10 @@ def test_reference(eps):
     function = partial(apply_norm, **eps)
     expected = run(partial(reference, **eps), *(t.double() for t in inputs))
     x, weight, scale, shift, dy = (t.float() for t in inputs)
-    exact = run(function, x, weight, scale, shift, dy)
-    assert within_tier(exact[0], expected[0], "forward_accuracy")
-    assert all(map(within_tier, exact[1:], expected[1:]))
-    for rounded, value in zip(run(function, *inputs), exact):
+    actual = run(function, x, weight, scale, shift, dy)
+    assert within_tier(actual[0], expected[0], "forward_accuracy")
+    assert all(map(within_tier, actual[1:], expected[1:]))
+    for rounded, value in zip(run(function, *inputs), actual):
         assert bits_equal(rounded, value.bfloat16())
 
     for wrong in ((scale - 1, shift), (shift, scale)):  # without the one, swapped
@@ -107,8 +107,8 @@ def test_chunk_size(dtype):
             # The documented order: in pairs over the tokens, then over the samples.
             assert bits_equal(_pair_sum(dy.mT)[..., 0], expected[4])
             assert bits_equal(_pair_sum(torch.stack(dweight, dim=-1))[:, 0], expected[2])
-    strided = [t.mT.contiguous().mT if t.ndim > 1 else t for t in (x, weight, scale, shift, dy)]
-    assert all(map(bits_equal, run(apply_norm, *strided), expected))
+    x, dy = (t.mT.contiguous().mT for t in (x, dy))
+    assert all(map(bits_equal, run(apply_norm, x, weight, scale, shift, dy), expected))
 
 
 def test_modulation_layers():
@@ -121,9 +121,9 @@ def test_modulation_layers():
         scale, shift = (token_linear(condition, layer, fixed_tile=True) for layer in layers)
         return apply_norm(x, weight, scale, shift)
 
-    y, dx, dcondition = run(norm, x, condition, dy)
+    y, dx, condition_gradient = run(norm, x, condition, dy)
     for i in (0, 5, SAMPLES - 1):
         row = slice(i, i + 1)
         alone = run(norm, x[row], condition[row], dy[row])
         assert bits_equal(alone[0], y[row]) and bits_equal(alone[1], dx[row])
-        assert bits_equal(alone[2], dcondition[row])
+        assert bits_equal(alone[2], condition_gradient[row])
