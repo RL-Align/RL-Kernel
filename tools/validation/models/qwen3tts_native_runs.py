@@ -484,7 +484,7 @@ def gaps(rollouts: list[Sample], scores: list[torch.Tensor]) -> dict[str, dict]:
 
 
 def run_differences(runs: list[list[Sample]]) -> list[dict[str, int]]:
-    """Each pair of engine runs. A token counts while all frames before it agree."""
+    """Each pair of engine runs. A token counts if it and all frames before it agree."""
     result = []
     for first, second in combinations(runs, 2):
         entry = {"samples": len(first), "equal_samples": 0, "common_tokens": 0, "different": 0}

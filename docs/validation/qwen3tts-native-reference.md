@@ -28,8 +28,8 @@ on one NVIDIA L40S, SM89, instead of two GPUs.
   of tokens whose log-probability differs and the largest and mean difference, frames 0 and 1 apart.
   For `tts-short`, the engine also replays codes that end at the first frame where the end token is
   allowed, three times.
-- **Repeat.** Each pair of engine runs is compared token by token, as long as all 16 codes of every
-  earlier frame agree. The trainer scores every run twice and computes one gradient twice.
+- **Repeat.** Each pair of engine runs is compared token by token, as long as the token and all 16
+  codes of every earlier frame agree. The trainer scores every run twice and computes one gradient twice.
 - **First operator.** For one sample of each fixture, the difference between the outputs of the text
   projection on the three header tokens, of the operators of all layers and of the final norm, each
   framework on its own inputs. The rotary embedding and the output head are not recorded.
@@ -64,8 +64,8 @@ The engine does not repeat its own samples, although every request has a seed:
 | `tts-short` | 0 and 2 | 10 of 24 | 153 | 30 |
 | `tts-short` | 1 and 2 | 6 of 24 | 111 | 37 |
 
-The replays that end at the first allowed frame repeat in every bit. So do the scores of the trainer
-and its 312 gradients.
+The replays that end at the first allowed frame have equal codes and equal log-probabilities in all
+three runs. The scores of the trainer and its 312 gradients repeat in every bit.
 
 The text embeddings are equal. The first operator that differs is the second linear of the text
 projection for `tts-recipe` and the first one for `tts-short`:
