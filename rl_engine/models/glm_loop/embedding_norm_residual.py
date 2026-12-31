@@ -236,20 +236,39 @@ def validate_logical_keys(
     if device is not None and logical_keys.device != torch.device(device):
         raise ValueError(f"logical keys device {logical_keys.device} != expected device {device}")
 
-    inactive = logical_keys[:, 0] < 0
-    if bool(inactive.any()):
-        if bool((logical_keys[inactive] != -1).any()):
+    # Keep every check on fixed-shape device tensors and synchronize once on
+    # the valid path. Data-dependent boolean indexing and ``torch.unique`` both
+    # force extra CUDA device-to-host syncs, which serialize the training loop.
+    keys = logical_keys.to(torch.int64)
+    rows = int(keys.shape[0])
+    inactive = keys[:, 0] < 0
+    inactive_bad = (inactive.unsqueeze(1) & (keys != -1)).any()
+    active_negative_bad = ((~inactive).unsqueeze(1) & (keys < 0)).any()
+    no_active_bad = ((~inactive).sum() == 0) if require_active else None
+    if rows > 1:
+        # Lexicographic stable sort of fixed-shape keys; adjacent equal active
+        # rows are duplicates (padding rows are all -1 and excluded).
+        order = torch.arange(rows, device=keys.device)
+        for column in range(width - 1, -1, -1):
+            values = keys.index_select(0, order)[:, column]
+            order = order.index_select(0, torch.argsort(values, stable=True))
+        ordered = keys.index_select(0, order)
+        adjacent_equal = (ordered[1:] == ordered[:-1]).all(dim=1)
+        duplicate_bad = (adjacent_equal & (ordered[1:, 0] >= 0)).any()
+    else:
+        duplicate_bad = inactive_bad.new_zeros(())
+    checks = [inactive_bad, active_negative_bad, duplicate_bad]
+    if no_active_bad is not None:
+        checks.append(no_active_bad)
+    if bool(torch.stack(checks).any()):
+        # Error path only: distinguish the original messages in priority order.
+        if bool(inactive_bad):
             raise ValueError("inactive logical key rows must have every column set to -1")
-    active = ~inactive
-    active_keys = logical_keys[active]
-    if bool((active_keys < 0).any()):
-        raise ValueError("active logical key rows must not contain negative columns")
-    if require_active and int(active_keys.shape[0]) == 0:
-        raise ValueError("logical keys contain no active rows")
-    if int(active_keys.shape[0]) > 0:
-        unique = torch.unique(active_keys, dim=0)
-        if int(unique.shape[0]) != int(active_keys.shape[0]):
-            raise ValueError("duplicate active logical keys within a single use")
+        if bool(active_negative_bad):
+            raise ValueError("active logical key rows must not contain negative columns")
+        if no_active_bad is not None and bool(no_active_bad):
+            raise ValueError("logical keys contain no active rows")
+        raise ValueError("duplicate active logical keys within a single use")
     return logical_keys
 
 
@@ -505,23 +524,11 @@ class _Glm54CpuCanonicalRMSNorm(torch.autograd.Function):
         return dx, dw, None, None, None
 
 
-def glm54_canonical_rms_norm(
+def _validate_canonical_rms_norm_inputs(
     x: torch.Tensor,
     weight: torch.Tensor,
-    logical_keys: torch.Tensor,
-    *,
-    eps: float | None = None,
-    spec: Glm54NormResidualSpec = GLM54_SPEC,
-    parameter_id: str,
-) -> torch.Tensor:
-    """Canonical logical-key RMSNorm wrapper for GLM-5.4 (2D ``x``).
-
-    Under ``torch.no_grad()`` or ``torch.inference_mode()`` the wrapper takes
-    the row-wise path and registers no canonical session use.
-    """
-
-    _validate_spec(spec)
-    eps_f = _validate_eps(spec.rms_norm_eps if eps is None else eps, spec)
+    spec: Glm54NormResidualSpec,
+) -> None:
     if not isinstance(x, torch.Tensor):
         raise TypeError(f"x must be a Tensor, got {type(x).__name__}")
     if x.ndim != 2:
@@ -540,16 +547,19 @@ def glm54_canonical_rms_norm(
         raise TypeError(f"RMSNorm weight dtype must be bfloat16 or float32, got {weight.dtype}")
     if weight.device != x.device:
         raise ValueError(f"weight device {weight.device} != x device {x.device}")
-    if not isinstance(logical_keys, torch.Tensor):
-        raise TypeError(f"logical_keys must be a Tensor, got {type(logical_keys).__name__}")
-    if not isinstance(parameter_id, str) or not parameter_id:
-        raise ValueError("parameter_id must be a non-empty string")
-    keys_2d = validate_logical_keys(
-        logical_keys,
-        expected_rows=int(x.shape[0]),
-        device=x.device,
-        require_active=True,
-    ).contiguous()
+
+
+def _glm54_canonical_rms_norm_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    keys_2d: torch.Tensor,
+    *,
+    eps_f: float,
+    spec: Glm54NormResidualSpec,
+    parameter_id: str,
+) -> torch.Tensor:
+    """Canonical RMSNorm body for inputs and validated, contiguous ``keys_2d``."""
+
     if active_session() is None:
         raise RuntimeError("canonical RMSNorm requires an active backward session")
     x_c = x.contiguous()
@@ -582,6 +592,44 @@ def glm54_canonical_rms_norm(
             f"glm54_canonical_rms_norm supports CPU gold and CUDA only, got device {x.device}"
         )
     return _validate_rms_norm_output(output, x_c, name="glm54_canonical_rms_norm")
+
+
+def glm54_canonical_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    logical_keys: torch.Tensor,
+    *,
+    eps: float | None = None,
+    spec: Glm54NormResidualSpec = GLM54_SPEC,
+    parameter_id: str,
+) -> torch.Tensor:
+    """Canonical logical-key RMSNorm wrapper for GLM-5.4 (2D ``x``).
+
+    Under ``torch.no_grad()`` or ``torch.inference_mode()`` the wrapper takes
+    the row-wise path and registers no canonical session use.
+    """
+
+    _validate_spec(spec)
+    eps_f = _validate_eps(spec.rms_norm_eps if eps is None else eps, spec)
+    _validate_canonical_rms_norm_inputs(x, weight, spec)
+    if not isinstance(logical_keys, torch.Tensor):
+        raise TypeError(f"logical_keys must be a Tensor, got {type(logical_keys).__name__}")
+    if not isinstance(parameter_id, str) or not parameter_id:
+        raise ValueError("parameter_id must be a non-empty string")
+    keys_2d = validate_logical_keys(
+        logical_keys,
+        expected_rows=int(x.shape[0]),
+        device=x.device,
+        require_active=True,
+    ).contiguous()
+    return _glm54_canonical_rms_norm_impl(
+        x,
+        weight,
+        keys_2d,
+        eps_f=eps_f,
+        spec=spec,
+        parameter_id=parameter_id,
+    )
 
 
 def glm54_residual_add(
@@ -719,11 +767,14 @@ def glm54_layer_shell(
             value: torch.Tensor, weight: torch.Tensor, parameter_id: str
         ) -> torch.Tensor:
             flat = value.contiguous().view(-1, int(value.shape[-1]))
-            out = glm54_canonical_rms_norm(
+            # Keys were validated once above for both norms; skip the public
+            # wrapper's re-validation while keeping the input/weight checks.
+            _validate_canonical_rms_norm_inputs(flat, weight, spec)
+            out = _glm54_canonical_rms_norm_impl(
                 flat,
                 weight,
                 row_keys,
-                eps=eps,
+                eps_f=eps,
                 spec=spec,
                 parameter_id=parameter_id,
             )

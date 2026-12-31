@@ -1357,6 +1357,83 @@ def test_glm54_canonical_embedding_validation_negative() -> None:
     ).shape == (2, 2)
 
 
+def test_validate_logical_keys_valid_path_avoids_unique(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fail_unique(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("validate_logical_keys must not call torch.unique")
+
+    monkeypatch.setattr(torch, "unique", _fail_unique)
+    keys = torch.tensor(
+        [[0, 1, 2], [0, 1, 3], [-1, -1, -1], [1, 0, 0], [-1, -1, -1]],
+        dtype=torch.long,
+    )
+    assert validate_logical_keys(keys, expected_rows=5, require_active=True) is keys
+    # Width-3 duplicate detection remains fail-closed without torch.unique.
+    duplicate = torch.tensor([[0, 1, 2], [0, 1, 2]], dtype=torch.long)
+    with pytest.raises(ValueError, match="duplicate"):
+        validate_logical_keys(duplicate, expected_rows=2, require_active=True)
+    single = torch.tensor([[0, 0]], dtype=torch.long)
+    assert validate_logical_keys(single, expected_rows=1, require_active=True) is single
+
+
+def test_logical_key_validation_runs_once_per_canonical_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = _TINY_SPEC
+    keys = torch.tensor([[0, 0], [0, 1], [1, 0]], dtype=torch.long)
+    dy = _rand_bf16((3, _TINY_H), seed=158)
+    calls: list[tuple[int, ...]] = []
+    original = glm_mod.validate_logical_keys
+
+    def _counting(logical_keys: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        calls.append(tuple(logical_keys.shape))
+        return original(logical_keys, **kwargs)
+
+    monkeypatch.setattr(glm_mod, "validate_logical_keys", _counting)
+
+    x = _rand_bf16((3, _TINY_H), seed=151)
+    weight = _rand_bf16((_TINY_H,), seed=152).requires_grad_(True)
+    with canonical_backward_session() as session:
+        out = glm54_canonical_rms_norm(x, weight, keys, spec=spec, parameter_id="norm")
+        out.backward(dy)
+        session.validate_complete()
+    assert len(calls) == 1
+
+    calls.clear()
+    weight_in = _rand_bf16((_TINY_H,), seed=153).requires_grad_(True)
+    weight_post = _rand_bf16((_TINY_H,), seed=154).requires_grad_(True)
+
+    def _attn(value: torch.Tensor) -> torch.Tensor:
+        return (value.float() * 0.5).to(torch.bfloat16)
+
+    def _mlp(value: torch.Tensor) -> torch.Tensor:
+        return (value.float() * -0.5).to(torch.bfloat16)
+
+    with canonical_backward_session() as session:
+        out = glm54_layer_shell(
+            x,
+            input_norm_weight=weight_in,
+            post_norm_weight=weight_post,
+            attn_fn=_attn,
+            mlp_fn=_mlp,
+            logical_keys=keys,
+            norm_parameter_ids=("layer0.in", "layer0.post"),
+            spec=spec,
+        )
+        out.backward(dy)
+        session.validate_complete()
+    # One validation covers both norms instead of layer shell plus each norm.
+    assert len(calls) == 1
+
+    calls.clear()
+    embed_weight = _rand_bf16((_TINY_V, _TINY_H), seed=155).requires_grad_(True)
+    ids = torch.tensor([1, 2, 3], dtype=torch.long)
+    with canonical_backward_session() as session:
+        out = glm54_canonical_embedding(ids, embed_weight, keys, spec=spec)
+        out.backward(dy)
+        session.validate_complete()
+    assert len(calls) == 1
+
+
 def test_glm54_canonical_embedding_padding_nan_excluded_and_sensitivity() -> None:
     layouts = _make_layouts()
     padded = layouts["padded_right"]
@@ -2834,6 +2911,36 @@ def test_glm54_layer_shell_negative_callbacks_and_contracts() -> None:
                 attn_fn=good_attn,
                 mlp_fn=good_mlp,
                 logical_keys=torch.full_like(keys, -1),
+                spec=spec,
+            )
+        with pytest.raises(ValueError, match="duplicate"):
+            glm54_layer_shell(
+                hidden,
+                input_norm_weight=weight,
+                post_norm_weight=weight,
+                attn_fn=good_attn,
+                mlp_fn=good_mlp,
+                logical_keys=torch.tensor([[0, 0], [0, 0], [0, 2], [0, 3]], dtype=torch.long),
+                spec=spec,
+            )
+        with pytest.raises(ValueError, match="inactive"):
+            glm54_layer_shell(
+                hidden,
+                input_norm_weight=weight,
+                post_norm_weight=weight,
+                attn_fn=good_attn,
+                mlp_fn=good_mlp,
+                logical_keys=torch.tensor([[-1, 0], [0, 1], [0, 2], [0, 3]], dtype=torch.long),
+                spec=spec,
+            )
+        with pytest.raises(ValueError, match="negative"):
+            glm54_layer_shell(
+                hidden,
+                input_norm_weight=weight,
+                post_norm_weight=weight,
+                attn_fn=good_attn,
+                mlp_fn=good_mlp,
+                logical_keys=torch.tensor([[0, -1], [0, 1], [0, 2], [0, 3]], dtype=torch.long),
                 spec=spec,
             )
         with pytest.raises(ValueError, match="distinct"):
