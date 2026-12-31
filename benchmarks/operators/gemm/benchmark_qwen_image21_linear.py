@@ -3,8 +3,6 @@
 
 """Benchmark token linear for Qwen-Image 2.1 (#1475, row 09) against cuBLAS."""
 
-from benchmarks.operators.gemm.token_linear_benchmark import run
-
 IMAGE_ROWS = (1024, 4096)
 # One timestep per sample, optionally followed by t=0. Image lengths stress the same GEMMs.
 CONDITION_ROWS = (1, 2, *IMAGE_ROWS)
@@ -22,4 +20,12 @@ SHAPES = (
 )
 
 if __name__ == "__main__":
-    run(SHAPES)
+    if not __package__:
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+    from benchmarks.operators.gemm.token_linear_benchmark import run_cli
+
+    run_cli(SHAPES)
