@@ -510,8 +510,6 @@ def test_a_sidecar_that_is_not_the_recorded_run_gives_no_row_evidence() -> None:
 
 @pytest.mark.parametrize("name", ["position_ids", "token_tags", "video_indices"])
 def test_foreign_layout_tensors_give_no_packed_identity(name) -> None:
-    from tools.validation.models import h3_full_chain as tool
-
     clean = clean_run("fl2va")
     run = injected("fl2va", fc.DriftInjection("initial_rows", component="video_rows", row=13))
     sides = dict(tensors_lhs=clean.tensors, tensors_rhs=run.tensors)
@@ -525,8 +523,6 @@ def test_foreign_layout_tensors_give_no_packed_identity(name) -> None:
         drift = report["first_drift"]
         assert drift["first_row"] == 13 and drift["differing_rows"] == 1  # still verified
         assert "row" not in drift and name in drift["row_identity"]
-        (cells,) = tool._first_drift_table(report)["rows"]
-        assert cells[3] == "n/a" and cells[4].startswith("row 13 of the tensor (unavailable")
 
 
 def test_runs_without_a_probe_are_not_called_equal() -> None:
@@ -653,86 +649,6 @@ def test_pinned_features_hash_and_load_one_snapshot(tmp_path: Path, monkeypatch)
     assert torch.equal(got.prompt_embeds, embeds)
     with pytest.raises(fc.PinnedFeaturesMismatch, match="expected"):  # now the replaced file
         fc.PinnedTextFeatures(path, expected_sha256=sha).encode(request)
-
-
-def test_the_first_drift_table_outside_denoise() -> None:
-    from tools.validation.models import h3_full_chain as tool
-
-    clean = clean_run("fl2va")
-    ncv = clean.artifact["layout"]["num_condition_video_rows"]
-    run = injected("fl2va", fc.DriftInjection("initial_rows", component="video_rows", row=ncv + 5))
-    report = fc.compare(
-        clean.artifact, run.artifact, tensors_lhs=clean.tensors, tensors_rhs=run.tensors
-    )
-    (cells,) = tool._first_drift_table(report)["rows"]
-    assert cells[0] == "initial_rows" and cells[2] == "n/a"
-    assert cells[3] == str(report["first_drift"]["row"]["packed_row"])
-    assert cells[4].startswith("target video, latent frame 1")
-    assert "equal" not in cells[6]  # the trajectories do differ, or are not comparable
-    report = fc.compare(clean.artifact, run.artifact)  # no tensors kept
-    (cells,) = tool._first_drift_table(report)["rows"]
-    assert cells[3] == "n/a" and cells[4] == "n/a (no tensors kept)"
-    same = {"stage": "media_preprocess", "component": "x"}
-    for whole, text in (
-        ({"bitwise_equal": True}, "none (velocities and latents equal)"),
-        ({"comparable": False, "reason": "seed differs"}, "not comparable: seed differs"),
-        ({}, "n/a"),
-    ):
-        table = tool._first_drift_table({"first_drift": same, "trajectory": whole})
-        assert table["rows"][0][6] == text
-
-
-def _plot_args(tmp_path: Path, lhs: dict, rhs: dict):
-    import argparse
-
-    for name, artifact in (("a", lhs), ("b", rhs)):
-        (tmp_path / f"{name}.json").write_text(fc.dumps(artifact))
-    return argparse.Namespace(
-        lhs=str(tmp_path / "a.json"),
-        rhs=str(tmp_path / "b.json"),
-        png=str(tmp_path / "p.png"),
-        compare=None,
-        title="t",
-        pair_label="A vs B",
-    )
-
-
-def test_the_drift_chart_counts_a_trajectory_only_difference(tmp_path: Path) -> None:
-    pytest.importorskip("matplotlib")
-    from tools.validation.models import h3_full_chain as tool
-
-    clean = clean_run("fl2va")
-    run = injected("fl2va", fc.DriftInjection("denoise", step=0, component="velocity.video"))
-    out = tool.plot(_plot_args(tmp_path, clean.artifact, run.artifact))
-    assert out["first_drift_cell"] == {"step": 0, "module": "velocity video"}
-    out = tool.plot(_plot_args(tmp_path, clean.artifact, clean.artifact))
-    assert out["first_drift_cell"] is None
-
-
-def test_cuda_analysis_is_not_labelled_cpu(tmp_path: Path) -> None:
-    pytest.importorskip("matplotlib")
-    import argparse
-
-    from tools.validation.models import h3_full_chain as tool
-
-    check = dict(bitwise_equal=False, relative_l2=0.02, shape=[1, 4, 8])
-    for wf in ("fl2va", "ref2va"):
-        for dev in ("cpu", "cuda"):
-            (tmp_path / f"{wf}-{dev}.json").write_text(json.dumps(check))
-    per_token = dict(per_token_relative_l2_text=0.25, per_token_relative_l2_vision=0.5)
-    (tmp_path / "analysis.json").write_text(json.dumps({"fl2va": per_token, "ref2va": per_token}))
-    out = tool.plot_text(
-        argparse.Namespace(
-            dir=str(tmp_path),
-            analysis=str(tmp_path / "analysis.json"),
-            png=str(tmp_path / "p.png"),
-            title="t",
-        )
-    )
-    rows = out["markdown"].splitlines()
-    assert all("0.25" in r and "0.5" in r for r in rows if "| CUDA |" in r)
-    assert all("0.25" not in r and "n/a | n/a" in r for r in rows if "| CPU |" in r)
-    assert sum("| CPU |" in r for r in rows) == 2
 
 
 # --- Diffusers-backed ---------------------------------------------------------------------

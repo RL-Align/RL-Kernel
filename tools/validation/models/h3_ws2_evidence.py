@@ -5,8 +5,7 @@
 """Write an RFC #420 WS2 evidence report (byte equality vs WS1, timing, readback).
 
 Each TP size runs as real NCCL processes, one GPU per rank, with the
-deterministic CUDA collective. Run it on a clean tree on one 8-GPU node;
-``tools/validation/models/plot_h3_evidence.py`` turns the report into a figure.
+deterministic CUDA collective. Run it on a clean tree on one 8-GPU node.
 
     export RL_KERNEL_H3_WEIGHTS=<dir written by tools/weights/prepare_h3_weights.py>
     python tools/validation/models/h3_ws2_evidence.py --op tp_adaln_3mod --worlds 1,2,4,8 \\

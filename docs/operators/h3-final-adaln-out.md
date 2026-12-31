@@ -106,33 +106,21 @@ forward + backward time on an otherwise idle B200. Batch invariance is bitwise a
 three checks: every row computed alone vs inside full batches of 64, 257 and 2048 rows; the full
 131072-token batch vs sub-batches that together cover every row; and a dense batch-size sweep. A
 "no" means that at least one row, sub-batch or gradient differed. [`final_adaln_out.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr489/reports/experiments/h3-prior-art-b200/final_adaln_out.json)
-was written from a clean tree at `03da729` by
-
-```bash
-python tools/validation/models/h3_prior_art.py --op final_adaln_out --out reports/experiments/h3-prior-art-b200/final_adaln_out.json
-python tools/validation/models/plot_h3_prior_art.py reports/experiments/h3-prior-art-b200/final_adaln_out.json
-```
+was written from a clean tree at `03da729`.
 
 Libraries that do not import are skipped and recorded as unavailable in the report.
 
 ### Direct bitwise comparison
 
 Equal FP64 errors do not show equal bits, so the candidates are also compared byte for byte.
-`tools/validation/models/h3_bitwise_reuse.py` runs every candidate above on identical inputs
+Every candidate above runs on identical inputs
 (each global batch-invariant mode in its own process) and compares every output and leaf
 gradient with diffusers' path and with this kernel.
 
 ![final_adaln_out bitwise comparison](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr489/reports/experiments/h3-bitwise-reuse-b200/final_adaln_out.png)
 
 There is no reuse candidate beyond diffusers' MiniMaxH3AdaLayerNormOut. This op does not promise bitwise equality: its shift/scale projection uses #485's fixed-order linear, not cuBLAS. The output differs from diffusers in 0.05-0.07% of BF16 elements at every S (1 to 32768), and the gradients differ as expected for the deterministic FP32 reductions: all five at S = 257, 4097 and 32768, and all but the bias gradient at S = 1, where one position leaves a single term to sum.
-[`final_adaln_out.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr489/reports/experiments/h3-bitwise-reuse-b200/final_adaln_out.json) was written from a clean tree at `8cb4abed` by
-
-```bash
-python tools/validation/models/h3_bitwise_reuse.py --op final_adaln_out \
-    --out reports/experiments/h3-bitwise-reuse-b200/final_adaln_out.json
-python tools/validation/models/plot_h3_bitwise_reuse.py reports/experiments/h3-bitwise-reuse-b200/final_adaln_out.json \
-    --out reports/experiments/h3-bitwise-reuse-b200/final_adaln_out.png
-```
+[`final_adaln_out.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr489/reports/experiments/h3-bitwise-reuse-b200/final_adaln_out.json) was written from a clean tree at `8cb4abed`.
 
 ## Tests
 
@@ -144,7 +132,6 @@ python tools/validation/operators/check_operator.py --op final_adaln_out --candi
     --dtype bf16 --batch 3 --seq 4097 --normalized-dim 5376 --check-grad   # also 257, 1024
 python tools/validation/models/h3_evidence.py --op final_adaln_out \
     --out reports/experiments/h3-final-adaln-out-b200/report.json
-python tools/validation/models/plot_h3_evidence.py reports/experiments/h3-final-adaln-out-b200/report.json
 ```
 
 ## Known Limitations

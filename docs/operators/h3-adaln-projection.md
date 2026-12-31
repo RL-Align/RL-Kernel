@@ -158,33 +158,21 @@ forward + backward time on an otherwise idle B200. Batch invariance is bitwise a
 three checks: every row computed alone vs inside full batches of 64, 257 and 2048 rows; the full
 4096-timestep batch vs sub-batches that together cover every row; and a dense batch-size sweep. A
 "no" means that at least one row, sub-batch or gradient differed. [`adaln_projection.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr485/reports/experiments/h3-prior-art-b200/adaln_projection.json)
-was written from a clean tree at `c88691c` by
-
-```bash
-python tools/validation/models/h3_prior_art.py --op adaln_projection --out reports/experiments/h3-prior-art-b200/adaln_projection.json --megatron-src <Megatron-LM checkout>
-python tools/validation/models/plot_h3_prior_art.py reports/experiments/h3-prior-art-b200/adaln_projection.json
-```
+was written from a clean tree at `c88691c`.
 
 Libraries that do not import are skipped and recorded as unavailable in the report.
 
 ### Direct bitwise comparison
 
 Equal FP64 errors do not show equal bits, so the candidates are also compared byte for byte.
-`tools/validation/models/h3_bitwise_reuse.py` runs every candidate above on identical inputs
+Every candidate above runs on identical inputs
 (each global batch-invariant mode in its own process) and compares every output and leaf
 gradient with diffusers' path and with this kernel.
 
 ![adaln_projection bitwise comparison](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr485/reports/experiments/h3-bitwise-reuse-b200/adaln_projection.png)
 
 This kernel's BF16 output differs from diffusers in 0.08-0.2% of elements (final-rounding flips of a different, fixed reduction order). Every mode (vLLM's settings, SGLang, Megatron) is bitwise equal to diffusers from T = 4 but not at T = 1 (0.1% differ), and differs from this kernel in 0.1-0.2%.
-[`adaln_projection.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr485/reports/experiments/h3-bitwise-reuse-b200/adaln_projection.json) was written from a clean tree at `50d1e924` by
-
-```bash
-python tools/validation/models/h3_bitwise_reuse.py --op adaln_projection --megatron-src <Megatron-LM source tree> \
-    --out reports/experiments/h3-bitwise-reuse-b200/adaln_projection.json
-python tools/validation/models/plot_h3_bitwise_reuse.py reports/experiments/h3-bitwise-reuse-b200/adaln_projection.json \
-    --out reports/experiments/h3-bitwise-reuse-b200/adaln_projection.png
-```
+[`adaln_projection.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr485/reports/experiments/h3-bitwise-reuse-b200/adaln_projection.json) was written from a clean tree at `50d1e924`.
 
 ## Tests
 
@@ -196,7 +184,6 @@ python tools/validation/operators/check_operator.py --op adaln_projection_3mod -
     --dtype bf16 --batch 3 --normalized-dim 5376 --check-grad
 python tools/validation/models/h3_evidence.py --op adaln_projection_3mod \
     --out reports/experiments/h3-adaln-projection-b200/report.json
-python tools/validation/models/plot_h3_evidence.py reports/experiments/h3-adaln-projection-b200/report.json
 ```
 
 ## Known Limitations

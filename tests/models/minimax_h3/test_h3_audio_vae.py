@@ -596,28 +596,6 @@ def test_benchmark_no_remote_encode_runs_on_the_port(tiny_model):
     assert got.shape[-1] == 3 and torch.equal(got, want)
 
 
-def test_benchmark_log_bars_raise_the_axis_over_the_largest_value():
-    pytest.importorskip("matplotlib")
-    import importlib.util
-
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    script = Path(__file__).resolve().parents[3] / "benchmarks/models/benchmark_h3_audio_vae.py"
-    spec = importlib.util.spec_from_file_location("benchmark_h3_audio_vae_under_test", script)
-    assert spec is not None and spec.loader is not None
-    bench = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(bench)
-    fig, ax = plt.subplots()
-    bench._grouped_log_bars(ax, ["encode", "decode"], {"ours": [0.0, 5e-6]}, 1e-3)
-    assert ax.get_ylim()[1] == 1e-3  # values under the cap keep it
-    bench._grouped_log_bars(ax, ["encode", "decode"], {"ours": [0.0, 5e-3]}, 1e-3)
-    assert ax.get_ylim()[1] > 5e-3
-    plt.close(fig)
-
-
 def _load_benchmark():
     import importlib.util
 
@@ -700,58 +678,6 @@ def test_benchmark_invariance_compares_bytes_not_values():
     res = bench.invariance(negative_zero_alone, target, others)
     assert res["max_abs"]["mono_alone"] == 0.0 and not res["bitwise_equal"]["mono_alone"]
     assert not res["batch_invariant"] and res["repeat_equal"]
-
-
-def test_benchmark_log_cap_covers_the_largest_value_in_either_panel():
-    bench = _load_benchmark()
-    assert bench.log_cap([2.0, 0.1], 1.0) == 10.0
-    assert bench.log_cap([0.1], 1.0) == 1.0 and bench.log_cap([], 1e-3) == 1e-3
-
-
-def test_benchmark_two_panel_charts_share_one_cap(tmp_path):
-    """The larger peak in the first panel must survive the second panel's render."""
-
-    pytest.importorskip("matplotlib")
-    bench = _load_benchmark()
-
-    def entry(drift: float, err: float) -> dict:
-        return {
-            "max_abs": {"repeat": 0.0, "mono_alone": drift},
-            "vs_fp64_max_abs": err,
-            "latency": {"median_ms": 1.0},
-        }
-
-    report = {
-        "paths": {"ours": "x"},
-        "provenance": {"gpu": "GPU"},
-        "cold_start": {
-            "ours": {"encode_first_vs_third_max_abs": 0.0, "decode_first_vs_third_max_abs": 0.0}
-        },
-        "cases": [
-            {
-                "samples": 32_000,
-                "latents_per_channel": 40,
-                "paths": {"ours": {"encode": entry(2.0, 3.0), "decode": entry(0.1, 0.2)}},
-            }
-        ],
-    }
-    import matplotlib.pyplot as plt
-
-    seen = []
-    real_close = plt.close
-
-    def close(fig=None):
-        if hasattr(fig, "axes"):  # a figure; ``matplotlib.use`` may also close("all")
-            seen.append([ax.get_ylim()[1] for ax in fig.axes])
-        real_close(fig)
-
-    plt.close = close
-    try:
-        bench.plot(report, tmp_path / "chart")
-    finally:
-        plt.close = real_close
-    bi, accuracy = seen[0], seen[1]
-    assert bi == [10.0, 10.0] and accuracy == [10.0, 10.0]
 
 
 def test_checkpoint_weights_path_is_the_verified_file(tmp_path):

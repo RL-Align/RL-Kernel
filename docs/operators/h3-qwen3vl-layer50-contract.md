@@ -155,10 +155,10 @@ needs one.
 
 ## Results
 
-From `tools/validation/models/h3_qwen3vl_evidence.py` with the released weights (all 34 file
+Measured with the released weights (all 34 file
 hashes verified), torch 2.13.0+cu130, transformers 5.17.0, Diffusers `f53d5520`. Inputs: 6 text
 prompts of 1-288 tokens and 2 FL2VA-style presentations with 1 and 2 synthetic 480x832
-keyframes. The PR carries the evidence JSONs and charts.
+keyframes.
 
 | Property | B200 (sm100) | H100 (sm90) |
 | --- | --- | --- |

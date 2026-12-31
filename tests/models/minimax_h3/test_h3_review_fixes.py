@@ -62,32 +62,6 @@ class TestEvidenceDigest:
         path.write_bytes(payload)
         assert digest(path) == hashlib.sha256(payload).hexdigest()
 
-    def test_the_block_diagnostic_needs_nothing_from_the_full_model_modules(self):
-        import importlib
-        import sys
-
-        blocked = {
-            "tools.validation.models.h3_full_model": None,
-            "tools.validation.models.h3_full_generation": None,
-        }
-        saved = {k: sys.modules.get(k) for k in blocked}
-        sys.modules.update(blocked)  # None makes the import raise ImportError
-        sys.modules.pop("tools.validation.models.h3_block_diagnostic", None)
-        sys.modules.pop("tools.validation.models.h3_evidence_integrity", None)
-        try:
-            importlib.import_module("tools.validation.models.h3_evidence_integrity")
-            try:
-                importlib.import_module("tools.validation.models.h3_block_diagnostic")
-            except ModuleNotFoundError as exc:  # only the compiled extension may be missing
-                assert "h3_full" not in str(exc), exc
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    sys.modules.pop(k, None)
-                else:
-                    sys.modules[k] = v
-            sys.modules.pop("tools.validation.models.h3_block_diagnostic", None)
-
 
 class TestBlockContextDevice:
     def test_every_tensor_of_the_context_follows_the_weights(self, h3_weights_cpu):

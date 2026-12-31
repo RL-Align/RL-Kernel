@@ -155,33 +155,21 @@ forward + backward time on an otherwise idle B200. Batch invariance is bitwise a
 three checks: every row computed alone vs inside full batches of 64, 257 and 2048 rows; the full
 131072-row batch vs sub-batches that together cover every row; and a dense batch-size sweep. A
 "no" means that at least one row, sub-batch or gradient differed. [`adaln_row_gather.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr486/reports/experiments/h3-prior-art-b200/adaln_row_gather.json)
-was written from a clean tree at `6c900ae` by
-
-```bash
-python tools/validation/models/h3_prior_art.py --op adaln_row_gather --out reports/experiments/h3-prior-art-b200/adaln_row_gather.json
-python tools/validation/models/plot_h3_prior_art.py reports/experiments/h3-prior-art-b200/adaln_row_gather.json
-```
+was written from a clean tree at `6c900ae`.
 
 Libraries that do not import are skipped and recorded as unavailable in the report.
 
 ### Direct bitwise comparison
 
 Equal FP64 errors do not show equal bits, so the candidates are also compared byte for byte.
-`tools/validation/models/h3_bitwise_reuse.py` runs every candidate above on identical inputs
+Every candidate above runs on identical inputs
 (each global batch-invariant mode in its own process) and compares every output and leaf
 gradient with diffusers' path and with this kernel.
 
 ![adaln_row_gather bitwise comparison](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr486/reports/experiments/h3-bitwise-reuse-b200/adaln_row_gather.png)
 
 There is no reuse candidate beyond diffusers' six index_select calls. The forward is bitwise identical to them at every S (1 to 32768). The table gradient matches at S = 1 and differs from S = 257 on: index_select accumulates it with BF16 atomics, this kernel in a fixed FP32 order.
-[`adaln_row_gather.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr486/reports/experiments/h3-bitwise-reuse-b200/adaln_row_gather.json) was written from a clean tree at `62f8009e` by
-
-```bash
-python tools/validation/models/h3_bitwise_reuse.py --op adaln_row_gather \
-    --out reports/experiments/h3-bitwise-reuse-b200/adaln_row_gather.json
-python tools/validation/models/plot_h3_bitwise_reuse.py reports/experiments/h3-bitwise-reuse-b200/adaln_row_gather.json \
-    --out reports/experiments/h3-bitwise-reuse-b200/adaln_row_gather.png
-```
+[`adaln_row_gather.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr486/reports/experiments/h3-bitwise-reuse-b200/adaln_row_gather.json) was written from a clean tree at `62f8009e`.
 
 ## Tests
 
@@ -193,7 +181,6 @@ python tools/validation/operators/check_operator.py --op adaln_row_gather --cand
     --dtype bf16 --batch 3 --seq 1365 --normalized-dim 5376 --check-grad
 python tools/validation/models/h3_evidence.py --op adaln_row_gather \
     --out reports/experiments/h3-adaln-row-gather-b200/report.json
-python tools/validation/models/plot_h3_evidence.py reports/experiments/h3-adaln-row-gather-b200/report.json
 python tools/validation/models/h3_chain_replay.py --timesteps 1,2,3,4 --seq-lens 3,257,4097,32768 \
     --backward --out reports/experiments/h3-adaln-row-gather-b200/chain_replay.json
 ```

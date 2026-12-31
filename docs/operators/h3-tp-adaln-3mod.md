@@ -105,7 +105,6 @@ export RL_KERNEL_H3_WEIGHTS=<dir written by tools/weights/prepare_h3_weights.py>
 python -m pytest tests/distributed/tp/test_h3_tp_adaln.py -v   # ownership, shard arithmetic, NCCL TP2/4/8
 python tools/validation/models/h3_ws2_evidence.py --op tp_adaln_3mod --worlds 1,2,4,8 \
     --out reports/experiments/h3-tp-adaln-3mod-b200/report.json
-python tools/validation/models/plot_h3_evidence.py reports/experiments/h3-tp-adaln-3mod-b200/report.json
 ```
 
 The NCCL tests need as many GPUs as ranks and skip otherwise. The shard-arithmetic tests check

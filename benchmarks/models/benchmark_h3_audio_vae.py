@@ -22,9 +22,9 @@ absolute difference of one logical mono channel across batch compositions (alone
 first/last of an 8-item batch) together with byte equality of those outputs, error against an
 FP64 run of the same graph, bitwise parity between paths (sha256), and CUDA-synchronised wall
 latency of a stereo call. The cold start is measured in a fresh process per path and direction:
-the first call after loading against the third. ``--plot`` renders the batch-invariance,
-accuracy, cold-start and latency charts from the JSON; ``--markdown`` prints the same numbers as
-tables. Every loader opens the weight file that was verified against the pinned sha256.
+the first call after loading against the third. ``--markdown`` prints the batch-invariance,
+accuracy, cold-start and latency numbers of the JSON as tables. Every loader opens the weight file
+that was verified against the pinned sha256.
 """
 
 from __future__ import annotations
@@ -581,185 +581,6 @@ def _sci(v: float) -> str:
     return "= 0" if v == 0 else f"{v:.1e}"
 
 
-def log_cap(values: Any, top: float) -> float:
-    """``top`` raised by decades until it is above the largest value (never clip a bar)."""
-
-    peak = max(values, default=0.0)
-    while peak >= top:
-        top *= 10
-    return top
-
-
-def _grouped_log_bars(
-    ax: Any, groups: list[str], series: dict[str, list[float]], top: float
-) -> None:
-    """Grouped bars on a log axis; an exact zero sits on the floor with an explicit label."""
-    names = list(series)
-    width = 0.8 / len(names)
-    for i, n in enumerate(names):
-        xs = [j + (i - (len(names) - 1) / 2) * width for j in range(len(groups))]
-        vals = series[n]
-        ax.bar(
-            xs,
-            [v if v > 0 else LOG_FLOOR for v in vals],
-            width,
-            color=COLORS.get(n, "#777"),
-            label=_label(n),
-            edgecolor=SURFACE,
-            linewidth=1,
-        )
-        for x, v in zip(xs, vals, strict=True):
-            if v == 0:
-                ax.text(
-                    x,
-                    LOG_FLOOR * 2,
-                    ZERO_LABEL,
-                    rotation=90,
-                    ha="center",
-                    va="bottom",
-                    fontsize=7,
-                    color=INK,
-                )
-    top = log_cap((v for vals in series.values() for v in vals), top)
-    ax.set_yscale("log")
-    ax.set_ylim(LOG_FLOOR, top)
-    ax.set_xticks(range(len(groups)), groups)
-
-
-def _finish(fig: Any, axes: Any, title: str, path: Path, plt: Any) -> Path:
-    handles, labels = axes[0].get_legend_handles_labels()
-    fig.legend(handles, labels, loc="lower center", ncol=len(labels), frameon=False, fontsize=9)
-    fig.suptitle(title)
-    fig.tight_layout(rect=(0, 0.07, 1, 1))
-    # No metadata: the PNGs are uploaded as PR evidence.
-    fig.savefig(path, dpi=130, metadata={"Software": None})
-    plt.close(fig)
-    return path
-
-
-def plot(report: dict[str, Any], out_prefix: Path) -> list[Path]:
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    plt.rcParams.update(
-        {
-            "figure.facecolor": SURFACE,
-            "axes.facecolor": SURFACE,
-            "axes.edgecolor": MUTED,
-            "axes.labelcolor": INK,
-            "text.color": INK,
-            "xtick.color": MUTED,
-            "ytick.color": MUTED,
-            "axes.grid": True,
-            "grid.color": "#e4e3de",
-            "grid.linewidth": 0.6,
-            "axes.spines.top": False,
-            "axes.spines.right": False,
-        }
-    )
-
-    names = list(report["paths"])
-    cases = report["cases"]
-    ticks = [_case_label(c, "\n") for c in cases]
-    gpu = report["provenance"].get("gpu", "GPU")
-
-    def out(suffix: str) -> Path:
-        return out_prefix.with_name(out_prefix.name + suffix)
-
-    files = []
-
-    # One cap for both panels: they share the y axis, so the second must not lower it.
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), sharey=True)
-    cap = log_cap((batch_drift(c, n, k) for c in cases for n in names for k in DIRS), 1.0)
-    for ax, kind in zip(axes, DIRS, strict=True):
-        _grouped_log_bars(
-            ax, ticks, {n: [batch_drift(c, n, kind) for c in cases] for n in names}, cap
-        )
-        ax.set_title(f"{kind}: max |Δ| of one channel across batch compositions", fontsize=10)
-        ax.set_xlabel("clip length, latents per channel")
-    axes[0].set_ylabel("max abs diff (0 = batch invariant)")
-    files.append(
-        _finish(fig, axes, f"H3 audio VAE batch invariance on {gpu} (FP32)", out("-bi.png"), plt)
-    )
-
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), sharey=True)
-    cap = log_cap((fp64_error(c, n, k) for c in cases for n in names for k in DIRS), 1.0)
-    for ax, kind in zip(axes, DIRS, strict=True):
-        _grouped_log_bars(
-            ax, ticks, {n: [fp64_error(c, n, kind) for c in cases] for n in names}, cap
-        )
-        ax.set_title(f"{kind}: max |error| against an FP64 run of the same graph", fontsize=10)
-        ax.set_xlabel("clip length, latents per channel")
-    axes[0].set_ylabel("max abs error")
-    files.append(
-        _finish(
-            fig, axes, f"H3 audio VAE accuracy against FP64 on {gpu}", out("-accuracy.png"), plt
-        )
-    )
-
-    fig, ax = plt.subplots(1, 1, figsize=(6.5, 4.2))
-    _grouped_log_bars(
-        ax, list(DIRS), {n: [cold_drift(report, n, k) for k in DIRS] for n in names}, 1e-3
-    )
-    ax.set_title("max |Δ| of a fresh process's first call against its third", fontsize=10)
-    # (each path and direction ran in its own process: see report["cold_start_mode"])
-    ax.set_ylabel("max abs diff (0 = no first-call drift)")
-    files.append(
-        _finish(fig, [ax], f"H3 audio VAE cold-start drift on {gpu}", out("-coldstart.png"), plt)
-    )
-
-    if not any(median_ms(c, n, k) is not None for c in cases for n in names for k in DIRS):
-        return files  # a --repeats 0 run has no latency chart
-
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
-    for ax, kind in zip(axes, DIRS, strict=True):
-        ends: list[tuple[float, str]] = []
-        for n in names:
-            lat = [v for c in cases if (v := median_ms(c, n, kind)) is not None]
-            if lat and len(lat) == len(cases):
-                ax.plot(
-                    range(len(cases)),
-                    lat,
-                    marker="o",
-                    markersize=5,
-                    linewidth=2,
-                    color=COLORS.get(n, "#777"),
-                    label=_label(n),
-                )
-                ends.append((math.log10(lat[-1]), _label(n)))
-        # End-of-line labels, nudged apart in log space so coincident lines stay readable.
-        ends.sort()
-        ax.set_yscale("log")
-        ax.margins(y=0.12)
-        lo, hi = ax.get_ylim()
-        gap = 0.06 * (math.log10(hi) - math.log10(lo))
-        placed: list[float] = []
-        for y, _ in ends:
-            placed.append(max(y, placed[-1] + gap) if placed else y)
-        shift = (sum(placed) - sum(y for y, _ in ends)) / max(len(ends), 1)
-        for (_, n), y in zip(ends, placed, strict=True):
-            y -= shift
-            ax.annotate(
-                n,
-                (len(cases) - 1, 10**y),
-                xytext=(8, 0),
-                textcoords="offset points",
-                va="center",
-                annotation_clip=False,
-                fontsize=8,
-                color=INK,
-            )
-        ax.set_xticks(range(len(cases)), ticks)
-        ax.set_xlim(-0.3, len(cases) - 0.2)
-        ax.set_title(f"{kind} latency, stereo call (median)", fontsize=10)
-        ax.set_ylabel("ms")
-        ax.set_xlabel("clip length, latents per channel")
-    files.append(_finish(fig, axes, f"H3 audio VAE latency on {gpu}", out("-latency.png"), plt))
-    return files
-
-
 def markdown(report: dict[str, Any], json_name: str) -> str:
     """The numbers each chart plots, as Markdown tables with the same labels and rounding."""
     names = list(report["paths"])
@@ -848,23 +669,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cold-start-worker", nargs=2, metavar=("PATH", "DIR"), help=argparse.SUPPRESS)
     ap.add_argument("--cold-start-input", type=Path, help=argparse.SUPPRESS)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--plot", action="store_true")
-    ap.add_argument(
-        "--plot-only", action="store_true", help="re-render charts from an existing --out"
-    )
     ap.add_argument(
         "--markdown",
         action="store_true",
-        help="print the charts' numbers from an existing --out as Markdown tables",
+        help="print the numbers of an existing --out as Markdown tables",
     )
     args = ap.parse_args(argv)
     if args.cold_start_worker and args.cold_start_worker[1] not in DIRS:
         ap.error(f"--cold-start-worker DIR must be one of {DIRS}")
     if args.markdown:
         print(markdown(json.loads(args.out.read_text()), args.out.name))
-        return 0
-    if args.plot_only:
-        print("\n".join(map(str, plot(json.loads(args.out.read_text()), args.out.with_suffix("")))))
         return 0
     if args.checkpoint is None or not torch.cuda.is_available():
         ap.error("--checkpoint and a CUDA device are required")
@@ -878,8 +692,6 @@ def main(argv: list[str] | None = None) -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=1, sort_keys=False) + "\n")
     print(f"wrote {args.out}")
-    if args.plot:
-        print("\n".join(map(str, plot(report, args.out.with_suffix("")))))
     return 0
 
 

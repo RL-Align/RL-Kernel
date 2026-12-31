@@ -47,15 +47,6 @@ def test_mlp_evidence_is_refused_before_measuring_without_pinned_weights(monkeyp
     require_pinned_weights("timestep_sinusoid_h3", allow_random=False)
 
 
-def test_the_figure_title_names_the_recorded_weight_source():
-    pytest.importorskip("matplotlib")
-    from tools.validation.models.plot_h3_evidence import mlp_title
-
-    assert "pinned time_embedder weights" in mlp_title({"accuracy": {"weights_source": "pinned"}})
-    assert "random" in mlp_title({"accuracy": {"weights_source": "random"}})
-    assert "not recorded" in mlp_title({"accuracy": {}})
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 def test_a_perf_row_keeps_the_weight_source_of_its_case():
     a = torch.randn(128, 128, device="cuda")

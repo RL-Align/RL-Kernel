@@ -51,7 +51,6 @@ The CLI writes the JSON evidence and the plot script renders it:
 python tools/weights/prepare_h3_weights.py --out <dir> --block   # shard 1 of 14, ~4.8 GB
 export RL_KERNEL_H3_WEIGHTS=<dir>
 python tools/validation/models/h3_block_replay.py --layouts tiny,small,medium --out report.json
-python tools/validation/models/plot_h3_block.py report.json
 ```
 
 ## Graph and Bindings
