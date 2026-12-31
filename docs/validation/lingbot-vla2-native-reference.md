@@ -18,24 +18,27 @@ python -m tools.validation.models.lingbot_native_runs ROOT QWEN LINGBOT RLINF FO
 
 ## Native runs
 
-Both sides are RLinf's unmodified policy with the settings of its [PPO
+Both sides are RLinf's policy with the settings of its [PPO
 recipe](https://github.com/RLinf/RLinf/blob/926e01daf04e/examples/embodiment/config/robotwin_click_bell_ppo_lingbotvlav2.yaml):
-the `differentiable` MoE backend, `eager` attention, TF32 on. The rollout has BF16 weights. The
-trainer has FP32 weights that FSDP2 reads in BF16, on one GPU instead of four. The chunk size is
-RLinf's `forward_micro_batch_size`, set on each side and recorded in the report. RLinf's check of
-the gap is not called.
+the `differentiable` MoE backend, `eager` attention in the text towers, FlashAttention 2 in the
+vision tower, TF32 on. The rollout has BF16 weights. In the trainer the trained weights are in FP32
+and FSDP2 reads them in BF16, on one GPU instead of four. The chunk size is RLinf's
+`forward_micro_batch_size`, set on each side and recorded in the report. RLinf's check of the gap is
+not called. The tool replaces only the random draws, by recorded noise, and the decoding of the
+robot commands.
 
 The 16 samples are the four of row 01, and their prompts again with images and noise from the next
 seeds. A sample keeps its noise in every chunk size.
 
 - **Gap.** Each rollout is scored with each chunk size. The report has both metrics of RLinf, the
   mean difference of a log-probability and the largest difference of the sum over one sample.
-- **Expert choice.** The rollout of chunk size 1 is scored with each chunk size, and the four
-  experts of each token in each of the 36 layers are compared.
-- **First operator.** The same transitions run once more, and every operator starts from the inputs
-  of chunk size 1. An operator that differs therefore depends on the chunk size itself. The rotation
-  of the vision tower and the sums of the residual streams are not recorded.
-- **Repeat.** Every rollout, every score and one gradient for each chunk size are computed twice.
+- **Routes.** The four experts of each token in each of the 36 layers, their order and their
+  weights are compared in every pair.
+- **First operator.** The transitions of chunk size 1 run once more in each chunk size, and every
+  recorded operator starts from the inputs of chunk size 1. An operator that differs therefore
+  depends on the chunk size itself. The sums of the residual streams are not recorded.
+- **Repeat.** Every rollout, every score and one gradient for each chunk size are computed twice and
+  compared bit by bit.
 
 RLinf stops at a joint gap above 0.001. Two different chunk sizes give 415 to 2,613 times as much:
 
@@ -47,23 +50,24 @@ RLinf stops at a joint gap above 0.001. Two different chunk sizes give 415 to 2,
 | 8 | 1.218 | 0.605 | 0.437 | 0 | 0.593 |
 | 16 | 0.942 | 0.662 | 1.614 | 0.543 | 0 |
 
-With one chunk size on both sides, log-probabilities, velocities and values have equal bits. With
-two, all 16 velocities differ. The mean difference of a log-probability is 0.0040 to 0.0065, the
-relative L2 difference of the velocities 1.2 % to 1.7 %, and the largest difference of a value 0.016
-to 0.023. All repeats have equal bits, also the 845 gradients.
+With one chunk size on both sides, log-probabilities, velocities, values and routes have equal bits.
+With two, all 16 velocities differ. The mean difference of a log-probability is 0.0040 to 0.0065,
+the relative L2 difference of the velocities 1.2 % to 1.7 %, and the largest difference of a value
+0.016 to 0.023. All repeats have equal bits, also the 845 gradients.
 
-Against chunk size 1, for the same recorded transitions:
+The rollout of chunk size 1, scored with the others:
 
-| Chunk size | First operator whose output changes | Tokens with other experts, of 29,376 | Same experts in another order |
-| ---: | --- | ---: | ---: |
-| 2 | `linear_fc2` of the first DeepStack merger | 1,032 | 1,222 |
-| 4 | `linear_fc2` of vision block 0 | 1,432 | 1,663 |
-| 8 | `linear_fc2` of vision block 0 | 1,404 | 1,668 |
-| 16 | `linear_fc2` of vision block 0 | 1,381 | 1,661 |
+| Chunk size | First operator whose output changes | Tokens with other experts, of 29,376 | Same experts, other order | Same order, other weights |
+| ---: | --- | ---: | ---: | ---: |
+| 2 | `linear_fc2` of the first DeepStack merger | 1,032 | 1,222 | 13,329 |
+| 4 | `linear_fc2` of vision block 0 | 1,432 | 1,663 | 14,934 |
+| 8 | `linear_fc2` of vision block 0 | 1,404 | 1,668 | 14,943 |
+| 16 | `linear_fc2` of vision block 0 | 1,381 | 1,661 | 14,876 |
 
 The experts are not the first. With the inputs, the choice and the weights of chunk size 1, the
-routed experts give equal bits in every chunk size on this GPU. Of the 67 recorded operators, 18
-depend on the chunk size. The table has the calls whose output changes:
+routed experts give equal bits in every chunk size on this GPU. The router does not: its FP32 logits
+change in every call. Of the 75 recorded kinds of operators, 19 depend on the chunk size. The table
+has the calls whose output changes:
 
 | Operator | 2 | 4 | 8 | 16 | Largest relative L2 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -77,6 +81,7 @@ depend on the chunk size. The table has the calls whose output changes:
 | `action_time_mlp_in` | 0 of 8 | 4 of 4 | 2 of 2 | 1 of 1 | 0.29 % |
 | Expert `o_proj` | 288 of 288 | 0 of 144 | 0 of 72 | 36 of 36 | 0.33 % |
 | Scale and shift of the expert norms | 305 of 1,152 | 250 of 576 | 172 of 288 | 99 of 144 | 0.05 % |
+| Logits of the router | 288 of 288 | 144 of 144 | 72 of 72 | 36 of 36 | 0.00006 % |
 | Expert choice of the router | 12 of 288 | 10 of 144 | 9 of 72 | 9 of 36 | |
 | Weights of the router | 7 of 288 | 4 of 144 | 4 of 72 | 8 of 36 | 0.04 % |
 | `action_out_proj` | 0 of 8 | 0 of 4 | 0 of 2 | 1 of 1 | 0.34 % |
@@ -85,15 +90,16 @@ depend on the chunk size. The table has the calls whose output changes:
 ## Timing protocol
 
 One NVIDIA L40S, SM89, with no other process on it. TF32 is on and the MoE backend is
-`differentiable`, on both sides. Kernels are the native ones and nothing is compiled.
+`differentiable`, on both sides. Kernels are the native ones, without `torch.compile`.
 
-- **Prediction.** The 16 samples in chunks: the prefix, all denoising steps and the value, from
-  tensors on the GPU. Preprocessing is not included. BF16 weights.
+- **Prediction.** The 16 samples in chunks: the prefix, all denoising steps, the log-probabilities
+  and the value, from tensors on the GPU. Preprocessing and the decoding of the actions are not
+  included. BF16 weights.
 - **Training step.** Forward and backward of one micro-batch of as many samples as the chunk size,
-  with the prefix, gradient checkpointing of the action experts and the PPO loss of the recipe.
-  FP32 weights under FSDP2, BF16 compute.
-- **Optimizer step.** Timed apart: gradient clipping and AdamW, with a learning rate of zero so that
-  the weights stay.
+  from tensors on the GPU, with the prefix, gradient checkpointing of the action experts and the PPO
+  loss of the recipe. FP32 weights under FSDP2, BF16 compute.
+- **Optimizer step.** Timed apart: gradient clipping and AdamW. The learning rate is zero, so that
+  the weights stay, and every call starts from the same gradients.
 
 Each call starts and ends with a synchronized GPU. An arm has 5 warm-up and 20 timed calls in a
 round, and three rounds run over all chunk sizes in turn. The optimizer step has one round. Report
@@ -102,5 +108,5 @@ within one job. Peak memory is what PyTorch allocated, with the weights, and wit
 optimizer only for the optimizer step.
 
 The times of this protocol are not measured yet. In a trial with one timed call for each arm, a
-training step of 16 samples fits on the L40S with a peak of 25.7 GiB, and the optimizer step with
-35.3 GiB. No precision or chunk size was reduced.
+training step of 16 samples fits on the L40S with a peak of 25.6 GiB, and the optimizer step with
+35.5 GiB. No precision or chunk size was reduced.
