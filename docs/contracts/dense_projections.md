@@ -228,8 +228,6 @@ the input inside the timed call, which inflated small and narrow shapes).
 
 ![perf](../assets/validation/kimi-k31-dense-projections/dense-projections-perf.png)
 
-![roofline](../assets/validation/kimi-k31-dense-projections/dense-projections-roofline.png)
-
 Figures and `summary.md` can be regenerated from the JSON without a GPU:
 `python benchmarks/benchmark_kimi_k31_dense_projections.py --plot-only`.
 

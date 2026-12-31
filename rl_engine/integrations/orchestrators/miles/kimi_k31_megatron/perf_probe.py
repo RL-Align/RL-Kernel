@@ -19,9 +19,9 @@ appends JSON lines to ``<dir>/perf-<host>-p<pid>.jsonl``:
   number of samples, each response's length, generated tokens (their sum) and optimised tokens
   (``effective_response_length``, the loss-mask sum).
 
-Everything is wall-clock and process-local; :mod:`tools.validation.kimi_k31_perf_steps` turns the
-files plus the per-node memory sampler into ``kimi-k31.perf-step.v1`` rows. The driver awaits every
-phase it starts, so driver ``sync`` boundaries are synchronised across ranks and engines.
+Everything is wall-clock and process-local. The driver awaits every phase it starts, so driver
+``sync`` boundaries are synchronised across ranks and engines: a training step runs from the end
+of one ``sync`` to the end of the next.
 """
 
 from __future__ import annotations

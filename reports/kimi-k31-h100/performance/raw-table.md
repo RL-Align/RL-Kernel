@@ -1,6 +1,6 @@
 # raw.json
 
-Data table for the chart `h100.png`. Generated mechanically from the measurement json; the raw file is not committed.
+Generated mechanically from the measurement json; the raw file is not committed.
 
 | key | value |
 | --- | --- |

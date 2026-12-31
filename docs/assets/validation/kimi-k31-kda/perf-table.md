@@ -1,6 +1,6 @@
 # perf.json
 
-Data table for the charts `kda-accuracy.png`, `kda-consistency.png`, `kda-perf.png`, `kda-roofline.png`. Generated mechanically from the measurement json; the raw file is not committed.
+Data table for the charts `kda-accuracy.png`, `kda-consistency.png`, `kda-perf.png`. Generated mechanically from the measurement json; the raw file is not committed.
 
 ## Values
 
