@@ -111,3 +111,41 @@ process of the talker or of the trainer.
 
 Decode steps spread widely, within a round and between rounds. The cause is not measured. The run
 used kernel driver 570.133.20 with the user-space driver 580.196.11, CUDA 13.0 and torch 2.14.0.
+
+## Limits
+
+```bash
+python -m tools.validation.models.qwen3tts_layer_calibration record ROOT FOLDER
+python -m tools.validation.models.qwen3tts_layer_calibration run ROOT FOLDER
+python -m tools.validation.models.qwen3tts_layer_calibration time ROOT FOLDER
+```
+
+`record` reads `rollouts.safetensors` of the native runs and writes the inputs of layer 14 for the
+longest sample of each of the seven texts, with the gradient of the recipe's loss at the output of
+the layer. `run` needs only these inputs. It computes the layer and the logits in BF16 and in FP32
+and writes `limits.json` for the GPU it runs on. The FP32 run has the BF16 values of the weights,
+the inputs, the rotary tables and the gradient. `time` times the layer alone with the counts of the
+timing protocol, one training step and one decode step of eight requests.
+
+| File | Content |
+| --- | --- |
+| `N-inputs.safetensors` | `hidden`, `cos`, `sin` and `grad` of the layer, `text_ids` and `audio_codes` for the logits |
+| `N-bfloat16.safetensors`, `N-float32.safetensors` | the tensors of the next table |
+| `limits.json` | for each tensor the limit in relative L2, then the limit of the largest error over the RMS of the reference |
+| `digests.json` | SHA-256 of each file above that holds tensors |
+
+A tensor has the name of the module that returns it, `self_attn.query` and `self_attn.key` are Q and
+K after the rotation, and `.input` marks a value that no module returns: the attention, the gated
+product and the residual sum.
+
+The [limits on the L40S](qwen3tts-limits-l40s.json), SM89, are 2 × the largest difference over the
+seven inputs. All are valid:
+
+| Tensors | Relative L2 limits |
+| --- | ---: |
+| 18 boundaries of the layer, with its output | 0.0032 to 0.0172 |
+| 12 gradients, of the input and of all weights | 0.0192 to 0.0552 |
+| Logits of the sampled tokens | 0.0193 |
+
+The rollouts for these inputs come from an earlier run of vLLM-Omni on both fixtures. In BF16, the
+layer alone gives the bits that it gives inside the full model, and a second run gives equal bits.
