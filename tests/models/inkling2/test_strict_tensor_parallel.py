@@ -165,12 +165,13 @@ def _planned_mlp(hidden, ids, w13, w2, *, w13_layout, gate_cap, up_cap, plan):
     return out, plan
 
 
-def _sharded_experts(tp: TensorParallel) -> None:
-    from rl_engine.models.inkling2 import moe_triton
-
+def _sharded_experts(tp: TensorParallel, backend: str) -> None:
     strict_moe.expert_rows = _row_expert
-    moe_triton.routed_expert_mlp = _planned_mlp
-    moe_triton._offsets_schedule = lambda offsets, rows: None  # a Triton launch, not used here
+    if backend == "triton_moe":
+        from rl_engine.models.inkling2 import moe_triton  # imports Triton
+
+        moe_triton.routed_expert_mlp = _planned_mlp
+        moe_triton._offsets_schedule = lambda offsets, rows: None  # a Triton launch, not used here
     g = torch.Generator().manual_seed(5)
     n, d, f, e, k = 29, 16, 8, 16, 8
     x = torch.randn(n, d, generator=g).bfloat16()
@@ -191,14 +192,18 @@ def _sharded_experts(tp: TensorParallel) -> None:
             for i in ids[t].tolist()
         ]
         want = strict_moe.slot_order_merge(torch.stack(rows).view(n, k, d), weights)
-        for backend in (strict_moe.reference_moe, strict_moe.triton_moe):
-            got = backend(x, ids, weights, w13[mine], w2[mine], **caps, parallel=tp)
-            assert torch.equal(_bits(got), _bits(want)), backend
+        got = getattr(strict_moe, backend)(
+            x, ids, weights, w13[mine], w2[mine], **caps, parallel=tp
+        )
+        assert torch.equal(_bits(got), _bits(want))
 
 
+@pytest.mark.parametrize("backend", ["reference_moe", "triton_moe"])
 @pytest.mark.parametrize("size", [2, 4])
-def test_sharded_experts_equal_the_whole_set(size):
-    _run(size, "gloo", _sharded_experts)
+def test_sharded_experts_equal_the_whole_set(size, backend):
+    if backend == "triton_moe":
+        pytest.importorskip("triton")  # here, not in the workers: a skip there is a failure
+    _run(size, "gloo", _sharded_experts, backend)
 
 
 # ------------------------------------------------------------------------------- GPU
@@ -298,4 +303,5 @@ def _graph_replay(tp, model, docs, full) -> None:
 def test_model_equals_one_gpu(size, arith):
     if torch.cuda.device_count() < size:
         pytest.skip(f"needs {size} GPUs")
+    pytest.importorskip("triton")
     _run(size, "nccl", _model_modes, arith, timeout=900)
