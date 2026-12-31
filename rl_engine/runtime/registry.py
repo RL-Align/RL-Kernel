@@ -211,6 +211,26 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
 def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
     return (
         OperatorBackendDescriptor(
+            semantic_op="qwen4_gdn_chunked_forward",
+            backend_id="rlkernel.gdn.chunked.triton",
+            supported_targets=frozenset({"training", "rollout"}),
+            supported_devices=frozenset({"cuda"}),
+            supported_dtypes=frozenset({"float32", "bfloat16"}),
+            supported_topologies={"world_size": (1,)},
+            determinism_or_alignment_properties={
+                "forward_only": True,
+                "packed": True,
+                "deterministic": True,
+                "strict_observable": True,
+            },
+            lifecycle=OperatorLifecycle.REQUEST,
+            implementation_class_or_factory=(
+                "rl_engine.ops.linear_attn.qwen4_gdn_chunked_forward.Qwen4GDNChunkedForwardOp"
+            ),
+            fallback_policy=OperatorFallbackPolicy.ERROR,
+            version_or_build_fingerprint="Qwen4GDNChunkedForwardOp-v1",
+        ),
+        OperatorBackendDescriptor(
             semantic_op="selected_logprob",
             backend_id="rlkernel.reference_logp",
             supported_targets=frozenset({"rollout", "training"}),

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Gated DeltaNet device operators (RFC #642 Tasks 21-23).
+"""Gated DeltaNet operators (RFC #642 and #923).
 
 Entry points:
 
@@ -15,6 +15,8 @@ Entry points:
 * :func:`gated_delta_rule_decode_`: one decode token per sequence with the
   state bank updated in place, bitwise equal to the recurrence (RFC #923
   QW4-17);
+* :func:`qwen4_gdn_chunked_forward`: chunked training forward and prefill
+  with a new state bank (RFC #923 QW4-16);
 * :mod:`.layout`: flat / group-major projection channel permutations (Task 21)
   and the per-rank fused ``in_proj_qkvz`` / ``in_proj_ba`` rows (RFC #923 QW4-14).
 
@@ -25,10 +27,10 @@ and layout helpers take neither.
 
 The implementations are Triton kernels under
 ``rl_engine/backends/shared/triton/linear_attn``. They are CUDA-qualified only;
-other devices raise. Except for :func:`gated_delta_rule_decode_`, no input is
-modified; state banks are returned as new tensors in which only the slots named
-by ``indices`` change. Slots are
-zero-based, unique and nonnegative; there is no null sentinel (Task 20 rule).
+QW4-16 also offers a PyTorch reference backend. Only
+:func:`gated_delta_rule_decode_` modifies an input. Returned banks change
+only the slots named by ``indices``. Slots are zero-based, unique and
+nonnegative. There is no null sentinel (Task 20 rule).
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ from rl_engine.ops.linear_attn.layout import (
     split_flat_qkvz,
     split_group_major_qkvz,
 )
+from rl_engine.ops.linear_attn.qwen4_gdn_chunked_forward import qwen4_gdn_chunked_forward
 
 __all__ = [
     "GDNProjectionGeometry",
@@ -60,6 +63,7 @@ __all__ = [
     "gdn_gates",
     "gdn_qk_l2norm",
     "group_major_to_flat_index",
+    "qwen4_gdn_chunked_forward",
     "reorder_qkv_channels",
     "split_flat_qkvz",
     "split_group_major_qkvz",
