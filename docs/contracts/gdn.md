@@ -33,6 +33,26 @@ schema, not a required physical projection layout. Miles/group-major projection
 channels need explicit reordering, with consistent convolution weight and cache
 channel order.
 
+## Projection layout and TP row maps
+
+`rl_engine.contracts.operators.gdn.GDNProjectionLayout` declares how a model's
+separate `in_proj_qkv`, `in_proj_z`, `in_proj_b` and `in_proj_a` weights map to
+the contract's `q|k|v` packing. The declaration is required; layouts outside
+the declared enum are rejected instead of guessed.
+
+`flat_qkv` is the Qwen3.5 / Qwen3.8 HF layout: `in_proj_qkv` rows are
+`[q_0 .. q_{H-1} | k_0 .. k_{H-1} | v_0 .. v_{HV-1}]` with contiguous heads,
+and the separate projections follow the same value-head order. For Qwen3.8-27B
+(`H=16`, `HV=48`, `K=V=128`) the expected projection row counts are
+`in_proj_qkv=10240`, `in_proj_z=6144`, `in_proj_b=48` and `in_proj_a=48`.
+
+`GDNProjectionLayout.tp_index(rank, tp_size)` returns the global row ids of the
+whole GQA head groups owned by one TP rank, in local `q|k|v` order, for
+`in_proj_qkv`, and the matching local value-head rows for `in_proj_z/b/a`.
+`tp_size` must split both head counts evenly. Every map is a pure row
+permutation, so gathering a rank shard and scattering by the same vector
+reconstructs the global weight bit-exactly.
+
 All data tensors and indices share a device. `GDNContract.validate()` validates
 this normalized reference invocation; its CPU offsets and host boundary
 extraction do not define a universal GPU/MUSA launch interface. Backend launch
@@ -145,7 +165,8 @@ Run with CPU PyTorch (no provider, native extension or GPU required):
 
 ```bash
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-python -m pytest tests/reference/linear_attn tests/ops/linear_attn -q -rs
+python -m pytest tests/reference/linear_attn tests/ops/linear_attn \
+  tests/contracts/operators/test_gdn_projection_layout.py -q -rs
 python -m mypy rl_engine/contracts/operators/gdn.py rl_engine/reference/linear_attn
 python ci/run.py layout -q
 ```
