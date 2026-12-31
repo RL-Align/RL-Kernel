@@ -285,7 +285,7 @@ def verify(row: dict, control: str, layer: int | None = None) -> None:
     history = control == "allow_history"
     require((layer in range(7)) if bias else layer is None, "wrong intervention layer")
     strict = not (bias or gate or history)
-    start = 7 if strict else layer if bias else 1
+    start = layer if layer is not None else (7 if strict else 1)
     require(len(row["layers"]) == 7, "missing route evidence")
     for i, data in enumerate(row["layers"]):
         route = data["route"]

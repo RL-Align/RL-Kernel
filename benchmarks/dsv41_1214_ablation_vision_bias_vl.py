@@ -150,6 +150,7 @@ def prepare(meta, report):
 def observe_gemm(backend):
     """Count actual kernel launches, including shape-triggered fallback in vision_ops.linear."""
     import deep_gemm
+
     from rl_engine.models.deepseek_v41 import vision_ops
 
     counts = {"deepgemm": 0, "triton": 0}
@@ -459,9 +460,11 @@ def model_controls(data, seq, images, gates, meta, report, trace_dir=None):
             control=control,
             intervention_layer=layer,
             ok=False,
-            expect="detect"
-            if control in ("text_bias", "gate_on_images", "allow_history")
-            else "bitwise",
+            expect=(
+                "detect"
+                if control in ("text_bias", "gate_on_images", "allow_history")
+                else "bitwise"
+            ),
         )
         report["controls"].append(row)
         print(control, layer, row["first_stream"], row["logp"], flush=True)
@@ -506,9 +509,10 @@ def run(args, report):
         torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0),
         "requires SM90 CUDA",
     )
-    import rl_engine._C as ext
     import tokenizers
     import triton
+
+    import rl_engine._C as ext
     from rl_engine.kernels.ops.cuda.attention.flashmla import require_flashmla
     from rl_engine.kernels.ops.cuda.matmul.deepgemm import require_deepgemm
 
