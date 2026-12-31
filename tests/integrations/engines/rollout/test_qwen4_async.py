@@ -96,3 +96,27 @@ def test_response_must_match_captured_tokens_and_binary_mask(ids, mask):
 def test_empty_trace_cannot_become_an_all_padding_sample():
     with pytest.raises(ContractResolveError):
         ResponseTrace("sample-1").to_sample([0, 0], [False, False])
+
+
+def test_resume_offsets_exclude_tool_turns_and_empty_attempts():
+    trace = ResponseTrace("session")
+    trace.record_chunk([11], policy_version=2)
+    # A new tool turn can use newer weights without resuming an interrupted request.
+    trace.record_chunk([12, 13], policy_version=3)
+    trace.record_chunk([], policy_version=None)
+    assert trace.resume_offsets == []
+    trace.record_chunk([14], policy_version=3)
+    trace.record_resume(1)
+    trace.record_chunk([15, 16], policy_version=4)
+    trace.record_resume(2)
+    assert trace.resume_offsets == [3, 4]
+    with pytest.raises(ContractResolveError, match="increase"):
+        trace.record_resume(2)
+
+
+@pytest.mark.parametrize("count", [True, -1, 0, 2, 3])
+def test_resume_requires_tokens_on_both_sides(count):
+    trace = ResponseTrace("session")
+    trace.record_chunk([11, 12], policy_version=1)
+    with pytest.raises(ContractResolveError, match="prefix"):
+        trace.record_resume(count)

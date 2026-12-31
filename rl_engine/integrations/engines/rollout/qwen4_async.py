@@ -30,6 +30,7 @@ class ResponseTrace:
         self._sample_id = sample_id
         self._ids: list[int] = []
         self._versions: list[int] = []
+        self._resume_offsets: list[int] = []
 
     def record_chunk(self, token_ids: Sequence[int], *, policy_version: int | None) -> None:
         """Snapshot one decode attempt under a single observed weight version."""
@@ -51,6 +52,20 @@ class ResponseTrace:
         self.record_chunk(
             getattr(output, "token_ids", None), policy_version=fields.get("global_steps")
         )
+
+    def record_resume(self, new_tokens: int) -> None:
+        """Mark the first active token appended to a nonempty prefix in this generate call."""
+        if type(new_tokens) is not int or not 0 < new_tokens < len(self._ids):
+            raise ContractResolveError("resume requires a retained prefix and new tokens")
+        offset = len(self._ids) - new_tokens
+        if self._resume_offsets and offset <= self._resume_offsets[-1]:
+            raise ContractResolveError("resume offsets must increase")
+        self._resume_offsets.append(offset)
+
+    @property
+    def resume_offsets(self) -> list[int]:
+        """Zero-based positions in generated tokens, excluding observations and padding."""
+        return self._resume_offsets.copy()
 
     def to_sample(
         self, response_ids: Sequence[int], response_mask: Sequence[bool | int]

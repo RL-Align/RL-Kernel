@@ -279,6 +279,10 @@ class Qwen4Sync:
         await super().resume_engine_generation()
 
     async def generate(self, prompt_ids, sampling_params, request_id, *args, **kwargs):
+        # An async retry behind verl's rejecting gate must return an empty
+        # abort even during IPC. It neither reads weights nor joins the drain.
+        if getattr(self, "_submission_paused", False) and self._rejecting:
+            return await self._park_until_admitted(request_id)
         self.get_weight_ack()
         self._active_requests += 1
         try:

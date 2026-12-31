@@ -12,6 +12,7 @@ from typing import Any
 
 from rl_engine.contracts.numerical import ContractResolveError
 from rl_engine.contracts.profiles.precision.qwen4 import COMPARISON
+from rl_engine.contracts.qwen4_trainer_mode import TrainerMode, TrainerModeBatchContract
 
 
 def _is_sequence(value: Any) -> bool:
@@ -47,15 +48,6 @@ def profile_async_batch(
     """
     if strict is not False or release is not False:
         raise ContractResolveError("async profiles are comparison_only, no strict/release gates")
-
-    # QW4-38 is staged separately. Never substitute a scalar rollout version
-    # or silently weaken validation when the contract is unavailable.
-    try:
-        from rl_engine.contracts.qwen4_trainer_mode import TrainerMode, TrainerModeBatchContract
-    except ModuleNotFoundError as exc:
-        if exc.name != "rl_engine.contracts.qwen4_trainer_mode":
-            raise
-        raise ContractResolveError("async profiling requires the QW4-38 trainer contract") from exc
 
     batch = TrainerModeBatchContract.from_dict(payload)
     if batch.mode not in (TrainerMode.COLOCATE_ASYNC, TrainerMode.OFF_POLICY):

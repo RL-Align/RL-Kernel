@@ -23,11 +23,13 @@ class Queue:
         self.tags = {}
         self.reads = []
 
-    def put(self, key, split, gap):
+    def put(self, key, split, gap, *, resumed=False):
         trace = ResponseTrace(key)
         ids = [11, 12, 13, 14, 15, 16]
         trace.record_chunk(ids[:split], policy_version=7)
         trace.record_chunk(ids[split:], policy_version=9)
+        if resumed:
+            trace.record_resume(len(ids) - split)
         mask = torch.tensor([1] * split + [0] * gap + [1] * (6 - split))
         field = {
             "responses": torch.tensor(ids[:split] + [90] * gap + ids[split:]),
@@ -72,7 +74,7 @@ def profile(tmp_path, mode="colocate_async", limit=2):
 def queued():
     queue = Queue()
     queue.put("a", 1, 2)
-    queue.put("b", 5, 1)
+    queue.put("b", 5, 1, resumed=True)
     # The padding helper copies a real trajectory tag and injects a synthetic row.
     batch = SimpleNamespace(
         partition_id="train",
@@ -84,7 +86,6 @@ def queued():
 
 @pytest.mark.parametrize("mode", ["colocate_async", "off_policy"])
 def test_reordered_ragged_responses_before_scoring(tmp_path, queued, mode):
-    pytest.importorskip("rl_engine.contracts.qwen4_trainer_mode", reason="requires QW4-38")
     queue, batch = queued
     tracker = profile(tmp_path, mode)
     manager = Manager()
@@ -96,6 +97,7 @@ def test_reordered_ragged_responses_before_scoring(tmp_path, queued, mode):
     assert queue.reads == [["b", "a"]]
     assert report["trainer"]["mode"] == mode
     assert report["trainer"]["refit_acked"] is True
+    assert report["weight_ack"] == {"source": "manager"}
     assert report["comparison_only"] and not report["release_gate"]
     assert report["tokens_by_staleness"] == {"0": 6, "2": 6}
     first, second = report["trainer"]["samples"]
@@ -151,7 +153,6 @@ def test_failed_refit_invalidates_previous_ack(tmp_path, queued):
 
 
 def test_queue_cannot_override_trainer_limit(tmp_path, queued):
-    pytest.importorskip("rl_engine.contracts.qwen4_trainer_mode", reason="requires QW4-38")
     queue, batch = queued
     tracker = profile(tmp_path, limit=1)
     tracker.publish(Manager(), 9)
@@ -171,7 +172,14 @@ def test_reject_ambiguous_publication_schedule(tmp_path):
 
 @pytest.mark.parametrize(
     "invalid",
-    [{"mode": "sync_colocate"}, {"max_staleness": True}, {"max_staleness": -1}, {"strict": True}],
+    [
+        {"mode": "sync_colocate"},
+        {"max_staleness": True},
+        {"max_staleness": -1},
+        {"strict": True},
+        {"weight_ack": "auto"},
+        {"weight_ack": "qwen4"},
+    ],
 )
 def test_bad_options_rejected_before_weight_publication(tmp_path, invalid):
     settings = {"report_dir": str(tmp_path), **invalid}
@@ -211,3 +219,105 @@ def test_capture_rejects_relabelled_session():
     field = {"responses": torch.tensor([0]), "response_mask": torch.tensor([1])}
     with pytest.raises(ContractResolveError, match="different trajectory"):
         attach_policy_versions(trace, "prompt_1_0", field, {})
+
+
+def test_changed_retry_boundary_stops_before_scoring(tmp_path, queued):
+    queue, batch = queued
+    tracker = profile(tmp_path)
+    tracker.publish(Manager(), 9)
+    batch.tags[0]["qw4_resume_offsets"] = [1]
+    with pytest.raises(ContractResolveError, match="in transit"):
+        tracker.before_scoring(queue, batch, 9, {})
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.fixture
+def replicas(tmp_path, monkeypatch):
+    import sys
+
+    from rl_engine.integrations.qwen4.sync import Qwen4Sync
+
+    manager = Manager()
+    manager.backend = "naive"
+    servers = [Qwen4Sync(), Qwen4Sync()]
+    for server in servers:
+        server._phase = "ready"
+        server.global_steps = 9
+        server._weight_hashes = ("a" * 64, "b" * 64)
+
+    def targets(name):
+        assert name == "hybrid" and manager.events[-1][0] == "commit"
+        handles = [
+            SimpleNamespace(get_weight_ack=SimpleNamespace(remote=s.get_weight_ack))
+            for s in servers
+        ]
+        return SimpleNamespace(server_handles=handles, replica_world_sizes=[2] * len(handles))
+
+    monkeypatch.setitem(sys.modules, "ray", SimpleNamespace(get=lambda refs: refs))
+    pool = SimpleNamespace(get_pool_weight_transfer_targets=SimpleNamespace(remote=targets))
+    settings = {"report_dir": str(tmp_path), "weight_ack": "qwen4"}
+    tracker = AsyncTrainerProfile(
+        {"trainer_mode": "colocate_async", "qw4_68": settings},
+        1,
+        pool=pool,
+        pool_name="hybrid",
+        tp_size=2,
+    )
+    return tracker, manager, servers
+
+
+def test_qwen4_ack_preserves_rank_order_without_claiming_actor_digest(replicas, queued):
+    tracker, manager, servers = replicas
+    tracker.publish(manager, 9)
+    report = tracker.before_scoring(*queued, 9, {})
+    assert report["weight_ack"] == {
+        "source": "qwen4",
+        "version": 9,
+        "replicas": 2,
+        "tp_sha256": list(servers[0].get_weight_ack()[1]),
+    }
+    assert report["trainer"]["actor_weight_sha256"] is None
+    assert report["trainer"]["rollout_weight_sha256"] is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"global_steps": 9},
+        {"global_steps": 10.0},
+        {"_phase": "cleared"},
+        {"_phase": "failed"},
+        {"_weight_hashes": None},
+        {"_weight_hashes": ("a" * 64,)},
+        {"_weight_hashes": ("a" * 64, "g" * 64)},
+        {"_weight_hashes": ("b" * 64, "a" * 64)},
+    ],
+)
+def test_bad_replica_invalidates_prior_ack(replicas, queued, tmp_path, change):
+    tracker, manager, servers = replicas
+    tracker.publish(manager, 9)
+    for server in servers:
+        server.global_steps = 10
+    vars(servers[-1]).update(change)
+    with pytest.raises((ContractResolveError, RuntimeError), match="Qwen4"):
+        tracker.publish(manager, 10)
+    for version in (9, 10):
+        with pytest.raises(ContractResolveError, match="acknowledged"):
+            tracker.before_scoring(*queued, version, {})
+    assert not queued[0].reads and not list(tmp_path.iterdir())
+
+
+def test_refreshes_pool_and_rejects_empty_replacement(replicas):
+    tracker, manager, servers = replicas
+    tracker.publish(manager, 9)
+    servers.clear()
+    with pytest.raises(ContractResolveError, match="non-empty"):
+        tracker.publish(manager, 10)
+
+
+def test_qwen4_requires_ipc_before_publishing(replicas):
+    tracker, manager, _ = replicas
+    manager.backend = "vllm_ipc"
+    with pytest.raises(ContractResolveError, match="naive"):
+        tracker.publish(manager, 9)
+    assert not manager.events

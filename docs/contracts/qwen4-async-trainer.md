@@ -17,7 +17,7 @@ For the [verl client](https://github.com/verl-project/verl/blob/73b8661a77711ab3
 
 ## Profile a batch on the actor
 
-This CPU example requires the [QW4-38 trainer contract](https://github.com/RL-Align/RL-Kernel/pull/1137) (tested at `680dda81`). It uses two synthetic chunks, a tool observation and padding. The backend field identifies the intended rollout configuration.
+This CPU example uses the merged [QW4-38 trainer contract](https://github.com/RL-Align/RL-Kernel/pull/1137). It uses two synthetic chunks, a tool observation and padding. The backend field identifies the intended rollout configuration.
 
 ```python
 from rl_engine.contracts.profiles.qwen4_async_trainer import profile_async_batch
@@ -59,7 +59,7 @@ assert report["comparison_only"] and not report["release_gate"]
 
 ## Enable the verl V1 integration
 
-The same opt-in patch targets two revisions of verl's CUDA `colocate_async` trainer. Use a clean checkout of either revision and make RL-Kernel with QW4-38 importable on the driver and rollout workers.
+The same opt-in patch targets two revisions of verl's CUDA `colocate_async` trainer. Use a clean checkout of either revision and make this RL-Kernel checkout importable on the driver and rollout workers.
 
 | verl revision | TransferQueue behavior |
 | :--- | :--- |
@@ -86,22 +86,56 @@ trainer.v1.trainer_mode=colocate_async \
 
 Omit the `qw4_68` settings to disable the profile. To label an off-policy comparison, change only `qw4_68.mode` to `off_policy`. Scheduling, importance weighting and the loss stay under verl's control. The adapter requires one local update per publication (`parameter_sync_step=1`) so the previous completed step identifies the actor used for scoring.
 
+### Check each replica before resuming
+
+The default `weight_ack=manager` waits for the checkpoint manager on either pin. Its report contains `"weight_ack": {"source": "manager"}` and makes no claim about replica digests.
+
+For [QW4-54](https://github.com/RL-Align/RL-Kernel/pull/1119) on `73b8661`, use a dedicated Qwen4 vLLM pool with DP=PP=1, MTP disabled and the colocated `naive` checkpoint backend. Leave QSA capture disabled. Disk-backed PLE needs checkpoint initialization. Set the following environment variable on the trainer and Ray workers before importing verl.
+
+```bash
+export VERL_USE_EXTERNAL_MODULES=rl_engine.integrations.qwen4.verl_plugin
+```
+
+Append `+trainer.v1.qw4_68.weight_ack=qwen4` to the launch overrides. The older pin uses a different vLLM module path and lacks the hybrid pool API. It supports manager acknowledgment only.
+
+After every publication, including initialization, the driver waits for the manager and fetches the current hybrid pool targets. It calls `get_weight_ack.remote()` on each server before resuming generation. Each server must be ready and return the published version plus one SHA-256 digest per TP rank. Replicas must agree at each rank. Missing, failed or inconsistent acknowledgments invalidate the previous publication and stop the step. There is no fallback to manager acknowledgment.
+
+In this mode, `report["weight_ack"]` contains `source`, `version`, `replicas` and the common rank-ordered `tp_sha256` list. It describes the publication for the consuming step. To verify changed weights, compare the same TP ranks across reports for the versions on either side of the interruption. A new version alone does not prove a parameter changed. These hashes cover named rollout parameters, excluding buffers and external PLE files. They do not identify the actor or a consolidated checkpoint, so the two scalar QW4-38 digest fields remain unset.
+
 ### What crosses the queue
 
 1. Each training session gets a separate trace. The client captures raw replies before merging retries. Validation, teacher and reward calls do not contribute tokens. Cancellation clears the session trace.
-2. The worker aligns the generated IDs to the response and stores `qw4_policy_versions` as an int64 vector with `-1` at inactive positions. A digest in the tag binds the trajectory key, response IDs and versions. One session must produce one response. If a tool loop truncates generated tokens, the alignment check fails. The worker follows verl's failed-group handling.
-3. The trainer waits for the weight update to commit at initialization and after each step. After balancing it filters synthetic padding rows, reads the remaining keys in actor order, verifies the digest and both masks, and applies QW4-38 before computing old log probabilities. The acknowledgment comes from the checkpoint manager. It does not measure the weight bytes on each GPU.
+2. The worker aligns the generated IDs to the response and stores `qw4_policy_versions` as an int64 vector with `-1` at inactive positions. A digest in the tag binds the trajectory key, response IDs, versions and resume offsets. Start with an empty queue when upgrading the patch because older rows lack these offsets. One session must produce one response. If a tool loop truncates generated tokens, the alignment check fails. The worker follows verl's failed-group handling.
+3. The trainer waits for the weight update to commit at initialization and after each step. After balancing it filters synthetic padding rows, reads the remaining keys in actor order, verifies the digest and both masks, and applies QW4-38 before computing old log probabilities. During the pause, verl rejects late requests with empty aborts. They retry without holding up the refit drain.
 4. The driver writes `step-00000009.json` for actor version 9 and records active tokens, stale tokens, mixed-version samples and maximum lag under `qw4_68/`. Existing files are protected against overwrite. Store the reports with the run's private artifacts because they include trajectory IDs.
+
+### Verify a resume across a weight update
+
+A mixed-version sample can come from two independent tool turns. The patched `FullyAsyncLLMServerClient` records a resume only when the current call already holds generated tokens and the next attempt adds more. Empty attempts and a fresh call with the same request ID add no boundary.
+
+The actor report maps each resumed sample ID to zero-based offsets in its **active tokens**. For example, versions `[7, 7, -1, 9]` with `resume_offsets={"a": [2]}` mean that the first new token after the retry used version 9. A retry at the same version also appears in this map. Samples without retries are absent.
+
+Use this check on the JSON report from a candidate step. An empty result means that step provides no evidence of a resume under newer weights.
+
+```python
+def resumed_under_newer_weights(report):
+    for row in report["trainer"]["samples"]:
+        versions = [v for v, active in zip(row["token_policy_versions"], row["active_mask"], strict=True) if active]
+        for offset in report["resume_offsets"].get(row["sample_id"], []):
+            if versions[offset - 1] < versions[offset]:
+                yield row["sample_id"], offset, versions[offset - 1], versions[offset]
+```
 
 The extra queue read, digest calculation, refit wait and report write can affect throughput. Keep profiled runs separate from performance measurements. The newer revision matches the verl pin used in the [QW4-54 synchronous refit probe](https://github.com/RL-Align/RL-Kernel/pull/1119). The async run needs a separate pool. Confirm that a nonempty request pauses, the replicas install changed weights, and the request resumes. Compare each raw reply's serving version and generated length with the active tokens in the actor report.
 
 ## CPU tests
 
-Run with QW4-38 and its tests available in the checkout.
+Run from this checkout. No contract overlay is needed.
 
 ```bash
 python -m pytest -q tests/integrations/engines/rollout/test_qwen4_async.py \
   tests/integrations/orchestrators/verl/test_qwen4_async.py \
   tests/contracts/test_qwen4_async_trainer.py \
+  tests/integrations/qwen4/test_sync.py \
   tests/contracts/test_qwen4_ws2_trainer_mode.py
 ```

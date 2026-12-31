@@ -325,3 +325,24 @@ def test_sync_only_preserves_concurrency_and_prefix_reads():
         server.rpc.assert_awaited_once()
 
     asyncio.run(run())
+
+
+def test_closed_async_gate_rejects_retries_without_joining_refit_drain():
+    async def run():
+        server = Colocated()
+        server._submission_paused = server._rejecting = True
+        server.engine.is_paused.return_value = True
+        aborted = SimpleNamespace(stop_reason="aborted", token_ids=[])
+        server._park_until_admitted = AsyncMock(return_value=aborted)
+        await server.collective_rpc("update_weights_from_ipc")
+        with pytest.raises(RuntimeError, match="committed"):
+            server.get_weight_ack()
+        assert await server.generate([1], {}, "retry") is aborted
+        server._park_until_admitted.assert_awaited_once_with("retry")
+        assert server._active_requests == 0
+        await server.clear_kv_cache()
+        await server.set_global_steps(7)
+        assert server.get_weight_ack() == (7, ("a", "b"))
+        server.engine.resume_generation.assert_not_awaited()
+
+    asyncio.run(run())

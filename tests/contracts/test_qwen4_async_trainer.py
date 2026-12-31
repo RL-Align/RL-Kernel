@@ -2,20 +2,14 @@
 # Copyright (c) 2026 RL-Kernel Contributors
 
 import json
-import sys
 from itertools import combinations
 
 import pytest
 
+from rl_engine.contracts import qwen4_trainer_mode as ws2
 from rl_engine.contracts.numerical import ContractResolveError
 from rl_engine.contracts.profiles.qwen4_async_trainer import profile_async_batch
 from rl_engine.integrations.engines.rollout.qwen4_async import ResponseTrace
-
-
-@pytest.fixture
-def ws2():
-    # QW4-38 lives in #1137 until it lands on the Qwen4 staging branch.
-    return pytest.importorskip("rl_engine.contracts.qwen4_trainer_mode", reason="requires QW4-38")
 
 
 def _batch(mode="colocate_async"):
@@ -49,7 +43,7 @@ def _profile(payload, **overrides):
 
 
 @pytest.mark.parametrize("mode", ["colocate_async", "off_policy"])
-def test_profile_preserves_ws2_and_counts_each_active_token(ws2, mode):
+def test_profile_preserves_ws2_and_counts_each_active_token(mode):
     batch = ws2.TrainerModeBatchContract.from_dict(_batch(mode))
     payload = json.loads(json.dumps(batch.to_dict()))
     report = _profile(payload, max_staleness=2)
@@ -69,7 +63,7 @@ def test_profile_preserves_ws2_and_counts_each_active_token(ws2, mode):
 
 
 @pytest.mark.parametrize("mode", ["colocate_async", "off_policy"])
-def test_all_resume_points_and_mask_placements(ws2, mode):
+def test_all_resume_points_and_mask_placements(mode):
     # Min/max versions are always 7 and 9. Only the chunk boundary reveals the lag counts.
     tokens = [11, 12, 13, 14, 15, 16]
     for split in range(1, len(tokens)):
@@ -97,7 +91,7 @@ def test_all_resume_points_and_mask_placements(ws2, mode):
             assert report["tokens_by_staleness"] == {"0": 6 - split, "2": split}
 
 
-def test_rollout_lag_is_measured_against_consuming_actor(ws2):
+def test_rollout_lag_is_measured_against_consuming_actor():
     data = _batch()
     data["actor_weight_version"] = 8
     report = _profile(data, actor_weight_version=8)
@@ -108,7 +102,7 @@ def test_rollout_lag_is_measured_against_consuming_actor(ws2):
         _profile(data, actor_weight_version=8, max_staleness=3)
 
 
-def test_zero_lag_is_still_comparison_only_and_sync_stays_separate(ws2):
+def test_zero_lag_is_still_comparison_only_and_sync_stays_separate():
     data = _batch()
     data.update(refit_acked=True, rollout_weight_sha256="a" * 64)
     for row in data["samples"]:
@@ -133,12 +127,6 @@ def test_refuses_strict_and_release_requests(request_gate):
         _profile(_batch(), **request_gate)
 
 
-def test_no_unvalidated_fallback_without_ws2(monkeypatch):
-    monkeypatch.setitem(sys.modules, "rl_engine.contracts.qwen4_trainer_mode", None)
-    with pytest.raises(ContractResolveError, match="QW4-38"):
-        _profile(_batch())
-
-
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -152,13 +140,13 @@ def test_no_unvalidated_fallback_without_ws2(monkeypatch):
         {"max_staleness": True},
     ],
 )
-def test_actor_must_consume_the_recorded_rows(ws2, overrides):
+def test_actor_must_consume_the_recorded_rows(overrides):
     with pytest.raises(ContractResolveError):
         _profile(_batch(), **overrides)
 
 
 @pytest.mark.parametrize("versions", [[4, 7, None, 7], [5, 4, None, 6], [4, 4, 4, 6]])
-def test_ws2_rejects_future_decreasing_or_masked_versions(ws2, versions):
+def test_ws2_rejects_future_decreasing_or_masked_versions(versions):
     data = _batch()
     data["samples"][0]["token_policy_versions"] = versions
     with pytest.raises(ContractResolveError):

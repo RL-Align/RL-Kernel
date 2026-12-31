@@ -53,7 +53,7 @@ diff --git a/verl/trainer/ppo/v1/agent_loop_tq.py b/verl/trainer/ppo/v1/agent_lo
 diff --git a/verl/trainer/ppo/v1/trainer_colocate_async.py b/verl/trainer/ppo/v1/trainer_colocate_async.py
 --- a/verl/trainer/ppo/v1/trainer_colocate_async.py
 +++ b/verl/trainer/ppo/v1/trainer_colocate_async.py
-@@ -29,5 +29,30 @@ class PPOTrainerColocateAsync(PPOTrainer):
+@@ -29,5 +29,36 @@ class PPOTrainerColocateAsync(PPOTrainer):
  
      def on_init_end(self):
 +        self.qw4_68 = None
@@ -61,12 +61,18 @@ diff --git a/verl/trainer/ppo/v1/trainer_colocate_async.py b/verl/trainer/ppo/v1
 +        if settings is not None:
 +            import torch
 +
-+            from rl_engine.contracts import qwen4_trainer_mode  # noqa: F401 (require QW4-38 at startup)
 +            from rl_engine.integrations.orchestrators.verl.qwen4_async import AsyncTrainerProfile
 +
 +            if self.config.trainer.device != "cuda" or torch.version.hip is not None:
 +                raise ValueError("This QW4-68 adapter targets CUDA")
-+            self.qw4_68 = AsyncTrainerProfile(self.config.trainer.v1, self.parameter_sync_step)
++            options = {}
++            if settings.get("weight_ack") == "qwen4":
++                rollout = self.config.actor_rollout_ref.rollout
++                if rollout.name != "vllm" or not hasattr(LLMServerManager, "HYBRID_POOL"):
++                    raise ValueError("QW4-54 requires verl 73b8661 with vLLM")
++                options = dict(pool=self.llm_server_manager, pool_name=LLMServerManager.HYBRID_POOL,
++                               tp_size=rollout.tensor_model_parallel_size)
++            self.qw4_68 = AsyncTrainerProfile(self.config.trainer.v1, self.parameter_sync_step, **options)
          # update weights after loading checkpoint
 -        self.checkpoint_manager.update_weights(self.global_steps)
 +        self._publish_weights()
@@ -85,7 +91,7 @@ diff --git a/verl/trainer/ppo/v1/trainer_colocate_async.py b/verl/trainer/ppo/v1
 +            self.qw4_68.before_scoring(tq, batch, self.global_steps - 1, metrics)
 +        return super()._compute_old_log_prob(batch, metrics)
  
-@@ -34,7 +59,7 @@ class PPOTrainerColocateAsync(PPOTrainer):
+@@ -34,7 +65,7 @@ class PPOTrainerColocateAsync(PPOTrainer):
      def on_step_end(self):
          with marked_timer("update_weights", self.timing_raw, color="red"):
              # wake up all replicas to update weights
@@ -94,6 +100,17 @@ diff --git a/verl/trainer/ppo/v1/trainer_colocate_async.py b/verl/trainer/ppo/v1
              # resume generation
              self.checkpoint_manager.resume_generation_replicas()
  
+@@ -41,5 +72,9 @@ class PPOTrainerColocateAsync(PPOTrainer):
+     def on_sample_end(self):
+         # abort all unfinished requests and pause generation
+-        self.checkpoint_manager.abort_replicas()
++        if self.qw4_68 is None:
++            self.checkpoint_manager.abort_replicas()
++        else:
++            # Parked retries would block QW4-54's drain until after the refit.
++            self.checkpoint_manager.abort_replicas(reject_request=True)
+         # sleep all replicas to discard weights and kv cache
+         self.checkpoint_manager.sleep_replicas()
 diff --git a/verl/workers/rollout/llm_server.py b/verl/workers/rollout/llm_server.py
 --- a/verl/workers/rollout/llm_server.py
 +++ b/verl/workers/rollout/llm_server.py
@@ -120,3 +137,13 @@ diff --git a/verl/workers/rollout/llm_server.py b/verl/workers/rollout/llm_serve
              global_steps = output.extra_fields.get("global_steps")
              output.extra_fields.setdefault("min_global_steps", global_steps)
              output.extra_fields.setdefault("max_global_steps", global_steps)
+@@ -332,5 +338,9 @@ class FullyAsyncLLMServerClient(LLMServerClient):
+             )
+ 
++            # A new tool turn starts with an empty final_output, even for the same request ID.
++            if final_output.token_ids and output.token_ids and (trace := qw4_68_trace.get()) is not None:
++                trace.record_resume(len(output.token_ids))
++
+             # 2. merge output into final_output
+             final_output.token_ids.extend(output.token_ids)
+             if output.log_probs is not None:

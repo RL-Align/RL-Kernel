@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -18,12 +19,13 @@ from rl_engine.integrations.engines.rollout.qwen4_async import ResponseTrace
 
 _VERSIONS = "qw4_policy_versions"
 _TAG = "qw4_response_digest"
+_RESUMES = "qw4_resume_offsets"
 
 
-def _digest(key, ids, versions):
+def _digest(key, ids, versions, offsets):
     # Bind the control-plane key to the generated IDs and version boundaries.
     # A mask check alone cannot detect swapped rows with the same length and mask.
-    data = json.dumps([key, ids, versions], separators=(",", ":")).encode()
+    data = json.dumps([key, ids, versions, offsets], separators=(",", ":")).encode()
     return hashlib.sha256(data).hexdigest()
 
 
@@ -37,7 +39,8 @@ def attach_policy_versions(trace: ResponseTrace, key: str, field: dict, tag: dic
     if any(v > torch.iinfo(torch.int64).max for v in versions):
         raise ContractResolveError("policy version exceeds int64 queue storage")
     field[_VERSIONS] = torch.tensor(versions, dtype=torch.int64)
-    tag[_TAG] = _digest(key, ids, versions)
+    tag[_RESUMES] = trace.resume_offsets
+    tag[_TAG] = _digest(key, ids, versions, tag[_RESUMES])
 
 
 def _read_rows(tq, batch):
@@ -65,12 +68,15 @@ def _read_rows(tq, batch):
     if any(name not in data.keys() or len(data[name]) != len(rows) for name in fields):
         raise ContractResolveError("incomplete queue response or missing policy versions")
 
-    samples, masks = [], []
+    samples, masks, resumes = [], [], {}
     for i, (key, tag) in enumerate(rows):
         # Index before converting. TransferQueue returns jagged tensors for unequal lengths.
         ids, mask, loss_mask, versions = (data[name][i].tolist() for name in fields)
-        if _digest(key, ids, versions) != tag.get(_TAG):
-            raise ContractResolveError(f"{key}: response or policy versions changed in transit")
+        offsets = tag.get(_RESUMES)
+        if offsets is None or _digest(key, ids, versions, offsets) != tag.get(_TAG):
+            raise ContractResolveError(f"{key}: response or provenance changed in transit")
+        if offsets:
+            resumes[key] = offsets
         if active_mask(mask) != active_mask(loss_mask):
             raise ContractResolveError(f"{key}: response_mask and loss_mask disagree")
         samples.append(
@@ -81,13 +87,50 @@ def _read_rows(tq, batch):
             }
         )
         masks.append(mask)
-    return keys, masks, samples
+    return keys, masks, samples, resumes
+
+
+def read_weight_acks(pool, pool_name, version, tp_size):
+    """Read the current hybrid pool after each refit. Replica handles can change."""
+    import ray
+
+    targets = ray.get(pool.get_pool_weight_transfer_targets.remote(pool_name))
+    servers = targets.server_handles
+    if (
+        not servers
+        or type(tp_size) is not int
+        or tp_size < 1
+        or targets.replica_world_sizes != [tp_size] * len(servers)
+    ):
+        raise ContractResolveError("expected a non-empty Qwen4 pool with DP=PP=1")
+    replies = ray.get([server.get_weight_ack.remote() for server in servers])
+    if len(replies) != len(servers):
+        raise ContractResolveError("missing Qwen4 replica acknowledgment")
+    # QW4-54 returns named-parameter digests in TP rank order. Compare the
+    # same rank across replicas, never different shards within a replica.
+    expected = None
+    for reply in replies:
+        if not isinstance(reply, tuple) or len(reply) != 2:
+            raise ContractResolveError("invalid Qwen4 replica acknowledgment")
+        step, hashes = reply
+        if type(step) is not int or step != version:
+            raise ContractResolveError("Qwen4 replica version disagreement")
+        if (
+            not isinstance(hashes, tuple)
+            or len(hashes) != tp_size
+            or any(not isinstance(h, str) or not re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes)
+        ):
+            raise ContractResolveError("invalid Qwen4 TP weight digests")
+        if expected is not None and hashes != expected:
+            raise ContractResolveError("Qwen4 replica weight digest disagreement")
+        expected = hashes
+    return {"version": version, "replicas": len(servers), "tp_sha256": list(expected)}
 
 
 class AsyncTrainerProfile:
     """One acknowledged publication per PPO step, checked before actor scoring."""
 
-    def __init__(self, v1, parameter_sync_step: int):
+    def __init__(self, v1, parameter_sync_step: int, *, pool=None, pool_name=None, tp_size=None):
         if (
             v1["trainer_mode"] != "colocate_async"
             or type(parameter_sync_step) is not int
@@ -97,8 +140,16 @@ class AsyncTrainerProfile:
         settings = v1["qw4_68"]
         if not isinstance(settings, Mapping) or not settings.get("report_dir"):
             raise ContractResolveError("qw4_68 requires a report_dir")
-        if set(settings) - {"report_dir", "mode", "max_staleness"}:
+        if set(settings) - {"report_dir", "mode", "max_staleness", "weight_ack"}:
             raise ContractResolveError("unexpected qw4_68 option")
+        self.weight_ack = settings.get("weight_ack", "manager")
+        if self.weight_ack not in ("manager", "qwen4"):
+            raise ContractResolveError("expected manager or qwen4 weight_ack")
+        if self.weight_ack == "qwen4" and (
+            pool is None or not pool_name or type(tp_size) is not int or tp_size < 1
+        ):
+            raise ContractResolveError("Qwen4 acknowledgment requires a hybrid pool and TP size")
+        self._pool, self._pool_name, self._tp_size = pool, pool_name, tp_size
         self.mode = settings.get("mode", "colocate_async")
         if self.mode not in ("colocate_async", "off_policy"):
             raise ContractResolveError("expected colocate_async or off_policy")
@@ -110,20 +161,26 @@ class AsyncTrainerProfile:
         self.report_dir = Path(settings["report_dir"])
         self.report_dir.mkdir(parents=True, exist_ok=True)
         self._installed = None
+        self._ack = None
 
     def publish(self, manager, version: int) -> None:
         """Publication may return before the rollout replicas commit the update."""
         self._installed = None
+        self._ack = None
         if type(version) is not int or version < 0:
             raise ContractResolveError("expected a non-negative publication version")
+        if self.weight_ack == "qwen4" and manager.backend != "naive":
+            raise ContractResolveError("QW4-54 requires verl's naive colocated IPC backend")
         manager.update_weights(version)
         manager.wait_for_weight_update()
+        if self.weight_ack == "qwen4":
+            self._ack = read_weight_acks(self._pool, self._pool_name, version, self._tp_size)
         self._installed = version
 
     def before_scoring(self, tq, batch, actor_version: int, metrics: dict) -> dict:
         if self._installed is None or self._installed != actor_version:
             raise ContractResolveError("no acknowledged refit for the consuming actor")
-        keys, masks, samples = _read_rows(tq, batch)
+        keys, masks, samples, resumes = _read_rows(tq, batch)
         report = profile_async_batch(
             {
                 "mode": self.mode,
@@ -138,6 +195,8 @@ class AsyncTrainerProfile:
             response_mask=masks,
             max_staleness=self.max_staleness,
         )
+        report["resume_offsets"] = resumes
+        report["weight_ack"] = {"source": self.weight_ack, **(self._ack or {})}
         path = self.report_dir / f"step-{actor_version:08d}.json"
         with path.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, separators=(",", ":"))
