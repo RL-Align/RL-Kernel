@@ -269,6 +269,28 @@ def test_wan_gelu_tanh_text_projection(seq_len, width):
     torch.testing.assert_close(dx_f32, dx_ref.float(), atol=lim_f32_g.atol, rtol=lim_f32_g.rtol)
 
 
+def test_wan_gelu_tanh_64bit_offsets():
+    """Merged CFG for four wan13-long samples crosses the signed int32 offset limit."""
+    shape = (8, 32_760, 8_960)
+    required = 4 * math.prod(shape) * torch.bfloat16.itemsize + 2**30
+    if torch.cuda.mem_get_info()[0] < required:
+        pytest.skip(f"needs {required / 2**30:.1f} GiB free for wan13-long merged CFG")
+
+    g = torch.Generator(device="cuda").manual_seed(1352)
+    x = torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=g).requires_grad_()
+    dy = torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=g)
+    y = wan_gelu_tanh(x)
+    (dx,) = torch.autograd.grad(y, x, dy)
+
+    # Replay the boundary and tail at small offsets without another full-size allocation.
+    for window in (slice(2**31 - 1024, 2**31 + 1024), slice(-1024, None)):
+        xs = x.flatten()[window]
+        ys = wan_gelu_tanh(xs)
+        (dxs,) = torch.autograd.grad(ys, xs, dy.flatten()[window])
+        _assert_bytes(y.flatten()[window], ys)
+        _assert_bytes(dx.flatten()[window], dxs)
+
+
 def test_wan_ffn_up_gelu_rejects_exact_gelu_and_early_bias_cast():
     g = torch.Generator(device="cuda").manual_seed(77)
     x = (torch.randn((16, 1536), device="cuda", generator=g) / math.sqrt(1536)).bfloat16()
