@@ -29,7 +29,9 @@ DEVICES = [
 
 def make_inputs(indices, device):
     rng = torch.Generator().manual_seed(1539)
-    x_t, v_t, noise = torch.randn(3, len(indices), 50, 55, generator=rng).to(device)
+    x_t, v_t, noise = torch.randn(3, len(indices), 50, 55, generator=rng, dtype=torch.float32).to(
+        device
+    )
     indices = torch.tensor(indices, device=device)
     mask = torch.arange(55, device=device) % 4 == 1  # 14 dimensions
     return x_t, v_t, noise, (get_timesteps(NUM_STEPS, device), indices, mask)
@@ -88,6 +90,10 @@ def test_deterministic(index):
     zero = torch.zeros_like(x_t)
     step = flow_sde_step(-zero, zero, *grid, noise_level=0, noise=zero + 1)
     assert bits_equal(step.x_next, -zero)
+    # The correction for the noise would overflow here and give NaN.
+    large = zero + 2e38
+    step = flow_sde_step(large, large, *grid, noise_level=0, noise=noise)
+    assert step.x_next.isfinite().all()
 
 
 @pytest.mark.parametrize("index", STEPS)
@@ -129,11 +135,12 @@ def test_all_dimensions():
 @pytest.mark.parametrize("device", DEVICES)
 def test_timesteps(device):
     expected = torch.arange(NUM_STEPS, -1, -1, dtype=torch.float64, device=device) / NUM_STEPS
+    default = torch.get_default_dtype()
     torch.set_default_dtype(torch.float64)
     try:
         timesteps = get_timesteps(NUM_STEPS, device)
     finally:
-        torch.set_default_dtype(torch.float32)
+        torch.set_default_dtype(default)
     assert_tier(timesteps, expected, "elementwise")
 
 

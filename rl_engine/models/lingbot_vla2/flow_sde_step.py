@@ -50,7 +50,9 @@ def flow_sde_step(
     delta = time - time_next
     # At t = 1 the noise scale would divide by zero, and the second time takes its place there.
     sigma_squared = noise_level**2 * time / torch.where(time == 1, delta, 1 - time)
-    mean = x_t - delta * v_t - sigma_squared * delta / (2 * time) * (x_t + (1 - time) * v_t)
+    mean = x_t - delta * v_t
+    if noise_level:
+        mean = mean - sigma_squared * delta / (2 * time) * (x_t + (1 - time) * v_t)
     std = torch.sqrt(delta * sigma_squared)
     if x_next is None:
         assert noise is not None
