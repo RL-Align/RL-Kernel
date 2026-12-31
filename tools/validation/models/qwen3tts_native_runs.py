@@ -11,6 +11,7 @@ import asyncio
 import json
 import os
 import platform
+import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from functools import partial
@@ -452,6 +453,10 @@ def compare_operators(trainer: Any, sample: Sample, path: Path) -> list[dict[str
         if name == first_norm:
             trained["input_embedding"] = args[0][0].cpu()
         trained[name] = output[0].cpu()
+        # The engine's activation multiplies by up too, and its attention module joins the heads.
+        for projection, operator in {"down_proj": "act_fn", "o_proj": "attn"}.items():
+            if name.endswith(projection):
+                trained[name.replace(projection, operator)] = args[0][0].cpu()
 
     hooks = []
     for name, module in trainer.module.named_modules():
@@ -557,11 +562,11 @@ def name_tensors(rollouts: Mapping[str, list[list[Sample]]]) -> dict[str, torch.
 
 def environment() -> dict[str, Any]:
     device = describe(torch.device("cuda"))
-    driver = Path("/proc/driver/nvidia/version").read_text().split("Kernel Module")[1].split()[0]
+    driver = re.search(r"\d+\.\d+\.\d+", Path("/proc/driver/nvidia/version").read_text())
     return {
         "gpu": device.name,
         "architecture": device.arch_key,
-        "kernel_driver": driver,
+        "kernel_driver": driver and driver.group(),
         "cuda": torch.version.cuda,
         "python": platform.python_version(),
         **{name: version(name) for name in PACKAGES},
