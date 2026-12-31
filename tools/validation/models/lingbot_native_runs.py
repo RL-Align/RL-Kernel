@@ -378,44 +378,34 @@ def compare_operators(
     return {chunk_size: measure_chunks(chunk_size) for chunk_size in CHUNK_SIZES}
 
 
-def make_train_step(
-    model: LingbotVLAV2ActionModel,
-    batch: Batch,
-    record: Record,
-    algorithm: DictConfig,
-    chunk_size: int,
-) -> Callable[[], None]:
-    """Forward and backward of one micro-batch of ``chunk_size`` samples with RLinf's loss.
-
-    The advantages are 1 and -1 in turn.
-    """
-    transitions = {name: record[name] for name in ("sde_states", "sde_steps")}
-    inputs = {name: x[:chunk_size] for name, x in (batch | transitions).items()}
-    old_log_probs, old_values = (record[x][:chunk_size].cuda() for x in ("log_probs", "values"))
-    advantages = (1.0 - 2.0 * (torch.arange(chunk_size, device="cuda") % 2))[:, None]
+def score_loss(
+    model: LingbotVLAV2ActionModel, batch: Batch, record: Record, algorithm: DictConfig, rows: slice
+) -> torch.Tensor:
+    """RLinf's loss for one micro-batch in one chunk. The advantages are 1 and -1 in turn."""
+    names = "sde_states", "sde_steps"
+    inputs = {name: x[rows] for name, x in (batch | {key: record[key] for key in names}).items()}
+    old_log_probs, old_values = (record[name][rows].cuda() for name in ("log_probs", "values"))
+    count = len(old_values)
+    advantages = (1.0 - 2.0 * (torch.arange(count, device="cuda") % 2))[:, None]
+    model.forward_micro_batch_size = count
+    result = model(forward_inputs=inputs)
     settings = ("reward_type", "logprob_type", "value_clip", "huber_delta")
-
-    def train_step() -> None:
-        model.forward_micro_batch_size = chunk_size
-        result = model(forward_inputs=inputs)
-        kwargs = build_policy_loss_kwargs(
-            task_type="embodied",
-            algorithm_cfg=algorithm,
-            logprobs=result["logprobs"],
-            old_logprobs=old_log_probs,
-            advantages=advantages,
-            loss_mask=None,
-            single_action_dim=FIXTURES["robotwin"]["action_dim"],
-            fast_path_zero_loss_mask=False,
-            critic_warmup=False,
-            values=result["values"],
-            prev_values=old_values,
-            returns=old_values + advantages,
-            **{key: algorithm[key] for key in settings},
-        )
-        policy_loss(**kwargs)[0].backward()
-
-    return train_step
+    kwargs = build_policy_loss_kwargs(
+        task_type="embodied",
+        algorithm_cfg=algorithm,
+        logprobs=result["logprobs"],
+        old_logprobs=old_log_probs,
+        advantages=advantages,
+        loss_mask=None,
+        single_action_dim=FIXTURES["robotwin"]["action_dim"],
+        fast_path_zero_loss_mask=False,
+        critic_warmup=False,
+        values=result["values"],
+        prev_values=old_values,
+        returns=old_values + advantages,
+        **{key: algorithm[key] for key in settings},
+    )
+    return policy_loss(**kwargs)[0]
 
 
 def repeat_gradients(model: torch.nn.Module, train_step: Callable[[], None]) -> dict[str, float]:
@@ -542,16 +532,16 @@ def run_trainer_side(
             report["gaps"][rollout_size][size] = gaps(record, first)
             report["score_repeat"][f"{rollout_size}, {size}"] = largest_difference(first, second)
     model.train()
-    steps = {
-        size: make_train_step(model, batch, rollouts[size], recipe.algorithm, size)
-        for size in CHUNK_SIZES
-    }
-    for size, step in steps.items():
-        report["gradient_repeat"][size] = repeat_gradients(model, step)
+
+    def train(size: int) -> None:
+        score_loss(model, batch, rollouts[size], recipe.algorithm, slice(size)).backward()
+
+    for size in CHUNK_SIZES:
+        report["gradient_repeat"][size] = repeat_gradients(model, partial(train, size))
     report["training_step"] = time_chunk_sizes(
-        lambda size: measure_calls(steps[size], model.zero_grad)
+        lambda size: measure_calls(partial(train, size), model.zero_grad)
     )
-    steps[1]()
+    train(1)
     optimizer_step = make_optimizer_step(model, recipe.actor.optim)
     timed = measure_calls(optimizer_step)
     report["optimizer_step"] = {"median_ms": median(timed["ms"]), "peak_gib": timed["peak_gib"]}
