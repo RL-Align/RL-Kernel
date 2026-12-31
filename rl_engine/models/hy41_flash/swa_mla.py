@@ -50,8 +50,8 @@ _INTEGER_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int6
 def _resolve_scale(scale: float | None, d_qk: int) -> float:
     if scale is None:
         return float(d_qk ** (-0.5))
-    if isinstance(scale, bool):
-        raise TypeError(f"scale must be a real number, got bool ({scale!r})")
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)):
+        raise TypeError(f"scale must be a real number, got {type(scale).__name__} ({scale!r})")
     resolved = float(scale)
     if not math.isfinite(resolved):
         raise ValueError(f"scale must be finite, got {scale!r}")
@@ -643,6 +643,10 @@ def hy41_swa_512_attention_reference_fp64(
     t_k, _, d_v = v.shape
     cu_q = [0, t_q] if cu_seqlens_q is None else _validate_cu_seqlens(cu_seqlens_q, t_q)
     cu_k = [0, t_k] if cu_seqlens_k is None else _validate_cu_seqlens(cu_seqlens_k, t_k)
+    if len(cu_q) != len(cu_k):
+        raise ValueError(
+            f"cu_seqlens_q ({len(cu_q) - 1} seqs) != cu_seqlens_k ({len(cu_k) - 1} seqs)"
+        )
     num_seqs = len(cu_q) - 1
     offs = [0] * num_seqs if q_offsets is None else [int(x) for x in q_offsets]
     resolved_scale = d_qk ** (-0.5) if scale is None else float(scale)

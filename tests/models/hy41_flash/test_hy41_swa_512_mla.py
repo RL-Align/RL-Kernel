@@ -313,11 +313,22 @@ def test_hy41_swa_512_64h_backward_vs_fp64_and_evicted_key_zero_grad():
         ("dsink", s1.grad.double(), s2.grad, (6e-1, 2e-2)),
     ):
         rms = float(ref.pow(2).mean().sqrt().item())
-        assert rms >= 0.25, f"{name} RMS too small: {rms:.4f}"
+        min_rms = max(0.25, 2.0 * lim[0])
+        assert rms >= min_rms, f"{name} RMS too small vs tolerance: {rms:.4f} < {min_rms:.4f}"
         torch.testing.assert_close(got, ref, atol=lim[0], rtol=lim[1])
         for bad in (torch.zeros_like(got), -got):
             with pytest.raises(AssertionError):
                 torch.testing.assert_close(bad, ref, atol=lim[0], rtol=lim[1])
+
+
+def test_hy41_swa_sigmoid_gate_int64_index_contract_cpu():
+    """Always-run static guard that both sigmoid-gate kernels widen program_id to int64."""
+    import inspect
+
+    from rl_engine.backends.shared.triton.hy41_flash import swa_mla as swa_backend
+
+    src = inspect.getsource(swa_backend)
+    assert src.count("offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)") == 2
 
 
 @_requires_cuda_triton()
@@ -475,7 +486,7 @@ def test_hy41_swa_kv_cache_validation_and_atomic_multiseq_preflight():
 
     # Invalid scale (non-numeric, NaN, Inf, bool) MUST fail BEFORE mutating K/V or seq_lens!
     bad_scale: Any = "bad_scale"
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError, match="real number"):
         cache.append_and_attend(
             q_init, k_init, v_init, sinks, cu_seqlens_q=[0, 2, 4], scale=bad_scale
         )
@@ -577,6 +588,29 @@ def test_hy41_swa_triton_launcher_and_multigpu_device_validation():
             k_seq_lens=i_gpu[:1],
             scale=0.125,
             window_size=0,
+        )
+    with pytest.raises(ValueError, match="ring_capacity.*window_size"):
+        swa_packed_forward_triton(
+            q_gpu,
+            q_gpu,
+            q_gpu,
+            s_gpu,
+            q_seq_ids=i_gpu,
+            q_logical_pos=i_gpu,
+            k_seq_starts=i_gpu[:1],
+            k_seq_lens=i_gpu[:1],
+            scale=0.125,
+            window_size=8,
+            ring_capacity=4,
+        )
+    with pytest.raises(ValueError, match="cu_seqlens_q"):
+        hy41_swa_512_attention_reference_fp64(
+            q_cpu.double(),
+            q_cpu.double(),
+            q_cpu.double(),
+            s_cpu.double(),
+            cu_seqlens_q=[0, 2, 4],
+            cu_seqlens_k=[0, 4],
         )
     with pytest.raises(ValueError, match="shapes must match"):
         swa_sigmoid_gate_forward_triton(q_gpu, q_gpu[:2])

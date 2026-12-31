@@ -192,19 +192,40 @@ if _TRITON_AVAILABLE:
         tl.store(dsink_tok_ptr + idx, -p_sink * delta)
 
     @triton.jit
-    def _hy41_swa_packed_bwd_dsink_kernel(
+    def _hy41_swa_packed_bwd_dsink_part_kernel(
         dsink_tok_ptr,
-        dsink_ptr,
+        partial_ptr,
         T_Q,
+        H,
+        NUM_BLOCKS,
+        BLOCK_T: tl.constexpr,
+    ):
+        h = tl.program_id(0).to(tl.int64)
+        b = tl.program_id(1).to(tl.int64)
+        if h >= H or b >= NUM_BLOCKS:
+            return
+        h_i64 = tl.cast(H, tl.int64)
+        t_offs = b * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
+        mask = t_offs < T_Q
+        vals = tl.load(dsink_tok_ptr + t_offs * h_i64 + h, mask=mask, other=0.0).to(tl.float32)
+        part = tl.sum(vals, axis=0)
+        tl.store(partial_ptr + h * tl.cast(NUM_BLOCKS, tl.int64) + b, part)
+
+    @triton.jit
+    def _hy41_swa_packed_bwd_dsink_kernel(
+        partial_ptr,
+        dsink_ptr,
+        NUM_BLOCKS,
         H,
     ):
         h = tl.program_id(0).to(tl.int64)
         if h >= H:
             return
         acc = 0.0
-        h_i64 = tl.cast(H, tl.int64)
-        for q_idx in range(T_Q):
-            acc = acc + tl.load(dsink_tok_ptr + tl.cast(q_idx, tl.int64) * h_i64 + h).to(tl.float32)
+        nb_i64 = tl.cast(NUM_BLOCKS, tl.int64)
+        base = h * nb_i64
+        for b in range(NUM_BLOCKS):
+            acc = acc + tl.load(partial_ptr + base + tl.cast(b, tl.int64)).to(tl.float32)
         tl.store(dsink_ptr + h, acc)
 
     @triton.jit
@@ -490,6 +511,10 @@ def swa_packed_forward_triton(
         raise ValueError(f"window_size must be >= 1, got {window_size}")
     if ring_capacity < 0:
         raise ValueError(f"ring_capacity must be >= 0, got {ring_capacity}")
+    if ring_capacity > 0 and ring_capacity < window_size:
+        raise ValueError(
+            f"ring_capacity ({ring_capacity}) must be 0 or >= window_size ({window_size})"
+        )
     if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
         raise ValueError(
             f"q, k, v must be 3-D [T, H, D], got {tuple(q.shape)}, {tuple(k.shape)}, "
@@ -705,9 +730,22 @@ def swa_packed_backward_triton(
     if need_dsink:
         dsink = torch.zeros((h_size,), device=q.device, dtype=torch.float32)
         if t_q > 0 and h_size > 0:
+            block_t = 256
+            num_blocks = triton.cdiv(t_q, block_t)
+            partial = torch.empty((h_size, num_blocks), device=q.device, dtype=torch.float32)
             with torch.cuda.device(q.device):
+                _hy41_swa_packed_bwd_dsink_part_kernel[(h_size, num_blocks)](
+                    dsink_tok,
+                    partial,
+                    t_q,
+                    h_size,
+                    num_blocks,
+                    BLOCK_T=block_t,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
                 _hy41_swa_packed_bwd_dsink_kernel[(h_size,)](
-                    dsink_tok, dsink, t_q, h_size, num_warps=1, enable_fp_fusion=False
+                    partial, dsink, num_blocks, h_size, num_warps=1, enable_fp_fusion=False
                 )
 
     if need_dq:
