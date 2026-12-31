@@ -169,6 +169,9 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     TRITON_ROPE = "rl_engine.kernels.ops.triton.rotary_embedding.rope.TritonRoPEOp"
     CUDA_ROPE_SM90 = "rl_engine.kernels.ops.cuda.rotary_embedding.rope.RoPESM90Op"
     ASCEND_ROPE = "rl_engine.kernels.ops.ascend.rotary_embedding.rope.RoPEAscendOp"
+    CUDA_BAGEL_FLOW_SDE = "rl_engine.backends.cuda.diffusion.BagelFlowSDECUDA"
+    PYTORCH_BAGEL_FLOW_SDE = "rl_engine.reference.diffusion.BagelFlowSDEReference"
+
     PYTORCH_NATIVE_SILU = "rl_engine.kernels.ops.pytorch.activation.swiglu.NativeSiLUOp"
     PYTORCH_NATIVE_SWIGLU = "rl_engine.kernels.ops.pytorch.activation.swiglu.NativeSwiGLUOp"
     CUDA_SILU = "rl_engine.kernels.ops.cuda.activation.swiglu.SiLUCudaOp"
@@ -542,6 +545,7 @@ class KernelRegistry:
 
         self._priority_map = {
             "cuda": {
+                "bagel_flow_sde_step_logp": [OpBackend.CUDA_BAGEL_FLOW_SDE],
                 "logp": [
                     OpBackend.CUDA_FUSED_LOGP_GENERIC,
                     OpBackend.FLASHINFER,
@@ -715,6 +719,7 @@ class KernelRegistry:
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
             },
             "cpu": {
+                "bagel_flow_sde_step_logp": [OpBackend.PYTORCH_BAGEL_FLOW_SDE],
                 "logp": [OpBackend.PYTORCH_NATIVE],
                 "logp_deterministic": [OpBackend.PYTORCH_NATIVE],
                 "logp_deterministic_indexed": [OpBackend.PYTORCH_NATIVE],
