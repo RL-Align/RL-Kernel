@@ -2,7 +2,8 @@
 
 Profile `k31-ep-nccl-a2a-v1`. Code: `rl_engine/models/kimi_k31/moe_ep.py`. Multi-rank check:
 `scripts/check_k31_moe_ep.py`. Tests: `tests/models/kimi_k31/test_moe_ep_contract.py` (CPU),
-`tests/distributed/ep/test_k31_moe_ep.py` (1 and 2-4 GPUs).
+`tests/distributed/ep/test_k31_moe_ep.py` (1 and 2-4 GPUs). Results:
+`docs/assets/validation/kimi-k31-moe-ep/` (`k31-ep-summary-table.md`, 3 charts).
 
 ## Layout
 

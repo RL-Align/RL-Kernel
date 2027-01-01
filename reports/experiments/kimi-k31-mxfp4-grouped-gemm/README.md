@@ -1,6 +1,6 @@
 # Kimi K3.1 grouped expert measurements on H200
 
-The [H200 results](h200.json) cover one NVIDIA H200 with the SM90 builds
+The [H200 results](h200-table.md) cover one NVIDIA H200 with the SM90 builds
 of `3c9f2c6e` (scalar) and `68f4493f` (fixed-tile WGMMA). The
 [operator guide](../../../docs/operators/mxfp4-grouped-expert-gemm.md)
 describes the two precision profiles. The

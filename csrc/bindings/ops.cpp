@@ -388,14 +388,6 @@ void reduce_rows_fp32_tile_tree_cuda(
   torch::Tensor output,
   int64_t tile_rows);
 
-// Kimi-K3.1 Miles mode switch & independent selected-logp audit (RFC #924 item 42)
-std::vector<torch::Tensor> k31_miles_independent_selected_logp(
-    torch::Tensor logits,
-    torch::Tensor token_ids);
-torch::Tensor k31_miles_logp_audit_compare(
-    torch::Tensor trainer_logp,
-    torch::Tensor rollout_logp,
-    c10::optional<torch::Tensor> active_mask);
 // Kimi-K3.1 Miles weight-sync audit (RFC #924 item 41)
 torch::Tensor k31_miles_adapter_shard_audit(
     torch::Tensor cur_shard,
@@ -405,13 +397,6 @@ torch::Tensor k31_miles_base_weight_freeze_guard(
     torch::Tensor base_weight,
     int64_t salt);
 
-// Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
-torch::Tensor k31_det_fixed_order_reduce(
-    torch::Tensor partials,
-    c10::optional<torch::Tensor> rank_order,
-    int64_t schedule_mode);
-torch::Tensor k31_pack_unpack_reorder(torch::Tensor src, torch::Tensor row_map);
-std::vector<torch::Tensor> k31_parallel_schedule_diff(torch::Tensor a, torch::Tensor b);
 // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
 std::vector<torch::Tensor> k31_rank_slice_provenance_hash(
     torch::Tensor tensor,
@@ -700,21 +685,6 @@ std::vector<torch::Tensor> k31_dsa_sparse_bwd(
     torch::Tensor dy,
     double scale,
     c10::optional<torch::Tensor> gate_opt);
-std::vector<torch::Tensor> k31_lora_pack_expert_slice(
-    torch::Tensor lora_a,
-    torch::Tensor lora_b,
-    torch::Tensor expert_ids,
-    int64_t seed);
-std::vector<torch::Tensor> k31_lora_unpack_verify_expert_slice(
-    torch::Tensor packed_in,
-    torch::Tensor expected_digests,
-    torch::Tensor expert_ids,
-    torch::Tensor dst_a,
-    torch::Tensor dst_b,
-    int64_t seed);
-std::vector<torch::Tensor> k31_lora_delta_diff_stats(
-    torch::Tensor train_out,
-    torch::Tensor rollout_out);
 // Kimi-K3.1 CP2/CP4 DSA global index mapping & KDA handoff (RFC #924 item 34)
 std::vector<torch::Tensor> k31_cp_zigzag_index_map(
     torch::Tensor cu_seqlens,
@@ -825,9 +795,6 @@ void attn_res_bwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor 
                        torch::Tensor dout, torch::Tensor stats, torch::Tensor d_prefix,
                        torch::Tensor d_block, std::optional<torch::Tensor> dsw_rows);
 torch::Tensor attn_res_reduce_rows_cuda(torch::Tensor rows);
-// Fused strict AttnRes mix + RMSNorm forward (csrc/cuda/norm/attn_res_norm.cu)
-void attn_res_norm_fwd_cuda(torch::Tensor prefix, torch::Tensor block, torch::Tensor sw,
-                            torch::Tensor nw, double eps_mix, double eps_norm, torch::Tensor y);
 // DSv4 indexer query RoPE + FP8 quant (csrc/cuda/indexer/indexer_q_rope_fp8.cu)
 std::vector<torch::Tensor> indexer_q_rope_fp8_forward(torch::Tensor q, torch::Tensor positions,
                                                       torch::Tensor cos_sin_cache,
@@ -855,13 +822,6 @@ void compress_indexer_fp8_cuda(torch::Tensor state_cache, torch::Tensor block_ta
                                torch::Tensor cos_sin_cache, torch::Tensor k_cache,
                                int64_t k_block_size, torch::Tensor k_slots, int64_t ratio,
                                bool overlap);
-// Kimi-K3.1 fused FP32 epilogue + MXFP8 re-quant (csrc/cuda/quant/k31_mx_epilogue.cu)
-std::vector<torch::Tensor> k31_mx_epilogue_cuda(torch::Tensor acc,
-                                                std::optional<torch::Tensor> delta,
-                                                double lora_scale,
-                                                std::optional<torch::Tensor> row_scale,
-                                                std::optional<torch::Tensor> col_scale,
-                                                double out_scale, bool requant);
 void compress_main_ds_mla_cuda(torch::Tensor state_cache, torch::Tensor block_table,
                                torch::Tensor token_to_req, torch::Tensor positions,
                                torch::Tensor rms_weight, double eps,
@@ -1174,10 +1134,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("d_prefix"), py::arg("d_block"), py::arg("dsw_rows"));
     m.def("attn_res_reduce_rows", &attn_res_reduce_rows_cuda,
           "Left fold of FP32 rows over tokens (bit-identical to reduce_rows_fp32)");
-    m.def("attn_res_norm_fwd", &attn_res_norm_fwd_cuda,
-          "Fused strict AttnRes mix + RMSNorm forward (bit-identical to attn_res_fwd + rmsnorm)",
-          py::arg("prefix"), py::arg("block"), py::arg("sw"), py::arg("nw"), py::arg("eps_mix"),
-          py::arg("eps_norm"), py::arg("y"));
     m.def("indexer_q_rope_fp8_forward", &indexer_q_rope_fp8_forward,
           "DSv4 indexer Q: RoPE + per-(token, head) FP8 quant, vLLM CuTe-DSL numerics");
     m.def("dsa_indexer_layer_norm", &dsa_indexer_layer_norm_cuda,
@@ -1195,12 +1151,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("page_size"), py::arg("out") = py::none());
     m.def("compress_indexer_fp8", &compress_indexer_fp8_cuda,
           "DSv4 indexer compressor: window softmax, RMSNorm, RoPE, FP8 entry into the K cache");
-    m.def("k31_mx_epilogue", &k31_mx_epilogue_cuda,
-          "Kimi-K3.1 deterministic fused FP32 epilogue (E8M0 pre-scales, FP32 LoRA add, output "
-          "scale, one BF16 rounding) with optional fused MXFP8 re-quant of the output",
-          py::arg("acc"), py::arg("delta") = py::none(), py::arg("lora_scale") = 1.0,
-          py::arg("row_scale") = py::none(), py::arg("col_scale") = py::none(),
-          py::arg("out_scale") = 1.0, py::arg("requant") = true);
     m.def("compress_main_ds_mla", &compress_main_ds_mla_cuda,
           "DSv4 main-KV compressor (C4/C128): fp8_ds_mla entries into the paged KV cache");
     m.def("dsv41_compress_main", &dsv41_compress_main,
@@ -1745,18 +1695,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &deterministic_attention_backward,
         "Deterministic standard softmax attention backward (dQ, dK, dV)");
 #if !defined(USE_ROCM)
-    // Kimi-K3.1 Miles mode switch & independent selected-logp audit (RFC #924 item 42)
-    m.def(
-        "k31_miles_independent_selected_logp",
-        &k31_miles_independent_selected_logp,
-        "Kimi-K3.1 batch-invariant single-pass selected-token logp recompute CUDA");
-    m.def(
-        "k31_miles_logp_audit_compare",
-        &k31_miles_logp_audit_compare,
-        "Kimi-K3.1 trainer-vs-rollout independent selected-logp drift audit CUDA",
-        py::arg("trainer_logp"),
-        py::arg("rollout_logp"),
-        py::arg("active_mask") = py::none());
     // Kimi-K3.1 Miles weight-sync audit (RFC #924 item 41)
     m.def(
         "k31_miles_adapter_shard_audit",
@@ -1786,24 +1724,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "k31_fixture_checksum_u64",
         &k31_fixture_checksum_u64,
         "Deterministic 64-bit per-row fixture tensor checksum CUDA kernel");
-#endif
-#if !defined(USE_ROCM)
-    // Kimi-K3.1 parallel & batch schedule ablation (RFC #924 item 52)
-    m.def(
-        "k31_det_fixed_order_reduce",
-        &k31_det_fixed_order_reduce,
-        "Kimi-K3.1 deterministic fixed-order / schedule-variant reduction CUDA",
-        py::arg("partials"),
-        py::arg("rank_order") = py::none(),
-        py::arg("schedule_mode") = 0);
-    m.def(
-        "k31_pack_unpack_reorder",
-        &k31_pack_unpack_reorder,
-        "Kimi-K3.1 vectorized pack/unpack/batch-reorder CUDA");
-    m.def(
-        "k31_parallel_schedule_diff",
-        &k31_parallel_schedule_diff,
-        "Kimi-K3.1 fused bitwise/ULP/first-divergence parallel schedule diff CUDA");
 #endif
 #if !defined(USE_ROCM)
     // Kimi-K3.1 distributed ownership & comm-order trace (RFC #924 item 36)
@@ -1841,19 +1761,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("dy"),
         py::arg("scale"),
         py::arg("gate") = py::none());
-    // Kimi-K3.1 streamed LoRA sync & ablation diff kernels (RFC #924 item 50)
-    m.def(
-        "k31_lora_pack_expert_slice",
-        &k31_lora_pack_expert_slice,
-        "Fused pack + deterministic 64-bit digest for streamed K3.1 expert LoRA slices");
-    m.def(
-        "k31_lora_unpack_verify_expert_slice",
-        &k31_lora_unpack_verify_expert_slice,
-        "Fail-closed digest verification + scatter for streamed K3.1 expert LoRA slices");
-    m.def(
-        "k31_lora_delta_diff_stats",
-        &k31_lora_delta_diff_stats,
-        "Vectorized per-row bitwise mismatch, max_abs_diff, and sum_abs_diff CUDA kernel");
     // Kimi-K3.1 CP2/CP4 DSA global index mapping & KDA handoff (RFC #924 item 34)
     m.def(
         "k31_cp_zigzag_index_map",
