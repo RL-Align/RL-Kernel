@@ -77,7 +77,7 @@ def _same(name, actual, expected):
 
 
 def _record(x, w_in, w_out, dy):
-    """Run the public function and keep the tensors between its operations, its output and gradients."""
+    """Run the public function and keep the intermediate tensors, the output and the gradients."""
     seen = {}
 
     def project_in(t):
