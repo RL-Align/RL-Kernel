@@ -338,12 +338,13 @@ def check_final_at(seed, samples=1):
     # A step of the projection moves the x gradient as it moves the output.
     x_gradient, wrong = final_x_gradient(x64, cotangent.double(), our_shift, our_scale)
     grade("x", actual[1], x_gradient, wrong=wrong)
-    grade("vec", actual[2], expected[2])
+    grade("vec", actual[2], expected[2], "reduction")
     grade("weight", actual[3], expected[3], "reduction")
 
 
 def check_final():
-    for seed, samples in ((21, 1), (2021, 2)):
+    # 9100987: the two parts of the vector gradient nearly cancel, past the elementwise tier.
+    for seed, samples in ((21, 1), (2021, 2), (9100987, 2)):
         check_final_at(seed, samples)
 
 
