@@ -1,17 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Latency / TFLOP-s bench for the MLP up projection + GELU row (WS1).
+"""Latency / TFLOP-s bench for ``mlp_up_gemm_gelu`` (WS1).
 
-Measures the model shapes of ``y = bf16(gelu_tanh(x @ weight.T + bias))`` --
-``img_mlp.net.0`` and ``txt_mlp.net.0`` are both ``4096 x 3072 -> 12288`` -- for
-a selectable backend, and gates every run against the independent fp32 CPU
-reference before reporting timings (a fast-but-wrong kernel is not a result).
-
-The forward keeps the fp32 pre-activation (``pre``) whenever a gradient can be
-requested, because the backward's GELU gate is formed from it; an inference call
-skips that store. The report therefore separates the inference footprint from
-the training one and lists the ``pre`` buffer on its own -- that fp32 ``[M, N]``
-tensor is the row's explicit memory trade-off.
+Gates every run against the fp32 CPU reference and reports inference,
+training-with-``pre`` and backward timings plus their memory footprints.
 
 Usage::
 
@@ -35,10 +27,7 @@ from rl_engine.reference.gemm.mlp_up_gemm_gelu import (
 DEV = "cuda"
 WARMUP, ITERS = 5, 20
 BF16_ULP = 2.0**-8
-# The fp32 CPU reference is a 32-wide-leaf mid-split tree evaluated in fp64
-# emulation, so gating the full token dimension costs minutes.  The gate uses a
-# fixed row window instead: a logical row's arithmetic does not depend on how
-# many rows share the launch (that is this row's invariance promise).
+# Fixed gate window: the row's arithmetic is invariant to the token count.
 DEFAULT_GATE_ROWS = 256
 
 
@@ -84,13 +73,7 @@ DECLARED_MAX_ULPS = 8.0  # measured worst <= 1.18 bf16-ulp of max|ref|
 
 
 def _deviation(got: torch.Tensor, ref: torch.Tensor) -> tuple[float, float, float]:
-    """``(identical, worst_uls_bf16_ref, worst_ulps_fp32_ref)``.
-
-    The declared "bit-identical elements" bound compares the store against the
-    correctly-rounded bf16 reference (a bf16 store never equals a raw fp32 value
-    elementwise), while the worst-case distance to the raw fp32 reference bounds
-    how far the single cast moves the result.
-    """
+    """``(identical, worst_uls_bf16_ref, worst_ulps_fp32_ref)``."""
 
     ref_bf16 = ref.to(torch.bfloat16)
     got_f = got.detach().float().cpu()
@@ -128,13 +111,7 @@ def _pre_mb(rows: int, n_dim: int) -> float:
 
 
 def _peak_extra_mb(fn) -> float:
-    """Peak device bytes above the baseline already allocated, in MB.
-
-    For the mma contract that is the output (plus, for the backward, the autograd
-    saves -- the fp32 `pre` and the bf16 gate -- and the gradient tensors). The
-    portable fp32-tree path additionally materializes fp32 copies of its bf16
-    operands, so its figure is several hundred MB larger.
-    """
+    """Peak device bytes above the already-allocated baseline, in MB."""
 
     fn()
     torch.cuda.synchronize()

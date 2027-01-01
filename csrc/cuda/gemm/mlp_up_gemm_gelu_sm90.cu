@@ -1,73 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 RL-Kernel Contributors
 //
-// Hopper (SM90) `wgmma` path for the MLP up projection (GEMM + bias +
-// tanh-approximate GELU), order ``mlp-up-gemm-gelu-mma``.
+// Hopper (SM90) `wgmma` path for the MLP up projection (GEMM + bias + GELU),
+// order `mlp-up-gemm-gelu-mma`, compiled only with `KERNEL_ALIGN_FORCE_SM90=1`.
+// The K reduction chains ascending k16 chunks through one fp32 accumulator, with
+// no split-K, bias once in fp32, the pinned GELU and one bf16 cast. `emit_pre`
+// writes the fp32 accumulator-after-bias from the same pass; it is byte-identical
+// to Triton's mma pre-activation, not to the portable fp32 tree's.
 //
-// Compiled into the extension through the repo-wide SM90 source set (setup.py
-// `sm90_srcs`, selected by ``KERNEL_ALIGN_FORCE_SM90=1``), the same gate as the
-// other ``*_sm90.cu`` rows: the default build does not compile this file, so the
-// portable fp32-tree kernel in mlp_up_gemm_gelu.cu is the only MLP up path there.
-//
-// Arithmetic order (the mma contract, byte-identical to the Triton backend and
-// a different association than the portable tree kernel): the K reduction walks
-// ascending k-chunks of 16, every output element is chained through ONE fp32
-// accumulator, there is no split-K and no atomics, bias is added once in fp32
-// after the whole reduction, the fused GELU is evaluated on that fp32 pre-activation with the
-// pinned sequence in mlp_up_gemm_gelu_math.cuh, and exactly one bf16 cast
-// happens at the store. Tiling, staging and pipelining are performance only --
-// they never reorder work inside or across a k-chunk, so every output bit is
-// unchanged. This is the same premise the row's Triton backend already relies on
-// (wgmma.mma_async.m64n256k16 measured byte-identical to the hand-written Hopper
-// schedule).
-//
-// Shapes for this row are N = weight.size(0) = 12288 and K = x.size(1) = 3072,
-// with M the token count; every tile count, grid extent and store loop below is
-// derived from the runtime N/M, so the same kernel covers N = 12288 (48 forward
-// N tiles of 256) exactly as it covered the down row's narrower N.
-//
-// `emit_pre`: when the caller asks for the pre-activation (needed by the
-// backward's gate), the forward kernel writes the fp32 accumulator-after-bias --
-// BEFORE the GELU -- into a `float* pre_out` over the same tile geometry as the
-// bf16 store. The pre and the bf16 out are produced by the one pass; no second
-// GEMM is launched. The emitted fp32 values are the mma order's pre-activation:
-// byte-identical to the Triton backend's, but NOT to the portable fp32 tree's
-// (that tree is the fp32 CPU reference's order). The two associations agree
-// bit-for-bit on only ~1.24% of elements at K = 3072 and differ by at most one
-// fp32 ulp elsewhere.
-//
-// Staging: 2-D TMA bulk-tensor loads (`cp.async.bulk.tensor`) with mbarrier
-// completion, TMA swizzle pinned to SWIZZLE_128B. The box inner extent is
-// exactly the 128 B swizzle span, so every smem row is one contiguous global
-// request -- the earlier 16-B-row (swizzle NONE) variant was correct but spent
-// 8x the TMA requests and measured 120 TFLOP/s on this GPU, which is why it was
-// replaced. TMA zero-fills every out-of-bounds element, which is exactly the
-// masked-row / short-tail semantics the portable tree path implements by hand.
-//
-// Shared-memory layout: the canonical 128B-swizzled GMMA layout. TMA's
-// SWIZZLE_128B and the descriptor's layout type B128 are the *same* permutation
-// of the same bytes (16-byte chunk c of a 128 B row is stored at c ^ (row % 8)),
-// so one describes exactly what the other produced.
-//
-//   K-major operand [MN][K] (K contiguous): the tile is MN rows of 128 B, each
-//     row holding 64 contiguous K elements. A k16 slab starts 32 B into the row.
-//     Descriptor: layout B128, LBO = 1 (unused when swizzled), SBO = 64
-//     (8 rows x 128 B = 1024 B), start += 2 per k16 slab, += 512 per 64 rows.
-//
-//   MN-major operand [K][MN] (MN contiguous): the tile is MN/64 regions of 64
-//     reduction rows x 128 B, swizzled the same way. The 8 reduction rows of a
-//     descriptor atom are 128 B apart, so the k8-chunk stride is 1024 B
-//     (SBO = 64) and the 64-column MN-block stride is 8192 B (LBO = 512); one
-//     k16 slab is 16 reduction rows = 2 KB, and a warpgroup is one MN block.
-//
-// Both operand majors therefore use the same 2-D TMA box (64 reduction elements
-// x MN rows); only the tensor map's minor axis differs.
-//
-// Pipeline: STAGES smem slots, one mbarrier per slot, a single producer thread
-// issuing the TMA for a slot, and per-warpgroup wgmma commit groups with
-// `wgmma.wait_group<KG>` gating the refill: the slot being refilled is the one
-// whose commit group already retired, so the async MMA can never read a tile
-// that is being overwritten.
+// TMA 2-D loads use 128 B swizzle (layout B128) with zero OOB fill; the K-major
+// and MN-major descriptors share the same 64-element box. STAGES smem slots
+// use one mbarrier each, one producer thread, and per-warpgroup wgmma commit
+// groups gated by `wgmma.wait_group<KG>` so a refill never overwrites a tile in
+// use.
 
 #include <torch/extension.h>
 

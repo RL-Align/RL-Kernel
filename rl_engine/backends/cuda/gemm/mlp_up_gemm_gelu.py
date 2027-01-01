@@ -1,59 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Hand-written CUDA backend for the MLP up projection + GELU: two contracts, two paths.
+"""Hand-written CUDA backend for the MLP up projection + GELU.
 
-The row's CUDA backend serves the same operator with two *different*, both
-frozen, arithmetic orders, and which one a call takes is reported:
-
-* ``mlp-up-gemm-gelu-mma`` -- the hardware order. The K reduction walks
-  ascending k-chunks of 16, one fp32 accumulator chained in place per output
-  element, no split-K, no atomics, bias added once in fp32, the tanh-approximate
-  GELU applied to that fp32 pre-activation, exactly one bf16 cast at the store.
-  Two kernels implement it and they are **byte-identical** to each other:
-  ``cuda_wgmma_tma_hopper_pinned_schedule``
-  (``csrc/cuda/gemm/mlp_up_gemm_gelu_sm90.cu``: Hopper TMA bulk-tensor staging
-  driving ``wgmma.mma_async...m64n256k16``, built only with
-  ``KERNEL_ALIGN_FORCE_SM90=1``, used only on compute capability 9.0) and the
-  Triton backend, whose ``wgmma.m64n256k16`` lowering is byte-identical to it.
-  On this contract the output is within the declared tolerance of the row's
-  independent fp32 CPU reference, not equal to it.
-
-* ``mlp-up-gemm-gelu-tree`` -- the portable order, implemented by
-  ``cuda_fp32_tree_schedule`` (``csrc/cuda/gemm/mlp_up_gemm_gelu.cu``): the fp32
-  32-wide-leaf mid-split tree *is* the operator's contract, so this path's
-  pre-activation is byte-equal to ``mlp_up_gemm_gelu_reference_pre`` on every
-  shape (checked by the suite at the model's K = 3072, N = 12288 and at the
-  RFC's synthetic tails). It runs on fp32 CUDA cores -- a tree cannot use tensor
-  cores -- so it is far slower than the Hopper path; it needs no tensor cores and
-  no TMA, which is why it serves every device and every operand layout the row
-  supports, with no fallback.
-
-The GELU itself is the operator's only transcendental: the device's ``tanhf`` is
-within its documented 2 ulp of the correctly-rounded reference, so the GELU
-*value* and the backward's gate are declared-tolerance comparisons. Everything
-else -- the tree, the pre-activation, the polynomial and the three backward
-contractions -- is byte-equal to the reference. ``mlp_up_gemm_gelu_cuda_gate``
-(therefore ``db`` too) is shared by both CUDA paths, exactly like ``db`` in the
-down row.
-
-Within this CUDA backend, ``auto`` (the default) prefers the Hopper path when it
-is built and the device is cc 9.0, and runs the portable tree otherwise.
-``general`` forces the tree even on a Hopper device (that is how the two are A/B
-compared on one machine), and ``hopper`` refuses instead of silently changing
-the arithmetic order -- which is what a deployment that must not change contract
-should pin. The row's registry default (``auto``) dispatches to Triton first on
-CUDA, which serves the ``mlp-up-gemm-gelu-mma`` contract; the helpers below
-describe this CUDA backend's route only. Both paths share the forward/backward
-entry points, the epilogue discipline (bias once in fp32, GELU on the fp32
-pre-activation, one cast at the store) and the ``db`` left fold.
-
-The fp32 pre-activation is what the backward's gate needs, so the forward writes
-it (``emit_pre``) only when a gradient can actually be requested; an
-inference-only call skips it and returns an empty ``pre``.
-
-bf16 only: this is the model's runtime dtype, and an fp32 call fails closed
-rather than silently running an SGEMM.
+Two frozen contracts: ``mlp-up-gemm-gelu-tree`` (portable fp32 tree, byte-equal
+to the fp32 CPU reference) and ``mlp-up-gemm-gelu-mma`` (Hopper TMA+wgmma,
+byte-identical to Triton). ``emit_pre`` writes the fp32 pre-activation only when
+a gradient can be requested. Within this CUDA backend, ``auto`` prefers Hopper on
+cc 9.0 + sm90 builds and runs the tree otherwise; the registry's default dispatch
+selects Triton first on CUDA.
 """
 
 from __future__ import annotations
@@ -393,8 +348,7 @@ class CudaMlpUpGemmGeluOp:
         """Backward entry used by the byte-equality tests against the spec.
 
         When ``pre`` is supplied it is used verbatim as the gate's pre-activation
-        (the tests' way of isolating the transcendental out of the comparison),
-        mirroring :meth:`TritonMlpUpGemmGeluOp._grads_for_test`; otherwise the
+        (isolating the transcendental out of the comparison); otherwise the
         backward is driven through autograd like any other call.
         """
 

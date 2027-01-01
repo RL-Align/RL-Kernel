@@ -3,78 +3,11 @@
 
 """Triton backend for the Qwen-Image MLP up projection + GELU (WS1).
 
-``pre = fp32_accum(x @ weight.T) + bias``
-``y   = bf16_rne(gelu_tanh_fp32(pre))``
-with a fixed K reduction order, an FP32 accumulator, no split-K, no atomics, the
-bias added once in FP32 after the complete reduction, the tanh-approximate GELU
-applied to that FP32 pre-activation and exactly one BF16 cast at the store.  Five
-Triton kernels implement the operator and its VJP:
-
-``_mlp_up_gemm_gelu_forward_kernel``
-    one program per ``(BLOCK_M, BLOCK_N)`` output tile walks the whole K in
-    ascending ``BLOCK_K`` chunks (``tl.dot(x_tile, w_tile)``, BF16 inputs, FP32
-    accumulator, ``input_precision="ieee"`` so no TF32 path is ever selected),
-    adds the bias once in FP32, then applies the frozen GELU sequence and casts
-    to BF16.  When ``EMIT_PRE`` is set the same kernel also stores the *pre-GELU*
-    FP32 accumulator (GEMM + bias) into a separate FP32 buffer -- no second K
-    pass, so ``pre`` is exactly the operand the GELU above consumed.
-``_mlp_up_gemm_gelu_gate_kernel``
-    the activation's backward, ``gate = bf16(fp32(grad) * gelu'(pre))``, on the
-    FP32 pre-activation: elementwise, no reduction.  This is the ROCm/MUSA slot's
-    gate too, so it uses the backend-agnostic ``libdevice`` namespace and no
-    CUDA-only symbol.
-``_mlp_up_gemm_gelu_dx_kernel``
-    ``dx = gate @ weight``, reduction over ``N`` in ascending chunks.
-``_mlp_up_gemm_gelu_dw_kernel``
-    ``dW = gate.T @ x``, reduction over the batch rows in ascending ``BLOCK_M``
-    chunks *inside one program*, so no atomics and no inter-program reduction
-    order exists to vary.
-``_mlp_up_gemm_gelu_db_kernel``
-    ``db`` as a strict ascending-row FP32 fold: the rows are consumed one at a
-    time in index order, which is bit-identical to
-    ``left_fold_bias_gradient`` from the reference model.
-
-Batch invariance (mandatory for this row) is the reason every launch
-configuration below is a module-level pinned constant and why autotuning is
-deliberately absent: ``triton.autotune`` keys on the runtime shapes, so a
-different ``M`` would silently pick a different ``BLOCK_K``/``num_warps`` and
-therefore a different FP32 accumulation order, and the same logical row would
-change bytes with batch size, batch position or launch geometry.  The batch
-dimension is also marked ``do_not_specialize`` on every kernel so that a single
-compiled binary, and hence a single arithmetic order, serves every ``M``
-(including ``M < 16``, where the mask -- not the tile shape -- is what shrinks).
-Padding rows are always masked to exact zeros; a zero operand contributes an
-exact ``+0`` to the FP32 accumulator, so no padded tile can perturb a valid
-row.  Each contraction owns its own pinned tile because the three contractions
-have different shapes, but none of the three depends on ``M``.
-
-Byte equality with the CUDA Hopper path, not merely tolerance agreement, is the
-design target of this schedule: both sides chain the reduction through
-``k``-chunks of 16 into one accumulator per output element, in ascending k
-order, and both evaluate the epilogue through the *same* sequence of explicitly
-rounded operations (``__fmul_rn``/``__fmaf_rn``/``__nv_tanhf`` on the CUDA side,
-``libdevice.mul_rn``/``fma``/``tanh`` here), so the FP32 pre-activation is
-byte-equal to the Hopper kernel's. The portable fp32 tree is a *different*
-association of the same sum (and is byte-equal to the fp32 CPU reference's
-tree instead), so ``pre`` differs from that reference by at most one fp32 ulp
-and only ~1.2% of elements agree bit for bit at K = 3072.  ``tanhf`` itself is
-the operator's single transcendental: the fp32 CPU reference evaluates it
-correctly rounded while the device is within its documented 2 ulp, so
-``y``/``gate`` (and therefore the gradients) are declared-tolerance comparisons
-while everything upstream of the tanh is byte-equal to the Hopper kernel.
-``db`` is a strict ascending-row FP32 fold and reproduces
-``left_fold_bias_gradient`` bit for bit when the kernel writes FP32, so its BF16
-store is exactly one rounding away from the reference fold.
-
-Measured with ``benchmarks/operators/gemm/benchmark_mlp_up_gemm_gelu.py`` (shape ``K = 3072``,
-``N = 12288``, BF16); the pinned tiles below were chosen offline from a sweep
-over block sizes, warps and stages at ``M`` in {4096, 6032, 6889}, and every
-candidate in that sweep was byte-identical to the CUDA mma backend, so the
-choice is purely a throughput decision.  The accuracy gate in that report runs
-in the same process.
-
-bf16 only: this is the model's runtime dtype, and an fp32 call fails closed
-instead of silently running an SGEMM-shaped path.
+Pinned, non-autotuned tiles keep one reduction order per output element and
+preserve batch invariance. The forward computes ``pre = fp32(x @ W.T) + b``
+(optionally emitted), then the frozen GELU and one bf16 store; separate kernels
+implement the gate, dx, dW and db. Tiles are byte-identical to the Hopper mma
+kernel; the fp32 ``pre`` is within one fp32 ulp of the reference tree.
 """
 
 from __future__ import annotations
@@ -829,32 +762,3 @@ class TritonMlpUpGemmGeluOp:
         b = None if bias is None else bias.contiguous()
         out, pre = _launch_forward(x2d, w, b, emit_pre=True)
         return out.reshape(*x.shape[:-1], weight.size(0)), pre
-
-    def _grads_for_test(
-        self,
-        x: torch.Tensor,
-        weight: torch.Tensor,
-        grad_output: torch.Tensor,
-        *,
-        bias: Optional[torch.Tensor] = None,
-        pre: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Backward entry used by the byte-equality tests against the spec.
-
-        When ``pre`` is supplied it is used verbatim as the gate's pre-activation
-        (the tests' way of isolating the transcendental out of the comparison);
-        otherwise the backward is driven through autograd like any other call.
-        """
-
-        if pre is not None:
-            x2d = x.reshape(-1, x.size(-1)).contiguous()
-            w = weight.contiguous()
-            grad_2d = grad_output.reshape(-1, weight.size(0)).to(torch.bfloat16).contiguous()
-            gate = _launch_gate(grad_2d, pre.contiguous())
-            grad_x = _launch_dx(gate, w).reshape(*x.shape[:-1], weight.size(1))
-            grad_w = _launch_dw(gate, x2d)
-            return grad_x, grad_w
-        x = x.detach().requires_grad_(True)
-        weight = weight.detach().requires_grad_(True)
-        self.forward(x, weight, bias=bias).backward(grad_output)
-        return x.grad, weight.grad

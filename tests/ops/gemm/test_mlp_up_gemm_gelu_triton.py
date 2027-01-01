@@ -1,50 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Invariance + accuracy tests for the Triton mlp_up_gemm_gelu backend (WS1).
-
-Covers the row contract ``mlp-up-gemm-gelu-mma`` as implemented by
-``rl_engine.backends.shared.triton.gemm.mlp_up_gemm_gelu``:
-
-* API and fail-closed behaviour (fp32 input, non-CUDA input, K mismatch, bias
-  length mismatch, fp32 bias),
-* determinism across repeated runs,
-* row invariance -- a logical row's bytes must not depend on ``M``, on the batch
-  position or on the launch geometry -- and tiling invariance, both bitwise,
-* the fp32 ``pre``: byte-equal to the Hopper CUDA backend's on the same operands
-  (both implement the same mma order) and inside a tight fp32-ulp bound of the
-  fp32 CPU reference's tree (the two associate the K reduction differently),
-* the GELU value against the reference under the declared tolerances, with the
-  deviation shown to be confined to the tanh,
-* backward: the gate against ``mlp_up_gemm_gelu_reference_gate``, then ``dx`` /
-  ``dW`` / ``db`` against the reference tree computed with the *device's own*
-  gate (so the transcendental is out of the contraction comparison), and ``db``
-  against the ascending-row fp32 fold,
-* and byte equality with the Hopper CUDA kernel, because both implement the
-  same pinned schedule (ascending k-chunks chained into one FP32 accumulator per
-  output element, no split-K, bias once in FP32, one bf16 cast at the store, the
-  same ``tanhf``-based GELU and gate) -- which is the
-  ``mlp-up-gemm-gelu-mma`` contract, *not* the row's other (portable fp32 tree)
-  contract, so that class pins ``RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=hopper`` and
-  skips without the SM90 build.
-
-The fp32 CPU tree walks K python-level steps, each one a small vectorized fp64
-``[M, N]`` op -- O(M * K * N) element-ops, measured at ~1 s per row at
-K = 3072/N = 12288 (a 256-row call is minutes). Every reference call here is
-therefore bounded to ``TREE_REFERENCE_ROWS`` rows: the ``pre`` anchor, the
-accuracy gate and the backward comparison run against one cached bounded slice,
-and the 6889/6032-token tiers use the portable tree path as their oracle
-(``test_backward_at_the_reference_shapes``), which is byte-equal to that
-reference at the anchor and depends only on K. The reference runs under
-``_reference_threads`` (its K small elementwise fp64 ops would otherwise pay a
-pool barrier each with torch's default 128-thread intra-op pool); the thread
-count cannot change a byte of the result.
-"""
-
+"""WS1 Triton tests for mlp_up_gemm_gelu: invariance, accuracy, backward, Hopper parity."""
 from __future__ import annotations
-
-import os
-from contextlib import contextmanager
 
 import pytest
 import torch
@@ -57,6 +15,41 @@ from rl_engine.reference.gemm.mlp_up_gemm_gelu import (
     mlp_up_gemm_gelu_reference_forward,
     mlp_up_gemm_gelu_reference_gate,
     mlp_up_gemm_gelu_reference_pre,
+)
+from tests.helpers.mlp_up_gemm_gelu import (
+    ANCHOR_TOKENS,
+    BACKWARD_GATE_SHAPE,
+    BIT_EXACT_MAX_K,
+    DECLARED_MIN_IDENTICAL_FRACTION,
+    FP32_MAX_ULPS,
+    GATE_MAX_ULPS,
+    GATE_MIN_IDENTICAL_FRACTION,
+    GATE_SHAPE,
+    GELU_MAX_ULPS,
+    IMG_MLP_UP_SHAPE,
+    MODEL_K,
+    MODEL_N,
+    REF_TOKENS,
+    SHORT_K,
+    SMALL,
+    TREE_REFERENCE_ROWS,
+    _assert_identical_tolerance,
+    _assert_same_bytes,
+    _byte_mismatches,
+    _deviation,
+    _gate_deviation,
+    _grad_of,
+    _grads,
+    _inputs,
+    _pre_deviation,
+    _reference_forward,
+    _reference_pre,
+    _reference_rows,
+    _reference_threads,
+    _run_reference,
+    _saturating_inputs,
+    _ulp_of_max_magnitude,
+    pinned_backend as _pinned,
 )
 
 try:
@@ -112,211 +105,6 @@ pytestmark = pytest.mark.skipif(
 BYTE_EXACT = pytest.mark.skipif(_HOPPER_BACKEND is None, reason=_HOPPER_REASON)
 
 
-@contextmanager
-def _pinned(name):
-    """Run the block with ``RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND`` pinned."""
-
-    switch = "RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND"
-    previous = os.environ.get(switch)
-    os.environ[switch] = name
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop(switch, None)
-        else:
-            os.environ[switch] = previous
-
-
-# --- declared contract bounds (see the row's docs page) ----------------------
-BF16_ULP = 2.0**-8
-BIT_EXACT_MAX_K = 128
-DECLARED_MIN_IDENTICAL_FRACTION = 0.99
-DECLARED_MAX_ULPS = 8.0
-GATE_MIN_IDENTICAL_FRACTION = 0.99
-GATE_MAX_ULPS = 2.0
-GELU_MAX_ULPS = 2.0
-
-# The mma order (ascending k16 chunks chained into one fp32 accumulator) and the
-# reference's 32-wide-leaf mid-split tree associate the same sum differently, so
-# the Triton ``pre`` is *not* byte-equal to the reference tree's: measured on the
-# H100 at K = 3072, only ~0.5% of elements are bit-identical and the worst element
-# is ~40 fp32 ulps from the reference (ulps of the reference's largest magnitude,
-# the scale `_deviation` uses) -- the expected size of an accumulation-order
-# difference, which grows like sqrt(K) rounding steps and is still two orders of
-# magnitude tighter than the bf16 store tolerance. ``sm90 pre == triton pre`` *is*
-# byte-equal, which :class:`TestCudaByteEquality` asserts.
-FP32_MAX_ULPS = 64.0
-
-# --- the model's own geometry (issue #386) -----------------------------------
-# MMDiT MLP 3072 -> 12288 -> 3072 with bias, so both stream up projections are
-# [*, 3072] -> [*, 12288] (the down row is the mirrored [*, 12288] -> [*, 3072]);
-# the reference shapes 1024^2 / 1328^2 / 1664x928 pack 16x16 pixels per token,
-# i.e. 4096 / 6889 / 6032 image tokens, and the sigma schedule anchors 256
-# tokens. Every shape keeps the model's K and N; the token count is a reference
-# tier, the anchor, or one of the two synthetic cases the RFC allows (a reduction
-# below the mma chain, and odd tails).
-MODEL_K = 3072
-MODEL_N = 12288
-REF_TOKENS = (4096, 6889, 6032)  # 1024^2, 1328^2, 1664x928 image tokens
-ANCHOR_TOKENS = 256  # the sigma schedule's low-token anchor
-
-IMG_MLP_UP_SHAPE = (REF_TOKENS[0], MODEL_K, MODEL_N)  # img_mlp.net.0 / net.1
-SMALL = (64, MODEL_K, MODEL_N)  # short token count, the model's K and N
-SHORT_K = (64, 96, MODEL_N)  # below the mma chain length: bit-exactness must hold
-GATE_SHAPE = (ANCHOR_TOKENS, MODEL_K, MODEL_N)  # what the fp32 CPU gate affords
-BACKWARD_GATE_SHAPE = (32, MODEL_K, MODEL_N)
-
-# The fp32 CPU tree walks K python-level steps of [M, N] fp64 -- O(M * K * N)
-# element-ops, measured at ~1 s per row at K = 3072/N = 12288 -- so it never runs
-# on a whole tier: every call is bounded to TREE_REFERENCE_ROWS rows, and the
-# 6889/6032-token tiers use the portable tree path as their oracle instead
-# (``test_backward_at_the_reference_shapes``). One cache entry per (kind, K, N,
-# rows) keeps the anchor, the accuracy gate and the backward check from paying for
-# the same tree twice, and `_inputs` draws its bounded slice from seeded
-# generators so every shape at a given K/N shares it.
-TREE_REFERENCE_ROWS = 16
-_REFERENCE_CACHE: dict = {}
-
-
-def _inputs(shape, dtype=torch.bfloat16, seed=0):
-    """Model-like operands whose bounded *slice* does not depend on the tokens.
-
-    ``x``, ``weight`` and ``bias`` are drawn from three generators seeded the same
-    way, so ``x[:rows]``, ``weight`` and ``bias`` are a function of
-    ``(seed, k_dim, n_dim)`` alone: shapes that differ only in their token count
-    have identical operands in any bounded slice, which is what lets one cached
-    fp32-reference computation serve every shape at a given K/N.
-
-    Model-like scales: standard-normal activations and fan-in-normalized weights
-    keep the reference pre-activation O(1), so the tolerance below is expressed in
-    ulps of the reference magnitude.
-    """
-
-    rows, k_dim, n_dim = shape
-    x = torch.randn(rows, k_dim, generator=torch.Generator().manual_seed(seed))
-    weight = torch.randn(n_dim, k_dim, generator=torch.Generator().manual_seed(seed + 1))
-    bias = torch.randn(n_dim, generator=torch.Generator().manual_seed(seed + 2))
-    return (
-        x.to(dtype).cuda(),
-        (weight / (k_dim**0.5)).to(dtype).cuda(),
-        (bias / (k_dim**0.5)).to(dtype).cuda(),
-    )
-
-
-def _saturating_inputs(shape, seed=0):
-    """Operands whose pre-activation is large enough to saturate the GELU tanh.
-
-    ``tanh(S t)`` is exactly ``+-1.0f`` in fp32 only for ``|S t| >= ~9``, which
-    the model-like scales above never reach (the fan-in-normalized weights make
-    the pre-activation O(1)). Scaling the weight rows by 16 makes ``pre`` O(16),
-    so roughly half of the elements sit in the saturated region -- which is where
-    the GELU value and the gate are polynomial-exact and must match the reference
-    bit for bit.
-    """
-
-    rows, k_dim, n_dim = shape
-    gen = torch.Generator().manual_seed(seed)
-    x = torch.randn(rows, k_dim, generator=gen)
-    weight = torch.randn(n_dim, k_dim, generator=gen) / (k_dim**0.5) * 16.0
-    bias = torch.randn(n_dim, generator=gen) / (k_dim**0.5) * 16.0
-    return (
-        x.to(torch.bfloat16).cuda(),
-        weight.to(torch.bfloat16).cuda(),
-        bias.to(torch.bfloat16).cuda(),
-    )
-
-
-# The fp32 CPU reference walks K python-level steps, each one a *small* vectorized
-# fp64 [M, N] op, and torch's default intra-op pool (128 threads on this host)
-# turns every one of those steps into a full barrier: measured, one bounded call
-# costs ~20-30 s there against ~6 s pinned. Every op in the reference is
-# elementwise (fp64 mul/add/tanh), so the thread count cannot move a rounding
-# decision -- this only removes pool overhead from the oracle.
-@contextmanager
-def _reference_threads():
-    """Run the block with the intra-op pool pinned for the fp32 CPU tree."""
-
-    previous = torch.get_num_threads()
-    torch.set_num_threads(1)
-    try:
-        yield
-    finally:
-        torch.set_num_threads(previous)
-
-
-def _run_reference(fn, *args, **kwargs):
-    """One fp32 CPU reference call under the reference thread pin."""
-
-    with _reference_threads():
-        return fn(*args, **kwargs)
-
-
-def _reference_forward(x, weight, bias):
-    """The fp32 reference GELU value (no output cast)."""
-
-    return _run_reference(
-        mlp_up_gemm_gelu_reference_forward,
-        x.float().cpu(),
-        weight.float().cpu(),
-        bias.float().cpu(),
-    )
-
-
-def _reference_pre(x, weight, bias):
-    """The fp32 reference pre-activation (the tree plus bias once)."""
-
-    return _run_reference(
-        mlp_up_gemm_gelu_reference_pre,
-        x.float().cpu(),
-        weight.float().cpu(),
-        bias.float().cpu(),
-    )
-
-
-def _reference_rows(shape, kind, rows):
-    """Cached fp32 CPU reference for ``shape`` (``pre`` or ``forward``).
-
-    The cache key is ``(kind, K, N, rows)`` and *not* the token count: ``_inputs``
-    draws its operands from seeded generators, so ``x[:rows]``/``weight``/``bias``
-    are identical for every shape that shares K and N, and one bounded computation
-    then serves every shape here. ``rows`` is clamped to the shape, and ``forward``
-    is derived from the cached ``pre`` (``mlp_up_gemm_gelu_reference_forward`` is
-    exactly ``gelu_tanh_fp32`` of ``mlp_up_gemm_gelu_reference_pre``), so no shape
-    pays for the K-step tree twice.
-    """
-
-    k_dim, n_dim = shape[1], shape[2]
-    rows = min(rows, shape[0])
-    key = (kind, k_dim, n_dim, rows)
-    pre_key = ("pre", k_dim, n_dim, rows)
-    if key not in _REFERENCE_CACHE:
-        if pre_key not in _REFERENCE_CACHE:
-            x, weight, bias = _inputs(shape)
-            _REFERENCE_CACHE[pre_key] = (
-                _run_reference(
-                    mlp_up_gemm_gelu_reference_pre,
-                    x[:rows].float().cpu(),
-                    weight.float().cpu(),
-                    bias.float().cpu(),
-                ),
-            )
-        (pre,) = _REFERENCE_CACHE[pre_key]
-        if kind == "forward":
-            with _reference_threads():
-                pre = gelu_tanh_fp32(pre)
-        _REFERENCE_CACHE[key] = (pre,)
-    return _REFERENCE_CACHE[key]
-
-
-def _grad_of(shape, rows=None, seed=11):
-    rows = shape[0] if rows is None else rows
-    gen = torch.Generator().manual_seed(seed)
-    return (
-        (torch.randn(rows, shape[2], generator=gen) / (shape[2] ** 0.5)).to(torch.bfloat16).cuda()
-    )
-
-
 def _pre_of(x, weight, bias=None):
     """The Triton kernel's fp32 ``pre`` (same launch the forward uses)."""
 
@@ -327,94 +115,6 @@ def _gate_of(grad, pre):
     """The Triton gate: ``bf16(f32(grad) * gelu_tanh_grad_fp32(pre))``."""
 
     return _launch_gate(grad.contiguous(), pre.contiguous())
-
-
-def _deviation(got, ref):
-    """Declared tolerance metric: the output is compared against the
-    correctly-rounded *bf16* reference (comparing a bf16 store against the raw
-    fp32 value would count zero matches for any kernel), with the ulp scale
-    taken from the fp32 reference magnitude."""
-
-    ref_bf16 = ref.to(torch.bfloat16)
-    got_f, ref_f = got.detach().float().cpu(), ref_bf16.float().cpu()
-    identical = float((got_f == ref_f).float().mean())
-    ulp = BF16_ULP * ref.float().abs().max().clamp_min(1e-12)
-    worst = float((got_f - ref_f).abs().max() / ulp)
-    return identical, worst
-
-
-def _gate_deviation(got, ref):
-    """Identity/ulp of the gate against the correctly-rounded reference gate."""
-
-    got_f, ref_f = got.detach().float().cpu(), ref.to(torch.bfloat16).float().cpu()
-    identical = float((got_f == ref_f).float().mean())
-    ulp = BF16_ULP * ref_f.abs().max().clamp_min(1e-12)
-    worst = float((got_f - ref_f).abs().max() / ulp)
-    return identical, worst
-
-
-def _fp32_ulp_of_max_magnitude(t: torch.Tensor) -> float:
-    """One fp32 ulp of the tensor's largest magnitude."""
-
-    import math
-
-    return 2.0 ** (math.floor(math.log2(float(t.float().abs().max().clamp_min(1e-30)))) - 23)
-
-
-def _pre_deviation(got: torch.Tensor, ref: torch.Tensor):
-    """Identity and worst fp32-ulp deviation of two fp32 pre-activations.
-
-    The mma order is a different association of the same sum than the reference's
-    tree, so the identity fraction is *reported* rather than asserted to be 1; the
-    worst element must stay inside the fp32 bound. Both operands are compared on
-    the host (the reference is a CPU tensor, the device side is not).
-    """
-
-    got_c, ref_c = got.detach().float().cpu(), ref.detach().float().cpu()
-    identical = float((got_c == ref_c).float().mean())
-    worst = float((got_c.double() - ref_c.double()).abs().max() / _fp32_ulp_of_max_magnitude(ref_c))
-    return identical, worst
-
-
-def _assert_identical_tolerance(got, ref, label):
-    identical, worst = _deviation(got, ref)
-    assert identical >= DECLARED_MIN_IDENTICAL_FRACTION, (
-        f"{label}: only {identical * 100:.4f}% of elements are bit-identical to the "
-        f"reference (declared >= {DECLARED_MIN_IDENTICAL_FRACTION * 100:.0f}%)"
-    )
-    assert worst <= DECLARED_MAX_ULPS, (
-        f"{label}: worst element is {worst:.4f} bf16-ulps from the reference "
-        f"(declared <= {DECLARED_MAX_ULPS})"
-    )
-    return identical, worst
-
-
-def _assert_same_bytes(actual, expected, label):
-    assert actual.shape == expected.shape, f"{label}: {actual.shape} vs {expected.shape}"
-    assert actual.dtype == expected.dtype, f"{label}: {actual.dtype} vs {expected.dtype}"
-    assert actual.is_contiguous() and expected.is_contiguous()
-    assert torch.equal(
-        actual.reshape(-1).view(torch.uint8), expected.reshape(-1).view(torch.uint8)
-    ), f"{label}: raw bytes differ"
-
-
-def _byte_mismatches(got, want):
-    """Number of differing raw bytes (dtype agnostic: fp32 pre or bf16 stores)."""
-
-    a = got.detach().cpu().contiguous().view(torch.uint8).reshape(-1)
-    b = want.detach().cpu().contiguous().view(torch.uint8).reshape(-1)
-    assert a.shape == b.shape, f"shape mismatch: {got.shape} vs {want.shape}"
-    return int((a != b).sum())
-
-
-def _grads(op, x, weight, bias, grad):
-    """Run backward through the op and return ``(dx, dW, db)``."""
-
-    x = x.detach().clone().requires_grad_(True)
-    weight = weight.detach().clone().requires_grad_(True)
-    bias = bias.detach().clone().requires_grad_(True)
-    op(x, weight, bias=bias).backward(grad)
-    return x.grad, weight.grad, bias.grad
 
 
 # ---------------------------------------------------------------------------
@@ -498,21 +198,7 @@ class TestApi:
         assert identical >= 0.99, f"no-bias path: identical={identical}"
 
     def test_pre_matches_the_reference_within_fp32_ulps(self):
-        """``pre`` is the anchor, compared under the mma contract's fp32 bound.
-
-        The mma schedule (ascending k16 chunks chained into one fp32 accumulator)
-        and the reference's 32-wide-leaf mid-split tree associate the same sum
-        differently, so their fp32 pre-activations are not byte-equal (measured at
-        K = 3072: ~0.5% of elements identical, worst element ~40 fp32 ulps from the
-        reference -- a sqrt(K)-step accumulation-order difference). Byte equality
-        of ``pre`` is the *tree* contract's claim, and between the two mma
-        implementations (Triton vs Hopper, :class:`TestCudaByteEquality`). The
-        identity fraction is reported next to the bound.
-
-        The fp32 CPU tree costs ~1 s per row at the model's K/N, so the comparison
-        is the cached ``TREE_REFERENCE_ROWS`` slice -- one cache entry, shared with
-        the accuracy gate and the backward check below.
-        """
+        """Triton ``pre`` within the mma fp32 bound of the cached reference tree."""
 
         shape = (ANCHOR_TOKENS, MODEL_K, MODEL_N)
         checked = TREE_REFERENCE_ROWS
@@ -763,24 +449,8 @@ class TestAccuracy:
 # ---------------------------------------------------------------------------
 # correctness against the exact result, not just the fp32 model
 # ---------------------------------------------------------------------------
-def _ulp_of_max_magnitude(t: torch.Tensor) -> float:
-    """One bf16 ulp of the tensor's largest magnitude (the contract's absolute scale)."""
-
-    import math
-
-    return 2.0 ** (math.floor(math.log2(float(t.float().abs().max()))) - 7)
-
-
 class TestExactTruth:
-    """The fp32 model cannot be the only oracle: it shares any structural mistake.
-
-    Byte-equality with the reference is self-consistency -- it cannot see a
-    transposed weight, a dropped leaf or a wrong cast if the model has it too,
-    and it says nothing about the accuracy of the fp32 accumulation order. These
-    tests pin the structural exactness of the anchor directly, then the GELU
-    value and the contractions against oracles computed independently of both
-    implementations.
-    """
+    """Independent oracles for the anchor, GELU value and contractions."""
 
     def test_integer_inputs_make_the_anchor_bit_exact(self):
         """Small integers make fp32 accumulation exact, so ``pre`` must be exact.
@@ -973,21 +643,7 @@ class TestBackward:
 
     @pytest.mark.parametrize("rows", [REF_TOKENS[1], REF_TOKENS[2]])
     def test_backward_at_the_reference_shapes(self, rows):
-        """Backward at 6889 and 6032 rows (the 1328^2 and 1664x928 tiers).
-
-        The fp32 CPU reference walks K python-level steps over ``[M, N]``, so it
-        cannot be run at these token counts. The tier oracle is the *other*
-        implementation of the same mma order: the Hopper CUDA kernel, pinned with
-        ``RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=hopper``. Both chain the reduction
-        through the same k-chunks into one fp32 accumulator and evaluate the same
-        epilogue, so ``dx``/``dW``/``db`` are byte-equal to it (the portable tree
-        path is a *different* order and a different gate, so it is not this
-        contract's oracle -- it is byte-equal to the fp32 CPU reference instead,
-        pinned on bounded slices in ``tests/ops/gemm/test_mlp_up_gemm_gelu.py``). ``db`` is
-        additionally checked bit-for-bit against the independent fp32 fold of the
-        gate (``left_fold_bias_gradient``), which is O(M*N) and so affordable at
-        any M.
-        """
+        """Large-token backward parity with Hopper + fp32 ``db`` fold."""
 
         if _HOPPER_BACKEND is None:
             pytest.skip(_HOPPER_REASON)
