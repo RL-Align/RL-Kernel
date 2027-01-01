@@ -151,7 +151,9 @@ def final_norm(x: torch.Tensor, vec: torch.Tensor, weight: torch.Tensor) -> torc
     _check_shape("vec", vec, (batch, width))
     _check_bf16("weight", weight, 2)
     _check_shape("weight", weight, (2 * width, width))
-    shift, scale = token_linear(F.silu(vec), weight).chunk(2, dim=-1)
+    activated = F.silu(vec)
+    # One call per half of the weight, the shape that Miles projects with.
+    shift, scale = (token_linear(activated, half) for half in weight.chunk(2))
     zeros = x.new_zeros(batch, 3, width)
     normed, _ = wan_adaln_modulate(x, zeros, zeros[:1])
     # -0.0 leaves the sign of a zero product as it is.

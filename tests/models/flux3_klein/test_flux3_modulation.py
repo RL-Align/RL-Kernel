@@ -272,18 +272,19 @@ def check_gate():
 
 
 def final_norm_parts(x, vec, weight):
-    """``final_norm`` with what its projection and its LayerNorm returned."""
-    seen = {}
+    """``final_norm`` with what its two projections and its LayerNorm returned."""
+    seen = {"token_linear": [], "wan_adaln_modulate": []}
     with pytest.MonkeyPatch.context() as patch:
-        for name in ("token_linear", "wan_adaln_modulate"):
+        for name in seen:
 
             def record(*args, name=name, function=getattr(modulation, name), **kwargs):
-                seen[name] = function(*args, **kwargs)
-                return seen[name]
+                seen[name].append(function(*args, **kwargs))
+                return seen[name][-1]
 
             patch.setattr(modulation, name, record)
         y = final_norm(x, vec, weight)
-    return y, seen["token_linear"], seen["wan_adaln_modulate"][0]
+    shift, scale = seen["token_linear"]
+    return y, torch.cat((shift, scale), -1), seen["wan_adaln_modulate"][0][0]
 
 
 def final_x_gradient(x, cotangent, shift, scale):
@@ -311,7 +312,7 @@ def check_final_at(seed, samples=1):
     expected = reference(ref_final, [x, vec, weight], cotangent)
     x64, vec64, weight64 = x.double(), vec.double(), weight.double()
 
-    # Against FP64 end to end, a correct run can miss the tier, so each operation is graded alone.
+    # Against FP64 end to end a correct run can miss the tier: the three parts get their own checks.
     y, projected, normed = final_norm_parts(x, vec, weight)
     projection, exact_norm = ref_projection(vec64, weight64), ref_layer_norm(x64)
     check_tier("projection", projected, projection, "reduction")
@@ -501,6 +502,7 @@ REJECTED = {
     "weight of the final norm": (stream_modulation, (VEC, FINAL_WEIGHT, 1), ValueError, "weight"),
     "no block": (stream_modulation, (VEC, BLOCK_WEIGHT, 0), ValueError, "blocks"),
     "half a block": (stream_modulation, (VEC, BLOCK_WEIGHT, 1.5), ValueError, "blocks"),
+    "blocks as a bool": (stream_modulation, (VEC, BLOCK_WEIGHT, True), ValueError, "blocks"),
     "norm x fp32": (modulated_norm, (ZERO.float(), ROWS), TypeError, "x"),
     "norm x 2-D": (modulated_norm, (ZERO[0], ROWS), ValueError, "x"),
     "norm rows fp32": (modulated_norm, (ZERO, ROWS.float()), TypeError, "rows"),
