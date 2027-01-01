@@ -100,6 +100,24 @@ def test_wide_rows(width):
     assert got[0, :64].tolist() == list(range(511, 447, -1))
 
 
+@pytest.mark.parametrize("kind", ["randn", "relu", "few_values", "constant", "same22", "quant"])
+@pytest.mark.parametrize("width", [131072, 300000])
+def test_long_rows_split_the_bucket(kind, width):
+    """An 11-bit bucket of a long row overflows the candidate list, so the kernel splits it on
+    11 more bits; a tie group overflows that one too and takes the global passes."""
+    if kind == "same22":  # one 22-bit bucket holds every key: only the 10 low bits differ
+        gen = torch.Generator(device="cuda").manual_seed(1)
+        low = torch.randint(0, 1 << 10, (3, width), generator=gen, device="cuda", dtype=torch.int32)
+        bits = torch.full((3, width), 1.5, device="cuda").view(torch.int32) + low
+        logits = bits.view(torch.float32)
+    elif kind == "quant":  # tie groups of moderate size
+        logits = (_logits("randn", 3, width, 2) * 40).round() / 40
+    else:
+        logits = _logits(kind, 3, width, width)
+    starts, ends = _ranges([(0, width), (1, width - 1), (5, width // 2 + 7)])
+    _check(logits, starts, ends, 2048)
+
+
 def test_tie_cutoff_spans_many_chunks():
     # The threshold tie group is far larger than one 512-thread chunk and only
     # part of it is kept, so the cutoff scan has to walk several chunks.
