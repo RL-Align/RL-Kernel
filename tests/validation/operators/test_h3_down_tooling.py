@@ -180,6 +180,12 @@ def test_runbook_refuses_to_overwrite_prior_evidence(tmp_path, monkeypatch, via_
     if via_symlink:
         configured_dir = tmp_path / "linked-evidence"
         configured_dir.symlink_to(result_dir, target_is_directory=True)
+    # The script looks for nvcc first; a CPU-only machine has none.
+    nvcc = tmp_path / "commands" / "nvcc"
+    nvcc.parent.mkdir()
+    nvcc.write_text("#!/bin/sh\n")
+    nvcc.chmod(0o755)
+    monkeypatch.setenv("PATH", str(nvcc.parent) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("H3_RESULT_DIR", str(configured_dir))
     result = subprocess.run(
         ["bash", str(ROOT / "ci/scripts/run_h3_down_h100.sh"), "smoke"],
