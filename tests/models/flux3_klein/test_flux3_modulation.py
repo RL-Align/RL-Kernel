@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from rl_engine.backends.cuda.gemm.token_linear import token_linear
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.models.flux3_klein.modulation import (
     final_norm,
@@ -87,15 +88,13 @@ def with_nan(x):
     return x
 
 
-def check_count(name, actual, expected, wrong, op="elementwise", operator=None):
-    """The tier is taken against ``operator`` where given, the count always against ``expected``."""
+def check_count(name, actual, expected, wrong, op="elementwise"):
     share = changed(actual, expected)
     print(f"{name}: {share:.4%} changed")
     assert share <= CHANGED, name
-    graded = expected if operator is None else operator.double()
-    error = ratio(actual, graded, op)
+    error = ratio(actual, expected, op)
     print(f"{name}: x {error:.3f} of the {op} tier")
-    assert error <= 1 < ratio(with_nan(actual), graded, op), name
+    assert error <= 1 < ratio(with_nan(actual), expected, op), name
     assert changed(actual, with_nan(expected)) > CHANGED, name
     for label, value in {"a NaN": with_nan(actual), **wrong}.items():
         share = changed(value.to(BF16), expected)
@@ -164,15 +163,6 @@ def ref_gate(x, attention, ffn, rows, index=None):
 def ref_final(x, vec, weight):
     shift, scale = (rounded(ref_projection(vec, w))[:, None] for w in weight.chunk(2))
     return rounded(rounded(ref_layer_norm(x)) * rounded(1 + scale)) + shift
-
-
-def miles_final(x, vec, weight):
-    """``Flux3ImageLastLayer.forward`` of Miles without its output layer, in BF16 as there."""
-    activated = F.silu(vec)
-    shift_w, scale_w = weight.chunk(2)
-    normed = F.layer_norm(x, (H,), eps=1e-6)
-    x = normed * (F.linear(activated, scale_w) + 1)[:, None]
-    return x + F.linear(activated, shift_w)[:, None]
 
 
 # Rounding points and gradients
@@ -267,10 +257,11 @@ def check_gate():
         assert not got[:, : 2 * H].any()
 
 
-def check_final():
-    x, vec, weight = draw(21, 1, IMAGE, H), draw(22, 1, H), projection_weight(23, 2)
+def check_final_at(seed):
+    x, vec = draw(seed, 1, IMAGE, H), draw(seed + 1, 1, H)
+    weight = projection_weight(seed + 2, 2)
     x[0, 0] *= 2.0**-10  # variance near epsilon
-    cotangent = draw(24, *x.shape)
+    cotangent = draw(seed + 3, *x.shape)
     cotangent[0, 0] *= 2.0**-10  # its x gradient would set the scale of all others
     actual = run(final_norm, [x, vec, weight], cotangent)
     expected = reference(ref_final, [x, vec, weight], cotangent)
@@ -284,17 +275,26 @@ def check_final():
         "LayerNorm not rounded": rounded(ref_layer_norm(x64) * factor) + shift,
         "the rounding of a block": ref_layer_norm(x64) * (1 + scale) + shift,
         "shift and scale swapped": swapped,
-        "the vector of the text": ref_final(x64, draw(25, 1, H).double(), weight64),
+        "the vector of the text": ref_final(x64, draw(seed + 4, 1, H).double(), weight64),
     }
-    # Against FP64, the four roundings take a few correct values of some inputs past the tier.
-    operator = miles_final(x, vec, weight)
-    check_count("final_norm", actual[0], expected[0], wrong, operator=operator)
+    check_count("final_norm", actual[0], expected[0], wrong)
     y, ref = actual[0][0, 0], expected[0][0, 0]
     assert ratio(y, ref) <= 1
     other_eps = rounded(rounded(ref_layer_norm(x64[0, 0], 1e-5)) * factor[0, 0]) + shift[0, 0]
     assert ratio(other_eps.to(BF16), ref) > 1
     for name, got, want in zip(("x", "vec", "weight"), actual[1:], expected[1:]):
         grade(name, got, want)
+    return normed, token_linear(F.silu(vec), weight), expected[0]
+
+
+def check_final():
+    check_final_at(21)
+    for seed in (2021, 4021, 13021):
+        normed, rows, ref = check_final_at(seed)
+        shift, scale = rows.double()[:, None].chunk(2, -1)
+        # Right in its own tier, token_linear takes the output past the elementwise one here.
+        by_token_linear = rounded(normed * rounded(1 + scale)) + shift
+        assert ratio(by_token_linear.to(BF16), ref) > 1, seed
 
 
 CASES = {

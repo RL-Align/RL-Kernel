@@ -142,8 +142,8 @@ def gated_update(
 def final_norm(x: torch.Tensor, vec: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``LayerNorm(x) * (1 + scale) + shift`` with shift and scale from ``weight [2H, H]``.
 
-    ``x`` is ``[B, S, H]`` and ``vec [B, H]``. LayerNorm, ``1 + scale``, the product and the sum
-    each round to BF16.
+    ``x`` is ``[B, S, H]`` and ``vec [B, H]``. The projection, LayerNorm, ``1 + scale``, the product
+    and the sum each round to BF16.
     """
     _check_bf16("x", x, 3)
     batch, _, width = x.shape
@@ -151,7 +151,9 @@ def final_norm(x: torch.Tensor, vec: torch.Tensor, weight: torch.Tensor) -> torc
     _check_shape("vec", vec, (batch, width))
     _check_bf16("weight", weight, 2)
     _check_shape("weight", weight, (2 * width, width))
-    shift, scale = token_linear(F.silu(vec), weight).chunk(2, dim=-1)
+    # FP64: an FP32 sum rounds a few columns the other way, and the norm amplifies that step.
+    projected = F.linear(F.silu(vec).double(), weight.double()).to(x.dtype)
+    shift, scale = projected.chunk(2, dim=-1)
     zeros = x.new_zeros(batch, 3, width)
     normed, _ = wan_adaln_modulate(x, zeros, zeros[:1])
     # -0.0 leaves the sign of a zero product as it is.
