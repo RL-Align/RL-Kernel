@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 RL-Kernel Contributors
 
+#include <limits>
 #include <torch/extension.h>
 #include <cuda_bf16.h>
 
@@ -258,6 +259,12 @@ void deterministic_collective_rocm_ipc_all_gather_input(
 bool det_gemm_sm90_compiled();
 torch::Tensor det_gemm_fwd(torch::Tensor a, torch::Tensor b);
 torch::Tensor det_gemm_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt);
+#if !defined(USE_ROCM)
+torch::Tensor det_gemm_grouped_rhs_transposed(torch::Tensor a, torch::Tensor bt,
+                                              torch::Tensor row_group);
+int64_t det_gemm_group_row_tile();
+torch::Tensor det_gemm_naive_rhs_transposed(torch::Tensor a, torch::Tensor bt);
+#endif
 torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_db(torch::Tensor a, torch::Tensor dc);
 torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc);
@@ -342,6 +349,32 @@ int64_t rmsnorm_backward_dw_chunks_cuda(int64_t rows);
 void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor rows,
   torch::Tensor output);
+
+void reduce_rows_fp32_tile_tree_cuda(
+  torch::Tensor rows,
+  torch::Tensor partials,
+  torch::Tensor output,
+  int64_t tile_rows);
+
+void rmsnorm_gated_forward_cuda(
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor y,
+  torch::Tensor rstd,
+  double eps,
+  double weight_offset,
+  int64_t activation);
+
+void rmsnorm_gated_backward_dx_cuda(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor rstd,
+  torch::Tensor dx,
+  double weight_offset,
+  int64_t activation);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -408,6 +441,78 @@ torch::Tensor rmsnorm_backward_dx(
   return dx;
 }
 
+#if !defined(USE_ROCM)
+// The gated kernels read every operand through x's dtype and index rows as int row * H.
+static void rmsnorm_gated_check(
+  const torch::Tensor& x,
+  const torch::Tensor& weight,
+  const torch::Tensor& gate,
+  int64_t activation)
+{
+  rmsnorm_check_input(x, "x");
+  rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_input(gate, "gate");
+  rmsnorm_check_same_device(weight, "weight", x);
+  rmsnorm_check_same_device(gate, "gate", x);
+  TORCH_CHECK(x.dim() == 2 && x.size(1) > 0, "x must be 2D [T, H] with H > 0");
+  TORCH_CHECK(x.numel() <= std::numeric_limits<int>::max(),
+              "x must have at most INT_MAX elements (32-bit row offsets)");
+  TORCH_CHECK(weight.dim() == 1 && weight.size(0) == x.size(1), "weight must be [H]");
+  TORCH_CHECK(gate.sizes() == x.sizes(), "gate must have the same shape as x");
+  TORCH_CHECK(gate.scalar_type() == x.scalar_type(), "gate must have the same dtype as x");
+  // 0 = silu/swish, 1 = sigmoid; anything else fails closed.
+  TORCH_CHECK(activation == 0 || activation == 1,
+              "activation must be 0 (silu) or 1 (sigmoid), got ", activation);
+}
+
+std::vector<torch::Tensor> rmsnorm_gated_forward(
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  double eps,
+  double weight_offset,
+  int64_t activation)
+{
+  rmsnorm_gated_check(x, weight, gate, activation);
+
+  auto T = x.size(0);
+  auto y = torch::empty_like(x);
+  auto rstd = torch::empty({T}, x.options().dtype(torch::kFloat32));
+
+  rmsnorm_gated_forward_cuda(x, weight, gate, y, rstd, eps, weight_offset, activation);
+
+  return {y, rstd};
+}
+
+torch::Tensor rmsnorm_gated_backward_dx(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor rstd,
+  double weight_offset,
+  int64_t activation)
+{
+  rmsnorm_gated_check(x, weight, gate, activation);
+  rmsnorm_check_input(dy, "dy");
+  rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_same_device(dy, "dy", x);
+  rmsnorm_check_same_device(rstd, "rstd", x);
+
+  TORCH_CHECK(dy.scalar_type() == x.scalar_type(), "dy must have the same dtype as x");
+  TORCH_CHECK(rstd.scalar_type() == torch::kFloat32, "rstd must be float32");
+  TORCH_CHECK(dy.sizes() == x.sizes(), "dy must have the same shape as x");
+  TORCH_CHECK(rstd.dim() == 1 && rstd.size(0) == x.size(0), "rstd must be [T]");
+
+  auto dx = torch::empty_like(x);
+
+  rmsnorm_gated_backward_dx_cuda(
+    dy, x, weight, gate, rstd, dx, weight_offset, activation);
+
+  return dx;
+}
+#endif
+
 torch::Tensor rmsnorm_backward_dw(
   torch::Tensor dy,
   torch::Tensor x,
@@ -453,6 +558,23 @@ torch::Tensor reduce_rows_fp32_left_fold(torch::Tensor rows)
   auto output = torch::empty({rows.size(1)}, rows.options());
   if (rows.size(1) != 0) {
     reduce_rows_fp32_left_fold_cuda(rows, output);
+  }
+  return output;
+}
+
+torch::Tensor reduce_rows_fp32_tile_tree(torch::Tensor rows, int64_t tile_rows)
+{
+  rmsnorm_check_input(rows, "rows");
+  TORCH_CHECK(rows.dim() == 2, "rows must be 2D [R, C]");
+  TORCH_CHECK(rows.scalar_type() == torch::kFloat32, "rows must be float32");
+  TORCH_CHECK(tile_rows > 0, "tile_rows must be positive");
+
+  // Ceiling division without rows + tile_rows - 1, which overflows for a huge tile_rows.
+  int64_t tiles = rows.size(0) / tile_rows + (rows.size(0) % tile_rows != 0);
+  auto output = torch::empty({rows.size(1)}, rows.options());
+  if (rows.size(1) != 0) {
+    auto partials = torch::empty({tiles, rows.size(1)}, rows.options());
+    reduce_rows_fp32_tile_tree_cuda(rows, partials, output, tile_rows);
   }
   return output;
 }
@@ -683,6 +805,13 @@ void dsv4_router_topk(torch::Tensor logits, std::optional<torch::Tensor> bias,
 void dsv4_router_backward_dx(torch::Tensor logits, torch::Tensor ids, torch::Tensor d_weights,
                              torch::Tensor gate_weight, double routed_scaling_factor,
                              torch::Tensor dx);
+// Kimi-K3.1 router (same file; RFC #924 item 20)
+torch::Tensor k31_gate_gemm(torch::Tensor hidden, torch::Tensor weight, int64_t config);
+void k31_router_topk(torch::Tensor logits, torch::Tensor bias, double routed_scaling_factor,
+                     torch::Tensor weights, torch::Tensor ids);
+void k31_router_backward_dx(torch::Tensor logits, torch::Tensor ids, torch::Tensor d_weights,
+                            torch::Tensor gate_weight, double routed_scaling_factor,
+                            torch::Tensor dx);
 // P5-1 MXFP8 activation quantization (csrc/cuda/moe/mxfp8_act_quant.cu)
 std::vector<torch::Tensor> mxfp8_act_quant_forward_cuda(torch::Tensor x, bool check_finite);
 torch::Tensor mxfp8_act_quant_ste_backward_cuda(torch::Tensor dy);
@@ -785,6 +914,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("routed_scaling_factor"), py::arg("weights"), py::arg("ids"));
     m.def("dsv4_router_backward_dx", &dsv4_router_backward_dx,
           "DSv4 router backward: dL/dweights -> dX through the frozen gate (six-row gather)");
+    m.def("k31_router_topk", &k31_router_topk,
+          "Kimi-K3.1 router (k31-router-sigmoid-top16-v1): sigmoid, top-16 of 896 with the "
+          "selection bias, renormalised weights",
+          py::arg("logits"), py::arg("bias"), py::arg("routed_scaling_factor"), py::arg("weights"),
+          py::arg("ids"));
+    m.def("k31_gate_gemm", &k31_gate_gemm,
+          "Kimi-K3.1 gate GEMM (k31-gate-gemm-fp32-v1): tile- and batch-invariant FP32 logits",
+          py::arg("hidden"), py::arg("weight"), py::arg("config") = -1);
+    m.def("k31_router_backward_dx", &k31_router_backward_dx,
+          "Kimi-K3.1 router backward: dL/dweights -> dX through the frozen gate (16-row gather)");
     m.def("mxfp8_act_quant_forward", &mxfp8_act_quant_forward_cuda,
           "MXFP8 (E4M3 + block-32 E8M0) activation quantization; "
           "returns {codes, scales, nonfinite_flag}",
@@ -1045,6 +1184,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "det_gemm_fwd_rhs_transposed",
         &det_gemm_fwd_rhs_transposed,
         "Batch-invariant deterministic GEMM with physical Bt[N,K] (C=A@Bt^T)");
+#if !defined(USE_ROCM)
+    m.def(
+        "det_gemm_grouped_rhs_transposed",
+        &det_gemm_grouped_rhs_transposed,
+        "Grouped batch-invariant deterministic GEMM: row r uses Bt[row_group[r]] (BF16)");
+    m.def("det_gemm_group_row_tile", &det_gemm_group_row_tile,
+          "Rows per group tile the grouped GEMM needs on the current device (1: no padding)");
+    m.def("det_gemm_naive_rhs_transposed", &det_gemm_naive_rhs_transposed,
+          "Scalar reference of det_gemm_fwd_rhs_transposed (tests)");
+#endif
     m.def("det_gemm_da", &det_gemm_da, "Batch-invariant deterministic GEMM backward dA (dC@B^T)");
     m.def("det_gemm_db", &det_gemm_db, "Batch-invariant deterministic GEMM backward dB (A^T@dC)");
     m.def(
@@ -1060,6 +1209,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "reduce_rows_fp32_left_fold",
         &reduce_rows_fp32_left_fold,
         "Ascending-row FP32 left-fold reduction CUDA");
+    m.def(
+        "reduce_rows_fp32_tile_tree",
+        &reduce_rows_fp32_tile_tree,
+        "Fixed-shape FP32 row reduction CUDA: ascending fold per tile_rows tile, pairwise tree over tiles",
+        py::arg("rows"),
+        py::arg("tile_rows"));
+    m.def("rmsnorm_gated_forward", &rmsnorm_gated_forward,
+          "Batch-invariant gated RMSNorm forward CUDA",
+          py::arg("x"), py::arg("weight"), py::arg("gate"), py::arg("eps"),
+          py::arg("weight_offset") = 0.0, py::arg("activation") = 0);
+    m.def("rmsnorm_gated_backward_dx", &rmsnorm_gated_backward_dx,
+          "Batch-invariant gated RMSNorm backward dx CUDA",
+          py::arg("dy"), py::arg("x"), py::arg("weight"), py::arg("gate"),
+          py::arg("rstd"), py::arg("weight_offset") = 0.0,
+          py::arg("activation") = 0);
 #endif
 
     // registry SiLU / SwiGLU (elementwise activation)

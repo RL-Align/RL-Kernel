@@ -307,6 +307,13 @@ def det_gemm_fwd_rhs_transposed(
     a: torch.Tensor,
     bt: torch.Tensor,
 ) -> torch.Tensor: ...
+def det_gemm_grouped_rhs_transposed(
+    a: torch.Tensor,
+    bt: torch.Tensor,
+    row_group: torch.Tensor,
+) -> torch.Tensor: ...
+def det_gemm_group_row_tile() -> int: ...
+def det_gemm_naive_rhs_transposed(a: torch.Tensor, bt: torch.Tensor) -> torch.Tensor: ...
 def fused_shared_expert_fc1_swiglu(x: torch.Tensor, w_fc1: torch.Tensor) -> torch.Tensor: ...
 def sm90_moe_prepare_weight_ref(w_scales: torch.Tensor) -> list[torch.Tensor]: ...
 def sm90_moe_fc1_forward(
@@ -391,12 +398,30 @@ def rmsnorm_backward_dx(
     weight: torch.Tensor,
     rstd: torch.Tensor,
 ) -> torch.Tensor: ...
+def rmsnorm_gated_forward(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor,
+    eps: float,
+    weight_offset: float = ...,
+    activation: int = ...,
+) -> list[torch.Tensor]: ...
+def rmsnorm_gated_backward_dx(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor,
+    rstd: torch.Tensor,
+    weight_offset: float = ...,
+    activation: int = ...,
+) -> torch.Tensor: ...
 def rmsnorm_backward_dw(
     dy: torch.Tensor,
     x: torch.Tensor,
     rstd: torch.Tensor,
     mask: torch.Tensor,
 ) -> torch.Tensor: ...
+def reduce_rows_fp32_tile_tree(rows: torch.Tensor, tile_rows: int) -> torch.Tensor: ...
 def deterministic_collective_rocm_ipc_allocate(size_bytes: int) -> torch.Tensor: ...
 def deterministic_collective_rocm_ipc_meta(tensor: torch.Tensor) -> tuple[list[int], int]: ...
 def deterministic_collective_rocm_ipc_create(
@@ -703,6 +728,22 @@ def dsv4_router_topk(
     ids: torch.Tensor,
 ) -> None: ...
 def dsv4_router_backward_dx(
+    logits: torch.Tensor,
+    ids: torch.Tensor,
+    d_weights: torch.Tensor,
+    gate_weight: torch.Tensor,
+    routed_scaling_factor: float,
+    dx: torch.Tensor,
+) -> None: ...
+def k31_gate_gemm(hidden: torch.Tensor, weight: torch.Tensor, config: int = -1) -> torch.Tensor: ...
+def k31_router_topk(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    routed_scaling_factor: float,
+    weights: torch.Tensor,
+    ids: torch.Tensor,
+) -> None: ...
+def k31_router_backward_dx(
     logits: torch.Tensor,
     ids: torch.Tensor,
     d_weights: torch.Tensor,
