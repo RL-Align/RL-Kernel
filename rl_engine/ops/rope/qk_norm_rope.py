@@ -10,8 +10,6 @@ radixark/miles_diffusion 300da2ae78bf, by the Miles authors.
 
 from __future__ import annotations
 
-import math
-
 import torch
 
 from rl_engine.ops.rope.multi_axis_rope import multi_axis_rope
@@ -53,7 +51,8 @@ def qk_norm_rope_fp32(
 # torch.compile(f) drops a guard on f itself, so the guard sits on this helper.
 @torch.compiler.disable
 def _norm_rope(x, weight, cos, sin, eps, backend, out_dtype):
-    values = x.float()
+    # torch.mean sums in memory order, so one layout keeps the bytes the same for every input.
+    values = x.float(memory_format=torch.contiguous_format)
     rstd = torch.rsqrt(torch.mean(values**2, dim=-1, keepdim=True) + eps)
     return multi_axis_rope(values * rstd * weight.float(), cos, sin, backend=backend).to(out_dtype)
 
@@ -80,4 +79,7 @@ def _validate(x, weight, cos, sin, eps, backend):
     )
     require(x.device == weight.device == cos.device == sin.device, "inputs must be on one device")
     require(not cos.requires_grad and not sin.requires_grad, "cos and sin take no gradient")
-    require(0 < eps < math.inf, f"eps must be finite and positive, got {eps}")
+    number = isinstance(eps, (int, float)) and not isinstance(eps, bool)
+    require(number, f"eps must be a float, got {type(eps).__name__}", TypeError)
+    fp32 = torch.finfo(torch.float32)
+    require(fp32.tiny <= eps <= fp32.max, f"eps must be a positive normal float32, got {eps}")

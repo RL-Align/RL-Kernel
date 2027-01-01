@@ -32,14 +32,17 @@ arguments and returns the value before the rounding.
 
 | Argument | Shape | Dtype |
 | --- | --- | --- |
-| `x` | `[B, S, H, D]`, `H > 0`, `D` even | BF16 |
+| `x` | `[B, S, H, D]`, `H > 0`, `D` positive and even | BF16 |
 | `weight` | `[D]` | BF16 |
 | `cos`, `sin` | `[S, D/2]` or `[B, S, D/2]` | FP32, without gradient |
 | output | as `x` | BF16 (`_fp32`: FP32) |
 
-All tensors are on one device, and `eps` is finite and positive. Tensors and `eps` that break these
-rules raise an error that starts with `qk_norm_rope:`. Tensor values, also NaN and Inf, are not
-checked. Inputs need not be contiguous. Gradients flow to `x` and `weight`.
+All tensors are on one device, and `eps` is an `int` or `float` in the normal range of FP32.
+Tensors and `eps` that break these rules raise an error that starts with `qk_norm_rope:`. Tensor
+values, also NaN and Inf, are not checked. Inputs need not be contiguous, and their memory layout
+does not change the bytes. Gradients flow to `x` and `weight`.
+
+`torch.compile` keeps the FP32 arithmetic out of the trace, so `fullgraph=True` raises.
 
 ## Backends
 

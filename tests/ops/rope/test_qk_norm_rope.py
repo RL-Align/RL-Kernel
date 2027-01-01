@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from torch._dynamo.exc import BackendCompilerFailed
+from torch._dynamo.exc import BackendCompilerFailed, Unsupported
 
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.ops.rope import qk_norm_rope as ops
@@ -120,8 +120,8 @@ def _miles_oracles():
 @pytest.mark.parametrize("device", _DEVICES)
 def test_output(monkeypatch, device):
     x, weight, cos, sin, _ = _inputs(device, 576)
-    x[0, 0] = (x[0, 0].float() * 1e-3).to(BF16)
-    x[0, 1] = 0
+    x[0, 0] = 0
+    x[0, 1] = (x[0, 1].float() * 1e-3).to(BF16)
     backend = _backend(device)
     reference = _fp64(x, weight, cos, sin)
     assert 0.8 < reference.square().mean().sqrt() < 1.25
@@ -157,7 +157,20 @@ def test_output(monkeypatch, device):
             if name in ("split halves", "rounded after the norm"):
                 patch.setattr(ops, "multi_axis_rope", fault)
                 fault = fp32
-            assert not _ratio(fault(), reference, "forward_accuracy") <= 1, name
+            assert _ratio(fault()[:, 1:], reference[:, 1:], "forward_accuracy") > 1, name
+
+    passed = []
+
+    def record(h, c, s, *, backend):
+        passed.append(backend)
+        return rotate(h, c, s, backend=_backend(device))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ops, "multi_axis_rope", record)
+        for function in (ops.qk_norm_rope, ops.qk_norm_rope_fp32):
+            function(*narrow, eps=EPS)
+            function(*narrow, eps=EPS, backend="given")
+    assert passed == ["triton", "given"] * 2
 
     x, weight, cos, sin, _ = _inputs(device, 4608, seed=1)
     torch.compiler.reset()
@@ -166,6 +179,9 @@ def test_output(monkeypatch, device):
     except BackendCompilerFailed as error:
         pytest.skip(f"torch.compile cannot build here: {error}")
     _assert_bits(compiled, public())
+    torch.compiler.reset()
+    with pytest.raises(Unsupported):
+        public(torch.compile(ops.qk_norm_rope, fullgraph=True))
 
 
 class _RoundGradient(torch.autograd.Function):
@@ -220,7 +236,7 @@ def test_gradients(monkeypatch, device, tokens):
     dx32 = gradients(before_cast, x.float(), weight.float())[0]
     for actual, expected in zip((dx32, dx, dw), (reference[0], *reference)):
         for factor in (0.0, 0.5, 1.1):
-            assert not _ratio(actual * factor, expected, "gradient_accuracy") <= 1, factor
+            assert _ratio(actual * factor, expected, "gradient_accuracy") > 1, factor
 
     rotate = ops.multi_axis_rope
     monkeypatch.setattr(
@@ -228,7 +244,7 @@ def test_gradients(monkeypatch, device, tokens):
     )
     early, early_dw = ratios()
     print("rotated gradient rounded before the norm", early, "dW FP32", early_dw)
-    assert not early[0] <= 1, early
+    assert early[0] > 1, early
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -264,7 +280,10 @@ def test_rows_independent(monkeypatch, device):
     def strided(value):
         return torch.stack((value, -value), dim=-1)[..., 0]
 
-    for layout in (transposed, strided):
+    def width_outermost(value):
+        return value.permute(3, 0, 1, 2).contiguous().permute(1, 2, 3, 0)
+
+    for layout in (transposed, width_outermost, strided):
         assert not layout(x).is_contiguous()
         same(run(layout(x), cos, sin, layout(grad), strided(weight)), batch)
     expanded = x[:, :1].expand(-1, 576, -1, -1)
@@ -341,6 +360,11 @@ _TABLES = r"cos and sin must both be \[3, 4\] or \[2, 3, 4\]"
         ({"eps": -EPS}, ValueError, "eps must be"),
         ({"eps": math.nan}, ValueError, "eps must be"),
         ({"eps": math.inf}, ValueError, "eps must be"),
+        ({"eps": 1e-46}, ValueError, "eps must be"),
+        ({"eps": 1e300}, ValueError, "eps must be"),
+        ({"eps": None}, TypeError, "eps must be"),
+        ({"eps": "1e-6"}, TypeError, "eps must be"),
+        ({"eps": True}, TypeError, "eps must be"),
     ],
 )
 def test_rejects(change, error, message):
