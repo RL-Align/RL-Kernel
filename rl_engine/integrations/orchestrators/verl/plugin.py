@@ -45,6 +45,7 @@ class DSV4ROCmEngineConfig(RLKNativeMcoreEngineConfig):
     rlk_mhc_backend: str = "rocm_triton"
     rlk_allow_right_padding: bool = True
     rlk_sparse_workspace_bytes: int = 1 << 30
+    rlk_one_microbatch_in_flight: bool | None = None
 
     def __post_init__(self):
         if self.strategy != "rlk_dsv4_rocm":

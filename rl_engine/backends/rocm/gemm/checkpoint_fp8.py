@@ -11,17 +11,17 @@ import triton
 import triton.language as tl
 
 from rl_engine.backends.rocm.fp8 import fp8_dtype
-from rl_engine.kernels.ops.triton.moe.fused_mlp import _decode_e4m3, _e8m0_scale
+from rl_engine.kernels.ops.triton.moe.fused_mlp import _e8m0_scale
 
 
 @triton.jit
 def _vjp(DY, W, WS, DX, M, N: tl.constexpr, K: tl.constexpr):
-    m = tl.program_id(0).to(tl.int64) * 16 + tl.arange(0, 16)
-    k = tl.program_id(1).to(tl.int64) * 32 + tl.arange(0, 32)
-    nn = tl.arange(0, 32)
-    acc = tl.zeros((16, 32), tl.float32)
-    for start in range(triton.cdiv(N, 32)):
-        n = start * 32 + nn
+    m = tl.program_id(0).to(tl.int64) * 64 + tl.arange(0, 64)
+    k = tl.program_id(1).to(tl.int64) * 64 + tl.arange(0, 64)
+    nn = tl.arange(0, 128)
+    acc = tl.zeros((64, 64), tl.float32)
+    for block in range(triton.cdiv(N, 128)):
+        n = block * 128 + nn
         dy = tl.load(
             DY + m[:, None] * N + n[None, :],
             (m[:, None] < M) & (n[None, :] < N),
@@ -32,14 +32,10 @@ def _vjp(DY, W, WS, DX, M, N: tl.constexpr, K: tl.constexpr):
             (n[:, None] < N) & (k[None, :] < K),
             other=0,
         )
-        sw = _e8m0_scale(
-            tl.load(
-                WS + (n[:, None] // 128) * triton.cdiv(K, 128) + k[None, :] // 128,
-                (n[:, None] < N) & (k[None, :] < K),
-                other=127,
-            )
-        )
-        weights = (_decode_e4m3(w) * sw).to(tl.bfloat16)
+        # This tile of the weights lies in one 128 x 128 block, which has one scale.
+        sw = _e8m0_scale(tl.load(WS + block * triton.cdiv(K, 128) + tl.program_id(1) // 2))
+        # Triton converts OCP E4M3 exactly on both: gfx950 has an instruction, gfx942 takes several.
+        weights = (w.to(tl.float8e4nv, bitcast=True).to(tl.float32) * sw).to(tl.bfloat16)
         acc = tl.dot(dy, weights, acc)
     tl.store(
         DX + m[:, None] * K + k[None, :],
@@ -118,8 +114,8 @@ class _Projection(torch.autograd.Function):
         dy = dy.reshape(-1, n).contiguous()
         dx = torch.empty((dy.shape[0], k), device=dy.device, dtype=torch.bfloat16)
         with torch.cuda.device(dy.device):
-            _vjp[(triton.cdiv(dy.shape[0], 16), triton.cdiv(k, 32))](
-                dy, w, s, dx, dy.shape[0], n, k, enable_fp_fusion=False
+            _vjp[(triton.cdiv(dy.shape[0], 64), triton.cdiv(k, 64))](
+                dy, w, s, dx, dy.shape[0], n, k, matrix_instr_nonkdim=16, enable_fp_fusion=False
             )
         return (dx.reshape(ctx.input_shape), None, None) + (None,) * (len(ctx.needs_input_grad) - 3)
 

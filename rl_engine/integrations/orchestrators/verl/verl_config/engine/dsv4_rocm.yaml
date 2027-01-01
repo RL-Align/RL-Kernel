@@ -10,6 +10,9 @@ rlk_allow_right_padding: true
 rlk_canonical_scope: microbatch
 # The existing long-context phase recipe budgets 16 GiB for 8192-query backward.
 rlk_sparse_workspace_bytes: 17179869184
+# true: one microbatch in flight, less memory. false: Megatron's own schedule, faster, but with PP2
+# stage 0 holds two. null: false on gfx950, else true. Set true if long sequences do not fit there.
+rlk_one_microbatch_in_flight: null
 use_remove_padding: false
 use_fused_kernels: false
 use_mbridge: true

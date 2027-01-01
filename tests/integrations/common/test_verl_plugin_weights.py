@@ -4,6 +4,7 @@
 import copy
 import hashlib
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -85,6 +86,20 @@ def test_streamed_readback_and_initial_verification():
         pair[1].zero_()
     assert transaction.checked["norm.weight"]["sha256"] == descriptor(expected)["sha256"]
     assert torch.equal(wrapper.model.norm.weight, expected)
+
+
+def test_a_bucket_is_loaded_in_one_call_and_every_tensor_checked():
+    wrapper = Wrapper()
+    wrapper.load_weights = Mock(side_effect=wrapper.load_weights)
+    weights = {
+        "embed.weight": wrapper.model.embed_tokens.weight.detach().clone(),
+        "norm.weight": wrapper.model.norm.weight.detach() + 2,
+    }
+    transaction = WeightTransaction(wrapper, checkpoint=CHECKPOINT, version=1)
+    transaction.consume(stream(weights), is_last=True)
+    wrapper.load_weights.assert_called_once()
+    changed = {name: record["changed"] for name, record in transaction.checked.items()}
+    assert changed == {"embed.weight": False, "norm.weight": True}
 
 
 @pytest.mark.parametrize(

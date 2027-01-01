@@ -45,40 +45,15 @@ def canonical_expert_rows(
             "expert output slot count must equal num_tokens * top_k"
         )
 
-    token_indices = inputs.token_indices.detach().cpu().tolist()
-    slot_indices = inputs.slot_indices.detach().cpu().tolist()
-    expert_indices = inputs.expert_indices.detach().cpu().tolist()
-    order: dict[tuple[int, int], int] = {}
-    for row, (token, slot, expert) in enumerate(
-        zip(token_indices, slot_indices, expert_indices, strict=True)
-    ):
-        token = int(token)
-        slot = int(slot)
-        expert = int(expert)
-        if token < 0 or token >= num_tokens:
-            raise MoEOutputCombineContractError(f"token index {token} is outside [0, {num_tokens})")
-        if slot < 0 or slot >= plan.top_k:
-            raise MoEOutputCombineContractError(f"slot index {slot} is outside [0, {plan.top_k})")
-        if num_experts is not None and (expert < 0 or expert >= num_experts):
+    token = int(inputs.token_indices.max())
+    if token >= num_tokens:
+        raise MoEOutputCombineContractError(f"token index {token} is outside [0, {num_tokens})")
+    if num_experts is not None:
+        expert = int(inputs.expert_indices.max())
+        if expert >= num_experts:
             raise MoEOutputCombineContractError(
                 f"expert index {expert} is outside [0, {num_experts})"
             )
-        key = (token, slot)
-        if key in order:
-            raise MoEOutputCombineContractError(
-                f"duplicate expert result for token={token}, slot={slot}"
-            )
-        order[key] = row
-
-    expected_keys = {(token, slot) for token in range(num_tokens) for slot in range(plan.top_k)}
-    missing = sorted(expected_keys.difference(order))
-    if missing:
-        preview = ", ".join(f"({token},{slot})" for token, slot in missing[:4])
-        suffix = "..." if len(missing) > 4 else ""
-        raise MoEOutputCombineContractError(f"missing expert results: {preview}{suffix}")
-
-    canonical_rows = [
-        order[(token, slot)] for token in range(num_tokens) for slot in range(plan.top_k)
-    ]
-    row_index = torch.tensor(canonical_rows, dtype=torch.int64, device=inputs.expert_output.device)
-    return row_index.reshape(num_tokens, plan.top_k)
+    # ``validate`` refused negative indices, bad slots and duplicates: each position occurs once.
+    position = inputs.token_indices * plan.top_k + inputs.slot_indices
+    return position.argsort().reshape(num_tokens, plan.top_k)

@@ -103,13 +103,11 @@ class AiterJointBackwardBackend:
             and data.is_contiguous(),
             "CSR layout mismatch",
         )
-        pointers = ptr.cpu().tolist()
-        positions = data.cpu().tolist()
         require(
-            pointers[0] == 0
-            and pointers[-1] == len(positions)
-            and all(a <= b for a, b in zip(pointers, pointers[1:], strict=False))
-            and all(0 <= pos < indices.numel() for pos in positions),
+            (ptr[0] == 0)
+            & (ptr[-1] == data.numel())
+            & (ptr[1:] >= ptr[:-1]).all()
+            & ((data >= 0) & (data < indices.numel())).all(),
             "CSR row pointers or positions out of bounds",
         )
         key = id(ptr)
