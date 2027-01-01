@@ -396,12 +396,30 @@ def rmsnorm_backward_dx(
     weight: torch.Tensor,
     rstd: torch.Tensor,
 ) -> torch.Tensor: ...
+def rmsnorm_gated_forward(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor,
+    eps: float,
+    weight_offset: float = ...,
+    activation: int = ...,
+) -> list[torch.Tensor]: ...
+def rmsnorm_gated_backward_dx(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor,
+    rstd: torch.Tensor,
+    weight_offset: float = ...,
+    activation: int = ...,
+) -> torch.Tensor: ...
 def rmsnorm_backward_dw(
     dy: torch.Tensor,
     x: torch.Tensor,
     rstd: torch.Tensor,
     mask: torch.Tensor,
 ) -> torch.Tensor: ...
+def reduce_rows_fp32_tile_tree(rows: torch.Tensor, tile_rows: int) -> torch.Tensor: ...
 def deterministic_collective_rocm_ipc_allocate(size_bytes: int) -> torch.Tensor: ...
 def deterministic_collective_rocm_ipc_meta(tensor: torch.Tensor) -> tuple[list[int], int]: ...
 def deterministic_collective_rocm_ipc_create(

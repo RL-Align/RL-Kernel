@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 RL-Kernel Contributors
 
+#include <limits>
 #include <torch/extension.h>
 #include <cuda_bf16.h>
 
@@ -346,6 +347,32 @@ int64_t rmsnorm_backward_dw_chunks_cuda(int64_t rows);
 void reduce_rows_fp32_left_fold_cuda(
   torch::Tensor rows,
   torch::Tensor output);
+
+void reduce_rows_fp32_tile_tree_cuda(
+  torch::Tensor rows,
+  torch::Tensor partials,
+  torch::Tensor output,
+  int64_t tile_rows);
+
+void rmsnorm_gated_forward_cuda(
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor y,
+  torch::Tensor rstd,
+  double eps,
+  double weight_offset,
+  int64_t activation);
+
+void rmsnorm_gated_backward_dx_cuda(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor rstd,
+  torch::Tensor dx,
+  double weight_offset,
+  int64_t activation);
 #endif
 
 static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
@@ -412,6 +439,78 @@ torch::Tensor rmsnorm_backward_dx(
   return dx;
 }
 
+#if !defined(USE_ROCM)
+// The gated kernels read every operand through x's dtype and index rows as int row * H.
+static void rmsnorm_gated_check(
+  const torch::Tensor& x,
+  const torch::Tensor& weight,
+  const torch::Tensor& gate,
+  int64_t activation)
+{
+  rmsnorm_check_input(x, "x");
+  rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_input(gate, "gate");
+  rmsnorm_check_same_device(weight, "weight", x);
+  rmsnorm_check_same_device(gate, "gate", x);
+  TORCH_CHECK(x.dim() == 2 && x.size(1) > 0, "x must be 2D [T, H] with H > 0");
+  TORCH_CHECK(x.numel() <= std::numeric_limits<int>::max(),
+              "x must have at most INT_MAX elements (32-bit row offsets)");
+  TORCH_CHECK(weight.dim() == 1 && weight.size(0) == x.size(1), "weight must be [H]");
+  TORCH_CHECK(gate.sizes() == x.sizes(), "gate must have the same shape as x");
+  TORCH_CHECK(gate.scalar_type() == x.scalar_type(), "gate must have the same dtype as x");
+  // 0 = silu/swish, 1 = sigmoid; anything else fails closed.
+  TORCH_CHECK(activation == 0 || activation == 1,
+              "activation must be 0 (silu) or 1 (sigmoid), got ", activation);
+}
+
+std::vector<torch::Tensor> rmsnorm_gated_forward(
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  double eps,
+  double weight_offset,
+  int64_t activation)
+{
+  rmsnorm_gated_check(x, weight, gate, activation);
+
+  auto T = x.size(0);
+  auto y = torch::empty_like(x);
+  auto rstd = torch::empty({T}, x.options().dtype(torch::kFloat32));
+
+  rmsnorm_gated_forward_cuda(x, weight, gate, y, rstd, eps, weight_offset, activation);
+
+  return {y, rstd};
+}
+
+torch::Tensor rmsnorm_gated_backward_dx(
+  torch::Tensor dy,
+  torch::Tensor x,
+  torch::Tensor weight,
+  torch::Tensor gate,
+  torch::Tensor rstd,
+  double weight_offset,
+  int64_t activation)
+{
+  rmsnorm_gated_check(x, weight, gate, activation);
+  rmsnorm_check_input(dy, "dy");
+  rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_same_device(dy, "dy", x);
+  rmsnorm_check_same_device(rstd, "rstd", x);
+
+  TORCH_CHECK(dy.scalar_type() == x.scalar_type(), "dy must have the same dtype as x");
+  TORCH_CHECK(rstd.scalar_type() == torch::kFloat32, "rstd must be float32");
+  TORCH_CHECK(dy.sizes() == x.sizes(), "dy must have the same shape as x");
+  TORCH_CHECK(rstd.dim() == 1 && rstd.size(0) == x.size(0), "rstd must be [T]");
+
+  auto dx = torch::empty_like(x);
+
+  rmsnorm_gated_backward_dx_cuda(
+    dy, x, weight, gate, rstd, dx, weight_offset, activation);
+
+  return dx;
+}
+#endif
+
 torch::Tensor rmsnorm_backward_dw(
   torch::Tensor dy,
   torch::Tensor x,
@@ -457,6 +556,23 @@ torch::Tensor reduce_rows_fp32_left_fold(torch::Tensor rows)
   auto output = torch::empty({rows.size(1)}, rows.options());
   if (rows.size(1) != 0) {
     reduce_rows_fp32_left_fold_cuda(rows, output);
+  }
+  return output;
+}
+
+torch::Tensor reduce_rows_fp32_tile_tree(torch::Tensor rows, int64_t tile_rows)
+{
+  rmsnorm_check_input(rows, "rows");
+  TORCH_CHECK(rows.dim() == 2, "rows must be 2D [R, C]");
+  TORCH_CHECK(rows.scalar_type() == torch::kFloat32, "rows must be float32");
+  TORCH_CHECK(tile_rows > 0, "tile_rows must be positive");
+
+  // Ceiling division without rows + tile_rows - 1, which overflows for a huge tile_rows.
+  int64_t tiles = rows.size(0) / tile_rows + (rows.size(0) % tile_rows != 0);
+  auto output = torch::empty({rows.size(1)}, rows.options());
+  if (rows.size(1) != 0) {
+    auto partials = torch::empty({tiles, rows.size(1)}, rows.options());
+    reduce_rows_fp32_tile_tree_cuda(rows, partials, output, tile_rows);
   }
   return output;
 }
@@ -1083,6 +1199,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "reduce_rows_fp32_left_fold",
         &reduce_rows_fp32_left_fold,
         "Ascending-row FP32 left-fold reduction CUDA");
+    m.def(
+        "reduce_rows_fp32_tile_tree",
+        &reduce_rows_fp32_tile_tree,
+        "Fixed-shape FP32 row reduction CUDA: ascending fold per tile_rows tile, pairwise tree over tiles",
+        py::arg("rows"),
+        py::arg("tile_rows"));
+    m.def("rmsnorm_gated_forward", &rmsnorm_gated_forward,
+          "Batch-invariant gated RMSNorm forward CUDA",
+          py::arg("x"), py::arg("weight"), py::arg("gate"), py::arg("eps"),
+          py::arg("weight_offset") = 0.0, py::arg("activation") = 0);
+    m.def("rmsnorm_gated_backward_dx", &rmsnorm_gated_backward_dx,
+          "Batch-invariant gated RMSNorm backward dx CUDA",
+          py::arg("dy"), py::arg("x"), py::arg("weight"), py::arg("gate"),
+          py::arg("rstd"), py::arg("weight_offset") = 0.0,
+          py::arg("activation") = 0);
 #endif
 
     // registry SiLU / SwiGLU (elementwise activation)
