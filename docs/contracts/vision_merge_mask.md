@@ -129,8 +129,8 @@ geometry and rounding cases, expansion, positions, masks, HF layout hand cases),
 
 ## Results (H20)
 
-See `docs/assets/validation/kimi-k31-vision-merge/summary.md`, `results.json`,
-`vision-merge-consistency.png`, `vision-merge-perf.png`, `vision-merge-roofline.png`.
+See `docs/assets/validation/kimi-k31-vision-merge/summary.md`,
+`vision-merge-consistency.png`, `vision-merge-perf.png`.
 
 Alignment: all 8 rows pass (A0, C0-C2 bitwise zero; A1-A4 defects detected).
 

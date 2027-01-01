@@ -7,7 +7,7 @@ Splits the key axis into chunks, runs the strict ``stable_topk`` on each chunk's
 merges the candidate lists with ``stable_topk_merge`` (CUDA) / its golden. The result is
 byte-identical to one-shot ``dsa_topk_select`` over the full row, but the score matrix is only
 ever materialized one ``[rows, chunk_keys]`` tile at a time, so 1M-key rows need bounded memory.
-See docs/contracts/long_context_agentic_extensions.md.
+See docs/contracts/stable_topk_merge.md.
 """
 
 from __future__ import annotations

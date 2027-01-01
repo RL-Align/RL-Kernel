@@ -248,18 +248,14 @@ def get_extensions():
             # CUDA IPC and the fixed-tree collective implementation are not
             # part of the ROCm extension.
             cuda_sources.append("csrc/cuda/collectives/deterministic_collective.cu")
-            cuda_sources.append("csrc/cuda/integration/k31_miles_mode_switch.cu")
             cuda_sources.append("csrc/cuda/integration/k31_miles_weight_sync_audit.cu")
             cuda_sources.append("csrc/cuda/distributed/k31_distributed_ownership_trace.cu")
-            cuda_sources.append("csrc/cuda/ablation/k31_parallel_batch_ablation.cu")
             cuda_sources.append("csrc/cuda/distributed/k31_cp_dsa_indices.cu")
             # Kimi-K3.1 RMSNorm (k31-rmsnorm-v1) and embedding dW fold (RFC #924 item 08).
             cuda_sources.append("csrc/cuda/norm/k31_rmsnorm.cu")
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
-            # Kimi-K3.1 fused FP32 epilogue + MXFP8 re-quant (uses cuda_fp8.h).
-            cuda_sources.append("csrc/cuda/quant/k31_mx_epilogue.cu")
             # DSv4 FP8 activation quantization for DeepGEMM (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/quant/fp8_group_quant.cu")
             # DSv4 shared-expert clamped SwiGLU (fused with the FP8 quant above).
@@ -279,8 +275,6 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/indexer/dsa_indexer_scores.cu")
             # Strict Kimi-K3.1 attention-residual mix (RFC #924 item 24).
             cuda_sources.append("csrc/cuda/norm/attn_res.cu")
-            # Fused strict AttnRes output mix + RMSNorm (RFC #924 item 51).
-            cuda_sources.append("csrc/cuda/norm/attn_res_norm.cu")
             # DSv4 KV compressor (indexer entries).
             cuda_sources.append("csrc/cuda/compressor/compress_fp8.cu")
             # Kimi-K3.1 AttnRes block-history commit (k31-attn-res-history-v1).
@@ -319,8 +313,6 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
             cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
-            # Kimi-K3.1 streamed LoRA sync & ablation diff kernels (RFC #924 item 50).
-            cuda_sources.append("csrc/cuda/lora/k31_lora_sync.cu")
             cuda_sources.append("csrc/cuda/moe/k31_mxfp4_dequant.cu")
             cuda_sources.append("csrc/cuda/moe/k31_mxfp4_grouped_expert_gemm.cu")
             # Kimi-K3.1 unmerged all-linear & grouped routed-expert LoRA (RFC #924 item 25).

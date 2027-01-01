@@ -215,8 +215,6 @@ Ablations (strict `k31` `fp32_epilogue` in the trainer, one factor changed in th
 | A4 | rollout uses the row-tree kernel (profile mismatch) | 0.00 % / 3.49 % / 1 | 0.00 % / 1.17 % / 1 | 0.00 % / 0.32 % / 1 | 0.00 % / 2.25 % / 1 |
 | A5 | embedding dW without `padding_idx` | 1 dW row differs (the pad row) | | | |
 
-![ablation](../assets/validation/kimi-k31-embedding-norm/embedding-norm-ablation.png)
-
 Every ablation is detected. A3 depends on the activation scale: whether `1e-6` vs `1e-5` matters
 for the real `q_a_proj` / `kv_a_proj` outputs needs checkpoint activations (item 07).
 
@@ -260,8 +258,6 @@ forward 4 / 4, forward + dx 11 / 8):
 | q_a 1536 | 13 % / 61 % / 97 % | 7 % / 57 % / 79 % |
 | kv_a 512 | 23 % / 34 % / 82 % | 12 % / 34 % / 91 % |
 | routed 3584 | 11 % / 76 % / 98 % | 7 % / 68 % / 80 % |
-
-![roofline](../assets/validation/kimi-k31-embedding-norm/embedding-norm-roofline.png)
 
 - `k31-rmsnorm-v1` is at 82-99 % of the copy roof at 16K tokens and 1.2-2.4x faster than the
   row-tree kernel there; forward + dx is 1.1-2.6x faster than row-tree and 4.6-12x faster than the

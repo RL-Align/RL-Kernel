@@ -2,8 +2,8 @@
 
 The CUDA decoder matched `mx_dequantize` followed by a BF16 cast bit for bit
 in all 16 full-batch comparisons on H100 NVL and H200. The
-[benchmark summary](perf.json) lists both implementations' median times
-and incremental memory peaks in `experts` order (1, 16, 64 and 112).
+[data table](perf-table.md) lists both implementations' median times
+and incremental memory peaks at 1, 16, 64 and 112 experts.
 
 ## Performance at 112 experts
 

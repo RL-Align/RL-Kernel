@@ -11,7 +11,6 @@ real NCCL process groups. No topology is inferred from another.
 * Multi-rank runner: `benchmarks/kimi_k31_tp_matrix.py` (torchrun, 1 or more
   homogeneous 8-GPU nodes)
 * SM90 probe: `benchmarks/kimi_k31_tp_sm90_probe.py` (single H100)
-* Charts: `benchmarks/plot_kimi_k31_tp_matrix.py`
 * Tests: `tests/validation/distributed/test_k31_tp_matrix.py`
 
 Covered fixtures are the 4-layer (KDA + DSA, layers 0-3) and 13-layer (first
@@ -150,7 +149,6 @@ does not define that macro.
 
 ```bash
 torchrun --nproc-per-node 8 benchmarks/kimi_k31_tp_matrix.py --out OUT
-python benchmarks/plot_kimi_k31_tp_matrix.py OUT/summary.json OUT/charts
 ```
 
 Two nodes: `torchrun --nnodes 2 --nproc-per-node 8 ...` (TP groups stay

@@ -1,6 +1,6 @@
 # results.json
 
-Data table for the charts `kda-short-conv-consistency.png`, `kda-short-conv-perf.png`, `kda-short-conv-roofline.png`. Generated mechanically from the measurement json; the raw file is not committed.
+Data table for the charts `kda-short-conv-consistency.png`, `kda-short-conv-perf.png`. Generated mechanically from the measurement json; the raw file is not committed.
 
 ## Values
 

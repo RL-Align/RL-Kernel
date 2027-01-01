@@ -1,14 +1,14 @@
 # Kimi-K3.1 full 93-layer text chain on the released checkpoint (RFC #924 item 29)
 
-The item 27/28 `K31Chain` ([`four_layer_chain.md`](four_layer_chain.md),
-[`13layer_boundary.md`](13layer_boundary.md)) run over the whole text decoder of
+The item 27/28 `K31Chain` (`rl_engine/validation/k31_chain/`; its reduced 4- and 13-layer runs are
+recorded in #983 and #998) run over the whole text decoder of
 `moonshotai/Kimi-K3.1-Pro` @ `80aff651e9b2d2f5b9f70f92a0a7a77054418e16`: 93 layers (69 KDA, 24 Gated
 DSA at 0-based 3, 7, ..., 91 and 92; layer 0 dense, layers 1-92 latent MoE with **all 896 routed experts**,
 top-16, 2 shared experts), the full 163840-row embedding, the output AttnRes, the final norm and the
 LM head. Nothing is reduced: no expert subset or mask, no embedding window, no synthetic tensors.
 
 Code: `rl_engine/validation/k31_full93/` (`checkpoint`, `weights`, `ops`, `pipeline`, `cells`),
-runner `benchmarks/kimi_k31_full93_chain.py`, charts `benchmarks/plot_kimi_k31_full93_chain.py`,
+runner `benchmarks/kimi_k31_full93_chain.py`,
 token fixture `tools/validation/kimi_k31_text_fixture.py`, tests
 `tests/validation/test_k31_full93_chain.py`, results `docs/assets/validation/kimi-k31-full93-chain/`.
 
@@ -101,8 +101,6 @@ python -m rl_engine.models.kimi_k31.checkpoint_identity --checkpoint-dir CKPT --
 python tools/validation/kimi_k31_text_fixture.py --ckpt CKPT --out tokens.json
 torchrun --nnodes 2 --nproc-per-node 8 ... benchmarks/kimi_k31_full93_chain.py \
     --ckpt CKPT --verify-report REPORT.json --tokens tokens.json --out OUT
-python benchmarks/plot_kimi_k31_full93_chain.py --summary OUT/summary.json \
-    --out docs/assets/validation/kimi-k31-full93-chain
 ```
 
 `--save-logp` also writes the S0 FP32 selected-token logp to `OUT/s0_train_logp.pt` (rank 0), for
