@@ -13,7 +13,9 @@ scheduling, paging and sampling; the forward runs the shared strict model
 SGLang's per-visit KV / conv-state slots, and the returned logprobs come from
 the strict head (``logprob.py``). Prefill CUDA graphs are off in this mode; decode
 CUDA graphs stay on only with ``RL_KERNEL_INKLING2_SGLANG_DECODE_GRAPH=1`` under
-ARITH v2/v3 (the graph-safe decode), and are off otherwise.
+ARITH v2/v3 (the graph-safe decode), and are off otherwise. ``--tp-size N`` splits
+attention heads and experts over N ranks with the bits of one GPU (``parallel.py``);
+data, pipeline and context parallelism are refused.
 """
 
 import itertools
@@ -150,7 +152,8 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
 
             from . import env
             from .cache import CHECK_SLOTS
-            from .logprob import install_sampler_hook
+            from .logprob import install_sampler_hook, set_check_ranks
+            from .parallel import WholeTensors, tensor_parallel
 
             if self.visual is not None:
                 raise RuntimeError(
@@ -162,6 +165,14 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
             if env.decode_graph() and os.environ.get(CHECK_SLOTS) == "1":
                 raise RuntimeError(f"{CHECK_SLOTS}=1 syncs the host: not with decode graphs")
             env.pin_arith()
+            self.rlk_parallel = tp = tensor_parallel()
+            # plain attributes, not buffers: SGLang's weights checker reports its own tensors
+            self.rlk_whole = None if tp is None else WholeTensors(self, tp.rank, tp.size)
+            if tp is not None and os.environ.get(env.CHECK_RANKS) == "1":
+                set_check_ranks(tp.check_same)
+                logger.info(
+                    "strict Inkling2: comparing sampled ids and logprobs across %d ranks", tp.size
+                )
             # the packed projections are refreshed in load_weights, which a direct
             # update skips: SGLang rejects such updates for a model that says so
             self._direct_weight_update_error = (
@@ -174,7 +185,10 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
 
     # ------------------------------------------------------------------ weights
     def load_weights(self, weights):
-        loaded = super().load_weights(weights)
+        whole = self.rlk_whole if self.rlk_mode == "strict" else None
+        loaded = super().load_weights(weights if whole is None else whole.tee(weights))
+        if whole is not None:
+            whole.check()
         if self.rlk_mode == "strict":
             self._rlk_bind_weights()
         return loaded
@@ -198,11 +212,16 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
             views.mark_updated()  # the in-place update must invalidate weight-derived caches
             self.rlk_strict.refresh_packed_weights()
             return
-        views = self.rlk_views = SGLangWeightViews(self)
+        tp, whole = self.rlk_parallel, self.rlk_whole
+        views = self.rlk_views = (
+            SGLangWeightViews(self)
+            if tp is None or whole is None  # set together
+            else SGLangWeightViews(self, whole=whole.buffers, rank=tp.rank, size=tp.size)
+        )
         strict_weights = strict_weights_from(self.rlk_config, lambda n: views.get("model.llm." + n))
         # the strict model follows RL_KERNEL_INKLING2_ARITH (and its per-op overrides) at
         # every forward, exactly as the trainer does; nothing is pinned here
-        self.rlk_strict = StrictInkling2Model(strict_weights)
+        self.rlk_strict = StrictInkling2Model(strict_weights, parallel=tp)
         self.rlk_strict.pack_query_projections()
         if env.decode_graph():
             if getattr(self, "rlk_side_stream", None) is None:
@@ -216,7 +235,9 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
             self.rlk_builds,
         )
         if self.rlk_builds == 1:
-            swap_logits_processor(self.llm.logits_processor, self._rlk_head())
+            swap_logits_processor(
+                self.llm.logits_processor, self._rlk_head(), tensor_parallel=tp is not None
+            )
             if os.environ.get(env.VERIFY_WEIGHTS):
                 report = verify_against_checkpoint(views, os.environ[env.VERIFY_WEIGHTS])
                 logger.info("strict Inkling2 weight views vs checkpoint: %s", json.dumps(report))
@@ -290,7 +311,8 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
                     clone = StrictInkling2Model(
                         strict_weights_from(
                             self.rlk_config, lambda n: views.get("model.llm." + n).clone()
-                        )
+                        ),
+                        parallel=self.rlk_parallel,
                     )
                     cloned = clone.forward_full(input_ids, positions, capture=True)
                     torch.save(

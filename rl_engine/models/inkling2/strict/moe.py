@@ -17,15 +17,21 @@ Contract (the fast MoE session replaces the reference behind this call)::
 * Combine (Miles ``_score_and_scatter_add``): ``bf16(y * w)`` per slot, then
   an FP32 left fold over the token's slots in ascending expert ID, one BF16
   cast. Returns [N, D] BF16.
+* ``parallel`` (tensor-parallel inference): ``w13`` / ``w2`` hold only this rank's
+  experts. It computes their rows, ``parallel.union_rows`` brings in the other ranks'
+  rows, and every rank runs the same combine on all of them.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 
 from .ops import det_linear, softcapped_swiglu
+
+if TYPE_CHECKING:
+    from .parallel import TensorParallel
 
 REFERENCE_KERNEL_ID = "rl_engine.inkling2.strict_moe.reference[expert_rows via det_linear]"
 
@@ -63,6 +69,24 @@ def expert_rows(
     return det_linear(softcapped_swiglu(det_linear(rows, w13), gate_cap, up_cap), w2)
 
 
+def _reference_local_rows(x, expert_ids, w13, w2, rank, gate_cap, up_cap) -> torch.Tensor:
+    """``[N * K, D]`` in slot order: the rows of rank ``rank``'s experts, zeros elsewhere."""
+    k, local = expert_ids.shape[1], w13.shape[0]
+    owned = expert_ids.reshape(-1) - rank * local
+    rows = x.new_zeros((owned.numel(), x.shape[1]))
+    for expert in range(local):
+        index = torch.nonzero(owned == expert).view(-1)
+        if index.numel():
+            rows[index] = expert_rows(
+                x.index_select(0, index // k),
+                w13[expert],
+                w2[expert],
+                gate_cap=gate_cap,
+                up_cap=up_cap,
+            )
+    return rows
+
+
 def reference_moe(
     x: torch.Tensor,
     expert_ids: torch.Tensor,
@@ -72,8 +96,13 @@ def reference_moe(
     *,
     gate_cap: float,
     up_cap: float,
+    parallel: TensorParallel | None = None,
 ) -> torch.Tensor:
     n, k = expert_ids.shape
+    if parallel is not None:
+        rows = _reference_local_rows(x, expert_ids, w13, w2, parallel.rank, gate_cap, up_cap)
+        rows = parallel.union_rows(rows).view(n, k, -1)
+        return combine_expert_rows(rows, expert_ids, route_weights)
     flat = expert_ids.reshape(-1)
     order = torch.argsort(flat, stable=True)
     counts = torch.bincount(flat, minlength=w13.shape[0]).tolist()
@@ -135,6 +164,32 @@ def triton_moe_kernel_id() -> str:
     return f"{TRITON_KERNEL_ID}[contract={contract}]"
 
 
+def _triton_local_rows(x, expert_ids, w13, w2, parallel, gate_cap, up_cap) -> torch.Tensor:
+    """``[N * K, D]`` in slot order: the rows of this rank's experts, zeros elsewhere.
+
+    Fixed shapes and no host synchronization, so it can be captured in a CUDA graph: the plan
+    covers all ``N * K`` routes, renumbered so that this rank's experts sort first. The rows
+    after them belong to other ranks; what the kernels leave there is never read.
+    """
+    from rl_engine.models.inkling2.moe_triton import plan_routes, routed_expert_mlp
+
+    local = w13.shape[0]
+    plan = plan_routes((expert_ids - parallel.rank * local) % (parallel.size * local), local)
+    rows, _ = routed_expert_mlp(
+        x,
+        expert_ids,
+        w13,
+        w2,
+        w13_layout="interleaved",
+        gate_cap=gate_cap,
+        up_cap=up_cap,
+        plan=plan,
+    )
+    source = plan.source_to_routed.reshape(-1).long()
+    foreign = source >= plan.expert_offsets[local]
+    return rows.index_select(0, source).masked_fill_(foreign.unsqueeze(1), 0)
+
+
 def _triton_moe(
     x: torch.Tensor,
     expert_ids: torch.Tensor,
@@ -144,6 +199,7 @@ def _triton_moe(
     *,
     gate_cap: float,
     up_cap: float,
+    parallel: TensorParallel | None = None,
 ) -> torch.Tensor:
     """ink56-moe-kernels' row-independent Triton experts + INK-28 slot-order merge (ARITH v2).
 
@@ -155,6 +211,14 @@ def _triton_moe(
     from rl_engine.models.inkling2.expert_merge import merge_expert_rows_strict
     from rl_engine.models.inkling2.moe_triton import routed_expert_mlp
 
+    if parallel is not None:
+        rows = parallel.union_rows(
+            _triton_local_rows(x, expert_ids, w13, w2, parallel, gate_cap, up_cap)
+        )
+        slots = torch.arange(rows.shape[0], device=rows.device).view_as(expert_ids)
+        return merge_expert_rows_strict(
+            rows, slots, route_weights=route_weights, validate_permutation=False
+        )
     rows, plan = routed_expert_mlp(
         x, expert_ids, w13, w2, w13_layout="interleaved", gate_cap=gate_cap, up_cap=up_cap
     )
