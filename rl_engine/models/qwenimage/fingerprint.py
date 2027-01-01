@@ -37,7 +37,7 @@ from rl_engine.models.qwenimage.graph import (
 )
 
 SCHEMA_VERSION = "rlkernel.qwenimage.arch_fingerprint.v1"
-FINGERPRINT_SHA256 = "ebd8217ee76ffa96a95c1d821f58eebad458caaf4261c0c3ebfc15af6868e662"
+FINGERPRINT_SHA256 = "5ab50f37efafc60694e3a12d42aa709d312295c807e3e82edec51babcd1a1533"
 PINNED_CHECKPOINT_PATH = Path(__file__).with_name("pinned_checkpoint.json")
 
 ARCHITECTURE = "QwenImageTransformer2DModel"
@@ -78,8 +78,12 @@ CFG_FORMULA: _Formula = (
     ("velocity", "comb * (norm(cond) / norm(comb))"),
 )
 # ``sigma_max`` is ``sigmas[1]``: it replaces sigma = 1, where the noise scale diverges.
-# ``noise_level = 0`` gives the released Euler step; such a step has no logp.
+# ``noise_level = 0`` gives the Euler step; such a step has no logp. The casts are explicit:
+# in torch, a BF16 tensor times an FP32 scalar tensor stays BF16. The rounded ``next_sample``
+# is stored and is the next ``sample``.
 SDE_FORMULA: _Formula = (
+    ("sample", "fp32(sample)"),
+    ("velocity", "fp32(velocity)"),
     ("dt", "sigma_next - sigma"),
     ("std", "sqrt(sigma / (1 - where(sigma == 1, sigma_max, sigma))) * noise_level"),
     (
@@ -89,10 +93,13 @@ SDE_FORMULA: _Formula = (
     ),
     ("tau", "std * sqrt(-1 * dt)"),
     ("next_sample", "mean + tau * noise"),
+    ("next_sample", "bf16(next_sample)"),
 )
-# ``next_sample`` is a constant here: no gradient flows through it. The reduction order of the
-# mean belongs to the row ``flow_sde_step_logp``.
+# Rollout and training both score the rounded ``next_sample``. It is a constant here: no
+# gradient flows through it. The reduction order of the mean belongs to the row
+# ``flow_sde_step_logp``.
 LOGP_FORMULA: _Formula = (
+    ("next_sample", "fp32(next_sample)"),
     (
         "density",
         "-((next_sample - mean) ** 2) / (2 * tau ** 2) - log(tau) - log(sqrt(2 * fp32(pi)))",
@@ -112,12 +119,10 @@ DTYPE_POLICY: Mapping[str, str] = {
     "model_input": "bf16",  # latents, prompt embeddings and timestep
     "model_output": "bf16",  # one CFG branch, before the combine
     "sigmas": "fp32",
-    "noise": "fp32",
+    "sde_noise": "fp32",
     "sde_step": "fp32",
     "logp": "fp32",
-    # Undecided, FP32 for now. Flow-GRPO computes logp first and rounds x_t to BF16 after it, so
-    # its replay cannot return the same logp. The alternative is to round before logp.
-    "latents": "fp32",
+    "latents": "bf16",  # every stored x_t, the initial one included
 }
 
 

@@ -4,9 +4,6 @@ RFC #386 `qwenimage_arch_fingerprint`. One machine-checked description of the mo
 of the arithmetic around it. Other rows refer to its digest, `FINGERPRINT_SHA256`. It has
 no kernel, and the module uses neither torch nor a GPU.
 
-> **The digest is provisional.** The dtype of the latents between steps is undecided; see
-> [Precision](#precision). Do not store the digest in long-lived artifacts yet.
-
 ## What is pinned
 
 | Fact | Value |
@@ -18,7 +15,7 @@ no kernel, and the module uses neither torch nor a GPU.
 | Sigma table | `linspace(1, 1/N, N)`; exponential shift, 0.5 at 256 tokens and 0.9 at 8192; stretch to 0.02; append 0 |
 | Timestep | `bf16(sigma * 1000) / 1000`, both steps in BF16 |
 | CFG | `neg + s * (cond - neg)`, times `norm(cond) / norm(comb)` per token; no epsilon. Formula and order only |
-| Transition | `sde` branch of Flow-GRPO at `879042cf5707f8b90daa98d147d7deac2317c5da`; mean Gaussian log-density with its constants |
+| Transition | `sde` branch of Flow-GRPO at `879042cf5707f8b90daa98d147d7deac2317c5da`; `x_next` rounded to BF16, then the mean Gaussian log-density with its constants |
 | Graph | Digest of the nodes in `rl_engine/models/qwenimage/graph.py`: order, row, dtype and parameter names |
 | Sources | Diffusers v0.44.0 (`20acd92832a021a50b45a06a7f108dec5a09be24`) |
 
@@ -34,19 +31,17 @@ of one run. They belong to the trajectory artifact.
 | Value | Dtype |
 | --- | --- |
 | Parameters, model inputs, model output of one CFG branch | BF16 |
-| Sigma table, noise, SDE step, `logp` | FP32 |
-| Latents between steps | FP32 for now, **undecided** |
+| Sigma table, SDE noise, SDE step (`mean`, `tau`), `logp` | FP32 |
+| Every stored latent, the initial one included | BF16 |
 
-**Latents (undecided).** Flow-GRPO computes `logp` from the FP32 latent and then stores that
-latent in BF16. Its training pass scores the rounded latent, so the two `logp` values differ
-even with identical kernels. Two rules make the replay match:
+**Latents.** The initial latent is BF16. Each step computes in FP32 and rounds `x_next` once
+to BF16. The rounded value is stored and is the input of the next step, as in Diffusers and
+Flow-GRPO.
 
-| Rule | `x_t` against upstream | Rollout `logp` against upstream |
-| --- | --- | --- |
-| Keep `x_t` in FP32 and cast only the model input (pinned for now) | differs | same rule |
-| Round `x_next` to BF16, then compute `logp` from the rounded value | same rule | differs |
-
-The choice is one line, `DTYPE_POLICY["latents"]`, and changes the digest.
+**Deviation in the rollout `logp`.** Flow-GRPO computes the rollout `logp` from the latent
+before rounding, but its training pass scores the rounded one. The two values differ even with
+identical kernels. Here both passes compute `logp` in FP32 from the rounded latent. This equals
+the Flow-GRPO training value.
 
 **Timestep.** Flow-GRPO training divides the FP32 timestep by 1000 and casts once. The
 released pipeline, and Flow-GRPO rollout, cast to BF16 before the division. The results

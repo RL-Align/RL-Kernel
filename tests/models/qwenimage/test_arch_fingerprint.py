@@ -137,7 +137,7 @@ def test_module_needs_no_torch():
 def _run(formula, **names):
     """Evaluate a formula; returns all names."""
     for name, expression in formula:
-        names[name] = eval(expression, {"__builtins__": {}}, names)
+        names[name] = eval(expression, {}, names)
     return names
 
 
@@ -223,53 +223,73 @@ def test_cfg_formula_equals_the_released_expression(dtype):
     assert _bytes(ours) == _bytes(released)
 
 
-@pytest.mark.parametrize("step", [0, 1, 8])
-def test_sde_and_logp_formulas_equal_flow_grpo(step):
-    sigmas = torch.from_numpy(_sigmas(1024, 10)["sigmas"])
+def _flow_grpo_step(sample, model_output, sigmas, step, noise_level, noise=None, prev_sample=None):
+    """``sde_step_with_logprob`` at the pinned Flow-GRPO revision, ``sde`` branch."""
+    model_output = model_output.float()
+    sample = sample.float()
+    if prev_sample is not None:
+        prev_sample = prev_sample.float()
     sigma, sigma_prev, sigma_max = sigmas[step], sigmas[step + 1], sigmas[1].item()
-    noise_level = 1.2
-    generator = torch.Generator().manual_seed(step)
-    sample, model_output, noise = torch.randn(3, 2, 33, 64, generator=generator)
-
-    # sde_step_with_logprob at the pinned Flow-GRPO revision, ``sde`` branch.
     dt = sigma_prev - sigma
     std_dev_t = torch.sqrt(sigma / (1 - torch.where(sigma == 1, sigma_max, sigma))) * noise_level
     prev_sample_mean = (
         sample * (1 + std_dev_t**2 / (2 * sigma) * dt)
         + model_output * (1 + std_dev_t**2 * (1 - sigma) / (2 * sigma)) * dt
     )
-    prev_sample = prev_sample_mean + std_dev_t * torch.sqrt(-1 * dt) * noise
+    if prev_sample is None:
+        prev_sample = prev_sample_mean + std_dev_t * torch.sqrt(-1 * dt) * noise
     log_prob = (
         -((prev_sample.detach() - prev_sample_mean) ** 2)
         / (2 * ((std_dev_t * torch.sqrt(-1 * dt)) ** 2))
         - torch.log(std_dev_t * torch.sqrt(-1 * dt))
         - torch.log(torch.sqrt(2 * torch.as_tensor(math.pi)))
-    ).mean(dim=(1, 2))
-
-    ours = _run(
-        fp.SDE_FORMULA + fp.LOGP_FORMULA,
-        sample=sample,
-        velocity=model_output,
-        noise=noise,
-        sigma=sigma,
-        sigma_next=sigma_prev,
-        sigma_max=sigma_max,
-        noise_level=noise_level,
-        sqrt=torch.sqrt,
-        log=torch.log,
-        where=torch.where,
-        pi=math.pi,
-        fp32=torch.as_tensor,
-        mean_over_non_batch_dims=lambda x: x.mean(dim=(1, 2)),
     )
-    for name, source in (
-        ("mean", prev_sample_mean),
-        ("next_sample", prev_sample),
-        ("logp", log_prob),
-    ):
-        assert ours[name].dtype == torch.float32
-        assert torch.isfinite(ours[name]).all()
-        assert _bytes(ours[name]) == _bytes(source), name
+    return prev_sample, log_prob.mean(dim=(1, 2)), prev_sample_mean
+
+
+@pytest.mark.parametrize("step", [0, 1, 8])
+def test_sde_and_logp_formulas_equal_flow_grpo(step):
+    sigmas = torch.from_numpy(_sigmas(1024, 10)["sigmas"])
+    generator = torch.Generator().manual_seed(step)
+    sample, velocity, noise = torch.randn(3, 2, 33, 64, generator=generator)
+    sample, velocity = sample.to(torch.bfloat16), velocity.to(torch.bfloat16)
+    ops = {
+        "sqrt": torch.sqrt,
+        "log": torch.log,
+        "where": torch.where,
+        "pi": math.pi,
+        "fp32": lambda x: torch.as_tensor(x, dtype=torch.float32),
+        "bf16": lambda x: x.to(torch.bfloat16),
+        "mean_over_non_batch_dims": lambda x: x.mean(dim=(1, 2)),
+    }
+    ours = _run(
+        fp.SDE_FORMULA,
+        sample=sample,
+        velocity=velocity,
+        noise=noise,
+        sigma=sigmas[step],
+        sigma_next=sigmas[step + 1],
+        sigma_max=sigmas[1].item(),
+        noise_level=1.2,
+        **ops,
+    )
+    stored = ours["next_sample"]
+    logp = _run(fp.LOGP_FORMULA, next_sample=stored, mean=ours["mean"], tau=ours["tau"], **ops)[
+        "logp"
+    ]
+    assert stored.dtype == torch.bfloat16
+    assert ours["mean"].dtype == ours["tau"].dtype == logp.dtype == torch.float32
+    assert torch.isfinite(logp).all()
+
+    unrounded, rollout_logp, mean = _flow_grpo_step(
+        sample, velocity, sigmas, step, 1.2, noise=noise
+    )
+    _, training_logp, _ = _flow_grpo_step(sample, velocity, sigmas, step, 1.2, prev_sample=stored)
+    assert _bytes(ours["mean"]) == _bytes(mean)
+    assert _bytes(stored) == _bytes(unrounded.to(torch.bfloat16))
+    assert _bytes(logp) == _bytes(training_logp)
+    # Flow-GRPO scores the unrounded latent in the rollout: the declared deviation.
+    assert not torch.equal(logp, rollout_logp)
 
 
 # --- live model -------------------------------------------------------------------------------
