@@ -10,6 +10,8 @@ import json
 import re
 from collections.abc import Mapping
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 import torch
 
@@ -77,13 +79,17 @@ def _read_rows(tq, batch):
             raise ContractResolveError(f"{key}: response or provenance changed in transit")
         if offsets:
             resumes[key] = offsets
-        if active_mask(mask) != active_mask(loss_mask):
+        active = active_mask(mask)
+        if active != active_mask(loss_mask):
             raise ContractResolveError(f"{key}: response_mask and loss_mask disagree")
+        generated = [version != -1 for version in versions]
+        if active != tuple(generated):
+            raise ContractResolveError(f"{key}: response_mask disagrees with token_policy_versions")
         samples.append(
             {
                 "sample_id": key,
                 "token_policy_versions": versions,
-                "active_mask": [version != -1 for version in versions],
+                "active_mask": generated,
             }
         )
         masks.append(mask)
@@ -198,9 +204,15 @@ class AsyncTrainerProfile:
         report["resume_offsets"] = resumes
         report["weight_ack"] = {"source": self.weight_ack, **(self._ack or {})}
         path = self.report_dir / f"step-{actor_version:08d}.json"
-        with path.open("x", encoding="utf-8") as stream:
+        # Publish complete reports without overwriting another scorer or an earlier run.
+        with NamedTemporaryFile("w", dir=self.report_dir, encoding="utf-8") as stream:
             json.dump(report, stream, separators=(",", ":"))
             stream.write("\n")
+            stream.flush()
+            try:
+                path.hardlink_to(stream.name)
+            except FileExistsError:
+                path.with_name(f"{path.stem}-{uuid4().hex}.json").hardlink_to(stream.name)
         for name in ("active_tokens", "stale_tokens", "mixed_version_samples"):
             metrics[f"qw4_68/{name}"] = report[name]
         metrics["qw4_68/max_token_staleness"] = report["trainer"]["max_token_staleness"]

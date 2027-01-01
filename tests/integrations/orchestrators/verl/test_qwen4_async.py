@@ -4,6 +4,8 @@
 """CPU integration checks for QW4-68 at the rollout queue and actor boundaries."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +15,7 @@ from rl_engine.contracts.numerical import ContractResolveError
 from rl_engine.integrations.engines.rollout.qwen4_async import ResponseTrace
 from rl_engine.integrations.orchestrators.verl.qwen4_async import (
     AsyncTrainerProfile,
+    _read_rows,
     attach_policy_versions,
 )
 
@@ -111,6 +114,93 @@ def test_reordered_ragged_responses_before_scoring(tmp_path, queued, mode):
         "qw4_68/max_token_staleness": 2,
     }
     assert json.loads((tmp_path / "step-00000009.json").read_text()) == report
+
+
+def test_concurrent_reports_preserve_each_rank_retry_and_restart(tmp_path):
+    ready = Barrier(2)
+
+    def score(rank):
+        queue = Queue()
+        key = f"rank-{rank}"
+        queue.put(key, rank + 1, 1)
+        batch = SimpleNamespace(partition_id="train", keys=[key], tags=[queue.tags[key]])
+        tracker = profile(tmp_path)
+        tracker.publish(Manager(), 9)
+        ready.wait(timeout=10)
+        return tracker.before_scoring(queue, batch, 9, {})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        expected = list(pool.map(score, range(2)))
+    original = (tmp_path / "step-00000009.json").read_bytes()
+    assert json.loads(original) in expected
+
+    queue = Queue()
+    queue.put("retry", 3, 2)
+    batch = SimpleNamespace(partition_id="train", keys=["retry"], tags=[queue.tags["retry"]])
+    tracker = profile(tmp_path)
+    tracker.publish(Manager(), 9)
+    for writer in (tracker, tracker, profile(tmp_path)):
+        if writer is not tracker:
+            writer.publish(Manager(), 9)
+        expected.append(writer.before_scoring(queue, batch, 9, {}))
+
+    assert (tmp_path / "step-00000009.json").read_bytes() == original
+    files = list(tmp_path.glob("step-00000009*.json"))
+    assert len(files) == len(expected) == len(list(tmp_path.iterdir()))
+    for path in files:
+        expected.remove(json.loads(path.read_text()))
+    assert not expected
+
+
+def test_failed_report_serialization_leaves_no_partial_file(tmp_path, queued, monkeypatch):
+    tracker = profile(tmp_path)
+    tracker.publish(Manager(), 9)
+
+    def fail(report, stream, **kwargs):
+        stream.write("{")
+        raise OSError("short write")
+
+    monkeypatch.setattr(json, "dump", fail)
+    with pytest.raises(OSError, match="short write"):
+        tracker.before_scoring(*queued, 9, {})
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("positions", [(0,), (1,), (0, 1)])
+def test_joint_mask_corruption_rejected_at_queue_boundary(tmp_path, queued, positions):
+    queue, batch = queued
+    for name in ("response_mask", "loss_mask"):
+        for pos in positions:
+            queue.rows["a"][name][pos] ^= 1
+    tracker = profile(tmp_path)
+    tracker.publish(Manager(), 9)
+    metrics = {}
+    with pytest.raises(ContractResolveError, match="response_mask"):
+        tracker.before_scoring(queue, batch, 9, metrics)
+    assert not metrics and not list(tmp_path.iterdir())
+    with pytest.raises(ContractResolveError, match="token_policy_versions"):
+        _read_rows(queue, batch)
+
+
+def test_bool_masks_allow_tool_gaps_and_trailing_padding(tmp_path):
+    queue = Queue()
+    trace = ResponseTrace("tool")
+    trace.record_chunk([11, 12], policy_version=0)
+    mask = torch.tensor([True, False, True, False])
+    row = {
+        "responses": torch.tensor([11, 90, 12, 0]),
+        "response_mask": mask,
+        "loss_mask": mask.long(),
+    }
+    tag = {}
+    attach_policy_versions(trace, "tool", row, tag)
+    queue.rows["tool"], queue.tags["tool"] = row, tag
+    batch = SimpleNamespace(partition_id="train", keys=["tool"], tags=[tag])
+    tracker = profile(tmp_path)
+    tracker.publish(Manager(), 0)
+    report = tracker.before_scoring(queue, batch, 0, {})
+    assert report["active_tokens"] == 2
+    assert report["trainer"]["samples"][0]["token_policy_versions"] == [0, -1, 0, -1]
 
 
 @pytest.mark.parametrize("field", ["qw4_policy_versions", "responses", "loss_mask"])
