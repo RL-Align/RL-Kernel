@@ -373,11 +373,14 @@ def test_rows():
     many = stream_modulation(vec.expand(count, H), wide, 1)[0]
     assert torch.equal(many, one_row.expand(count, -1))
 
-    vecs = draw(40, 2, H)
-    both = final_norm(batch, vecs, weight)
-    for i in range(2):
-        alone = final_norm(batch[i : i + 1], vecs[i : i + 1], weight)
-        assert torch.equal(both[i : i + 1], alone)
+    # +-2^40 cancels in the projection, so the order of an FP64 sum shows in BF16.
+    batch, vecs, spread = draw(43, 8, 64, H), draw(40, 8, H), weight.clone()
+    vecs[:, [0, H - 1]] = 16.0
+    spread[:, 0], spread[:, H - 1] = 2.0**40, -(2.0**40)
+    both = final_norm(batch, vecs, spread)
+    for i in range(8):
+        alone = final_norm(batch[i : i + 1], vecs[i : i + 1], spread)
+        assert torch.equal(both[i : i + 1], alone), i
 
 
 @pytest.mark.parametrize("blocks", [5, 28])

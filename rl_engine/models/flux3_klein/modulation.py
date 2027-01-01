@@ -138,6 +138,11 @@ def gated_update(
     return _FirstOrder.apply(y)
 
 
+def _linear_by_row(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    # One call per row: a row of a batched matmul can differ in its last bits from the row alone.
+    return torch.cat([F.linear(row, weight) for row in x.split(1)])
+
+
 @_eager
 def final_norm(x: torch.Tensor, vec: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """``LayerNorm(x) * (1 + scale) + shift`` with shift and scale from ``weight [2H, H]``.
@@ -152,7 +157,7 @@ def final_norm(x: torch.Tensor, vec: torch.Tensor, weight: torch.Tensor) -> torc
     _check_bf16("weight", weight, 2)
     _check_shape("weight", weight, (2 * width, width))
     # FP64: an FP32 sum rounds a few columns the other way, and the norm amplifies that step.
-    projected = F.linear(F.silu(vec).double(), weight.double()).to(x.dtype)
+    projected = _linear_by_row(F.silu(vec).double(), weight.double()).to(x.dtype)
     shift, scale = projected.chunk(2, dim=-1)
     zeros = x.new_zeros(batch, 3, width)
     normed, _ = wan_adaln_modulate(x, zeros, zeros[:1])
