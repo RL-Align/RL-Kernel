@@ -77,7 +77,7 @@ def _same(name, actual, expected):
 
 
 def _record(x, w_in, w_out, dy):
-    """Run the public function and keep what each of its three operations received and returned."""
+    """Run the public function and keep the tensors between its operations, its output and gradients."""
     seen = {}
 
     def project_in(t):
@@ -188,7 +188,7 @@ def _early(gate, value):
     return _rounded_silu(gate) * value
 
 
-# Wrong forward, wrong forward_fp32, and the check that has to reject them.
+# Forward and forward_fp32 of a wrong activation, and the check that has to reject it.
 WRONG_ACTIVATIONS = [
     (_swapped, _swapped, "y:"),
     (_early, _early, "a FP32:"),
