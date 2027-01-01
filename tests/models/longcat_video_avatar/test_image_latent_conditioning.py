@@ -52,7 +52,8 @@ def test_image_conditioning():
     height, width = pipe.get_condition_shape(image, "480p", scale_factor_spatial=16)
     assert (height, width) == (layout.height, layout.width)
     pixels = pipe.video_processor.preprocess(image, height=height, width=width, resize_mode="crop")
-    noise = torch.randn(1, *layout.latent_shape, device="cuda")
+    noise = torch.randn(1, *layout.latent_shape, 2, device="cuda")[..., 0]
+    assert not noise.is_contiguous()
     expected = pipe.prepare_latents(
         image=pixels.cuda().bfloat16(),
         num_cond_frames=1,
@@ -65,9 +66,17 @@ def test_image_conditioning():
     assert actual.shape == (1, 16, 24, 60, 104) and actual.dtype == torch.float32
     assert torch.equal(actual, expected)
     assert torch.equal(noise, original)
-    assert torch.equal(actual, native(image, noise, layout))
-    with pytest.raises(ValueError, match="bucket"):
-        native(image.transpose(Image.Transpose.TRANSPOSE), noise, layout)
+    assert torch.equal(actual, native(image, noise.contiguous(), layout))
+    # Probe both sides and the exact midpoints between adjacent 480p buckets.
+    for h in (549, 550, 551, 624, 625, 626):
+        candidate = image.resize((1000, h))
+        if pipe.get_condition_shape(candidate, "480p", 16) == (height, width):
+            assert native(candidate, noise, layout).shape == actual.shape
+        else:
+            with pytest.raises(ValueError, match="bucket"):
+                native(candidate, noise, layout)
+    with pytest.raises(ValueError, match="layout"):
+        native(image, noise.expand(2, -1, -1, -1, -1), layout)
     with pytest.raises(ValueError, match="layout"):
         native(image, noise.transpose(-1, -2), layout)
     with pytest.raises(ValueError, match="FP32"):

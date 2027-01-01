@@ -12,7 +12,7 @@ from .video_latent_layout import VideoLatentLayout
 
 
 def frame_timesteps(timestep: torch.Tensor, layout: VideoLatentLayout, *, dtype=torch.bfloat16):
-    """Expand one scheduler value per sample to DiT timesteps in latent time."""
+    """Return [B, T] DiT timesteps from a scalar (B=1) or [B] at a single scheduler step."""
     if timestep.ndim > 1:
         raise ValueError("expected a scalar or one timestep per sample")
     steps = timestep.to(dtype).reshape(-1, 1).repeat(1, layout.latent_shape[1])
@@ -21,7 +21,11 @@ def frame_timesteps(timestep: torch.Tensor, layout: VideoLatentLayout, *, dtype=
 
 
 class ImageLatentConditioner(nn.Module):
-    """Encode a single PIL image and replace only the first slot of supplied FP32 noise."""
+    """Condition one FP32 noise tensor [1, C, T, H, W] on one PIL image per call.
+
+    Only latent slot zero is replaced. For a batch, concatenate the individual results
+    and pass one timestep per sample to frame_timesteps.
+    """
 
     def __init__(self, video_root: Path):
         super().__init__()
