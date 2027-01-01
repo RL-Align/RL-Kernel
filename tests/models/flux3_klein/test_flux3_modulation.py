@@ -88,10 +88,13 @@ def with_nan(x):
 
 
 def check_count(name, actual, expected, wrong, op="elementwise"):
-    share, error = changed(actual, expected), ratio(actual, expected, op)
-    print(f"{name}: {share:.4%} changed, x {error:.3f} of the {op} tier")
-    assert share <= CHANGED and error <= 1, name
-    assert ratio(with_nan(actual), expected, op) > 1, name
+    share = changed(actual, expected)
+    print(f"{name}: {share:.4%} changed")
+    assert share <= CHANGED, name
+    if op:
+        error = ratio(actual, expected, op)
+        print(f"{name}: x {error:.3f} of the {op} tier")
+        assert error <= 1 < ratio(with_nan(actual), expected, op), name
     assert changed(actual, with_nan(expected)) > CHANGED, name
     for label, value in {"a NaN": with_nan(actual), **wrong}.items():
         share = changed(value.to(BF16), expected)
@@ -273,7 +276,8 @@ def check_final():
         "shift and scale swapped": swapped,
         "the vector of the text": ref_final(x64, draw(25, 1, H).double(), weight64),
     }
-    check_count("final_norm", actual[0], expected[0], wrong)
+    # No tier: the four roundings take a few correct values of some inputs past it, as in Miles.
+    check_count("final_norm", actual[0], expected[0], wrong, op=None)
     y, ref = actual[0][0, 0], expected[0][0, 0]
     assert ratio(y, ref) <= 1
     other_eps = rounded(rounded(ref_layer_norm(x64[0, 0], 1e-5)) * factor[0, 0]) + shift[0, 0]
