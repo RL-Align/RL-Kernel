@@ -43,6 +43,28 @@ def test_masked_flow_against_fp64_velocity():
     assert not grad[:, :, 0].any() and not grad[2].any()
 
 
+def test_strided_bf16_prediction():
+    rng = torch.Generator().manual_seed(42)
+    clean, noise, raw = torch.randn(3, 2, 4, 3, 3, 2, generator=rng).transpose(-1, -2).unbind()
+    fixed = VideoLatentLayout(frames=9).first_frame_mask(2)
+    sigma = torch.tensor(0.25)
+    with pytest.raises(ValueError, match="boolean"):
+        MaskedFlowObjective(clean, noise, sigma, fixed.int())
+
+    pred = raw.bfloat16().requires_grad_()
+    widened = pred.float()
+    assert not widened.is_contiguous()
+    objective = MaskedFlowObjective(clean, noise, sigma, fixed)
+    loss = objective.loss(widened)
+    (grad,) = torch.autograd.grad(loss, pred)
+    ref = widened.detach().contiguous().requires_grad_()
+    expected = (ref[:, :, 1:] - (clean - noise)[:, :, 1:]).square().mean()
+    (ref_grad,) = torch.autograd.grad(expected, ref)
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(objective.noisy[:, :, 1:], (0.75 * clean + 0.25 * noise)[:, :, 1:])
+    assert grad.dtype == torch.bfloat16 and torch.equal(grad, ref_grad.bfloat16())
+
+
 def test_fully_fixed_batch_has_zero_loss_and_gradient():
     clean = torch.ones(2, 16, 1, 2, 2)
     fixed = VideoLatentLayout(frames=1).first_frame_mask(2)
