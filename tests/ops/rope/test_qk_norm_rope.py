@@ -180,6 +180,8 @@ def test_output(monkeypatch, device):
         pytest.skip(f"torch.compile cannot build here: {error}")
     _assert_bits(compiled, public())
     torch.compiler.reset()
+    _assert_bits(public(torch.compile(ops.qk_norm_rope, dynamic=True, backend="eager")), public())
+    torch.compiler.reset()
     with pytest.raises(Unsupported):
         public(torch.compile(ops.qk_norm_rope, fullgraph=True))
 

@@ -71,9 +71,9 @@ def _validate(x, weight, cos, sin, eps):
     require(x.ndim == 4 and x.shape[2] > 0, f"x must be [B, S, H, D], got {tuple(x.shape)}")
     width = x.shape[3]
     require(
-        2 <= width <= 128 and not width & (width - 1),
+        width in (2, 4, 8, 16, 32, 64, 128),
         f"D must be a power of two from 2 to 128, got {width}: "
-        "at other widths the row count can change the bytes",
+        "at some other widths the row count can change the bytes",
     )
     require(weight.shape == (width,), f"weight must be [{width}], got {tuple(weight.shape)}")
     tables = ((x.shape[1], width // 2), (x.shape[0], x.shape[1], width // 2))
