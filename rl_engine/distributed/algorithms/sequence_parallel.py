@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
+from typing import Callable
 
 import torch
 import torch.distributed as dist
@@ -194,3 +196,119 @@ def gather_sequence(
     if value.requires_grad and value.dtype not in _IMAGE_DTYPES:
         raise TypeError("differentiable gather requires float32 or bfloat16")
     return _GatherSequence.apply(value, layout, dim, group)
+
+
+class SequenceShard:
+    """One rank's token rows, with the all-gather that restores the whole sequence.
+
+    Backward passes use it to collect the rows of a sum over tokens, so that every rank folds
+    them in the single-GPU order. Adding per-rank sums would round differently.
+    """
+
+    def __init__(
+        self, layout: SequenceParallelLayout, group: dist.ProcessGroup | None = None
+    ) -> None:
+        _check_group(layout, group)
+        # Decided from global values, so that all ranks fail together instead of hanging.
+        if (layout.world_size - 1) * layout.shard_length >= layout.sequence_length:
+            raise ValueError("every sequence-parallel rank needs at least one token")
+        self.layout = layout
+        self._group = group
+        self._collective: TorchDistributedDeterministicCollective | None = None
+
+    def logical_keys(self, batch: int, device: torch.device | str) -> torch.Tensor:
+        """Global ``(sample, token)`` keys of this rank's rows in ``[B * S_local]`` order."""
+        start = self.layout.start
+        return torch.cartesian_prod(
+            torch.arange(batch, device=device),
+            torch.arange(start, start + self.layout.local_length, device=device),
+        )
+
+    def gather(self, *values: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Return ``[S, ...]`` rows in global token order for each ``[S_local, ...]`` value.
+
+        All values travel in one all-gather. It copies bytes, so dtypes may differ.
+        """
+        layout = self.layout
+        if any(value.shape[0] != layout.local_length for value in values):
+            raise ValueError("gathered values must start with the local token dimension")
+        if layout.world_size == 1:
+            return values
+        offsets = [0]
+        for value in values:
+            # Fields start at multiples of eight bytes, so each one can be viewed in its dtype.
+            row_bytes = value[0].numel() * value.element_size()
+            offsets.append(offsets[-1] + (row_bytes + 7) // 8 * 8)
+
+        def field(buffer: torch.Tensor, index: int) -> torch.Tensor:
+            value, start = values[index], offsets[index]
+            row_bytes = value[0].numel() * value.element_size()
+            rows = buffer[:, start : start + row_bytes].view(value.dtype)
+            return rows.view(buffer.shape[0], *value.shape[1:])
+
+        packed = torch.zeros(
+            (layout.shard_length, offsets[-1]), dtype=torch.uint8, device=values[0].device
+        )
+        for index, value in enumerate(values):
+            field(packed[: layout.local_length], index).copy_(value)
+        if self._collective is None:
+            # This transport allocates nothing up front; the limit only bounds one message.
+            self._collective = TorchDistributedDeterministicCollective(
+                group=self._group, device=packed.device, max_size_bytes=sys.maxsize
+            )
+        gathered = self._collective.all_gather(packed)[: layout.sequence_length]
+        return tuple(field(gathered, index) for index in range(len(values)))
+
+
+class _SequenceSharded(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, op, shard, row_count, *tensors):
+        ctx.op, ctx.shard, ctx.row_count = op, shard, row_count
+        ctx.save_for_backward(*tensors)
+        return op(*tensors)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grads):
+        count, layout = ctx.row_count, ctx.shard.layout
+        tensors = list(ctx.saved_tensors)
+        gathered = ctx.shard.gather(*(t.transpose(0, 1) for t in (*tensors[:count], grads[0])))
+        *rows, row_grad = (t.transpose(0, 1).contiguous() for t in gathered)
+        needed = ctx.needs_input_grad[3:]
+        leaves = [
+            t.detach().requires_grad_(need) for t, need in zip((*rows, *tensors[count:]), needed)
+        ]
+        with torch.enable_grad():
+            outputs = ctx.op(*leaves)
+        if isinstance(outputs, torch.Tensor):
+            outputs = (outputs,)
+        computed = iter(
+            torch.autograd.grad(
+                outputs, [leaf for leaf in leaves if leaf.requires_grad], (row_grad, *grads[1:])
+            )
+        )
+        result = [next(computed) if need else None for need in needed]
+        for index in range(count):
+            if result[index] is not None:
+                result[index] = result[index].narrow(1, layout.start, layout.local_length)
+        return None, None, None, *result
+
+
+def sequence_sharded(
+    op: Callable[..., torch.Tensor | tuple[torch.Tensor, ...]],
+    rows: tuple[torch.Tensor, ...],
+    shared: tuple[torch.Tensor, ...],
+    *,
+    shard: SequenceShard,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
+    """Run ``op(*rows, *shared)`` on one rank's tokens with the single-GPU gradients.
+
+    For operators that apply per-sample values to every token, such as AdaLN modulation: their
+    gradients sum over tokens inside the operator. Backward gathers the rows and runs the
+    operator's own backward on the whole sequence. ``rows`` are ``[B, S_local, ...]``;
+    ``shared`` tensors are replicated and get complete gradients on every rank. The first
+    output holds rows. Further outputs are replicated, and so must their gradients be.
+    """
+    if shard.layout.world_size == 1:
+        return op(*rows, *shared)
+    return _SequenceSharded.apply(op, shard, len(rows), *rows, *shared)
