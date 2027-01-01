@@ -336,6 +336,7 @@ def test_rejects_wrong_inputs(wrong, error, match):
         ("f_linear", "x"),
         ("identity", "x"),
         ("batched", "x"),
+        ("fp32_result", "x"),
     ],
 )
 def test_only_second_order_is_refused(projections, trained):
@@ -351,6 +352,8 @@ def test_only_second_order_is_refused(projections, trained):
     else:
         linear = F.linear if projections == "f_linear" else token_linear
         project_in, project_out = partial(linear, weight=w_in), partial(linear, weight=w_out)
+    if projections == "fp32_result":
+        project_out = lambda t: token_linear(t, w_out).float()
 
     def kernel_alone(x):
         packed = project_in(x)

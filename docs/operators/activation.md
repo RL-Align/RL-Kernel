@@ -101,7 +101,8 @@ on NVIDIA CUDA only.
 - `project_out` rounds as it chooses: its values and dtype are returned unchanged, as a view.
 - The projections are callables, for example `partial(token_linear, weight=w)`.
 - Only first-order gradients are supported. A backward from the result with `create_graph=True`
-  raises an error naming `swiglu_ffn`, except through a reentrant checkpoint, which hides the flag.
+  raises an error naming `swiglu_ffn`, except through a reentrant checkpoint or under
+  `torch.compile`, which hide the flag.
 - While autograd records the result, an in-place edit of it raises PyTorch's view error; edit a
   clone.
 

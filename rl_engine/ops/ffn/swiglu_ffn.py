@@ -32,8 +32,8 @@ def swiglu_ffn(
 
     ``project_in`` must return BF16 with the gate in the first half; the result of
     ``project_out`` is not checked. A backward from the result with ``create_graph=True`` raises,
-    except through a reentrant checkpoint, which hides the flag. The result is a view that cannot
-    be edited in place while autograd records it.
+    except through a reentrant checkpoint or under ``torch.compile``, which hide the flag. The
+    result is a view that cannot be edited in place while autograd records it.
     """
     from rl_engine.backends.shared.triton.activation.swiglu import TritonSwiGLUOp
 
