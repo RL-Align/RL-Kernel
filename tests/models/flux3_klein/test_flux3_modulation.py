@@ -3,7 +3,8 @@
 """FLUX.3 Image Klein modulation against FP64 with the same rounding points.
 
 The reference is written from ``modeling.py`` of radixark/miles_diffusion 300da2ae78bf. At most
-1 % of the elements may differ from it, because the tolerance tiers accept most missing roundings.
+1 % of the output elements may differ from it, because the tolerance tiers accept most missing
+roundings.
 """
 
 import pytest
@@ -106,7 +107,10 @@ def check_fp32(name, actual, public, expected):
 
 
 def grade(name, actual, expected, op="elementwise"):
-    """The gradient holds the tier with the reference scaled to an RMS of 1, and wrong ones miss."""
+    """The gradient holds the tier with the reference scaled to an RMS of 1.
+
+    A zero, halved, 1.1-times or NaN gradient misses.
+    """
     scale = expected.square().mean().rsqrt()
     actual, expected = (actual.double() * scale).to(BF16), expected * scale
 
@@ -133,21 +137,22 @@ def ref_layer_norm(x, eps=1e-6):
     return x / (x.square().mean(-1, keepdim=True) + eps).sqrt()
 
 
-def by_token(rows, index):
-    """Shift, scale and gate of each token of one packed batch."""
-    return rows[index[0]][None].chunk(3, -1)
+def by_token(rows, index=None):
+    """Shift, scale and gate of each token: of one packed batch, or of one row per sample."""
+    picked = rows[:, None] if index is None else rows[index[0]][None]
+    return picked.chunk(3, -1)
 
 
 def ref_projection(vec, weight):
     return rounded(F.silu(vec)) @ weight.mT
 
 
-def ref_norm(x, rows, index):
+def ref_norm(x, rows, index=None):
     shift, scale, _ = by_token(rows, index)
     return ref_layer_norm(x) * (1 + scale) + shift
 
 
-def ref_gate(x, attention, ffn, rows, index):
+def ref_gate(x, attention, ffn, rows, index=None):
     return x + by_token(rows, index)[2] * rounded(attention + ffn)
 
 
@@ -157,6 +162,13 @@ def ref_final(x, vec, weight):
 
 
 # Rounding points and gradients
+
+
+def sample_rows_gradient(call, ref, streams):
+    """The rows gradient of ``call`` without an index, and its FP64 value."""
+    inputs = [draw(seed, 3, 64, H) for seed in range(41, 41 + streams)] + [draw(44, 3, 3 * H)]
+    cotangent = draw(45, 3, 64, H)
+    return run(call, inputs, cotangent)[-1], reference(ref, inputs, cotangent)[-1]
 
 
 def check_projection():
@@ -202,9 +214,11 @@ def check_norm():
     check_count("text tokens", y[:, text], ref[:, text], {"the image row": image_row[:, text]})
 
     grade("x", actual[1], expected[1])
-    for name, part in (("shift", slice(0, H)), ("scale", slice(H, 2 * H))):
-        grade(name, actual[2][:, part], expected[2][:, part])
-    assert not actual[2][:, 2 * H :].any()
+    per_sample = sample_rows_gradient(modulated_norm, ref_norm, 1)
+    for got, want in ((actual[2], expected[2]), per_sample):
+        for name, part in (("shift", slice(0, H)), ("scale", slice(H, 2 * H))):
+            grade(name, got[:, part], want[:, part])
+        assert not got[:, 2 * H :].any()
 
 
 def check_gate():
@@ -233,13 +247,17 @@ def check_gate():
 
     for name, got, want in zip(("x", "attention", "ffn"), actual[1:], expected[1:]):
         grade(name, got, want)
-    grade("gate", actual[4][:, 2 * H :], expected[4][:, 2 * H :])
-    assert not actual[4][:, : 2 * H].any()
+    per_sample = sample_rows_gradient(gated_update, ref_gate, 3)
+    for got, want in ((actual[4], expected[4]), per_sample):
+        grade("gate", got[:, 2 * H :], want[:, 2 * H :])
+        assert not got[:, : 2 * H].any()
 
 
 def check_final():
     x, vec, weight = draw(21, 1, IMAGE, H), draw(22, 1, H), projection_weight(23, 2)
+    x[0, 0] *= 2.0**-10  # variance near epsilon
     cotangent = draw(24, *x.shape)
+    cotangent[0, 0] *= 2.0**-10  # its x gradient would set the scale of all others
     actual = run(final_norm, [x, vec, weight], cotangent)
     expected = reference(ref_final, [x, vec, weight], cotangent)
 
@@ -255,6 +273,10 @@ def check_final():
         "the vector of the text": ref_final(x64, draw(25, 1, H).double(), weight64),
     }
     check_count("final_norm", actual[0], expected[0], wrong)
+    y, ref = actual[0][0, 0], expected[0][0, 0]
+    assert ratio(y, ref) <= 1
+    other_eps = rounded(rounded(ref_layer_norm(x64[0, 0], 1e-5)) * factor[0, 0]) + shift[0, 0]
+    assert ratio(other_eps.to(BF16), ref) > 1
     for name, got, want in zip(("x", "vec", "weight"), actual[1:], expected[1:]):
         grade(name, got, want)
 
@@ -321,10 +343,16 @@ def test_rows():
     many = stream_modulation(vec.expand(count, H), wide, 1)[0]
     assert torch.equal(many, one_row.expand(count, -1))
 
+    vecs = draw(40, 2, H)
+    both = final_norm(batch, vecs, weight)
+    for i in range(2):
+        alone = final_norm(batch[i : i + 1], vecs[i : i + 1], weight)
+        assert torch.equal(both[i : i + 1], alone)
+
 
 @pytest.mark.parametrize("blocks", [5, 28])
 def test_block_order(blocks):
-    """The gradients of the blocks have the same bits in any order of the backward."""
+    """In one backward pass the order of the loss terms keeps the bits of the block gradients."""
     vec, weight = draw(41, 2, H), projection_weight(42, 3)
     cotangents = [draw(50 + i, 2, 3 * H, rms=2.0 ** (i % 3)) for i in range(blocks)]
 
@@ -404,7 +432,7 @@ TWO_BANKS = torch.zeros(4, 3 * H, dtype=BF16)
 BLOCK_WEIGHT = torch.zeros(3 * H, H, dtype=BF16)
 FINAL_WEIGHT = torch.zeros(2 * H, H, dtype=BF16)
 
-# (function, arguments, error, the argument that the message starts with)
+# (function, arguments, error, what follows the module in the message); a listed tensor stays on CPU
 REJECTED = {
     "vec fp32": (stream_modulation, (VEC.float(), BLOCK_WEIGHT, 1), TypeError, "vec"),
     "vec 3-D": (stream_modulation, (VEC[None], BLOCK_WEIGHT, 1), ValueError, "vec"),
@@ -429,6 +457,7 @@ REJECTED = {
     "attention broadcast": (gated_update, (ZERO, ZERO[:, :1], ZERO, ROWS), ValueError, "attention"),
     "ffn int": (gated_update, (ZERO, ZERO, ZERO.int(), ROWS), TypeError, "ffn"),
     "ffn short": (gated_update, (ZERO, ZERO, ZERO[:, :3], ROWS), ValueError, "ffn"),
+    "ffn on the CPU": (gated_update, (ZERO, ZERO, [ZERO], ROWS), ValueError, "attention and ffn"),
     "final x fp32": (final_norm, (ZERO.float(), VEC, FINAL_WEIGHT), TypeError, "x"),
     "final vec fp32": (final_norm, (ZERO, VEC.float(), FINAL_WEIGHT), TypeError, "vec"),
     "one vec for two": (final_norm, (ZERO, VEC[:1], FINAL_WEIGHT), ValueError, "vec"),
@@ -440,5 +469,6 @@ REJECTED = {
 def test_rejects(name):
     function, arguments, error, argument = REJECTED[name]
     arguments = [a.cuda() if isinstance(a, torch.Tensor) else a for a in arguments]
-    with pytest.raises(error, match=f"^{argument} "):
+    arguments = [a[0] if isinstance(a, list) else a for a in arguments]
+    with pytest.raises(error, match=rf"^FLUX\.3 modulation: {argument} "):
         function(*arguments)

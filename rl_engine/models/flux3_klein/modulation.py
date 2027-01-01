@@ -3,7 +3,7 @@
 """Modulation, gated update and final norm of FLUX.3 Image Klein on NVIDIA CUDA.
 
 Rounding points as in ``modeling.py`` of radixark/miles_diffusion 300da2ae78bf. The functions run
-eager, also under ``torch.compile``. Not checked: NaN and Inf.
+eager, also under ``torch.compile``; ``fullgraph=True`` raises. Not checked: NaN and Inf.
 """
 
 import functools
@@ -16,9 +16,23 @@ from rl_engine.backends.cuda.norm.wan_adaln_gate import wan_adaln_modulate, wan_
 from rl_engine.ops.autograd.shared_fan_out import fan_out
 
 
+def _named_errors(function):
+    """Name the module in every error of ``function``."""
+
+    @functools.wraps(function)
+    def call(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except Exception as error:
+            error.args = (f"FLUX.3 modulation: {error}",)
+            raise
+
+    return call
+
+
 def _eager(function):
     """Keep ``function`` out of ``torch.compile``, which drops BF16 roundings."""
-    inner = torch.compiler.disable(function)
+    inner = torch.compiler.disable(_named_errors(function))
 
     @functools.wraps(function)
     def call(*args, **kwargs):
@@ -68,7 +82,8 @@ def stream_modulation(
 ) -> tuple[torch.Tensor, ...]:
     """The rows ``[shift | scale | gate]``, BF16 ``[R, 3H]``, of ``vec [R, H]``, once per block.
 
-    The block gradients add up in block order. The tensors share memory: do not write into them.
+    In one backward pass the block gradients add up in block order. The tensors share memory: do
+    not write into them.
     Not checked: which layer ``weight [3H, H]`` belongs to.
     """
     _check_bf16("vec", vec, 2)
@@ -116,6 +131,9 @@ def gated_update(
     for name, branch in (("attention", attention), ("ffn", ffn)):
         _check_bf16(name, branch, 3)
         _check_shape(name, branch, x.shape)
+    if attention.device != ffn.device:
+        devices = f"{attention.device} and {ffn.device}"
+        raise ValueError(f"attention and ffn must share a device, got {devices}")
     y = wan_gated_residual(x, attention + ffn, gate, index=index, out_dtype=out_dtype)
     return _FirstOrder.apply(y)
 
