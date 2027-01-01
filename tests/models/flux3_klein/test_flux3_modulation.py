@@ -87,14 +87,15 @@ def with_nan(x):
     return x
 
 
-def check_count(name, actual, expected, wrong, op="elementwise"):
+def check_count(name, actual, expected, wrong, op="elementwise", operator=None):
+    """The tier is taken against ``operator`` where given, the count always against ``expected``."""
     share = changed(actual, expected)
     print(f"{name}: {share:.4%} changed")
     assert share <= CHANGED, name
-    if op:
-        error = ratio(actual, expected, op)
-        print(f"{name}: x {error:.3f} of the {op} tier")
-        assert error <= 1 < ratio(with_nan(actual), expected, op), name
+    graded = expected if operator is None else operator.double()
+    error = ratio(actual, graded, op)
+    print(f"{name}: x {error:.3f} of the {op} tier")
+    assert error <= 1 < ratio(with_nan(actual), graded, op), name
     assert changed(actual, with_nan(expected)) > CHANGED, name
     for label, value in {"a NaN": with_nan(actual), **wrong}.items():
         share = changed(value.to(BF16), expected)
@@ -163,6 +164,15 @@ def ref_gate(x, attention, ffn, rows, index=None):
 def ref_final(x, vec, weight):
     shift, scale = (rounded(ref_projection(vec, w))[:, None] for w in weight.chunk(2))
     return rounded(rounded(ref_layer_norm(x)) * rounded(1 + scale)) + shift
+
+
+def miles_final(x, vec, weight):
+    """``Flux3ImageLastLayer.forward`` of Miles without its output layer, in BF16 as there."""
+    activated = F.silu(vec)
+    shift_w, scale_w = weight.chunk(2)
+    normed = F.layer_norm(x, (H,), eps=1e-6)
+    x = normed * (F.linear(activated, scale_w) + 1)[:, None]
+    return x + F.linear(activated, shift_w)[:, None]
 
 
 # Rounding points and gradients
@@ -276,8 +286,9 @@ def check_final():
         "shift and scale swapped": swapped,
         "the vector of the text": ref_final(x64, draw(25, 1, H).double(), weight64),
     }
-    # No tier: the four roundings take a few correct values of some inputs past it, as in Miles.
-    check_count("final_norm", actual[0], expected[0], wrong, op=None)
+    # Against FP64, the four roundings take a few correct values of some inputs past the tier.
+    operator = miles_final(x, vec, weight)
+    check_count("final_norm", actual[0], expected[0], wrong, operator=operator)
     y, ref = actual[0][0, 0], expected[0][0, 0]
     assert ratio(y, ref) <= 1
     other_eps = rounded(rounded(ref_layer_norm(x64[0, 0], 1e-5)) * factor[0, 0]) + shift[0, 0]
