@@ -1,0 +1,97 @@
+{
+ "configs": {
+  "scheduler": {
+   "_class_name": "FlowMatchEulerDiscreteScheduler",
+   "_diffusers_version": "0.34.0.dev0",
+   "base_image_seq_len": 256,
+   "base_shift": 0.5,
+   "invert_sigmas": false,
+   "max_image_seq_len": 8192,
+   "max_shift": 0.9,
+   "num_train_timesteps": 1000,
+   "shift": 1.0,
+   "shift_terminal": 0.02,
+   "stochastic_sampling": false,
+   "time_shift_type": "exponential",
+   "use_beta_sigmas": false,
+   "use_dynamic_shifting": true,
+   "use_exponential_sigmas": false,
+   "use_karras_sigmas": false
+  },
+  "transformer": {
+   "_class_name": "QwenImageTransformer2DModel",
+   "_diffusers_version": "0.34.0.dev0",
+   "attention_head_dim": 128,
+   "axes_dims_rope": [
+    16,
+    56,
+    56
+   ],
+   "guidance_embeds": false,
+   "in_channels": 64,
+   "joint_attention_dim": 3584,
+   "num_attention_heads": 24,
+   "num_layers": 60,
+   "out_channels": 16,
+   "patch_size": 2,
+   "pooled_projection_dim": 768
+  }
+ },
+ "files": {
+  "scheduler/scheduler_config.json": {
+   "sha256": "069f27554bc5155c1d60672e606dc072bc8b65f9afdd17f3be3b38c38c07c25a",
+   "size": 485
+  },
+  "transformer/config.json": {
+   "sha256": "1bd1ef23f159b4eb3c894eaecc2ac2b9ab5ad31ca1bf8ecc0b0f71081f0730b5",
+   "size": 371
+  },
+  "transformer/diffusion_pytorch_model-00001-of-00009.safetensors": {
+   "sha256": "9f33a59093af3abcc2836d4cf4b7bd122c238ca70a26c70f34fdde64646b3bcd",
+   "size": 4989364312
+  },
+  "transformer/diffusion_pytorch_model-00002-of-00009.safetensors": {
+   "sha256": "49d580e85b932e15c226e68a9d5549629878d3a128da7662d28401956cee0238",
+   "size": 4984214160
+  },
+  "transformer/diffusion_pytorch_model-00003-of-00009.safetensors": {
+   "sha256": "0d72f0cbd0d6c2bdc2e1e73e41ac143452fc9e4570d1362203498832302de69f",
+   "size": 4946470000
+  },
+  "transformer/diffusion_pytorch_model-00004-of-00009.safetensors": {
+   "sha256": "ee87991bfa1bc8e7553034b07099151532524101ca1581c4f3a86292814e9f0d",
+   "size": 4984213736
+  },
+  "transformer/diffusion_pytorch_model-00005-of-00009.safetensors": {
+   "sha256": "83291a65be26fe688db4cf81383749831b623a6fcb1a71c851bafb55ddc0058d",
+   "size": 4946471896
+  },
+  "transformer/diffusion_pytorch_model-00006-of-00009.safetensors": {
+   "sha256": "61e936a995e7f4ce08d44b9d6ffb56dc65dd61200288876ee2fda72da322583d",
+   "size": 4946451560
+  },
+  "transformer/diffusion_pytorch_model-00007-of-00009.safetensors": {
+   "sha256": "854bc9e4a65c11c256f2fef31606a6407e9a425e8bde394db8be71416c515ead",
+   "size": 4908690520
+  },
+  "transformer/diffusion_pytorch_model-00008-of-00009.safetensors": {
+   "sha256": "caedc7cc2914ab113cfbb3684cf072350201182ae8de1a7308e419385987ae40",
+   "size": 4984232856
+  },
+  "transformer/diffusion_pytorch_model-00009-of-00009.safetensors": {
+   "sha256": "ae0fef149890f61d54572baa1e806de97156c7ec5b7bbbbbbf27a2d87f33af61",
+   "size": 1170918840
+  },
+  "transformer/diffusion_pytorch_model.safetensors.index.json": {
+   "sha256": "adeb4aa7230a3940cdfb4f6d7be4131a13cd5275d612fb9f8be90ede8d965b29",
+   "size": 198887
+  }
+ },
+ "repo": "Qwen/Qwen-Image",
+ "revision": "75e0b4be04f60ec59a75f475837eced720f823b6",
+ "tensor_table": {
+  "digest": "b96058cfa1f0e4a17d284a324547cf4b976750e5c2760ad8f46be8645e7265c5",
+  "parameters": 20430401088,
+  "tensors": 1933
+ }
+}
