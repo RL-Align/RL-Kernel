@@ -4,11 +4,20 @@
 
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch import nn
 
 from .base_weight_loader import load_base_weights
 from .video_latent_layout import VideoLatentLayout
+
+
+def _image_tensor(crop, divisor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    pixels = torch.from_numpy(np.array(crop)).to(divisor.device).float()
+    # A Python divisor can round differently on CUDA, even after the BF16 cast.
+    pixels.div_(divisor).mul_(2).sub_(1)
+    # Keep the pipeline's per-image strides for BF16 convolutions.
+    return pixels.permute(2, 0, 1).to(dtype)[None, :, None]
 
 
 def frame_timesteps(timestep: torch.Tensor, layout: VideoLatentLayout, *, dtype=torch.bfloat16):
@@ -43,6 +52,15 @@ class ImageLatentConditioner(nn.Module):
         self.processor = VideoProcessor(vae_scale_factor=vae.config.scale_factor_spatial)
         self.mean = vae.config.latents_mean
         self.std = vae.config.latents_std
+        self._constants = None
+
+    def _normalization(self, device):
+        # Keep FP32 constants independent of module casts such as .bfloat16().
+        if self._constants is None or self._constants[0].device != device:
+            stats = torch.tensor([self.mean, self.std], device=device, dtype=torch.float32)
+            mean, std = stats.view(2, 1, -1, 1, 1, 1)
+            self._constants = mean, std.reciprocal(), stats.new_full((), 255)
+        return self._constants
 
     @torch.no_grad()
     def forward(self, image, noise: torch.Tensor, layout: VideoLatentLayout) -> torch.Tensor:
@@ -54,14 +72,11 @@ class ImageLatentConditioner(nn.Module):
         if noise.shape != (1, *layout.latent_shape) or noise.dtype != torch.float32:
             raise ValueError("expected FP32 noise matching the video layout")
 
-        pixels = self.processor.preprocess(
-            image, height=layout.height, width=layout.width, resize_mode="crop"
-        )
-        # Match the pipeline's per-image view. The batch stride affects BF16 convolutions.
-        x = pixels.to(self.quant_conv.weight)[0].unsqueeze(0).unsqueeze(2)
+        weight = self.quant_conv.weight
+        mean, inv_std, divisor = self._normalization(weight.device)
+        crop = self.processor.resize(image, layout.height, layout.width, resize_mode="crop")
+        x = _image_tensor(crop, divisor, weight.dtype)
         # A single frame has no temporal history. The first half of the posterior is its mode.
         mode = self.quant_conv(self.encoder(x)).chunk(2, dim=1)[0].float()
-        mean = mode.new_tensor(self.mean).view(1, -1, 1, 1, 1)
-        inv_std = 1.0 / mode.new_tensor(self.std).view(1, -1, 1, 1, 1)
-        first = (mode - mean) * inv_std
+        first = (mode - mean).mul_(inv_std)
         return torch.cat((first, noise[:, :, 1:]), dim=2)
