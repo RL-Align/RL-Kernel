@@ -145,7 +145,7 @@ Supporting rules:
   store. The build adds `--use_fast_math` only when
   `KERNEL_ALIGN_USE_FAST_MATH=1` is set (not the default).
 - BF16 inputs and BF16 output. An fp32 call **fails closed** (no silent fp32
-  SGEMM); the PyTorch reference serves fp32 callers.
+  SGEMM); callers that need fp32 construct the PyTorch reference directly.
 - Every backend implements `dx`, `dW` and `db`; the CUDA/GELU-only kernels form
   the gate from the saved `pre`.
 
@@ -176,7 +176,7 @@ activation footprint. The benchmark reports the inference footprint, the
 | Triton | `TritonMlpUpGemmGeluOp` | `rl_engine/backends/shared/triton/gemm/mlp_up_gemm_gelu.py` | One portable source for CUDA, ROCm and MUSA: Triton is JIT-compiled per device, so there is no `*_sm90.py` counterpart and no build switch -- the arch-specific instruction is chosen by Triton's own lowering, which is why this file is the ROCm slot. Autotune disabled, tiles pinned, no split-K. On Hopper `tl.dot` lowers to `wgmma.mma_async.m64n256k16`, byte-identical to the hand-written kernel (contract `mlp-up-gemm-gelu-mma`). Portable / ROCm fallback and cross-backend reference. |
 | CUDA (Hopper) | `CudaMlpUpGemmGeluOp` | `csrc/cuda/gemm/mlp_up_gemm_gelu_sm90.cu` | TMA 2-D bulk-tensor loads (`CU_TENSOR_MAP_SWIZZLE_128B`, OOB fill zero, `mbarrier.arrive.expect_tx` / `try_wait.parity`) driving `wgmma.mma_async.m64n256k16` for the forward; `dx`/`dW` reuse the down row's `TM=256, TN=128, BK=64` four-warpgroup shape. The epilogue adds the bias in fp32, applies the frozen GELU and keeps the single bf16 cast; the same kernel writes the fp32 `pre` tile when `emit_pre` is set. Compiled only when the extension is built with `KERNEL_ALIGN_FORCE_SM90=1` (the repository-wide SM90 switch) and used only on a compute capability 9.0 device. |
 | CUDA (portable) | `CudaMlpUpGemmGeluOp` | `csrc/cuda/gemm/mlp_up_gemm_gelu.cu` | The `mlp-up-gemm-gelu-tree` order on FP32 CUDA cores: a 32-wide-leaf mid-split tree with per-thread partial stacks that merge as the reference's mid-split tree does, bias once in fp32, the frozen GELU and one bf16 cast; **its `pre` is byte-equal to the FP32 CPU reference**. Always compiled; NVIDIA SM80+; the fallback whenever the SM90 build or the device is absent. Also provides the shared gate and `db` kernels. |
-| PyTorch | `NativeMlpUpGemmGeluOp` | `rl_engine/reference/gemm/mlp_up_gemm_gelu.py` | Independent FP32 CPU reference (`mlp_up_gemm_gelu_reference_pre`/`_forward`/`_gate`/`_backward`): a 32-wide-leaf, mid-split FP32 tree over the same reduction length plus the frozen GELU, deliberately a *different* association order than the mma paths, so agreement there is a declared tolerance. Also the fp32 device fallback. |
+| PyTorch | `NativeMlpUpGemmGeluOp` | `rl_engine/reference/gemm/mlp_up_gemm_gelu.py` | Independent FP32 CPU reference (`mlp_up_gemm_gelu_reference_pre`/`_forward`/`_gate`/`_backward`): a 32-wide-leaf, mid-split FP32 tree over the same reduction length plus the frozen GELU, deliberately a *different* association order than the mma paths, so agreement there is a declared tolerance. The CPU/NPU reference and accuracy gold; deliberately *not* a CUDA/ROCm/MUSA dispatch candidate (WS1 standard: reference-as-candidate is a hard fail), so those platforms fail closed without a kernel backend. |
 
 ## Backend Selection at a Glance
 
@@ -190,40 +190,50 @@ sources). Both paths can be selected explicitly on the same machine, mirroring
 `RL_KERNEL_MLP_DOWN_GEMM_BACKEND`:
 
 ```bash
-RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=general  # force the portable fp32-tree kernel (mlp-up-gemm-gelu-tree)
-RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=hopper   # force the Hopper path; refuse if it cannot serve
-RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=auto     # default: Hopper when it can serve, general otherwise
+RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=general  # force the portable tree contract (CUDA tree on CUDA; fp32 reference on CPU/NPU)
+RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=hopper   # force the mma contract; refuse when no mma producer can serve
+RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=auto     # default: Triton (mma) on CUDA; within the CUDA backend, Hopper when it can serve, tree otherwise
 ```
 
 `general` is how the two paths are A/B compared on one machine. The switch is
-honoured at both levels -- the registry keeps only the candidates that can
-produce the requested contract, then the CUDA backend picks its kernel -- so a
-`general` call cannot be served by Triton's mma order (see
-[Dispatch Behavior](#dispatch-behavior)). The two paths
-are *different contracts*, so they do not produce the same `pre`/gradient bytes:
-the portable tree is byte-equal to the fp32 CPU reference and the Hopper path is
-byte-identical to the Triton backend.
+read at dispatch (live environment, like `RL_KERNEL_MLP_DOWN_GEMM_BACKEND`):
+the registry keeps only the candidates that can produce the requested contract,
+then the CUDA backend picks its kernel -- so a `general` call cannot be served
+by Triton's mma order (see [Dispatch Behavior](#dispatch-behavior)). The
+CUDA/ROCm/MUSA rows do not list the fp32 reference as a candidate, so a missing
+kernel fails closed instead of silently serving the gold. The two contracts are
+*different arithmetic orders*, so they do not produce the same
+`pre`/gradient bytes: the portable tree is byte-equal to the fp32 CPU reference
+and the Hopper path is byte-identical to the Triton backend.
 
 | Situation | Path used | Throughput (H100, bf16, K=3072, N=12288) |
 | --- | --- | --- |
-| Hopper (cc 9.0) and the extension built with `KERNEL_ALIGN_FORCE_SM90=1` | Hopper TMA+wgmma (`mlp-up-gemm-gelu-mma`); Triton is the same contract | forward 627-643 TFLOP/s; fwd+`dx`+`dW`+`db` 541-555 TFLOP/s (4096-6889 tokens) |
-| Any NVIDIA GPU cc >= 8.0 without the Hopper build | the portable CUDA tree path (`mlp-up-gemm-gelu-tree`); Triton on the mma contract | tree: forward 14.9-15.1 TFLOP/s, fwd+`dx`+`dW`+`db` 15.9-16.2 TFLOP/s (~43x slower than Hopper -- the fp32-core price of byte equality); Triton as above |
-| Below cc 8.0 | the CUDA paths **raise** (no kernel exists); Triton if it supports the target, else the fp32 reference | reference |
-| ROCm / MUSA | Triton, else the fp32 reference | not measured here |
-| CPU / NPU, or any fp32 call | the fp32 reference | reference |
+| Hopper (cc 9.0) and the extension built with `KERNEL_ALIGN_FORCE_SM90=1` | Triton (`mlp-up-gemm-gelu-mma`) first; CUDA Hopper TMA+wgmma is the same contract | forward 627-643 TFLOP/s; fwd+`dx`+`dW`+`db` 541-555 TFLOP/s (4096-6889 tokens) |
+| Any NVIDIA GPU cc >= 8.0 without the Hopper build | Triton (`mlp-up-gemm-gelu-mma`); the portable CUDA tree (`mlp-up-gemm-gelu-tree`) only when Triton is unavailable or `general` is pinned | tree: forward 14.9-15.1 TFLOP/s, fwd+`dx`+`dW`+`db` 15.9-16.2 TFLOP/s (~43x slower than Hopper -- the fp32-core price of byte equality); Triton as above |
+| Below cc 8.0 | the CUDA paths **raise** (no kernel exists); Triton if it supports the target, else fail closed | not measured |
+| ROCm / MUSA | Triton (`mlp-up-gemm-gelu-mma`), else fail closed (`general` has no tree producer there) | not measured here |
+| CPU / NPU | the fp32 reference (`mlp-up-gemm-gelu-tree`) | reference |
+| Any fp32 call on CUDA/ROCm/MUSA | fails closed on the kernel backends; use the CPU/NPU reference | - |
 
-Every CUDA call prints the route report once (in the shape `det_gemm` uses),
-naming the requested backend, the actual path, the fallback state and the
-arithmetic contract the call took:
+Each backend prints the route report once per process when it serves a call (in
+the shape `det_gemm` uses), naming the requested selector, the actual backend,
+the fallback state and the arithmetic contract the call took. A CUDA backend
+call prints `actual=<hopper|general>`; a Triton call prints `actual=triton` and
+`contract=mlp-up-gemm-gelu-mma`:
 
 ```
-[RL-Kernel][route] mode=<mode> module=mlp_up_gemm_gelu requested=<cuda> actual=<hopper|general> \
-fallback=<true|false> contract=<mlp-up-gemm-gelu-tree|mlp-up-gemm-gelu-mma>
+[RL-Kernel][route] mode=<mode> module=mlp_up_gemm_gelu requested=<auto|hopper|general> \
+actual=<triton|hopper|general> fallback=<true|false> contract=<mlp-up-gemm-gelu-tree|mlp-up-gemm-gelu-mma>
 ```
 
-The report names the path the *kernel* takes, not the eligibility of the
+The CUDA report names the path its *kernel* takes, not the eligibility of the
 caller's view: the row canonicalizes non-contiguous or 16 B-misaligned operands
-once, and routing is decided on those contiguous copies.
+once, and routing inside the CUDA backend is decided on those contiguous copies.
+`mlp_up_gemm_gelu_cuda_backend_used()` and
+`mlp_up_gemm_gelu_cuda_contract_used()` describe the CUDA backend only; under
+the default `auto` dispatch on CUDA the Triton backend serves
+`mlp-up-gemm-gelu-mma` first, regardless of what the CUDA backend's own route
+would be.
 
 ## Tensor Contract
 
@@ -270,25 +280,34 @@ under the mma contract.
 ## Dispatch Behavior
 
 - CUDA (`auto`, or the switch unset): Triton first -- on Hopper it lowers to a
-  kernel byte-identical to the hand-written one -- then the CUDA backend, then
-  the PyTorch reference. Within the CUDA backend, `auto` prefers the Hopper path
+  kernel byte-identical to the hand-written one -- then the CUDA backend. The
+  fp32 reference is not a CUDA dispatch candidate, so a build with neither
+  backend fails closed. Within the CUDA backend, `auto` prefers the Hopper path
   when the extension has those symbols and the device is cc 9.0, and runs the
   portable tree otherwise.
-- The switch names a *contract*, not a backend, so the registry narrows the
-  candidates before dispatch: `general` keeps only the tree producers (the CUDA
-  portable kernel, then the fp32 reference) and drops Triton, which implements
-  only the mma order; `hopper` keeps Triton first (it serves every CUDA arch
-  with that order) with the CUDA Hopper kernel (byte-identical, cc 9.0 + sm90
-  build only) as the native fallback, and drops the fp32 reference, which is
-  the tree. A pinned contract never falls through to a backend that would
-  change the arithmetic: when nothing can serve it, dispatch raises instead of
-  running the other order.
-- ROCm / MUSA: Triton, then the PyTorch reference (`general` makes it the fp32
-  reference only, since the tree kernel is CUDA-only).
+- The switch names a *contract*, not a backend, and is read live at dispatch:
+  `general` keeps only the tree producers (the CUDA portable kernel; the fp32
+  reference on CPU/NPU) and drops Triton, which implements only the mma order;
+  `hopper` keeps Triton first (it serves every CUDA arch with that order) with
+  the CUDA Hopper kernel (byte-identical, cc 9.0 + sm90 build only) as the
+  native fallback, and drops the fp32 reference, which is the tree. An unknown
+  value raises at dispatch. A pinned contract never falls through to a backend
+  that would change the arithmetic: when nothing can serve it, dispatch raises
+  instead of running the other order.
+- ROCm / MUSA: Triton (`mlp-up-gemm-gelu-mma`), else fail closed; `general`
+  fails closed because the tree kernel is CUDA-only and the reference is not a
+  candidate there.
 - CPU / NPU: the PyTorch reference only.
 
 The CUDA and Triton backends raise on fp32 input and on non-CUDA tensors; the
-PyTorch reference covers fp32 and every device without a kernel.
+PyTorch reference can be constructed directly for fp32 or a device without a
+kernel, and is the CPU/NPU dispatch backend.
+
+`qwenimage_tp_mlp_gemm_gelu` (#682) calls the CUDA tree entry points directly
+(`mlp_up_gemm_gelu_cuda_forward`/`_dx`/`_dw`/`_db`), so its bytes match this row
+only under `RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=general` (the portable tree
+contract), not under the default `auto` (Triton mma on CUDA). A one-block gate
+comparing the two must therefore pin `general`.
 
 ## Accuracy
 
@@ -459,7 +478,7 @@ Environment this row was measured and validated on:
 | PyTorch / Triton | 2.11.0+cu128 / 3.6.0 |
 | Python | 3.12.14 |
 | build | `KERNEL_ALIGN_FORCE_SM90=1 MAX_JOBS=48 pip install -e . --no-build-isolation` |
-| `RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND` | `auto` (resolves to `hopper` on cc 9.0; `general` forces the portable tree) |
+| `RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND` | `auto` (row dispatch: Triton mma on CUDA; within the CUDA backend, Hopper when built and cc 9.0, else tree; `general` forces the portable tree) |
 | profiler | `ncu` is blocked on this host (`ERR_NVGPUCTRPERM`: GPU performance counters need host `RestrictProfilingToAdminUsers=0` or `cap_sys_admin` in the container, and this container has neither). The numbers here come from `torch.profiler`, `nsys` (its `QdstrmImporter` has to be run by hand on this image), `cuobjdump --dump-resource-usage` and component isolation; `compute-sanitizer --tool memcheck` reports 0 errors on both contracts. |
 
 Build the Hopper path with the repository-wide SM90 switch, which also builds
@@ -507,14 +526,18 @@ coverage shape (odd tails).
 
 ## Known Limitations
 
-- **The build decides the contract.** On one Hopper machine, a build with
-  `KERNEL_ALIGN_FORCE_SM90=1` serves `mlp-up-gemm-gelu-mma` through `auto`, while a
-  plain build serves `mlp-up-gemm-gelu-tree`; the two are different reduction
-  orders, so bytes differ between them. A deployment that must not change bytes
-  pins the build *and* `RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND`; the route report
-  carries the contract id it actually took.
-- **bf16 only.** An fp32 call fails closed on the CUDA and Triton backends; the
-  PyTorch reference serves fp32 callers and every non-CUDA device.
+- **`auto` is Triton's mma order on CUDA; the build decides only the CUDA
+  backend's fallback.** On CUDA, `auto`/unset dispatches Triton first, so the
+  default contract is `mlp-up-gemm-gelu-mma` wherever Triton installs; only when
+  Triton is unavailable (or the CUDA backend is called directly) does `auto`
+  pick the Hopper TMA+wgmma path on cc 9.0 + `KERNEL_ALIGN_FORCE_SM90=1` and the
+  portable tree otherwise. The two contracts are different reduction orders, so
+  bytes differ between them. A deployment that must not change bytes pins
+  `RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND` at dispatch (and the build for a Hopper
+  deployment); the route report carries the contract id it actually took.
+- **bf16 only.** An fp32 call fails closed on the CUDA and Triton backends and
+  is not silently rerouted to the gold; callers that need fp32 construct the
+  PyTorch reference directly (it is also the CPU/NPU dispatch backend).
 - **SM80+** for the portable fp32-tree kernel; the TMA+wgmma path needs a Hopper
   device *and* a build with `KERNEL_ALIGN_FORCE_SM90=1` (it is emitted for
   `compute_90a`, and the device gate is exactly cc 9.0), and Triton's wgmma

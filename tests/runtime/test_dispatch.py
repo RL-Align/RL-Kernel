@@ -143,11 +143,9 @@ class TestMusaPlatform:
             "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
             "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
             # Qwen-Image WS1 MLP up + GELU: the CUDA sources are NVIDIA PTX, so
-            # Triton is the validated backend on MUSA too.
-            "mlp_up_gemm_gelu": [
-                OpBackend.TRITON_MLP_UP_GEMM_GELU,
-                OpBackend.PYTORCH_MLP_UP_GEMM_GELU,
-            ],
+            # Triton is the validated backend on MUSA too; the fp32 reference
+            # is the gold/CPU implementation, not a MUSA dispatch candidate.
+            "mlp_up_gemm_gelu": [OpBackend.TRITON_MLP_UP_GEMM_GELU],
             # Qwen-Image WS1 MLP down projection: the CUDA sources are NVIDIA PTX, so
             # Triton is the validated backend on MUSA too.
             "mlp_down_gemm": [OpBackend.TRITON_MLP_DOWN_GEMM],
@@ -368,11 +366,29 @@ def test_executor_flow():
 
 # --- mlp_up_gemm_gelu: the contract pin must survive dispatch ----------------
 # `RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND` names an arithmetic contract, and only
-# some backends implement each one: the CUDA portable kernel and the fp32
-# reference produce the tree, the CUDA Hopper kernel and Triton the mma order.
-# Dispatch runs before the CUDA backend reads the switch, so the registry has to
-# narrow the candidates itself; otherwise `general` runs Triton's mma arithmetic.
+# some backends implement each one: the CUDA portable kernel produces the tree,
+# the CUDA Hopper kernel and Triton the mma order. The fp32 reference is the
+# gold/CPU row, not a CUDA/ROCm/MUSA dispatch candidate. Dispatch runs before
+# the CUDA backend reads the switch, so the registry narrows the candidates at
+# dispatch (live env, like `RL_KERNEL_MLP_DOWN_GEMM_BACKEND`); otherwise a
+# `general` request would run Triton's mma arithmetic.
 _MLP_UP_GEMM_GELU_ENV = "RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND"
+
+
+def _fake_backend_loader(registry, monkeypatch, *, failing=()):
+    loaded = []
+
+    class DummyOp:
+        pass
+
+    def fake_load_backend(backend):
+        loaded.append(backend)
+        if backend in failing:
+            return None
+        return DummyOp
+
+    monkeypatch.setattr(registry, "_load_backend", fake_load_backend)
+    return loaded
 
 
 def test_mlp_up_gemm_gelu_auto_keeps_the_static_order(monkeypatch):
@@ -383,77 +399,136 @@ def test_mlp_up_gemm_gelu_auto_keeps_the_static_order(monkeypatch):
     assert registry._priority_map["cuda"]["mlp_up_gemm_gelu"] == [
         OpBackend.TRITON_MLP_UP_GEMM_GELU,
         OpBackend.CUDA_MLP_UP_GEMM_GELU,
-        OpBackend.PYTORCH_MLP_UP_GEMM_GELU,
+    ]
+    assert registry._priority_map["rocm"]["mlp_up_gemm_gelu"] == [
+        OpBackend.TRITON_MLP_UP_GEMM_GELU
+    ]
+    assert registry._priority_map["musa"]["mlp_up_gemm_gelu"] == [
+        OpBackend.TRITON_MLP_UP_GEMM_GELU
+    ]
+    assert registry._priority_map["cpu"]["mlp_up_gemm_gelu"] == [
+        OpBackend.PYTORCH_MLP_UP_GEMM_GELU
+    ]
+
+
+def test_mlp_up_gemm_gelu_pin_follows_the_live_env(monkeypatch):
+    """The registry must not freeze a construction-time snapshot of the selector."""
+
+    if torch.version.hip is not None:
+        pytest.skip("the row's selector is CUDA-only")
+
+    monkeypatch.delenv(_MLP_UP_GEMM_GELU_ENV, raising=False)
+    registry = KernelRegistry()
+    loaded = _fake_backend_loader(registry, monkeypatch)
+
+    # Pinned after construction: dispatch honors it and never selects the mma path.
+    monkeypatch.setenv(_MLP_UP_GEMM_GELU_ENV, "general")
+    registry.get_op("mlp_up_gemm_gelu", device="cuda:0")
+    assert loaded == [OpBackend.CUDA_MLP_UP_GEMM_GELU]
+
+    # Unset again: the default Triton-first order must return, not a sticky pin.
+    loaded.clear()
+    monkeypatch.delenv(_MLP_UP_GEMM_GELU_ENV, raising=False)
+    registry.get_op("mlp_up_gemm_gelu", device="cuda:0")
+    assert loaded == [OpBackend.TRITON_MLP_UP_GEMM_GELU]
+
+    # `auto` behaves like unset (clear the instance cache so the loader is visible).
+    loaded.clear()
+    registry._instance_cache.clear()
+    monkeypatch.setenv(_MLP_UP_GEMM_GELU_ENV, "auto")
+    registry.get_op("mlp_up_gemm_gelu", device="cuda:0")
+    assert loaded == [OpBackend.TRITON_MLP_UP_GEMM_GELU]
+    # The static priority map is never mutated by a pin.
+    assert registry._priority_map["cuda"]["mlp_up_gemm_gelu"] == [
+        OpBackend.TRITON_MLP_UP_GEMM_GELU,
+        OpBackend.CUDA_MLP_UP_GEMM_GELU,
     ]
 
 
 def test_mlp_up_gemm_gelu_general_pin_never_selects_the_mma_backend(monkeypatch):
+    if torch.version.hip is not None:
+        pytest.skip("the row's selector is CUDA-only")
+
     monkeypatch.setenv(_MLP_UP_GEMM_GELU_ENV, " general ")
-
     registry = KernelRegistry()
+    loaded = _fake_backend_loader(registry, monkeypatch)
 
-    assert registry._priority_map["cuda"]["mlp_up_gemm_gelu"] == [
-        OpBackend.CUDA_MLP_UP_GEMM_GELU,
-        OpBackend.PYTORCH_MLP_UP_GEMM_GELU,
-    ]
-    # No CUDA tree kernel off CUDA; the fp32 reference is the same contract.
-    assert registry._priority_map["rocm"]["mlp_up_gemm_gelu"] == [
-        OpBackend.PYTORCH_MLP_UP_GEMM_GELU
-    ]
-    assert registry._priority_map["musa"]["mlp_up_gemm_gelu"] == [
-        OpBackend.PYTORCH_MLP_UP_GEMM_GELU
-    ]
+    registry.get_op("mlp_up_gemm_gelu", device="cuda:0")
+    assert loaded == [OpBackend.CUDA_MLP_UP_GEMM_GELU]
+
+    # No CUDA tree kernel off CUDA and no reference candidate: fail closed.
+    for platform in ("rocm", "musa"):
+        monkeypatch.setattr(registry, "_platform_for_device", lambda device, _p=platform: _p)
+        with pytest.raises(RuntimeError, match=_MLP_UP_GEMM_GELU_ENV):
+            registry.get_op("mlp_up_gemm_gelu", device="cuda:0")
 
 
 def test_mlp_up_gemm_gelu_hopper_pin_keeps_the_mma_producers(monkeypatch):
+    if torch.version.hip is not None:
+        pytest.skip("the row's selector is CUDA-only")
+
     monkeypatch.setenv(_MLP_UP_GEMM_GELU_ENV, "hopper")
-
     registry = KernelRegistry()
+    loaded = _fake_backend_loader(
+        registry, monkeypatch, failing=(OpBackend.TRITON_MLP_UP_GEMM_GELU,)
+    )
 
-    # Triton first: it serves the mma order on every CUDA arch. The native
-    # Hopper op only satisfies it at call time on cc 9.0 + the sm90 build, and
-    # `get_op` does not fall back on call-time failures.
-    assert registry._priority_map["cuda"]["mlp_up_gemm_gelu"] == [
+    # Triton first: it serves the mma order on every CUDA arch. When it cannot
+    # load, the native Hopper op is the fallback (call time refuses non-cc9.0).
+    registry.get_op("mlp_up_gemm_gelu", device="cuda:0")
+    assert loaded == [
         OpBackend.TRITON_MLP_UP_GEMM_GELU,
         OpBackend.CUDA_MLP_UP_GEMM_GELU,
     ]
-    # The fp32 reference computes the tree, so it cannot serve a hopper pin.
-    assert registry._priority_map["rocm"]["mlp_up_gemm_gelu"] == [OpBackend.TRITON_MLP_UP_GEMM_GELU]
+
+    # Off CUDA the same pin is served by Triton alone (no CUDA fallback row).
+    rocm_registry = KernelRegistry()
+    rocm_loaded = _fake_backend_loader(rocm_registry, monkeypatch)
+    monkeypatch.setattr(rocm_registry, "_platform_for_device", lambda device: "rocm")
+    rocm_registry.get_op("mlp_up_gemm_gelu", device="cuda:0")
+    assert rocm_loaded == [OpBackend.TRITON_MLP_UP_GEMM_GELU]
 
 
-def test_mlp_up_gemm_gelu_pins_are_repeatable(monkeypatch):
-    """Re-pinning rebuilds from the static order, not from a narrowed list."""
+def test_mlp_up_gemm_gelu_fails_closed_without_a_kernel_backend(monkeypatch):
+    """The fp32 reference is not an accelerator dispatch candidate."""
 
+    if torch.version.hip is not None:
+        pytest.skip("the row's selector is CUDA-only")
+
+    registry = KernelRegistry()
+    loaded = []
+
+    def fake_load_backend(backend):
+        loaded.append(backend)
+        return None
+
+    monkeypatch.setattr(registry, "_load_backend", fake_load_backend)
+
+    for platform in ("cuda", "rocm", "musa"):
+        loaded.clear()
+        monkeypatch.setattr(registry, "_platform_for_device", lambda device, _p=platform: _p)
+        with pytest.raises(RuntimeError, match="No functional backend found for mlp_up_gemm_gelu"):
+            registry.get_op("mlp_up_gemm_gelu", device="cuda:0")
+        assert OpBackend.PYTORCH_MLP_UP_GEMM_GELU not in loaded
+
+
+def test_mlp_up_gemm_gelu_cpu_general_pin_uses_the_reference_tree(monkeypatch):
     monkeypatch.setenv(_MLP_UP_GEMM_GELU_ENV, "general")
     registry = KernelRegistry()
-    assert registry._priority_map["cuda"]["mlp_up_gemm_gelu"] == [
-        OpBackend.CUDA_MLP_UP_GEMM_GELU,
-        OpBackend.PYTORCH_MLP_UP_GEMM_GELU,
-    ]
+
+    op = registry.get_op("mlp_up_gemm_gelu", device="cpu")
+    assert type(op).__name__ == "NativeMlpUpGemmGeluOp"
 
     monkeypatch.setenv(_MLP_UP_GEMM_GELU_ENV, "hopper")
-    registry._adjust_priority_from_env()
-    assert registry._priority_map["cuda"]["mlp_up_gemm_gelu"] == [
-        OpBackend.TRITON_MLP_UP_GEMM_GELU,
-        OpBackend.CUDA_MLP_UP_GEMM_GELU,
-    ]
-    assert registry._priority_map["rocm"]["mlp_up_gemm_gelu"] == [OpBackend.TRITON_MLP_UP_GEMM_GELU]
-
-    monkeypatch.setenv(_MLP_UP_GEMM_GELU_ENV, "auto")
-    registry._adjust_priority_from_env()
-    assert registry._priority_map["cuda"]["mlp_up_gemm_gelu"] == [
-        OpBackend.TRITON_MLP_UP_GEMM_GELU,
-        OpBackend.CUDA_MLP_UP_GEMM_GELU,
-        OpBackend.PYTORCH_MLP_UP_GEMM_GELU,
-    ]
-    assert registry._priority_map["rocm"]["mlp_up_gemm_gelu"] == [
-        OpBackend.TRITON_MLP_UP_GEMM_GELU,
-        OpBackend.PYTORCH_MLP_UP_GEMM_GELU,
-    ]
+    with pytest.raises(RuntimeError, match=_MLP_UP_GEMM_GELU_ENV):
+        registry.get_op("mlp_up_gemm_gelu", device="cpu")
 
 
 def test_mlp_up_gemm_gelu_pin_respects_hardware_eligibility(monkeypatch):
-    """A pin rebuilds from the post-hardware row, so it cannot revive a dropped backend."""
+    """A pin filters the post-hardware lane, so it cannot revive a dropped backend."""
+
+    if torch.version.hip is not None:
+        pytest.skip("the row's selector is CUDA-only")
 
     original = KernelRegistry._adjust_priority_for_hardware
 
@@ -462,18 +537,25 @@ def test_mlp_up_gemm_gelu_pin_respects_hardware_eligibility(monkeypatch):
         self._priority_map["cuda"]["mlp_up_gemm_gelu"].remove(OpBackend.TRITON_MLP_UP_GEMM_GELU)
 
     monkeypatch.setattr(KernelRegistry, "_adjust_priority_for_hardware", drop_triton)
-    monkeypatch.setenv(_MLP_UP_GEMM_GELU_ENV, "hopper")
-
+    monkeypatch.delenv(_MLP_UP_GEMM_GELU_ENV, raising=False)
     registry = KernelRegistry()
+    loaded = _fake_backend_loader(registry, monkeypatch)
 
-    assert registry._priority_map["cuda"]["mlp_up_gemm_gelu"] == [OpBackend.CUDA_MLP_UP_GEMM_GELU]
+    monkeypatch.setenv(_MLP_UP_GEMM_GELU_ENV, "hopper")
+    registry.get_op("mlp_up_gemm_gelu", device="cuda:0")
+    assert loaded == [OpBackend.CUDA_MLP_UP_GEMM_GELU]
+    assert registry._priority_map["cuda"]["mlp_up_gemm_gelu"] == [
+        OpBackend.CUDA_MLP_UP_GEMM_GELU
+    ]
 
 
 def test_mlp_up_gemm_gelu_unknown_pin_is_rejected(monkeypatch):
     monkeypatch.setenv(_MLP_UP_GEMM_GELU_ENV, "tensor-core")
 
+    # Construction no longer reads the switch; dispatch rejects an unknown value.
+    registry = KernelRegistry()
     with pytest.raises(ValueError, match=_MLP_UP_GEMM_GELU_ENV):
-        KernelRegistry()
+        registry.get_op("mlp_up_gemm_gelu", device="cpu")
 
 
 def test_mlp_up_gemm_gelu_pin_values_match_the_backend():

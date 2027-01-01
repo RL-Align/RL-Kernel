@@ -732,11 +732,13 @@ class KernelRegistry:
                 # Qwen-Image WS1 MLP up projection + GELU. Triton first: on
                 # Hopper it lowers the same pinned schedule to wgmma (measured
                 # byte-identical to the hand-written sm90 kernel); the native
-                # CUDA backend is the tree/mma pair, then the fp32 reference.
+                # CUDA backend is the tree/mma pair. The fp32 reference is the
+                # gold/CPU target and deliberately not a dispatch candidate
+                # (WS1 standard: reference-as-candidate is a hard fail), so a
+                # CUDA build with neither backend fails closed.
                 "mlp_up_gemm_gelu": [
                     OpBackend.TRITON_MLP_UP_GEMM_GELU,
                     OpBackend.CUDA_MLP_UP_GEMM_GELU,
-                    OpBackend.PYTORCH_MLP_UP_GEMM_GELU,
                 ],
                 # Triton first: on Hopper it lowers the same pinned schedule to
                 # wgmma, which is measured byte-identical to the hand-written
@@ -815,10 +817,9 @@ class KernelRegistry:
                 "pack": [OpBackend.PYTORCH_PACK],
                 "det_gemm": [OpBackend.TRITON_DET_GEMM],
                 # The CUDA sources are NVIDIA PTX; Triton serves ROCm/MUSA.
-                "mlp_up_gemm_gelu": [
-                    OpBackend.TRITON_MLP_UP_GEMM_GELU,
-                    OpBackend.PYTORCH_MLP_UP_GEMM_GELU,
-                ],
+                # The fp32 reference is not a dispatch candidate (see the CUDA
+                # entry): without Triton this row fails closed.
+                "mlp_up_gemm_gelu": [OpBackend.TRITON_MLP_UP_GEMM_GELU],
                 # The CUDA sources are NVIDIA PTX; Triton serves ROCm. The
                 # fp32 reference is not a dispatch candidate (see the CUDA
                 # entry): without Triton this row fails closed.
@@ -868,10 +869,9 @@ class KernelRegistry:
                 "pack": [OpBackend.PYTORCH_PACK],
                 "det_gemm": [OpBackend.TRITON_DET_GEMM],
                 # The CUDA sources are NVIDIA PTX; Triton serves ROCm/MUSA.
-                "mlp_up_gemm_gelu": [
-                    OpBackend.TRITON_MLP_UP_GEMM_GELU,
-                    OpBackend.PYTORCH_MLP_UP_GEMM_GELU,
-                ],
+                # The fp32 reference is not a dispatch candidate (see the CUDA
+                # entry): without Triton this row fails closed.
+                "mlp_up_gemm_gelu": [OpBackend.TRITON_MLP_UP_GEMM_GELU],
                 # The CUDA sources are NVIDIA PTX; Triton serves MUSA. The
                 # fp32 reference is not a dispatch candidate (see the CUDA
                 # entry): without Triton this row fails closed.
@@ -1046,16 +1046,7 @@ class KernelRegistry:
             OpBackend.PYTORCH_QWENIMAGE_TP_MLP_GEMM_GELU
         ]
         logger.info(f"KernelRegistry initialized for {device_ctx.device_type}")
-        # Hardware eligibility runs first; snapshot the row's resulting static
-        # order before any pin narrows it. The pin rebuilds candidate lists from
-        # here, so repeated pins stay idempotent, `auto` restores the order, and
-        # no pin can resurrect a backend the hardware pass dropped.
         self._adjust_priority_for_hardware()
-        self._mlp_up_gemm_gelu_baseline: Dict[str, tuple[OpBackend, ...]] = {
-            platform: tuple(ops["mlp_up_gemm_gelu"])
-            for platform, ops in self._priority_map.items()
-            if "mlp_up_gemm_gelu" in ops
-        }
         self._adjust_priority_from_env()
 
         # WS2 dispatch owns its candidate list, seeded from the legacy
@@ -1226,15 +1217,18 @@ class KernelRegistry:
 
     # The mlp_up_gemm_gelu row's path switch names a *contract*, not a backend:
     # ``general`` is the portable fp32 tree, ``hopper`` the hardware (mma) order.
-    # The Triton backend implements only the mma order and the fp32 reference
-    # only the tree, so a pinned contract maps to the backends that can produce
-    # it, in dispatch order. Under ``hopper`` Triton comes first because it can
-    # serve every CUDA arch with that order, while the native CUDA op only
-    # satisfies it at call time on cc 9.0 with the sm90 build; ordering the
-    # native op first would make a non-Hopper pin fail instead of reaching the
-    # registered Triton producer (``get_op`` only falls back on load/instantiate
-    # failures). ``auto`` is not a producer set: it restores the static
-    # (pre-pin) order recorded in ``_mlp_up_gemm_gelu_baseline``.
+    # Triton implements only the mma order, the CUDA portable kernel only the
+    # tree and the CUDA Hopper kernel only the mma order, so a pinned contract
+    # maps to the backends that can produce it, in dispatch order. Under
+    # ``hopper`` Triton comes first because it can serve every CUDA arch with
+    # that order, while the native CUDA op only satisfies it at call time on
+    # cc 9.0 with the sm90 build; ordering the native op first would make a
+    # non-Hopper pin fail instead of reaching the registered Triton producer
+    # (``get_op`` only falls back on load/instantiate failures). The fp32
+    # reference is the CPU/NPU platform row, never an accelerator candidate;
+    # it stays in the producer map so ``general`` on CPU selects it, while the
+    # CUDA/ROCm/MUSA baselines omit it and fail closed when no accelerator
+    # producer is loadable.
     _MLP_UP_GEMM_GELU_CONTRACT_BACKENDS = {
         "general": (
             OpBackend.CUDA_MLP_UP_GEMM_GELU,
@@ -1246,49 +1240,30 @@ class KernelRegistry:
         ),
     }
 
-    def _pin_mlp_up_gemm_gelu_contract(self, requested: str) -> None:
-        """Narrow this row's candidates to the backends that implement ``requested``.
+    _MLP_UP_GEMM_GELU_ENV = "RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND"
 
-        ``RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND`` is read by the CUDA backend to
-        pick between its two kernels, but dispatch happens *before* that, and
-        the static order puts Triton first (on Hopper it lowers to a kernel
-        byte-identical to the hand-written one). Triton cannot produce the
-        portable tree, so without this filter a ``general`` request would run
-        the mma arithmetic anyway -- the pin silently doing nothing.
+    @classmethod
+    def _mlp_up_gemm_gelu_pin(cls) -> Optional[str]:
+        """The row's contract selector, read from the live environment at dispatch.
 
-        A candidate that cannot produce the requested contract is dropped, not
-        demoted: if nothing is left, ``get_op`` raises instead of running a
-        different arithmetic order. The reference keeps its slot under
-        ``general`` because it *is* the tree; it has none under ``hopper``.
-
-        Each call rebuilds the lists from ``_mlp_up_gemm_gelu_baseline`` and
-        assigns a fresh list, so the pin is idempotent and never filters an
-        already-narrowed list: a later ``hopper`` after ``general`` still keeps
-        Triton, and ``auto`` restores the static order.
+        ``general``/``hopper`` pin the arithmetic contract; unset/``auto`` leaves
+        the static hardware-adjusted order untouched. Reading it at dispatch (like
+        ``RL_KERNEL_MLP_DOWN_GEMM_BACKEND``) means a selector set after import
+        applies to the next ``get_op`` instead of being frozen at construction.
         """
 
-        if requested == "auto":
-            for platform, baseline in self._mlp_up_gemm_gelu_baseline.items():
-                self._priority_map[platform]["mlp_up_gemm_gelu"] = list(baseline)
-            return
-        producers = self._MLP_UP_GEMM_GELU_CONTRACT_BACKENDS.get(requested)
-        if producers is None:
+        raw = os.getenv(cls._MLP_UP_GEMM_GELU_ENV, "").strip().lower()
+        if raw in ("", "auto"):
+            return None
+        if raw not in cls._MLP_UP_GEMM_GELU_CONTRACT_BACKENDS:
             raise ValueError(
-                "RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND must be one of "
-                f"{('auto',) + tuple(self._MLP_UP_GEMM_GELU_CONTRACT_BACKENDS)}; "
-                f"got {requested!r}"
+                f"{cls._MLP_UP_GEMM_GELU_ENV} must be one of "
+                f"{('auto',) + tuple(cls._MLP_UP_GEMM_GELU_CONTRACT_BACKENDS)}; "
+                f"got {raw!r}"
             )
-        for platform, baseline in self._mlp_up_gemm_gelu_baseline.items():
-            self._priority_map[platform]["mlp_up_gemm_gelu"] = [
-                backend for backend in producers if backend in baseline
-            ]
+        return raw
 
     def _adjust_priority_from_env(self):
-        mlp_up_gemm_gelu_backend = (
-            os.getenv("RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND", "").strip().lower()
-        )
-        if mlp_up_gemm_gelu_backend:
-            self._pin_mlp_up_gemm_gelu_contract(mlp_up_gemm_gelu_backend)
         rocm_attn_backend = os.getenv("RL_KERNEL_ROCM_ATTN_BACKEND", "").strip().lower()
         if rocm_attn_backend in {"flash_attn", "flash-attn", "flash_attention"}:
             self._priority_map["rocm"]["attn"] = [
@@ -1312,12 +1287,12 @@ class KernelRegistry:
                 rocm_attn_backend,
             )
 
-        # The MLP down row's contract selector (auto/hopper/general) lives in the
-        # CUDA backend, but CUDA dispatch tries Triton first. `get_op` re-reads
-        # the selector at dispatch time (for the device it actually dispatches
-        # to), so the priority map keeps its default: parsing the env here as
-        # well would make a construction-time snapshot that can disagree with
-        # the live environment (a "sticky" pin).
+        # The MLP down (and up) row's contract selector lives in the CUDA
+        # backend, but CUDA dispatch tries Triton first. `get_op` re-reads the
+        # selector at dispatch time (for the device it actually dispatches to),
+        # so the priority maps keep their defaults: parsing the env here as well
+        # would make a construction-time snapshot that can disagree with the live
+        # environment (a sticky pin).
         mlp_down_backend = os.getenv("RL_KERNEL_MLP_DOWN_GEMM_BACKEND", "").strip().lower()
         if mlp_down_backend in {"hopper", "general"} and device_ctx.device_type != "cuda":
             # Valid pin, but this process's default platform is not CUDA: the
@@ -1420,6 +1395,32 @@ class KernelRegistry:
             if torch.device(device).type not in ("cpu", "cuda"):
                 raise RuntimeError(f"{op_type} is unsupported on {device}; no implicit fallback")
         platform = self._platform_for_device(device)
+        if op_type == "mlp_up_gemm_gelu":
+            pin = self._mlp_up_gemm_gelu_pin()
+            if pin is not None:
+                platform_ops = self._priority_map.get(platform, {})
+                baseline = platform_ops.get("mlp_up_gemm_gelu", [])
+                candidates = [
+                    backend
+                    for backend in self._MLP_UP_GEMM_GELU_CONTRACT_BACKENDS[pin]
+                    if backend in baseline
+                ]
+                if not candidates:
+                    raise RuntimeError(
+                        f"mlp_up_gemm_gelu: {self._MLP_UP_GEMM_GELU_ENV}={pin} has no "
+                        f"backend that produces that contract on platform '{platform}'; "
+                        "unset the selector for that platform's own backend."
+                    )
+                for backend in candidates:
+                    op_instance = self._get_or_create_backend(backend)
+                    if op_instance is not None:
+                        return op_instance
+                names = ", ".join(backend.name for backend in candidates)
+                raise RuntimeError(
+                    f"mlp_up_gemm_gelu: {self._MLP_UP_GEMM_GELU_ENV}={pin} cannot be "
+                    f"served on platform '{platform}' (no candidate backend could be "
+                    f"loaded: {names})"
+                )
         if op_type == "mlp_down_gemm":
             pin = self._mlp_down_gemm_pin()
             if pin is not None:

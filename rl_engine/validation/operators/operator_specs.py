@@ -147,8 +147,10 @@ OP_SPECS = {
         op_class="reduction",
         gold_path=("rl_engine.reference.gemm.mlp_up_gemm_gelu.NativeMlpUpGemmGeluOp"),
         gold_method="forward_fp32",
+        # The fp32 reference is `gold_path`; it is not a candidate (that would
+        # compare it with itself and count as a backend pass). There is no CPU
+        # candidate for the same reason: an unknown name raises in make_candidate.
         candidate_paths={
-            "pytorch": ("rl_engine.reference.gemm.mlp_up_gemm_gelu.NativeMlpUpGemmGeluOp"),
             "cuda": "rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu.CudaMlpUpGemmGeluOp",
             "triton": (
                 "rl_engine.backends.shared.triton.gemm.mlp_up_gemm_gelu.TritonMlpUpGemmGeluOp"

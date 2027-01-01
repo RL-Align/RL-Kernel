@@ -1041,6 +1041,20 @@ class TestBackward:
         TritonMlpUpGemmGeluOp()(xr, wr).backward(grad)
         assert xr.grad is not None and wr.grad is not None
 
+    def test_empty_batch_backward_returns_zero_weight_gradient(self):
+        """S == 0 must return empty dx and zero dW/db instead of raising."""
+
+        x, weight, bias = _inputs(SMALL)
+        xr = x[:0].clone().requires_grad_(True)
+        wr = weight.detach().clone().requires_grad_(True)
+        br = bias.detach().clone().requires_grad_(True)
+        grad = torch.empty(0, SMALL[2], dtype=torch.bfloat16, device=x.device)
+        TritonMlpUpGemmGeluOp()(xr, wr, bias=br).backward(grad)
+        assert xr.grad is not None and xr.grad.shape == xr.shape
+        assert wr.grad is not None and wr.grad.shape == wr.shape
+        assert not torch.count_nonzero(wr.grad).item()
+        assert br.grad is not None and not torch.count_nonzero(br.grad).item()
+
 
 # ---------------------------------------------------------------------------
 # cross-backend: byte equality with the Hopper hardware-order schedule
@@ -1116,11 +1130,47 @@ class TestCudaByteEquality:
 
         from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import (
             MMA_CONTRACT,
-            mlp_up_gemm_gelu_backend_used,
-            mlp_up_gemm_gelu_contract_used,
+            mlp_up_gemm_gelu_cuda_backend_used,
+            mlp_up_gemm_gelu_cuda_contract_used,
         )
 
         x, weight, _ = _inputs((7, MODEL_K, MODEL_N), seed=9)
         with _pinned("hopper"):
-            assert mlp_up_gemm_gelu_backend_used(x, weight) == "hopper"
-            assert mlp_up_gemm_gelu_contract_used(x, weight) == MMA_CONTRACT
+            assert mlp_up_gemm_gelu_cuda_backend_used(x, weight) == "hopper"
+            assert mlp_up_gemm_gelu_cuda_contract_used(x, weight) == MMA_CONTRACT
+
+
+def test_route_report_is_emitted_once(monkeypatch, capsys):
+    """The default Triton path emits the row's route line once per process."""
+
+    from rl_engine.backends.shared.triton.gemm import mlp_up_gemm_gelu as mod
+
+    monkeypatch.setattr(mod, "_ROUTE_REPORTED", False)
+    monkeypatch.delenv(mod._BACKEND_ENV, raising=False)
+    monkeypatch.delenv("RL_KERNEL_ROUTE_REPORT", raising=False)
+    x, weight, bias = _inputs(SMALL)
+    mod.TritonMlpUpGemmGeluOp()(x, weight, bias=bias)
+    first = capsys.readouterr().out
+    assert "module=mlp_up_gemm_gelu" in first
+    assert "requested=auto" in first and "actual=triton" in first
+    assert "fallback=false" in first
+    assert f"contract={mod.MLP_UP_GEMM_GELU_CONTRACT}" in first
+    mod.TritonMlpUpGemmGeluOp()(x, weight, bias=bias)
+    assert "module=mlp_up_gemm_gelu" not in capsys.readouterr().out
+
+
+def test_route_report_marks_an_unserved_pin(monkeypatch, capsys):
+    """A directly constructed Triton op under a general pin reports and warns."""
+
+    from rl_engine.backends.shared.triton.gemm import mlp_up_gemm_gelu as mod
+
+    monkeypatch.setattr(mod, "_ROUTE_REPORTED", False)
+    monkeypatch.setenv(mod._BACKEND_ENV, "general")
+    monkeypatch.delenv("RL_KERNEL_ROUTE_REPORT", raising=False)
+    x, weight, bias = _inputs(SMALL)
+    mod.TritonMlpUpGemmGeluOp()(x, weight, bias=bias)
+    out = capsys.readouterr().out
+    assert "requested=general" in out and "actual=triton" in out
+    assert "fallback=true" in out
+    assert "selector_is_honored_by_the_cuda_backend" in out
+    assert f"contract={mod.MLP_UP_GEMM_GELU_CONTRACT}" in out

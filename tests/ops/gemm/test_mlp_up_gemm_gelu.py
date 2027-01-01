@@ -409,13 +409,13 @@ def _route_pre(x2d, weight, bias=None):
     The two CUDA contracts build the backward's gate from their *own* forward's
     pre-activation, and their orders differ (the mma order is not the portable
     tree's), so a test that feeds the reference a gate must use the pre of the path
-    that actually ran: ``mlp_up_gemm_gelu_backend_used`` is exactly the route
+    that actually ran: ``mlp_up_gemm_gelu_cuda_backend_used`` is exactly the route
     decision, and the ``_C`` entry it names is the one the op would call.
     """
 
-    from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import mlp_up_gemm_gelu_backend_used
+    from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import mlp_up_gemm_gelu_cuda_backend_used
 
-    sm90 = mlp_up_gemm_gelu_backend_used(x2d, weight) == "hopper"
+    sm90 = mlp_up_gemm_gelu_cuda_backend_used(x2d, weight) == "hopper"
     return _forward_device(x2d, weight, bias, emit_pre=True, sm90=sm90)[1]
 
 
@@ -1192,15 +1192,15 @@ class TestCudaPathsAndContracts:
         """
 
         from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import (
-            mlp_up_gemm_gelu_backend_used,
-            mlp_up_gemm_gelu_contract_used,
+            mlp_up_gemm_gelu_cuda_backend_used,
+            mlp_up_gemm_gelu_cuda_contract_used,
         )
 
         checked = min(shape[0], TREE_REFERENCE_ROWS)
         x, weight, bias = _inputs(shape)
         with _backend("general"):
-            assert mlp_up_gemm_gelu_backend_used(x, weight) == "general"
-            assert mlp_up_gemm_gelu_contract_used(x, weight) == TREE_CONTRACT
+            assert mlp_up_gemm_gelu_cuda_backend_used(x, weight) == "general"
+            assert mlp_up_gemm_gelu_cuda_contract_used(x, weight) == TREE_CONTRACT
             got, pre = _forward_device(x.reshape(-1, shape[1]), weight, bias, emit_pre=True)
         (ref_pre,) = _reference_rows(shape, "pre", checked)
         assert _byte_mismatches(pre[:checked], ref_pre) == 0
@@ -1220,12 +1220,12 @@ class TestCudaPathsAndContracts:
         :class:`TestTreeContractByteEquality`'s tail shapes.
         """
 
-        from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import mlp_up_gemm_gelu_contract_used
+        from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import mlp_up_gemm_gelu_cuda_contract_used
 
         rows, k_dim, n_dim = shape
         checked = min(rows, TREE_REFERENCE_ROWS)
         x, weight, bias = _inputs(shape)
-        assert mlp_up_gemm_gelu_contract_used(x, weight) == TREE_CONTRACT
+        assert mlp_up_gemm_gelu_cuda_contract_used(x, weight) == TREE_CONTRACT
         got, pre = _forward_device(x.reshape(-1, k_dim), weight, bias, emit_pre=True)
         (ref_pre,) = _reference_rows(shape, "pre", checked)
         assert _byte_mismatches(pre[:checked], ref_pre) == 0, f"K={k_dim}: pre-activation differs"
@@ -1237,16 +1237,16 @@ class TestCudaPathsAndContracts:
         """Below cc 9.0 the auto route is the portable tree, not a changed result."""
 
         from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import (
-            mlp_up_gemm_gelu_backend_used,
-            mlp_up_gemm_gelu_contract_used,
+            mlp_up_gemm_gelu_cuda_backend_used,
+            mlp_up_gemm_gelu_cuda_contract_used,
         )
 
         x, weight, bias = _inputs(SMALL)
         with _backend("general"):
             forced = op_forward(x, weight, bias)
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
-        assert mlp_up_gemm_gelu_backend_used(x, weight) == "general"
-        assert mlp_up_gemm_gelu_contract_used(x, weight) == TREE_CONTRACT
+        assert mlp_up_gemm_gelu_cuda_backend_used(x, weight) == "general"
+        assert mlp_up_gemm_gelu_cuda_contract_used(x, weight) == TREE_CONTRACT
         assert torch.equal(op_forward(x, weight, bias), forced)
 
     def test_backend_env_selects_the_contract(self, monkeypatch):
@@ -1258,11 +1258,11 @@ class TestCudaPathsAndContracts:
         and an unknown value is an error.
         """
 
-        from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import mlp_up_gemm_gelu_contract_used
+        from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import mlp_up_gemm_gelu_cuda_contract_used
 
         x, weight, bias = _inputs(SMALL)
         monkeypatch.setenv(BACKEND_ENV, "general")
-        assert mlp_up_gemm_gelu_contract_used(x, weight) == TREE_CONTRACT
+        assert mlp_up_gemm_gelu_cuda_contract_used(x, weight) == TREE_CONTRACT
         _, pre = _forward_device(x.reshape(-1, MODEL_K), weight, bias, emit_pre=True)
         # Bounded: this entry is the shared (pre, K, N, TREE_REFERENCE_ROWS) cache
         # entry that the anchor and every reference tier compare against.
@@ -1320,7 +1320,7 @@ class TestCudaPathsAndContracts:
         strided.copy_(weight)
         assert not strided.is_contiguous() and strided.data_ptr() % 16 != 0
         # The query helpers answer for the operands as given ...
-        assert mod.mlp_up_gemm_gelu_backend_used(x, strided) == "general"
+        assert mod.mlp_up_gemm_gelu_cuda_backend_used(x, strided) == "general"
         # ... while the call canonicalizes first and takes the Hopper kernel.
         got = mod.CudaMlpUpGemmGeluOp()(x, strided, bias=bias)
         expected = mod.CudaMlpUpGemmGeluOp()(x, weight, bias=bias)
@@ -1340,6 +1340,7 @@ class TestCudaPathsAndContracts:
         mod.CudaMlpUpGemmGeluOp()(x, weight, bias=bias)
         out = capsys.readouterr().out
         assert "requested=general" in out and "actual=general" in out
+        assert "fallback=false" in out
         assert f"contract={mod.TREE_CONTRACT}" in out
         # the text says the change is a contract change and how to pin it back
         assert "portable_tree_contract" in out
@@ -1350,30 +1351,31 @@ class TestCudaPathsAndContracts:
 
         from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import (
             mlp_up_gemm_gelu_backend,
-            mlp_up_gemm_gelu_backend_used,
-            mlp_up_gemm_gelu_contract_used,
+            mlp_up_gemm_gelu_cuda_backend_used,
+            mlp_up_gemm_gelu_cuda_contract_used,
         )
 
         x, weight, _ = _inputs(SMALL)
         assert mlp_up_gemm_gelu_backend() == "auto"
         # the cc 9.0 path needs its symbols built in; without them auto falls back
         expected = "hopper" if _hopper_serves(x.device) else "general"
-        assert mlp_up_gemm_gelu_backend_used(x, weight) == expected
-        assert mlp_up_gemm_gelu_contract_used(x, weight) == (
+        assert mlp_up_gemm_gelu_cuda_backend_used(x, weight) == expected
+        assert mlp_up_gemm_gelu_cuda_contract_used(x, weight) == (
             MMA_CONTRACT if expected == "hopper" else TREE_CONTRACT
         )
         monkeypatch.setenv(BACKEND_ENV, "general")
-        assert mlp_up_gemm_gelu_backend_used(x, weight) == "general"
-        assert mlp_up_gemm_gelu_contract_used(x, weight) == TREE_CONTRACT
+        assert mlp_up_gemm_gelu_cuda_backend_used(x, weight) == "general"
+        assert mlp_up_gemm_gelu_cuda_contract_used(x, weight) == TREE_CONTRACT
 
     def test_rocm_dispatch_uses_triton(self, monkeypatch):
         """On a ROCm torch the registry resolves this row to the Triton backend."""
 
+        pytest.importorskip("triton")
         from rl_engine.runtime.registry import kernel_registry
 
         monkeypatch.setattr(torch.version, "hip", "6.0.0")
         op = kernel_registry.get_op("mlp_up_gemm_gelu", device=torch.device("cuda"))
-        assert type(op).__name__ in ("TritonMlpUpGemmGeluOp", "NativeMlpUpGemmGeluOp")
+        assert type(op).__name__ == "TritonMlpUpGemmGeluOp"
 
     def test_cuda_op_fails_closed_on_rocm(self, monkeypatch):
         """The CUDA op must refuse on ROCm rather than reach for absent symbols."""
@@ -1438,15 +1440,15 @@ class TestHopperPath:
         """
 
         from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import (
-            mlp_up_gemm_gelu_backend_used,
-            mlp_up_gemm_gelu_contract_used,
+            mlp_up_gemm_gelu_cuda_backend_used,
+            mlp_up_gemm_gelu_cuda_contract_used,
         )
 
         x, weight, bias = _inputs(shape)
         self._skip_without_hopper(x.device)
         with _backend("hopper"):
-            assert mlp_up_gemm_gelu_backend_used(x, weight) == "hopper"
-            assert mlp_up_gemm_gelu_contract_used(x, weight) == MMA_CONTRACT
+            assert mlp_up_gemm_gelu_cuda_backend_used(x, weight) == "hopper"
+            assert mlp_up_gemm_gelu_cuda_contract_used(x, weight) == MMA_CONTRACT
             got, pre = _forward_device(
                 x.reshape(-1, shape[1]), weight, bias, emit_pre=True, sm90=True
             )
@@ -1499,12 +1501,12 @@ class TestHopperPath:
         assert torch.equal(br.grad.cpu(), ref_db.to(torch.bfloat16))
 
     def test_hopper_is_requestable_and_the_contract_is_reported(self):
-        from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import mlp_up_gemm_gelu_backend_used
+        from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import mlp_up_gemm_gelu_cuda_backend_used
 
         x, weight, bias = _inputs(SMALL)
         self._skip_without_hopper(x.device)
         with _backend("hopper"):
-            assert mlp_up_gemm_gelu_backend_used(x, weight) == "hopper"
+            assert mlp_up_gemm_gelu_cuda_backend_used(x, weight) == "hopper"
             assert op_forward(x, weight, bias).dtype is torch.bfloat16
 
     def test_empty_batch_backward_returns_zero_weight_gradient(self):
@@ -1619,6 +1621,53 @@ class TestBackward:
         first = run()
         for _ in range(3):
             assert all(torch.equal(a, b) for a, b in zip(run(), first))
+
+    def test_frozen_inputs_skip_unneeded_gradients(self, monkeypatch):
+        """Backward honors ``needs_input_grad``: frozen weight/bias skip dW/db."""
+
+        from rl_engine.backends.cuda.gemm import mlp_up_gemm_gelu as mod
+
+        calls = []
+        real_c = mod._C
+
+        class CountingC:
+            def __getattr__(self, name):
+                attr = getattr(real_c, name)
+                if name in (
+                    "mlp_up_gemm_gelu_cuda_dx",
+                    "mlp_up_gemm_gelu_cuda_dx_sm90",
+                    "mlp_up_gemm_gelu_cuda_dw",
+                    "mlp_up_gemm_gelu_cuda_dw_sm90",
+                    "mlp_up_gemm_gelu_cuda_db",
+                ):
+
+                    def wrapped(*args, _name=name, _attr=attr):
+                        calls.append(_name)
+                        return _attr(*args)
+
+                    return wrapped
+                return attr
+
+        monkeypatch.setattr(mod, "_C", CountingC())
+        x, weight, bias = _inputs(SMALL)
+        grad = _grad_of(SMALL, seed=19)
+
+        # Frozen base weight/bias (LoRA-style): x still gets dx, dW/db are skipped.
+        xr = x.detach().clone().requires_grad_(True)
+        mod.CudaMlpUpGemmGeluOp()(xr, weight, bias=bias).backward(grad)
+        assert xr.grad is not None and xr.grad.shape == xr.shape
+        assert not any(name.endswith(("_dw", "_dw_sm90", "_db")) for name in calls), calls
+
+        # Frozen x: dW and db run, dx is skipped.
+        calls.clear()
+        wr = weight.detach().clone().requires_grad_(True)
+        br = bias.detach().clone().requires_grad_(True)
+        mod.CudaMlpUpGemmGeluOp()(x, wr, bias=br).backward(grad)
+        assert wr.grad is not None and br.grad is not None
+        assert not any(name.endswith(("_dx", "_dx_sm90")) for name in calls), calls
+        assert any(name.endswith(("_dw", "_dw_sm90")) for name in calls) and any(
+            name.endswith("_db") for name in calls
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1880,8 +1929,8 @@ class TestIntegration:
 
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
         x, weight, bias = _inputs(SMALL)
-        assert cuda_mod.mlp_up_gemm_gelu_backend_used(x, weight) == "general"
-        assert cuda_mod.mlp_up_gemm_gelu_contract_used(x, weight) == TREE_CONTRACT
+        assert cuda_mod.mlp_up_gemm_gelu_cuda_backend_used(x, weight) == "general"
+        assert cuda_mod.mlp_up_gemm_gelu_cuda_contract_used(x, weight) == TREE_CONTRACT
         monkeypatch.setenv(BACKEND_ENV, "hopper")
         with pytest.raises(RuntimeError):
             cuda_mod.CudaMlpUpGemmGeluOp()(x, weight, bias=bias)

@@ -48,17 +48,21 @@ exact ``+0`` to the FP32 accumulator, so no padded tile can perturb a valid
 row.  Each contraction owns its own pinned tile because the three contractions
 have different shapes, but none of the three depends on ``M``.
 
-Byte equality with the CUDA backends, not merely tolerance agreement, is the
+Byte equality with the CUDA Hopper path, not merely tolerance agreement, is the
 design target of this schedule: both sides chain the reduction through
 ``k``-chunks of 16 into one accumulator per output element, in ascending k
 order, and both evaluate the epilogue through the *same* sequence of explicitly
 rounded operations (``__fmul_rn``/``__fmaf_rn``/``__nv_tanhf`` on the CUDA side,
 ``libdevice.mul_rn``/``fma``/``tanh`` here), so the FP32 pre-activation is
-byte-equal to the reference's.  ``tanhf`` itself is the operator's single
-transcendental: the fp32 CPU reference evaluates it correctly rounded while the
-device is within its documented 2 ulp, so ``y``/``gate`` (and therefore the
-gradients) are declared-tolerance comparisons while everything upstream of the
-tanh is byte-equal.  ``db`` is a strict ascending-row FP32 fold and reproduces
+byte-equal to the Hopper kernel's. The portable fp32 tree is a *different*
+association of the same sum (and is byte-equal to the fp32 CPU reference's
+tree instead), so ``pre`` differs from that reference by at most one fp32 ulp
+and only ~1.2% of elements agree bit for bit at K = 3072.  ``tanhf`` itself is
+the operator's single transcendental: the fp32 CPU reference evaluates it
+correctly rounded while the device is within its documented 2 ulp, so
+``y``/``gate`` (and therefore the gradients) are declared-tolerance comparisons
+while everything upstream of the tanh is byte-equal to the Hopper kernel.
+``db`` is a strict ascending-row FP32 fold and reproduces
 ``left_fold_bias_gradient`` bit for bit when the kernel writes FP32, so its BF16
 store is exactly one rounding away from the reference fold.
 
@@ -75,7 +79,9 @@ instead of silently running an SGEMM-shaped path.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from threading import Lock
 from typing import Optional
 
 import torch
@@ -97,12 +103,17 @@ except ImportError:  # pragma: no cover - environment without Triton
     _TRITON_AVAILABLE = False
 
 from rl_engine.ops.autograd.backward_runtime import record_backward
+from rl_engine.runtime.policy import rl_kernel_mode, route_report_enabled
 from rl_engine.utils.logger import logger
 
 # The row contract this backend implements (shared with the CUDA backend).
 MLP_UP_GEMM_GELU_CONTRACT = "mlp-up-gemm-gelu-mma"
 # Backend-specific provenance recorded by ``record_backward``.
 TRITON_BACKEND_IMPL = "triton_mlp_up_gemm_gelu_pinned_config"
+
+_BACKEND_ENV = "RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND"
+_ROUTE_REPORTED = False
+_ROUTE_REPORT_LOCK = Lock()
 
 
 @dataclass(frozen=True)
@@ -470,11 +481,16 @@ def _launch_forward(
     out = torch.empty((rows, n_dim), dtype=torch.bfloat16, device=x2d.device)
     if emit_pre:
         pre = torch.empty((rows, n_dim), dtype=torch.float32, device=x2d.device)
-        pre_arg, stride_pm, stride_pn = pre, pre.stride(0), pre.stride(1)
     else:
         # ``EMIT_PRE=False`` has no store at all, so the placeholder pointer is
         # never dereferenced; only the (unused) strides have to be well-formed.
         pre = torch.empty((0,), dtype=torch.float32, device=x2d.device)
+    if rows == 0 or n_dim == 0:
+        # A zero grid dimension is not a portable launch; the result is empty.
+        return out, pre
+    if emit_pre:
+        pre_arg, stride_pm, stride_pn = pre, pre.stride(0), pre.stride(1)
+    else:
         pre_arg, stride_pm, stride_pn = x2d, x2d.stride(0), x2d.stride(1)
     grid = (triton.cdiv(rows, tile.block_m), triton.cdiv(n_dim, tile.block_n))
     # The kernel indexes the bias at unit stride, so a view has to be made
@@ -519,6 +535,8 @@ def _launch_gate(grad2d: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
     rows, n_dim = grad2d.shape
     gate = torch.empty((rows, n_dim), dtype=torch.bfloat16, device=grad2d.device)
     numel = rows * n_dim
+    if numel == 0:
+        return gate
     grid = (triton.cdiv(numel, tile.block_m),)
     _mlp_up_gemm_gelu_gate_kernel[grid](
         grad2d,
@@ -540,6 +558,12 @@ def _launch_dx(grad2d: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     rows, n_dim = grad2d.shape
     k_dim = weight.size(1)
     dx = torch.empty((rows, k_dim), dtype=torch.bfloat16, device=grad2d.device)
+    if rows == 0 or k_dim == 0:
+        return dx
+    if n_dim == 0:
+        # Empty reduction: dx is exact zero.
+        dx.zero_()
+        return dx
     grid = (triton.cdiv(rows, tile.block_m), triton.cdiv(k_dim, tile.block_k))
     _mlp_up_gemm_gelu_dx_kernel[grid](
         grad2d,
@@ -568,6 +592,12 @@ def _launch_dw(grad2d: torch.Tensor, x2d: torch.Tensor) -> torch.Tensor:
     rows, n_dim = grad2d.shape
     k_dim = x2d.size(1)
     dw = torch.empty((n_dim, k_dim), dtype=torch.bfloat16, device=grad2d.device)
+    if n_dim == 0 or k_dim == 0:
+        return dw
+    if rows == 0:
+        # Empty batch: the reduction has no rows, so dW is the zero matrix.
+        dw.zero_()
+        return dw
     grid = (triton.cdiv(n_dim, tile.block_n), triton.cdiv(k_dim, tile.block_k))
     _mlp_up_gemm_gelu_dw_kernel[grid](
         grad2d,
@@ -595,6 +625,11 @@ def _launch_db(grad2d: torch.Tensor) -> torch.Tensor:
     tile = _DB_TILE
     rows, n_dim = grad2d.shape
     db = torch.empty((n_dim,), dtype=torch.bfloat16, device=grad2d.device)
+    if n_dim == 0:
+        return db
+    if rows == 0:
+        db.zero_()
+        return db
     grid = (triton.cdiv(n_dim, tile.block_n),)
     _mlp_up_gemm_gelu_db_kernel[grid](
         grad2d,
@@ -635,6 +670,7 @@ class _TritonMlpUpGemmGeluFunction(torch.autograd.Function):
         # grad mode disabled, where ``torch.is_grad_enabled()`` is always False.
         out, pre = _launch_forward(x2d, weight, bias, emit_pre=emit_pre)
         ctx.save_for_backward(x2d, weight, bias, pre)
+        ctx.emit_pre = emit_pre
         ctx.lead_shape = x.shape[:-1]
         return out.reshape(*ctx.lead_shape, weight.size(0))
 
@@ -643,7 +679,10 @@ class _TritonMlpUpGemmGeluFunction(torch.autograd.Function):
         ctx, grad_output: torch.Tensor
     ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], None]:
         x2d, weight, bias, pre = ctx.saved_tensors
-        if pre.numel() == 0:
+        # ``pre.numel() == 0`` cannot stand in for the decision: an empty batch
+        # legitimately materializes a [0, N] pre-activation (numel 0) whose gate
+        # and gradients are empty/zero, not an error.
+        if not ctx.emit_pre:
             raise RuntimeError(
                 "mlp_up_gemm_gelu: the forward ran without materializing the fp32 "
                 "pre-activation (it was inferred that no gradient could be requested), "
@@ -675,6 +714,48 @@ class _TritonMlpUpGemmGeluFunction(torch.autograd.Function):
             family="triton",
         )
         return grad_x, grad_w, grad_b, None
+
+
+def _requested_backend() -> str:
+    raw = os.environ.get(_BACKEND_ENV, "auto").strip().lower()
+    if raw not in ("auto", "hopper", "general"):
+        logger.warning("Unknown %s=%r; using 'auto'.", _BACKEND_ENV, raw)
+        return "auto"
+    return raw
+
+
+def _report_route_once() -> None:
+    """Emit the row's route line for the default Triton path, once per process.
+
+    ``auto`` dispatches here first on CUDA, and this backend serves
+    ``mlp-up-gemm-gelu-mma`` on every CUDA arch. Under ``general`` the registry
+    narrows dispatch to the CUDA tree backend; if the Triton op is constructed
+    directly anyway it still runs the mma order, so the line marks the unserved
+    selector and warns instead of claiming the pinned tree contract.
+    """
+
+    global _ROUTE_REPORTED
+    if torch._dynamo.is_compiling() or not route_report_enabled():
+        return
+    with _ROUTE_REPORT_LOCK:
+        if _ROUTE_REPORTED:
+            return
+        _ROUTE_REPORTED = True
+    requested = _requested_backend()
+    fell_back = requested == "general"
+    if fell_back:
+        logger.warning(
+            "%s=general selects the CUDA tree contract; the Triton path still serves "
+            "the mma contract, so the selector is not honored by this call.",
+            _BACKEND_ENV,
+        )
+    reason = " reason=selector_is_honored_by_the_cuda_backend" if fell_back else ""
+    print(
+        f"[RL-Kernel][route] mode={rl_kernel_mode().value} module=mlp_up_gemm_gelu "
+        f"requested={requested} actual=triton fallback={str(fell_back).lower()} "
+        f"contract={MLP_UP_GEMM_GELU_CONTRACT}{reason}",
+        flush=True,
+    )
 
 
 def _needs_pre(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]) -> bool:
@@ -735,6 +816,7 @@ class TritonMlpUpGemmGeluOp:
     ) -> torch.Tensor:
         _require_2d_bf16(x, weight)
         _check_bias(x, weight, bias)
+        _report_route_once()
         return _TritonMlpUpGemmGeluFunction.apply(x, weight, bias, _needs_pre(x, weight, bias))
 
     def _forward_with_pre(

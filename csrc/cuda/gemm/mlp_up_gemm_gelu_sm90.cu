@@ -9,11 +9,11 @@
 // other ``*_sm90.cu`` rows: the default build does not compile this file, so the
 // portable fp32-tree kernel in mlp_up_gemm_gelu.cu is the only MLP up path there.
 //
-// Arithmetic order (unchanged, and the reason this file is a drop-in
-// replacement for the portable tree kernel): the K reduction walks ascending
-// k-chunks of 16, every output element is chained through ONE fp32 accumulator,
-// there is no split-K and no atomics, bias is added once in fp32 after the whole
-// reduction, the fused GELU is evaluated on that fp32 pre-activation with the
+// Arithmetic order (the mma contract, byte-identical to the Triton backend and
+// a different association than the portable tree kernel): the K reduction walks
+// ascending k-chunks of 16, every output element is chained through ONE fp32
+// accumulator, there is no split-K and no atomics, bias is added once in fp32
+// after the whole reduction, the fused GELU is evaluated on that fp32 pre-activation with the
 // pinned sequence in mlp_up_gemm_gelu_math.cuh, and exactly one bf16 cast
 // happens at the store. Tiling, staging and pipelining are performance only --
 // they never reorder work inside or across a k-chunk, so every output bit is
@@ -30,8 +30,11 @@
 // backward's gate), the forward kernel writes the fp32 accumulator-after-bias --
 // BEFORE the GELU -- into a `float* pre_out` over the same tile geometry as the
 // bf16 store. The pre and the bf16 out are produced by the one pass; no second
-// GEMM is launched, and the emitted fp32 values are byte-identical to the
-// portable tree's `pre`.
+// GEMM is launched. The emitted fp32 values are the mma order's pre-activation:
+// byte-identical to the Triton backend's, but NOT to the portable fp32 tree's
+// (that tree is the fp32 CPU reference's order). The two associations agree
+// bit-for-bit on only ~1.24% of elements at K = 3072 and differ by at most one
+// fp32 ulp elsewhere.
 //
 // Staging: 2-D TMA bulk-tensor loads (`cp.async.bulk.tensor`) with mbarrier
 // completion, TMA swizzle pinned to SWIZZLE_128B. The box inner extent is

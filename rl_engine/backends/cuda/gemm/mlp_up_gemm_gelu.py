@@ -37,14 +37,16 @@ contractions -- is byte-equal to the reference. ``mlp_up_gemm_gelu_cuda_gate``
 (therefore ``db`` too) is shared by both CUDA paths, exactly like ``db`` in the
 down row.
 
-``auto`` (the default) prefers the Hopper path when it is built and the device
-is cc 9.0, and runs the portable tree otherwise. ``general`` forces the tree
-even on a Hopper device (that is how the two are A/B compared on one machine),
-and ``hopper`` refuses instead of silently changing the arithmetic order --
-which is what a deployment that must not change contract should pin. Both paths
-share the forward/backward entry points, the epilogue discipline (bias once in
-fp32, GELU on the fp32 pre-activation, one cast at the store) and the ``db``
-left fold.
+Within this CUDA backend, ``auto`` (the default) prefers the Hopper path when it
+is built and the device is cc 9.0, and runs the portable tree otherwise.
+``general`` forces the tree even on a Hopper device (that is how the two are A/B
+compared on one machine), and ``hopper`` refuses instead of silently changing
+the arithmetic order -- which is what a deployment that must not change contract
+should pin. The row's registry default (``auto``) dispatches to Triton first on
+CUDA, which serves the ``mlp-up-gemm-gelu-mma`` contract; the helpers below
+describe this CUDA backend's route only. Both paths share the forward/backward
+entry points, the epilogue discipline (bias once in fp32, GELU on the fp32
+pre-activation, one cast at the store) and the ``db`` left fold.
 
 The fp32 pre-activation is what the backward's gate needs, so the forward writes
 it (``emit_pre``) only when a gradient can actually be requested; an
@@ -151,17 +153,17 @@ def _report_route_once(x: torch.Tensor, weight: torch.Tensor) -> None:
             return
         _ROUTE_REPORTED = True
     requested = mlp_up_gemm_gelu_backend()
-    actual = mlp_up_gemm_gelu_backend_used(x, weight)
-    contract = mlp_up_gemm_gelu_contract_used(x, weight)
-    fallback = actual != _HOPPER_BACKEND
-    if not fallback:
-        reason = ""
+    actual = mlp_up_gemm_gelu_cuda_backend_used(x, weight)
+    contract = mlp_up_gemm_gelu_cuda_contract_used(x, weight)
+    fallback = actual == _GENERAL_BACKEND and requested != _GENERAL_BACKEND
+    if fallback:
+        reason = " reason=hopper_path_cannot_serve_these_operands"
     elif requested == _GENERAL_BACKEND:
-        # A deliberate contract change, not a degraded Hopper run: the portable
-        # tree is a different (also frozen) arithmetic order.
+        # A deliberate contract change, not a fallback: the portable tree is a
+        # different (also frozen) arithmetic order.
         reason = f" reason=general_is_the_portable_tree_contract ({_HOPPER_PIN_HINT})"
     else:
-        reason = " reason=hopper_path_cannot_serve_these_operands"
+        reason = ""
     print(
         f"[RL-Kernel][route] mode={rl_kernel_mode().value} module=mlp_up_gemm_gelu "
         f"requested={requested} actual={actual} fallback={str(fallback).lower()}{reason} "
@@ -170,35 +172,39 @@ def _report_route_once(x: torch.Tensor, weight: torch.Tensor) -> None:
     )
 
 
-def mlp_up_gemm_gelu_backend_used(x: torch.Tensor, weight: torch.Tensor) -> str:
-    """Which CUDA path a call with these operands takes: ``"hopper"`` or ``"general"``.
+def mlp_up_gemm_gelu_cuda_backend_used(x: torch.Tensor, weight: torch.Tensor) -> str:
+    """Which *CUDA backend* path these operands take: ``"hopper"`` or ``"general"``.
 
-    Together with :func:`mlp_up_gemm_gelu_backend` (what was requested) this is
-    the requested/actual backend and fallback state the roadmap's operator-trace
-    work item asks every row to be able to report;
-    :func:`mlp_up_gemm_gelu_contract_used` names the arithmetic the path
-    implements.
+    This helper covers this CUDA backend only: the row's default registry
+    dispatch may select the Triton backend, which always serves
+    ``mlp-up-gemm-gelu-mma`` even when this CUDA backend would take the portable
+    tree. Together with :func:`mlp_up_gemm_gelu_backend` (what was requested)
+    this reports the requested/actual backend and fallback state;
+    :func:`mlp_up_gemm_gelu_cuda_contract_used` names the arithmetic the CUDA
+    path implements. Under a pin this helper classifies without raising, so a
+    monitor can still report the route.
     """
 
-    return "hopper" if _sm90_usable(x, weight) else "general"
+    return "hopper" if _sm90_usable(x, weight, strict=False) else "general"
 
 
-def mlp_up_gemm_gelu_contract_used(x: torch.Tensor, weight: torch.Tensor) -> str:
-    """Which arithmetic contract a call with these operands is under.
+def mlp_up_gemm_gelu_cuda_contract_used(x: torch.Tensor, weight: torch.Tensor) -> str:
+    """Which arithmetic contract a *CUDA backend* call with these operands takes.
 
-    ``mlp-up-gemm-gelu-mma`` when the Hopper TMA + wgmma kernel serves the
-    contraction (byte-identical to the Triton backend, within the declared
-    tolerance of the fp32 CPU reference), ``mlp-up-gemm-gelu-tree`` when the
-    portable fp32 tree kernel does (its pre-activation is byte-equal to that
-    reference by construction). The two are different association orders of the
-    same sum, so a consumer that needs a stable contract should pin
-    ``RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=hopper``.
+    Covers this CUDA backend only (the row's default dispatch may run Triton's
+    ``mlp-up-gemm-gelu-mma`` instead). ``mlp-up-gemm-gelu-mma`` when the Hopper
+    TMA + wgmma kernel serves the contraction (byte-identical to the Triton
+    backend, within the declared tolerance of the fp32 CPU reference),
+    ``mlp-up-gemm-gelu-tree`` when the portable fp32 tree kernel does (its
+    pre-activation is byte-equal to that reference by construction). The two are
+    different association orders of the same sum, so a consumer that needs a
+    stable contract should pin ``RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=hopper``.
     """
 
-    return MMA_CONTRACT if _sm90_usable(x, weight) else TREE_CONTRACT
+    return MMA_CONTRACT if _sm90_usable(x, weight, strict=False) else TREE_CONTRACT
 
 
-def _sm90_usable(x: torch.Tensor, weight: torch.Tensor) -> bool:
+def _sm90_usable(x: torch.Tensor, weight: torch.Tensor, *, strict: bool = True) -> bool:
     """Whether the Hopper path can serve this contraction.
 
     Requires the 90a entry points, a compute capability 9.0 (Hopper) device, and
@@ -213,8 +219,9 @@ def _sm90_usable(x: torch.Tensor, weight: torch.Tensor) -> bool:
     requested = mlp_up_gemm_gelu_backend()
     if requested == _GENERAL_BACKEND:
         return False
+    must_serve = strict and requested == _HOPPER_BACKEND
     if not sm90_backend_compiled() or not x.is_cuda:
-        if requested == _HOPPER_BACKEND:
+        if must_serve:
             raise RuntimeError(
                 "mlp_up_gemm_gelu: backend 'hopper' was requested but the extension has no "
                 "Hopper entry points; rebuild with KERNEL_ALIGN_FORCE_SM90=1, or request "
@@ -222,7 +229,7 @@ def _sm90_usable(x: torch.Tensor, weight: torch.Tensor) -> bool:
             )
         return False
     if x.dtype != torch.bfloat16:
-        if requested == _HOPPER_BACKEND:
+        if must_serve:
             raise RuntimeError("mlp_up_gemm_gelu: backend 'hopper' requires bf16 operands")
         return False
     hopper_ok = (
@@ -232,7 +239,7 @@ def _sm90_usable(x: torch.Tensor, weight: torch.Tensor) -> bool:
         and x.data_ptr() % 16 == 0
         and weight.data_ptr() % 16 == 0
     )
-    if not hopper_ok and requested == _HOPPER_BACKEND:
+    if not hopper_ok and must_serve:
         raise RuntimeError(
             "mlp_up_gemm_gelu: backend 'hopper' needs a compute capability 9.0 (Hopper) device and "
             "bf16 operands whose row strides are multiples of 8 elements; it serves the "
@@ -274,7 +281,7 @@ class _MlpUpGemmGeluFunction(torch.autograd.Function):
     pre-activation is byte-equal to the row's fp32 CPU reference -- and the gate
     (therefore ``db`` too), the ascending-row fp32 fold, is shared and
     bit-identical under both. Which contract a call took is reported by
-    :func:`mlp_up_gemm_gelu_contract_used`.
+    :func:`mlp_up_gemm_gelu_cuda_contract_used`.
     """
 
     @staticmethod
@@ -318,19 +325,28 @@ class _MlpUpGemmGeluFunction(torch.autograd.Function):
                 "so the GELU gate cannot be formed; re-run the forward under grad mode"
             )
         g = grad_output.reshape(-1, grad_output.size(-1)).contiguous()
-        # The gate -- the activation's gradient at the gradient dtype boundary --
-        # is shared by both CUDA paths and therefore by dx, dW and db.
-        gate = _C.mlp_up_gemm_gelu_cuda_gate(g, pre)
-        if ctx.use_sm90:
-            grad_x = _C.mlp_up_gemm_gelu_cuda_dx_sm90(gate, weight)
-            grad_w = _C.mlp_up_gemm_gelu_cuda_dw_sm90(gate, x2d)
-        else:
-            grad_x = _C.mlp_up_gemm_gelu_cuda_dx(gate, weight)
-            grad_w = _C.mlp_up_gemm_gelu_cuda_dw(gate, x2d)
+        grad_x: Optional[torch.Tensor] = None
+        grad_w: Optional[torch.Tensor] = None
         grad_b: Optional[torch.Tensor] = None
-        if bias is not None:
-            # Ascending-row fp32 fold of the gate, shared by both CUDA paths.
-            grad_b = _C.mlp_up_gemm_gelu_cuda_db(gate).to(bias.dtype)
+        needs_x, needs_w, needs_b = ctx.needs_input_grad[:3]
+        if needs_x or needs_w or (bias is not None and needs_b):
+            # The gate -- the activation's gradient at the gradient dtype
+            # boundary -- is shared by both CUDA paths and therefore by dx, dW
+            # and db.
+            gate = _C.mlp_up_gemm_gelu_cuda_gate(g, pre)
+            if needs_x:
+                if ctx.use_sm90:
+                    grad_x = _C.mlp_up_gemm_gelu_cuda_dx_sm90(gate, weight)
+                else:
+                    grad_x = _C.mlp_up_gemm_gelu_cuda_dx(gate, weight)
+            if needs_w:
+                if ctx.use_sm90:
+                    grad_w = _C.mlp_up_gemm_gelu_cuda_dw_sm90(gate, x2d)
+                else:
+                    grad_w = _C.mlp_up_gemm_gelu_cuda_dw(gate, x2d)
+            if bias is not None and needs_b:
+                # Ascending-row fp32 fold of the gate, shared by both CUDA paths.
+                grad_b = _C.mlp_up_gemm_gelu_cuda_db(gate).to(bias.dtype)
         record_backward(
             "mlp_up_gemm_gelu",
             kernel_id=f"{MMA_CONTRACT if ctx.use_sm90 else TREE_CONTRACT}+{_GATE_IMPL}",
@@ -343,9 +359,11 @@ class _MlpUpGemmGeluFunction(torch.autograd.Function):
 class CudaMlpUpGemmGeluOp:
     """Evaluation backend: bf16 only, two frozen contracts, two paths.
 
-    Which contract a *call* takes is reported by
-    :func:`mlp_up_gemm_gelu_contract_used` -- it depends on the build (``_sm90``
-    symbols) and on the device, so the class does not advertise one statically.
+    Which contract a *CUDA call* takes is reported by
+    :func:`mlp_up_gemm_gelu_cuda_contract_used` -- it depends on the build
+    (``_sm90`` symbols) and on the device, so the class does not advertise one
+    statically; the row's registry default dispatches Triton first on CUDA,
+    which serves ``mlp-up-gemm-gelu-mma``.
     """
 
     op_class = "reduction"
