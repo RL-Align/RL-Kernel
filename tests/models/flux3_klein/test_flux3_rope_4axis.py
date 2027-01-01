@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.util
 import math
 import os
 from pathlib import Path
@@ -36,6 +37,8 @@ on_backends = pytest.mark.parametrize(
 BF16, FP32, FP64 = torch.bfloat16, torch.float32, torch.float64
 AXES, THETA = (32, 32, 32, 32), 10000
 CONTRACT = load_contract()
+# CPU inductor imports setuptools, which a bare Python 3.10 environment can lack.
+COMPILER = "inductor" if importlib.util.find_spec("setuptools") else "aot_eager"
 PINNED = {
     "FLUX3_MILES": "57b4766dddeca3513f1174837cd3c9fd1207c7c219e962c808a848c9b0b412d0",
     "FLUX3_SGLANG": "defa90583231770173bfa83a9741d9660858bb2513504a11ed769ac39e8583e1",
@@ -157,8 +160,9 @@ def test_table_bytes(case, device):
     assert _differing(_table(ids[None]), expected[None]) == 0
     with torch.autocast(device, BF16):
         assert _differing(_table(ids), expected) == 0
-    assert _differing(torch.cat(torch.compile(rope_table)(ids), dim=-1), expected) == 0
-    assert _differing(torch.compile(lambda x: _table(x))(ids), expected) == 0
+    compiled = torch.compile(rope_table, backend=COMPILER)
+    assert _differing(torch.cat(compiled(ids), dim=-1), expected) == 0
+    assert _differing(torch.compile(lambda x: _table(x), backend=COMPILER)(ids), expected) == 0
 
     angles = ids.float()[..., None] * THETA ** -(torch.arange(16, device=device) / 16)
     angles = angles.flatten(-2)
@@ -291,12 +295,15 @@ def test_rejects(name):
 @on_backends
 def test_inference_tables_train(backend):
     device = "cpu" if backend == "reference" else "cuda"
+    compiled = torch.compile(rope_table, backend="aot_eager")
     with torch.inference_mode():
         ids = _joined_ids(4, 6, 5, device)
         cos, sin = rope_table(ids)
+        traced = compiled(ids)
         unguarded = cos.clone()
-    assert not cos.is_inference() and not sin.is_inference()
-    assert _differing(torch.cat((cos, sin), dim=-1), _table(ids.clone())) == 0
+    assert not any(part.is_inference() for part in (cos, sin, *traced))
+    for parts in ((cos, sin), traced):
+        assert _differing(torch.cat(parts, dim=-1), _table(ids.clone())) == 0
 
     x = torch.randn(1, len(ids), 2, 128, device=device, requires_grad=True)
     multi_axis_rope(x, cos, sin, backend=backend).sum().backward()

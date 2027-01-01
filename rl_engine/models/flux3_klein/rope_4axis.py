@@ -60,7 +60,7 @@ def rope_table(position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return _fp64_table(position_ids)
 
 
-# Not on the public function: ``torch.compile(f)`` takes this decorator off ``f`` itself.
+# Compiled code would drop inference_mode(False); torch.compile(f) removes this from f itself.
 @torch.compiler.disable
 def _fp64_table(position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     with torch.inference_mode(False):
