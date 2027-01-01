@@ -98,10 +98,12 @@ on NVIDIA CUDA only.
 
 - `project_in(x)` returns `[..., 2 * I]` in BF16, gate in the first half; another dtype raises.
 - SiLU and the product run in FP32 and round once to BF16, before `project_out`.
-- `project_out` rounds as it chooses: its result and dtype are returned unchanged.
+- `project_out` rounds as it chooses: its values and dtype are returned unchanged, as a view.
 - The projections are callables, for example `partial(token_linear, weight=w)`.
-- Only first-order gradients are supported. A backward with `create_graph=True` raises an error
-  naming `swiglu_ffn`, except through a reentrant checkpoint, which hides the flag.
+- Only first-order gradients are supported. A backward from the result with `create_graph=True`
+  raises an error naming `swiglu_ffn`, except through a reentrant checkpoint, which hides the flag.
+- While autograd records the result, an in-place edit of it raises PyTorch's view error; edit a
+  clone.
 
 ## Backends
 

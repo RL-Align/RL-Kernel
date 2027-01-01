@@ -232,6 +232,12 @@ def _check_rows(project_in, project_out, x, dy):
         for name, part, whole in zip(("y", "dx"), run(count), full, strict=True):
             _same(f"{name} at {count} rows", part, whole[-count:])
 
+    batched = x.detach().view(2, -1, x.shape[-1]).requires_grad_()
+    y = swiglu_ffn(batched, project_in, project_out)
+    (dx,) = torch.autograd.grad(y, batched, dy.view_as(batched))
+    for name, part, whole in zip(("y", "dx"), (y, dx), full, strict=True):
+        _same(f"batched {name}", part, whole.view_as(batched))
+
 
 def _one_row_adds_two_sums(t, weight):
     if len(t) > 1:
@@ -329,10 +335,13 @@ def test_rejects_wrong_inputs(wrong, error, match):
         ("token_linear", "w_out"),
         ("f_linear", "x"),
         ("identity", "x"),
+        ("batched", "x"),
     ],
 )
 def test_only_second_order_is_refused(projections, trained):
     x, w_in, w_out, _ = _inputs(8, 384 if projections == "identity" else 64, 192)
+    if projections == "batched":  # token_linear returns a view for [batch, rows, width]
+        x = x.detach().view(2, 4, -1)
     leaves = {"x": x, "w_in": w_in, "w_out": w_out}
     for name, value in leaves.items():
         value.requires_grad_(name == trained)
@@ -340,7 +349,7 @@ def test_only_second_order_is_refused(projections, trained):
     if projections == "identity":
         project_in = project_out = lambda t: t
     else:
-        linear = token_linear if projections == "token_linear" else F.linear
+        linear = F.linear if projections == "f_linear" else token_linear
         project_in, project_out = partial(linear, weight=w_in), partial(linear, weight=w_out)
 
     def kernel_alone(x):
@@ -370,3 +379,7 @@ def test_only_second_order_is_refused(projections, trained):
             torch.autograd.grad(forward(x).float().square().sum(), leaf, create_graph=True)
         with pytest.raises(RuntimeError, match=message):
             forward(x).float().square().sum().backward(create_graph=True)
+        # An in-place edit of a view would drop the refusal without an error.
+        for edit in (torch.Tensor.add_, torch.Tensor.mul_, lambda y, v: y[..., 0].fill_(v)):
+            with pytest.raises(RuntimeError, match="is being modified inplace"):
+                edit(forward(x), 2)
