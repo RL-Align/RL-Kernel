@@ -32,10 +32,15 @@ arguments and returns the value before the rounding.
 
 | Argument | Shape | Dtype |
 | --- | --- | --- |
-| `x` | `[B, S, H, D]`, `H > 0`, `D` positive and even | BF16 |
+| `x` | `[B, S, H, D]`, `H > 0`, `D` a power of two from 2 to 128 | BF16 |
 | `weight` | `[D]` | BF16 |
 | `cos`, `sin` | `[S, D/2]` or `[B, S, D/2]` | FP32, without gradient |
 | output | as `x` | BF16 (`_fp32`: FP32) |
+
+`D` is limited because at some other widths CUDA `torch.mean` changes its summation order with
+the row count, so the bytes of a row would depend on the rows beside it. The limit rests on
+measurements with PyTorch 2.13.0 and 2.14.0 on an RTX PRO 6000 Blackwell GPU, not on a PyTorch
+guarantee.
 
 All tensors are on one device, and `eps` is an `int` or `float` in the normal range of FP32.
 Tensors and `eps` that break these rules raise an error that starts with `qk_norm_rope:`. Tensor

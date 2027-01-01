@@ -141,7 +141,7 @@ def test_output(monkeypatch, device):
         _assert_bits(public(), value.to(BF16))
     with torch.inference_mode():
         _assert_bits(public(), value.to(BF16))
-    narrow = _inputs(device, 8, heads=1, width=12)[:4]
+    narrow = _inputs(device, 8, heads=1, width=8)[:4]
     _assert_bits(ops.qk_norm_rope(*narrow, eps=EPS, backend=backend), _miles(*narrow))
     rotate = ops.multi_axis_rope
     wrong = {
@@ -247,15 +247,16 @@ def test_gradients(monkeypatch, device, tokens):
     assert early[0] > 1, early
 
 
+@pytest.mark.parametrize("function", [ops.qk_norm_rope, ops.qk_norm_rope_fp32])
 @pytest.mark.parametrize("device", _DEVICES)
-def test_rows_independent(monkeypatch, device):
+def test_rows_independent(monkeypatch, device, function):
     backend = _backend(device)
     x, weight, cos, sin, grad = _inputs(device, 4608, batch=2)
 
     def run(x, cos, sin, grad, weight=weight):
         x, weight = x.detach().requires_grad_(), weight.detach().requires_grad_()
-        output = ops.qk_norm_rope(x, weight, cos, sin, eps=EPS, backend=backend)
-        return output.detach(), *torch.autograd.grad(output, (x, weight), grad)
+        output = function(x, weight, cos, sin, eps=EPS, backend=backend)
+        return output.detach(), *torch.autograd.grad(output, (x, weight), grad.to(output.dtype))
 
     def same(actual, expected):
         for left, right in zip(actual, expected, strict=True):
@@ -268,6 +269,17 @@ def test_rows_independent(monkeypatch, device):
                 x[b : b + 1, tokens], cos[b, tokens], sin[b, tokens], grad[b : b + 1, tokens]
             )
             same(alone[:2], (output[b : b + 1, tokens], dx[b : b + 1, tokens]))
+
+    for width, heads in [(2**k, 1) for k in range(1, 8)] + [(128, 24)]:
+        for seed in range(3):
+            q, scale, c, s, g = _inputs(device, 1024, seed=seed, heads=heads, width=width)
+            long = run(q, c, s, g, scale)
+            for tokens in range(1, 17):
+                part = slice(None), slice(tokens)
+                same(
+                    run(q[part], c[part], s[part], g[part], scale)[:2],
+                    (long[0][part], long[1][part]),
+                )
 
     def joined(value):
         return value.flatten(0, 1)[None]
@@ -326,6 +338,19 @@ _TABLES = r"cos and sin must both be \[3, 4\] or \[2, 3, 4\]"
         ({"x": _zeros(2, 3, 0, 8)}, ValueError, "x must be"),
         ({"x": _zeros(2, 3, 4, 7), "weight": _zeros(7)}, ValueError, "D must be"),
         ({"x": _zeros(2, 3, 4, 0), "weight": _zeros(0)}, ValueError, "D must be"),
+        *[
+            (
+                {
+                    "x": _zeros(2, 3, 4, width),
+                    "weight": _zeros(width),
+                    "cos": _zeros(3, width // 2, dtype=FP32),
+                    "sin": _zeros(3, width // 2, dtype=FP32),
+                },
+                ValueError,
+                "D must be",
+            )
+            for width in (1, 6, 96, 120, 256)
+        ],
         ({"weight": _zeros(8, dtype=FP32)}, TypeError, "weight must be bfloat16"),
         ({"weight": _zeros(6)}, ValueError, "weight must be"),
         ({"weight": _zeros(1, 8)}, ValueError, "weight must be"),

@@ -26,11 +26,12 @@ def qk_norm_rope(
 ) -> torch.Tensor:
     """Normalize each head of Q or K, multiply by ``weight``, rotate and round once to BF16.
 
-    ``x`` is BF16 ``[B, S, H, D]`` and ``weight`` BF16 ``[D]``; ``cos`` and ``sin`` are FP32
-    ``[S, D/2]`` or ``[B, S, D/2]``; ``backend`` is that of ``multi_axis_rope``.
+    ``x`` is BF16 ``[B, S, H, D]``, ``D`` a power of two from 2 to 128, and ``weight`` BF16
+    ``[D]``; ``cos`` and ``sin`` are FP32 ``[S, D/2]`` or ``[B, S, D/2]``; ``backend`` is that
+    of ``multi_axis_rope``.
     Tensor values, also NaN and Inf, are not checked.
     """
-    _validate(x, weight, cos, sin, eps, backend)
+    _validate(x, weight, cos, sin, eps)
     return _norm_rope(x, weight, cos, sin, eps, backend, torch.bfloat16)
 
 
@@ -44,20 +45,20 @@ def qk_norm_rope_fp32(
     backend: str = "triton",
 ) -> torch.Tensor:
     """Return the FP32 value that :func:`qk_norm_rope` rounds."""
-    _validate(x, weight, cos, sin, eps, backend)
+    _validate(x, weight, cos, sin, eps)
     return _norm_rope(x, weight, cos, sin, eps, backend, torch.float32)
 
 
 # torch.compile(f) drops a guard on f itself, so the guard sits on this helper.
 @torch.compiler.disable
 def _norm_rope(x, weight, cos, sin, eps, backend, out_dtype):
-    # torch.mean sums in memory order, so one layout keeps the bytes the same for every input.
+    # torch.mean sums in memory order; one layout keeps the bytes the same for every input layout.
     values = x.float(memory_format=torch.contiguous_format)
     rstd = torch.rsqrt(torch.mean(values**2, dim=-1, keepdim=True) + eps)
     return multi_axis_rope(values * rstd * weight.float(), cos, sin, backend=backend).to(out_dtype)
 
 
-def _validate(x, weight, cos, sin, eps, backend):
+def _validate(x, weight, cos, sin, eps):
     def require(condition, message, error=ValueError):
         if not condition:
             raise error(f"qk_norm_rope: {message}")
@@ -69,7 +70,11 @@ def _validate(x, weight, cos, sin, eps, backend):
     require(cos.dtype == sin.dtype == torch.float32, "cos and sin must be float32", TypeError)
     require(x.ndim == 4 and x.shape[2] > 0, f"x must be [B, S, H, D], got {tuple(x.shape)}")
     width = x.shape[3]
-    require(width > 0 and width % 2 == 0, f"D must be positive and even, got {width}")
+    require(
+        2 <= width <= 128 and not width & (width - 1),
+        f"D must be a power of two from 2 to 128, got {width}: "
+        "at other widths the row count can change the bytes",
+    )
     require(weight.shape == (width,), f"weight must be [{width}], got {tuple(weight.shape)}")
     tables = ((x.shape[1], width // 2), (x.shape[0], x.shape[1], width // 2))
     require(
