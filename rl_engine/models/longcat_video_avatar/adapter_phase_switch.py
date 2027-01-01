@@ -27,7 +27,8 @@ def adapter_linear(
     if not 0 <= mix_alpha <= 1:
         raise ValueError("mix_alpha must be in [0, 1]")
 
-    # Preserve the upstream branch order for BF16 input-gradient accumulation.
+    # Match the upstream eager graph. Moving base last changes mixed BF16 input gradients.
+    # Call order alone does not guarantee the same accumulation in a different graph.
     plain = base(x)
     alpha = mix_alpha if step < mix_steps else 0.0
     if alpha == 0:
