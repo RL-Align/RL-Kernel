@@ -8,7 +8,9 @@ rounds to BF16.  Separate Triton kernels then evaluate the canonical midpoint
 tree with BF16 nodes.  The strict ROCm leaf keeps the native gfx942 scalar FMA
 order so both implementations have zero mismatch; a future MFMA leaf requires
 a separately versioned arithmetic contract because its internal accumulation
-does not match the scalar reference at every BF16 rounding boundary.
+does not match the scalar reference at every BF16 rounding boundary.  On gfx950
+the FP32 MFMA matches it, except in a leaf with a product that overflows or
+underflows, so it has a contract of its own: ``rocm/gemm/tree_gemm.py``.
 
 Autotuning and split-K are intentionally disabled.  FP32-output calls preserve
 the earlier fixed-order, no-split-K contract and do not use BF16 tree nodes.
@@ -1099,6 +1101,28 @@ def _triton_tree_gemm(
     if not a.is_cuda or not b.is_cuda or a.device != b.device:
         raise RuntimeError("Triton tree GEMM inputs must share one CUDA/ROCm device")
 
+    result_shape = (b.size(1), a.size(0)) if transpose_output else (a.size(0), b.size(1))
+    if out is not None:
+        if tuple(out.shape) != result_shape:
+            raise ValueError(
+                f"Triton tree GEMM output must have shape {result_shape}, "
+                f"got {tuple(out.shape)}"
+            )
+        if out.dtype != output_dtype:
+            raise TypeError(f"Triton tree GEMM output must be {output_dtype}, got {out.dtype}")
+        if out.device != a.device:
+            raise RuntimeError(f"Triton tree GEMM output must be on {a.device}, got {out.device}")
+        if not out.is_contiguous():
+            raise ValueError("Triton tree GEMM output buffer must be contiguous")
+        if out.requires_grad:
+            raise ValueError("Triton tree GEMM output buffer must not require gradients")
+
+    if fused is not False and _device_arch(a.device.index) == "gfx950":
+        from rl_engine.backends.rocm.gemm.tree_gemm import tree_gemm
+
+        # (a @ b).t() has the bits of b.t() @ a.t()
+        return tree_gemm(b.t(), a.t(), out) if transpose_output else tree_gemm(a, b, out)
+
     # The leaf kernel accepts positive arbitrary strides. Wgrad uses this to
     # consume an activation transpose view without materializing another copy.
     # Other callers retain the established contiguous-input behavior.
@@ -1159,24 +1183,7 @@ def _triton_tree_gemm(
             )
             chunks.append(chunk)
         return torch.cat(chunks, dim=1 if transpose_output else 0)
-    result_shape = (n_size, m_size) if transpose_output else (m_size, n_size)
-    if out is None:
-        result = torch.empty(result_shape, dtype=output_dtype, device=a.device)
-    else:
-        if tuple(out.shape) != result_shape:
-            raise ValueError(
-                f"Triton tree GEMM output must have shape {result_shape}, "
-                f"got {tuple(out.shape)}"
-            )
-        if out.dtype != output_dtype:
-            raise TypeError(f"Triton tree GEMM output must be {output_dtype}, got {out.dtype}")
-        if out.device != a.device:
-            raise RuntimeError(f"Triton tree GEMM output must be on {a.device}, got {out.device}")
-        if not out.is_contiguous():
-            raise ValueError("Triton tree GEMM output buffer must be contiguous")
-        if out.requires_grad:
-            raise ValueError("Triton tree GEMM output buffer must not require gradients")
-        result = out
+    result = torch.empty(result_shape, dtype=output_dtype, device=a.device) if out is None else out
     workspace = torch.empty(
         (plan.host.node_count, m_size, n_size),
         dtype=output_dtype,
