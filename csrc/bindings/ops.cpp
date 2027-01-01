@@ -188,6 +188,8 @@ void deterministic_collective_all_reduce_staged(
 void deterministic_collective_all_reduce_fused(
     int64_t handle, torch::Tensor& input, torch::Tensor& output);
 void deterministic_collective_reduce_scatter(int64_t handle, torch::Tensor& output);
+void deterministic_collective_reserve(int64_t handle, int64_t bytes, torch::Tensor& like);
+void deterministic_collective_reduce_scatter_reserved(int64_t handle, torch::Tensor& output);
 void deterministic_collective_all_gather(int64_t handle, torch::Tensor& output);
 void deterministic_collective_all_gather_fused(
     int64_t handle, torch::Tensor& input, torch::Tensor& output);
@@ -347,6 +349,16 @@ static void rmsnorm_check_input(const torch::Tensor& x, const char* name) {
   TORCH_CHECK(x.is_contiguous(), name, " must be contiguous");
 }
 
+// The launchers run on x's device and pass every other pointer to it unchecked.
+static void rmsnorm_check_same_device(
+  const torch::Tensor& t,
+  const char* name,
+  const torch::Tensor& x)
+{
+  TORCH_CHECK(t.device() == x.device(), name, " must be on the same device as x, got ",
+              t.device(), " and ", x.device());
+}
+
 std::vector<torch::Tensor> rmsnorm_forward(
   torch::Tensor x,
   torch::Tensor weight,
@@ -354,6 +366,7 @@ std::vector<torch::Tensor> rmsnorm_forward(
 {
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(weight, "weight");
+  rmsnorm_check_same_device(weight, "weight", x);
 
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
   TORCH_CHECK(weight.dim() == 1, "weight must be 1D [H]");
@@ -378,6 +391,9 @@ torch::Tensor rmsnorm_backward_dx(
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(weight, "weight");
   rmsnorm_check_input(rstd, "rstd");
+  rmsnorm_check_same_device(dy, "dy", x);
+  rmsnorm_check_same_device(weight, "weight", x);
+  rmsnorm_check_same_device(rstd, "rstd", x);
 
   TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
@@ -402,6 +418,9 @@ torch::Tensor rmsnorm_backward_dw(
   rmsnorm_check_input(x, "x");
   rmsnorm_check_input(rstd, "rstd");
   rmsnorm_check_input(mask, "mask");
+  rmsnorm_check_same_device(dy, "dy", x);
+  rmsnorm_check_same_device(rstd, "rstd", x);
+  rmsnorm_check_same_device(mask, "mask", x);
 
   TORCH_CHECK(dy.sizes() == x.sizes(), "dy and x must have same shape");
   TORCH_CHECK(x.dim() == 2, "x must be 2D [T, H]");
@@ -933,6 +952,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "deterministic_collective_reduce_scatter",
         &deterministic_collective_reduce_scatter,
         "Run the TP=8 deterministic fixed-tree reduce-scatter kernel");
+    m.def(
+        "deterministic_collective_reserve",
+        &deterministic_collective_reserve,
+        "Wait until the peers have read this rank's staging payload, for the caller to fill it");
+    m.def(
+        "deterministic_collective_reduce_scatter_reserved",
+        &deterministic_collective_reduce_scatter_reserved,
+        "Publish the payload filled after reserve() and run the fixed-tree reduce-scatter");
     m.def(
         "deterministic_collective_all_gather",
         &deterministic_collective_all_gather,

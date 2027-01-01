@@ -755,6 +755,51 @@ __device__ __forceinline__ T fixed_tree_reduce(
   }
 }
 
+// Four independent FP32 elements per 16-byte load: every component runs the
+// same ordered_add tree as fixed_tree_reduce<float>, so the bytes are those of
+// the scalar path; only the peer reads are wider.
+__device__ __forceinline__ float4 add_f32x4(float4 a, float4 b) {
+  return make_float4(
+      ordered_add(a.x, b.x), ordered_add(a.y, b.y),
+      ordered_add(a.z, b.z), ordered_add(a.w, b.w));
+}
+
+template <int WorldSize>
+__device__ __forceinline__ float4 fixed_tree_reduce_f32x4(
+    const PeerPointers& peers, int64_t index) {
+  const float4 v0 = static_cast<const float4*>(peers.values[0])[index];
+  if constexpr (WorldSize == 1) {
+    return v0;
+  } else {
+    const float4 v1 = static_cast<const float4*>(peers.values[1])[index];
+    const float4 s01 = add_f32x4(v0, v1);
+    if constexpr (WorldSize == 2) {
+      return s01;
+    } else {
+      const float4 v2 = static_cast<const float4*>(peers.values[2])[index];
+      const float4 v3 = static_cast<const float4*>(peers.values[3])[index];
+      const float4 s03 = add_f32x4(s01, add_f32x4(v2, v3));
+      if constexpr (WorldSize == 4) {
+        return s03;
+      } else {
+        const float4 v4 = static_cast<const float4*>(peers.values[4])[index];
+        const float4 v5 = static_cast<const float4*>(peers.values[5])[index];
+        const float4 v6 = static_cast<const float4*>(peers.values[6])[index];
+        const float4 v7 = static_cast<const float4*>(peers.values[7])[index];
+        return add_f32x4(s03, add_f32x4(add_f32x4(v4, v5), add_f32x4(v6, v7)));
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ bool peers_aligned16(const PeerPointers& peers, int world_size) {
+  uintptr_t bits = 0;
+  for (int peer = 0; peer < world_size; ++peer) {
+    bits |= reinterpret_cast<uintptr_t>(peers.values[peer]);
+  }
+  return (bits & 15u) == 0u;
+}
+
 template <typename T, int WorldSize>
 __global__ void deterministic_all_reduce_kernel(
     PeerPointers peers,
@@ -780,6 +825,20 @@ __global__ void deterministic_all_reduce_kernel(
     }
   }
 #endif
+  if constexpr (std::is_same_v<T, float>) {
+    if ((reinterpret_cast<uintptr_t>(output) & 15) == 0 && peers_aligned16(peers, WorldSize)) {
+      const int64_t vectors = element_count / 4;
+      for (int64_t index = thread_index; index < vectors; index += stride) {
+        reinterpret_cast<float4*>(output)[index] =
+            fixed_tree_reduce_f32x4<WorldSize>(peers, index);
+      }
+      for (int64_t index = vectors * 4 + thread_index;
+           index < element_count; index += stride) {
+        output[index] = fixed_tree_reduce<T, WorldSize>(peers, index);
+      }
+      return;
+    }
+  }
   for (int64_t index = thread_index; index < element_count; index += stride) {
     output[index] = fixed_tree_reduce<T, WorldSize>(peers, index);
   }
@@ -1099,6 +1158,21 @@ __global__ void deterministic_reduce_scatter_kernel(
     }
   }
 #endif
+  if constexpr (std::is_same_v<T, float>) {
+    if ((reinterpret_cast<uintptr_t>(output) & 15) == 0 && input_offset % 4 == 0 &&
+        peers_aligned16(peers, WorldSize)) {
+      const int64_t vectors = output_element_count / 4;
+      for (int64_t index = thread_index; index < vectors; index += stride) {
+        reinterpret_cast<float4*>(output)[index] =
+            fixed_tree_reduce_f32x4<WorldSize>(peers, input_offset / 4 + index);
+      }
+      for (int64_t index = vectors * 4 + thread_index;
+           index < output_element_count; index += stride) {
+        output[index] = fixed_tree_reduce<T, WorldSize>(peers, input_offset + index);
+      }
+      return;
+    }
+  }
   for (int64_t index = thread_index; index < output_element_count; index += stride) {
     output[index] = fixed_tree_reduce<T, WorldSize>(peers, input_offset + index);
   }
@@ -1339,6 +1413,7 @@ class DeterministicCollectiveState {
 
   void prepare_staged(torch::Tensor& input, cudaStream_t stream) {
     check_tensor(input, "direct staging input");
+    TORCH_CHECK(!reserved_, "cannot prepare direct staging with a pending reserve()");
     const int64_t input_bytes = input.numel() * input.element_size();
     TORCH_CHECK(
         input_bytes <= kSingleBlockFastPathMaxBytes,
@@ -1360,6 +1435,7 @@ class DeterministicCollectiveState {
       cudaStream_t stream) {
     check_tensor(input, "direct staging input");
     check_tensor(output, "output");
+    TORCH_CHECK(!reserved_, "cannot run a direct staged all-reduce with a pending reserve()");
     const int64_t input_bytes = input.numel() * input.element_size();
     TORCH_CHECK(
         input_bytes <= kSingleBlockFastPathMaxBytes,
@@ -1412,6 +1488,7 @@ class DeterministicCollectiveState {
 
   void stage(torch::Tensor& input, cudaStream_t stream) {
     check_tensor(input, "input");
+    TORCH_CHECK(!reserved_, "cannot stage() with a pending reserve()");
     const int64_t input_bytes = input.numel() * input.element_size();
     TORCH_CHECK(
         input_bytes <= capacity_bytes_,
@@ -1638,6 +1715,7 @@ class DeterministicCollectiveState {
     check_tensor(input, "input");
     check_tensor(output, "output");
     TORCH_CHECK(!has_staged_input_, "cannot fuse all-reduce with a pending stage()");
+    TORCH_CHECK(!reserved_, "cannot fuse all-reduce with a pending reserve()");
     const int64_t input_bytes = input.numel() * input.element_size();
     TORCH_CHECK(
         input_bytes <= capacity_bytes_,
@@ -1704,6 +1782,7 @@ class DeterministicCollectiveState {
     check_tensor(input, "input");
     check_tensor(output, "output");
     TORCH_CHECK(!has_staged_input_, "cannot fuse all-gather with a pending stage()");
+    TORCH_CHECK(!reserved_, "cannot fuse all-gather with a pending reserve()");
     const int64_t input_bytes = input.numel() * input.element_size();
     const int64_t output_bytes = output.numel() * output.element_size();
     TORCH_CHECK(
@@ -1747,6 +1826,7 @@ class DeterministicCollectiveState {
     TORCH_CHECK(
         !has_staged_input_,
         "cannot run all_gather_many with a pending stage()");
+    TORCH_CHECK(!reserved_, "cannot run all_gather_many with a pending reserve()");
 
     std::vector<int64_t> offsets(inputs.size());
     std::vector<int64_t> input_bytes(inputs.size());
@@ -1807,6 +1887,42 @@ class DeterministicCollectiveState {
       }
     }
     publish_done(stream);
+  }
+
+  // The staging of stage() without its copy: wait (stream-ordered) until every peer has
+  // finished reading this rank's previous payload, so the caller may write the next one into the
+  // payload itself (`bytes` of it, from its start). reduce_scatter_reserved() then publishes
+  // it and reduces it exactly as reduce_scatter() reduces a staged input: same handshake, same
+  // kernel, same fixed tree per element.
+  void reserve(int64_t bytes, cudaStream_t stream) {
+    TORCH_CHECK(!has_staged_input_, "cannot reserve() with a pending stage()");
+    TORCH_CHECK(!reserved_, "cannot reserve() twice without a reduce_scatter_reserved()");
+    TORCH_CHECK(
+        bytes > kSingleBlockFastPathMaxBytes && bytes <= capacity_bytes_,
+        "reserve() takes more than ", kSingleBlockFastPathMaxBytes, " and at most ",
+        capacity_bytes_, " bytes, got ", bytes);
+    wait_for_previous_done_kernel<<<1, 1, 0, stream>>>(
+        peers_, world_size_, local_stage_sequence_);
+    AT_CUDA_CHECK(cudaGetLastError());
+    reserved_ = true;
+    reserved_bytes_ = bytes;
+  }
+
+  void reduce_scatter_reserved(torch::Tensor& output, cudaStream_t stream) {
+    TORCH_CHECK(reserved_, "reserve() must be called before reduce_scatter_reserved()");
+    check_tensor(output, "output");
+    TORCH_CHECK(
+        output.numel() * output.element_size() * world_size_ == reserved_bytes_,
+        "reduce-scatter output must contain one world-size fraction of the reserved bytes");
+    publish_next_stage_sequence_kernel<<<1, 1, 0, stream>>>(local_stage_sequence_);
+    AT_CUDA_CHECK(cudaGetLastError());
+    reserved_ = false;
+    staged_bytes_ = reserved_bytes_;
+    staged_scalar_type_ = output.scalar_type();
+    staged_fast_path_ = false;  // above kSingleBlockFastPathMaxBytes (reserve())
+    staged_owner_path_ = false;
+    has_staged_input_ = true;
+    reduce_scatter(output, stream);
   }
 
   void reduce_scatter(torch::Tensor& output, cudaStream_t stream) {
@@ -2013,6 +2129,9 @@ class DeterministicCollectiveState {
   int64_t staged_bytes_{0};
   at::ScalarType staged_scalar_type_{at::ScalarType::Undefined};
   bool has_staged_input_{false};
+  // reserve(): this rank fills its payload itself, then reduce_scatter_reserved() publishes it.
+  bool reserved_{false};
+  int64_t reserved_bytes_{0};
   bool staged_fast_path_{false};
   bool staged_owner_path_{false};
   uint64_t* local_stage_sequence_{nullptr};
@@ -2190,6 +2309,18 @@ void deterministic_collective_reduce_scatter(int64_t handle, torch::Tensor& outp
   const c10::cuda::CUDAGuard device_guard(output.device());
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
   state_from_handle(handle)->reduce_scatter(output, stream);
+}
+
+void deterministic_collective_reserve(int64_t handle, int64_t bytes, torch::Tensor& like) {
+  const c10::cuda::CUDAGuard device_guard(like.device());
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  state_from_handle(handle)->reserve(bytes, stream);
+}
+
+void deterministic_collective_reduce_scatter_reserved(int64_t handle, torch::Tensor& output) {
+  const c10::cuda::CUDAGuard device_guard(output.device());
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  state_from_handle(handle)->reduce_scatter_reserved(output, stream);
 }
 
 // Gather every rank's previously staged input into output on the current stream of

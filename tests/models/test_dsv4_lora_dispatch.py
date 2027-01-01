@@ -153,6 +153,7 @@ def test_portable_projection_large_output_offsets():
         a,
         b,
         out,
+        None,  # bias_ptr
         3,
         7,
         65,
