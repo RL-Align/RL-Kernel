@@ -17,7 +17,7 @@ rows around it.
 ## Guarantees
 
 - Forward `C = A @ B`, backward `dA = dC·Bᵀ`, `dB = Aᵀ·dC`.
-- BF16 inputs, FP32 accumulation, no TF32, no split-K, fixed K-loop order.
+- BF16 inputs, FP32 accumulation, no TF32, one fixed K-reduction tree for every batch size.
 - Bitwise-identical output for a fixed row across batch=1/N, chunked-prefill
   on/off, and padding layouts.
 
@@ -75,6 +75,29 @@ c = gemm(a, b)                                 # a:[M,K] bf16, b:[K,N] bf16
 
 In: single-rank forward + backward, BF16 / FP32-accum, SM80+.
 Out: tensor-parallel GEMM (WS2), FP8, ROCm-native kernel (Triton covers ROCm).
+
+## Parallel evaluation of the K tree (CUDA)
+
+Every kernel evaluates the same K tree: leaves of up to 32 values in FP32, rounded to BF16,
+then added pairwise with one BF16 rounding per node. With few output tiles (decode, narrow
+projections) one thread or block per output leaves most of the GPU idle, so the work inside
+the tree is spread out. Neither case changes a bit:
+
+- **SM90 tile kernel.** The top levels of the tree are computed by separate blocks and merged
+  with the same BF16 additions in the same pairing. `RL_KERNEL_DET_GEMM_MAX_TREE_SPLIT`
+  limits the number of levels (default 4, which is 16 subtrees; 0 turns the split off). Each
+  part keeps at least 256 of K, or 768 when there are more parts than SMs, because the merge
+  of shorter parts costs more than it saves.
+- **Other GPUs.** `det_gemm_fwd_rhs_transposed` with at most 32 rows and K >= 256 runs one leaf
+  per thread. A K without an even split down to one leaf width uses the scalar kernel.
+
+ROCm builds keep the scalar kernel.
+
+`rl_engine._C.det_gemm_grouped_rhs_transposed(a, bt, row_group)` multiplies row `r` of
+`a [R, K]` by `bt[row_group[r]]`, with `bt [G, N, K]`. Each row has the bits of
+`det_gemm_fwd_rhs_transposed(rows of its group, bt[g])`. On the SM90 tile kernel every group
+must fill whole tiles of `det_gemm_group_row_tile()` rows (128), so the caller pads; elsewhere
+that value is 1. Group ids are not range-checked.
 
 ## Performance
 

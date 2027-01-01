@@ -256,6 +256,12 @@ void deterministic_collective_rocm_ipc_all_gather_input(
 bool det_gemm_sm90_compiled();
 torch::Tensor det_gemm_fwd(torch::Tensor a, torch::Tensor b);
 torch::Tensor det_gemm_fwd_rhs_transposed(torch::Tensor a, torch::Tensor bt);
+#if !defined(USE_ROCM)
+torch::Tensor det_gemm_grouped_rhs_transposed(torch::Tensor a, torch::Tensor bt,
+                                              torch::Tensor row_group);
+int64_t det_gemm_group_row_tile();
+torch::Tensor det_gemm_naive_rhs_transposed(torch::Tensor a, torch::Tensor bt);
+#endif
 torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b);
 torch::Tensor det_gemm_db(torch::Tensor a, torch::Tensor dc);
 torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc);
@@ -1052,6 +1058,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "det_gemm_fwd_rhs_transposed",
         &det_gemm_fwd_rhs_transposed,
         "Batch-invariant deterministic GEMM with physical Bt[N,K] (C=A@Bt^T)");
+#if !defined(USE_ROCM)
+    m.def(
+        "det_gemm_grouped_rhs_transposed",
+        &det_gemm_grouped_rhs_transposed,
+        "Grouped batch-invariant deterministic GEMM: row r uses Bt[row_group[r]] (BF16)");
+    m.def("det_gemm_group_row_tile", &det_gemm_group_row_tile,
+          "Rows per group tile the grouped GEMM needs on this device (1: no padding)");
+    m.def("det_gemm_naive_rhs_transposed", &det_gemm_naive_rhs_transposed,
+          "Scalar reference of det_gemm_fwd_rhs_transposed (tests)");
+#endif
     m.def("det_gemm_da", &det_gemm_da, "Batch-invariant deterministic GEMM backward dA (dC@B^T)");
     m.def("det_gemm_db", &det_gemm_db, "Batch-invariant deterministic GEMM backward dB (A^T@dC)");
     m.def(
