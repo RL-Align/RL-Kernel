@@ -1180,7 +1180,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &det_gemm_grouped_rhs_transposed,
         "Grouped batch-invariant deterministic GEMM: row r uses Bt[row_group[r]] (BF16)");
     m.def("det_gemm_group_row_tile", &det_gemm_group_row_tile,
-          "Rows per group tile the grouped GEMM needs on this device (1: no padding)");
+          "Rows per group tile the grouped GEMM needs on the current device (1: no padding)");
     m.def("det_gemm_naive_rhs_transposed", &det_gemm_naive_rhs_transposed,
           "Scalar reference of det_gemm_fwd_rhs_transposed (tests)");
 #endif

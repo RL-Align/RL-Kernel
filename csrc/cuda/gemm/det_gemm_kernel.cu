@@ -19,6 +19,7 @@
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
 #include <algorithm>
 #include <cstdint>
@@ -724,11 +725,18 @@ void check_in(const torch::Tensor& t, const char* n) {
   TORCH_CHECK(t.is_cuda(), n, " must be CUDA");
   TORCH_CHECK(t.scalar_type() == torch::kBFloat16, n, " must be bf16");
 }
+// Every entry point runs on A's device (CUDAGuard): the SM queries and the stream belong to it.
+void check_device(const torch::Tensor& t, const char* n, const torch::Tensor& a) {
+  TORCH_CHECK(t.device() == a.device(), n, " must be on the device of the left operand, got ",
+              t.device(), " and ", a.device());
+}
 
 torch::Tensor gemm_dispatch(const torch::Tensor& a, const torch::Tensor& rhs,
                             RhsLayout rhs_layout = RhsLayout::kKN,
                             OutputLayout output_layout = OutputLayout::kMN,
                             bool output_fp32 = false) {
+  check_device(rhs, "the right operand", a);
+  const c10::cuda::CUDAGuard device_guard(a.device());
   const int M = a.size(0), K = a.size(1);
   const int N = rhs_layout == RhsLayout::kKN ? rhs.size(1) : rhs.size(0);
   const bool transpose_output = output_layout == OutputLayout::kNM;
@@ -875,6 +883,8 @@ torch::Tensor det_gemm_naive_rhs_transposed(torch::Tensor a, torch::Tensor bt) {
   check_in(a, "A"); check_in(bt, "Bt");
   TORCH_CHECK(a.dim() == 2 && bt.dim() == 2 && bt.size(1) == a.size(1),
               "det_gemm_naive_rhs_transposed: expect A[M,K] and Bt[N,K]");
+  check_device(bt, "Bt", a);
+  const c10::cuda::CUDAGuard device_guard(a.device());
   a = a.contiguous();
   torch::Tensor b = bt.t().contiguous();
   const int M = a.size(0), K = a.size(1), N = bt.size(0);
@@ -891,6 +901,8 @@ torch::Tensor det_gemm_grouped_rhs_transposed(torch::Tensor a, torch::Tensor bt,
   check_in(a, "A"); check_in(bt, "Bt");
   TORCH_CHECK(row_group.is_cuda() && row_group.scalar_type() == torch::kInt32,
               "det_gemm_grouped_rhs_transposed: row_group must be CUDA int32");
+  check_device(bt, "Bt", a); check_device(row_group, "row_group", a);
+  const c10::cuda::CUDAGuard device_guard(a.device());
   a = a.contiguous(); bt = bt.contiguous(); row_group = row_group.contiguous();
   TORCH_CHECK(a.dim() == 2 && bt.dim() == 3,
               "det_gemm_grouped_rhs_transposed: expect A[R,K] and Bt[G,N,K]");
@@ -970,6 +982,8 @@ torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc) {
   const int in_features = a.size(1);
   const int out_features = dc.size(1);
   TORCH_CHECK(dc.size(0) == tokens, "det_gemm_db_transposed: M mismatch");
+  check_device(dc, "dC", a);
+  const c10::cuda::CUDAGuard device_guard(a.device());
 
   // The normal SM90 path expects A^T to be physically contiguous. For short
   // token batches, materializing that transpose and launching the 16x16

@@ -97,7 +97,7 @@ ROCm builds keep the scalar kernel.
 `a [R, K]` by `bt[row_group[r]]`, with `bt [G, N, K]`. Each row has the bits of
 `det_gemm_fwd_rhs_transposed(rows of its group, bt[g])`. On the SM90 tile kernel every group
 must fill whole tiles of `det_gemm_group_row_tile()` rows (128), so the caller pads; elsewhere
-that value is 1. Group ids are not range-checked.
+that value is 1. It is the value of the current device. Group ids are not range-checked.
 
 ## Performance
 

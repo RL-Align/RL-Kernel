@@ -4,7 +4,8 @@
 
 * the SM90 tile kernel splits the top of the tree over CTAs when there are few output tiles;
 * off SM90 the forward runs one leaf per thread for few rows;
-* the grouped GEMM gives each row its own right-hand side.
+* the grouped GEMM gives each row its own right-hand side;
+* every entry point runs on the device of its operands.
 """
 
 from __future__ import annotations
@@ -122,3 +123,61 @@ def test_grouped_rejects_bad_shapes():
     if tile > 1:
         with pytest.raises(RuntimeError, match="whole group tiles"):
             call(x[:-1].clone(), w, groups[:-1].clone())
+
+
+def _device_cases():
+    """``name -> (call, operands)``: every det_gemm entry point, operands on ``cuda:0``."""
+    tile = _C.det_gemm_group_row_tile()
+    g = torch.Generator(device="cuda").manual_seed(7)
+    x, w, dy = _wide_range(g, 40, 512), _wide_range(g, 128, 512), _wide_range(g, 40, 128)
+    groups = torch.arange(2, dtype=torch.int32, device="cuda").repeat_interleave(tile)
+    grouped = (_wide_range(g, 2 * tile, 512), torch.stack([w, -w]), groups)
+    return {
+        "fwd": (_C.det_gemm_fwd, (x, w.t().contiguous())),
+        "fwd_rhs_transposed": (_C.det_gemm_fwd_rhs_transposed, (x, w)),
+        "naive": (_C.det_gemm_naive_rhs_transposed, (x, w)),
+        "grouped": (_C.det_gemm_grouped_rhs_transposed, grouped),
+        "da": (_C.det_gemm_da, (dy, w.t().contiguous())),
+        "db": (_C.det_gemm_db, (x, dy)),
+        "db_transposed": (_C.det_gemm_db_transposed, (x, dy)),
+        "db_transposed_short": (_C.det_gemm_db_transposed, (x[:4].clone(), dy[:4].clone())),
+    }
+
+
+_DEVICE_CASES = ["fwd", "fwd_rhs_transposed", "naive", "grouped", "da", "db", "db_transposed",
+                 "db_transposed_short"]  # fmt: skip
+needs_two_gpus = pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+
+
+@needs_two_gpus
+@pytest.mark.parametrize("name", _DEVICE_CASES)
+def test_runs_on_the_device_of_its_operands(name):
+    """With ``cuda:0`` current, operands on ``cuda:1`` are used on ``cuda:1``, in its stream order.
+
+    The operands get their values behind queued work. A launch on ``cuda:0`` would not wait for it,
+    and reads zeros (or faults where the GPUs have no peer access)."""
+    call, operands = _device_cases()[name]
+    want = call(*operands)
+    ready = [t.to("cuda:1") for t in operands]
+    late = [torch.zeros_like(t) for t in ready]
+    busy = torch.eye(8192, device="cuda:1")
+    torch.cuda.synchronize(1)
+    assert torch.cuda.current_device() == 0
+    for _ in range(20):
+        busy = busy @ busy
+    for dst, src in zip(late, ready):
+        dst.copy_(src)
+    got = call(*late)
+    assert torch.cuda.current_device() == 0
+    assert got.device == torch.device("cuda:1")
+    assert want.count_nonzero() and torch.equal(_bits(got.to("cuda:0")), _bits(want))
+
+
+@needs_two_gpus
+@pytest.mark.parametrize("name", _DEVICE_CASES)
+def test_operands_on_two_devices_are_refused(name):
+    call, operands = _device_cases()[name]
+    for i in range(1, len(operands)):
+        mixed = [t.to("cuda:1") if i == j else t for j, t in enumerate(operands)]
+        with pytest.raises(RuntimeError, match="must be on the device of the left operand"):
+            call(*mixed)
