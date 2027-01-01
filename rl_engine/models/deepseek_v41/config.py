@@ -268,6 +268,8 @@ class Dsv41Config:
     # ------------------------------------------------------------------ support
     def check_supported(self) -> None:
         """Raise ``ValueError`` on anything the DSv4.1 kernel set does not implement."""
+        import torch
+
         from rl_engine.kernels.ops.cuda.router.dsv4_router import TOP_K
         from rl_engine.kernels.ops.cuda.topk.stable_topk import MAX_TOP_K
         from rl_engine.kernels.ops.pytorch.mhc import HC_EPS, POST_MULT, SINKHORN_ITERS
@@ -317,6 +319,10 @@ class Dsv41Config:
                 bad.append(f"candidate_topk_blocks={self.candidate_topk_blocks} (> {MAX_TOP_K})")
             if self.candidate_block_size <= 0:
                 bad.append("candidate_block_size must be positive")
+            candidates = (self.candidate_topk_blocks - 1) * self.candidate_block_size
+            if torch.version.hip is not None and candidates < self.index_topk:
+                # ROCm's Top-K leaves masked columns out, and the index lists would not know it.
+                bad.append("fewer candidates than index_topk")
             c = self.candidate_source_layer_id
             for layer, role in enumerate(self.roles()):
                 if role.uses_candidates and role.kv_source != self._source("kv", c):

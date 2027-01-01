@@ -23,6 +23,9 @@ CUDA 12.8+ during the build and at runtime)::
 
 ``RL_KERNEL_DEEPGEMM_ALLOW_UNPINNED=1`` accepts another DeepGEMM build for
 development only; re-run the probe before trusting its results.
+
+On gfx950 :func:`require_deepgemm` returns RL-Kernel's own kernels behind DeepGEMM's
+signatures, ``rl_engine.backends.rocm.gemm.deepgemm_compat``.
 """
 
 from __future__ import annotations
@@ -137,8 +140,27 @@ def _check_nvcc() -> tuple[str, tuple[int, int]]:
     return path, version
 
 
+def _require_rocm(device_index: int) -> tuple[ModuleType, DeepGemmCapability]:
+    properties = torch.cuda.get_device_properties(device_index)
+    arch = properties.gcnArchName.split(":")[0]
+    if arch != "gfx950":
+        raise DeepGemmUnavailable(f"the ROCm kernels are validated on gfx950 only, got {arch}")
+    from rl_engine.backends.rocm.gemm import deepgemm_compat
+
+    return deepgemm_compat, DeepGemmCapability(
+        version="rocm",
+        pinned=True,
+        nvcc="",
+        nvcc_version=(0, 0),
+        device_capability=torch.cuda.get_device_capability(device_index),
+        num_sms=properties.multi_processor_count,
+    )
+
+
 @lru_cache(maxsize=None)
 def _require(device_index: int) -> tuple[ModuleType, DeepGemmCapability]:
+    if torch.version.hip is not None and torch.cuda.is_available():
+        return _require_rocm(device_index)
     capability = _check_device(torch.device("cuda", device_index))
     version, pinned = _check_version()
     nvcc, nvcc_ver = _check_nvcc()

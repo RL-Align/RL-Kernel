@@ -9,14 +9,16 @@ always kept (vLLM's ``select_candidate_blocks``). Later indexers set their logit
 those blocks to ``-inf`` before their own top-k (vLLM's ``apply_candidate_mask``).
 
 Every step is exact and row-local: a max, comparisons and masks (no floating-point
-accumulation), and the selections run on ``stable_topk_per_row_cuda``, whose key
-``(score bits, local index)`` breaks ties toward the larger index. So the result does not
+accumulation), and the selections run on :func:`indexer_topk`, whose key
+``(score bits, local index)`` leaves no ties. So the result does not
 depend on the batch, and a masked dense row selects the same positions as scoring only the
 candidates. NaN in a block makes its score NaN, which ranks above every number, as in
 vLLM (and ``torch.topk``).
 """
 
 from __future__ import annotations
+
+from functools import lru_cache
 
 import torch
 from torch import Tensor
@@ -25,6 +27,24 @@ from .stable_topk import stable_topk_per_row_cuda
 
 BLOCK_SIZE = 8
 TOPK_BLOCKS = 2048
+
+
+@lru_cache
+def _rocm_topk(device):
+    from rl_engine.backends.rocm.attention.indexer_topk import TritonIndexerTopKBackend
+
+    with torch.cuda.device(device):
+        return TritonIndexerTopKBackend()
+
+
+def indexer_topk(logits: Tensor, row_ends: Tensor, top_k: int) -> Tensor:
+    """int32 ``[R, top_k]``: the columns of the largest of ``logits[r, :row_ends[r]]``, ``-1``
+    padded. Best first, the larger of two tied columns wins. On ROCm, DSv4's Triton kernel:
+    in descending column order, the smaller of two tied columns wins, ``-inf`` is never taken
+    and ``top_k`` is a power of two."""
+    if torch.version.hip is not None:
+        return _rocm_topk(logits.device).select(logits, row_ends, top_k)
+    return stable_topk_per_row_cuda(logits, torch.zeros_like(row_ends), row_ends, top_k)
 
 
 def candidate_block_scores(
@@ -55,28 +75,19 @@ def select_candidate_blocks(
     topk_blocks: int = TOPK_BLOCKS,
     block_size: int = BLOCK_SIZE,
 ) -> Tensor:
-    """int32 ``[R, topk_blocks]`` block ids, best first, ``-1`` padded."""
+    """int32 ``[R, topk_blocks]`` block ids in the order of :func:`indexer_topk`."""
     scores = candidate_block_scores(logits, row_ends, block_size)
     nvalid = (row_ends.to(device=logits.device, dtype=torch.int32) + block_size - 1) // block_size
-    zeros = torch.zeros_like(nvalid)
-    return stable_topk_per_row_cuda(scores, zeros, nvalid, topk_blocks)
+    return indexer_topk(scores, nvalid, topk_blocks)
 
 
-def mask_to_candidates(
-    logits: Tensor, row_ends: Tensor, blocks: Tensor, block_size: int = BLOCK_SIZE
-) -> Tensor:
+def mask_to_candidates(logits: Tensor, blocks: Tensor, block_size: int = BLOCK_SIZE) -> Tensor:
     """``logits`` with every column outside the row's candidate ``blocks`` (int ``[R, K]``,
-    ``-1`` padded) or past ``row_ends`` set to ``-inf`` (a new tensor, FP32)."""
+    ``-1`` padded) set to ``-inf`` (a new tensor, FP32)."""
     rows, width = logits.shape
     nblocks = (width + block_size - 1) // block_size
     flags = torch.zeros(rows, nblocks + 1, dtype=torch.bool, device=logits.device)
     ids = blocks.long()
     ids = torch.where(ids < 0, nblocks, ids)  # no boolean-mask write: no host sync (graphs)
-    flags.scatter_(1, ids, True)
-    cols = torch.arange(width, device=logits.device)
-    keep = flags[:, cols // block_size] & (
-        cols[None] < row_ends.to(device=logits.device, dtype=torch.long)[:, None]
-    )
-    return torch.where(
-        keep, logits.float(), torch.full_like(logits, -float("inf"), dtype=torch.float32)
-    )
+    keep = flags.scatter_(1, ids, True)[:, :-1].repeat_interleave(block_size, 1)[:, :width]
+    return logits.float().masked_fill(~keep, -float("inf"))

@@ -12,6 +12,8 @@ import os
 import torch
 from torch import Tensor
 
+from rl_engine.kernels.ops.cuda.attention.flashmla import require_flashmla
+
 CUDNN_FRONTEND_VERSION = "1.31.0"
 # Validated too: 1.32.3, which vLLM main's FlashInfer 0.7.4 requires (env rlk41, torch 2.14;
 # the DSv4 sparse / attention backward and the DSv4.1 training tests pass, 2026-11-26).
@@ -30,7 +32,9 @@ def cudnn_dsa_available() -> bool:
 
 def require_cudnn_dsa():
     """The cuDNN-frontend SM90 DSA backward entry point, or ``RuntimeError``."""
-    if not torch.cuda.is_available() or torch.version.hip is not None:
+    if torch.version.hip is not None:
+        return require_flashmla()[0].sparse_attention_backward_wrapper
+    if not torch.cuda.is_available():
         raise RuntimeError("the DSA backward requires NVIDIA CUDA")
     if torch.cuda.get_device_capability()[0] != 9:
         raise RuntimeError("the DSv4 sparse attention backward is wired for SM90 only")

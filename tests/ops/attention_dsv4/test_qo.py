@@ -7,12 +7,13 @@ from __future__ import annotations
 import pytest
 import torch
 
+from rl_engine.backends.extension import native_gpu_available
 from rl_engine.kernels.ops.cuda.matmul.deepgemm import deepgemm_available
 from rl_engine.kernels.ops.pytorch.attention_dsv4 import inv_rope_fp8, kv_entry, q_norm_rope
 
 
 def _ready() -> bool:
-    if not torch.cuda.is_available() or torch.version.hip is not None:
+    if not native_gpu_available():
         return False
     try:
         import rl_engine._C as ext
@@ -107,6 +108,7 @@ def test_inv_rope_fp8_matches_golden(scale):
     assert sc.stride(1) == 1  # MN-major for DeepGEMM
 
 
+@pytest.mark.cuda_only
 @pytest.mark.skipif(not deepgemm_available(), reason="pinned DeepGEMM required")
 def test_output_projection_composition_and_batch_invariance():
     import deep_gemm

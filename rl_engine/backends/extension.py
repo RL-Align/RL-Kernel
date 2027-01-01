@@ -17,3 +17,11 @@ except ImportError as e:
     logger.warning(f"Core binary extension (_C) unavailable: {e}. Falling back to native code.")
     _EXT_AVAILABLE = False
     _C = None
+
+
+def native_gpu_available() -> bool:
+    """CUDA or gfx950. On an older AMD GPU the FP8 casts of the V4.1 kernels end the process."""
+    return torch.cuda.is_available() and (
+        torch.version.hip is None
+        or torch.cuda.get_device_properties().gcnArchName.startswith("gfx950")
+    )

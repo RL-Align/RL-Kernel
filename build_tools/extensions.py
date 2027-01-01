@@ -255,34 +255,34 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
             # DSv4 FP8 activation quantization for DeepGEMM (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/quant/fp8_group_quant.cu")
-            # DSv4 shared-expert clamped SwiGLU (fused with the FP8 quant above).
-            cuda_sources.append("csrc/cuda/activation/silu_and_mul_clamp.cu")
             # DSv4 indexer stable top-k (uses CUB block radix sort).
             cuda_sources.append("csrc/cuda/topk/stable_topk.cu")
-            # DSv4 indexer query RoPE + FP8 quant (uses cuda_fp8.h).
-            cuda_sources.append("csrc/cuda/indexer/indexer_q_rope_fp8.cu")
-            # DSv4 KV compressor (indexer entries).
-            cuda_sources.append("csrc/cuda/compressor/compress_fp8.cu")
-            # DSv4 attention query / output side.
-            cuda_sources.append("csrc/cuda/attention/dsv4_qo.cu")
-            cuda_sources.append("csrc/cuda/attention/dsv4_cache.cu")
-            cuda_sources.append("csrc/cuda/attention/dsv4_attn_bwd.cu")
-            # DSv4 manifold hyper-connections (dsv4-mhc-v1).
-            cuda_sources.append("csrc/cuda/mhc/dsv4_mhc.cu")
-            # DSv4.1 Engram gate (dsv41-engram-v1).
-            cuda_sources.append("csrc/cuda/engram/dsv41_engram.cu")
-            # DSv4 selected-token log-probability (dsv4-logprob-v1).
-            cuda_sources.append("csrc/cuda/logprob/dsv4_logprob.cu")
-            # DSv4 MoE router (top-6 / hash routing and its dX backward).
-            cuda_sources.append("csrc/cuda/router/dsv4_router.cu")
-            # DSv4 MoE combine / backward fan-in (fixed slot order).
-            cuda_sources.append("csrc/cuda/moe/moe_slot_sum.cu")
-            # DSv4 MoE route plan (counting sort by expert).
-            cuda_sources.append("csrc/cuda/moe/moe_route_plan.cu")
-            # P5 routed experts: standalone clamp-SwiGLU * p_s -> MXFP8 (LoRA path).
-            cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
-            # P5-1 MXFP8 activation quantization (was JIT-only).
-            cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
+        # DSv4 shared-expert clamped SwiGLU (fused with the FP8 quant above).
+        cuda_sources.append("csrc/cuda/activation/silu_and_mul_clamp.cu")
+        # DSv4 indexer query RoPE + FP8 quant (uses cuda_fp8.h).
+        cuda_sources.append("csrc/cuda/indexer/indexer_q_rope_fp8.cu")
+        # DSv4 KV compressor (indexer entries).
+        cuda_sources.append("csrc/cuda/compressor/compress_fp8.cu")
+        # DSv4 attention query / output side.
+        cuda_sources.append("csrc/cuda/attention/dsv4_qo.cu")
+        cuda_sources.append("csrc/cuda/attention/dsv4_cache.cu")
+        cuda_sources.append("csrc/cuda/attention/dsv4_attn_bwd.cu")
+        # DSv4 manifold hyper-connections (dsv4-mhc-v1).
+        cuda_sources.append("csrc/cuda/mhc/dsv4_mhc.cu")
+        # DSv4.1 Engram gate (dsv41-engram-v1).
+        cuda_sources.append("csrc/cuda/engram/dsv41_engram.cu")
+        # DSv4 selected-token log-probability (dsv4-logprob-v1).
+        cuda_sources.append("csrc/cuda/logprob/dsv4_logprob.cu")
+        # DSv4 MoE router (top-6 / hash routing and its dX backward).
+        cuda_sources.append("csrc/cuda/router/dsv4_router.cu")
+        # DSv4 MoE combine / backward fan-in (fixed slot order).
+        cuda_sources.append("csrc/cuda/moe/moe_slot_sum.cu")
+        # DSv4 MoE route plan (counting sort by expert).
+        cuda_sources.append("csrc/cuda/moe/moe_route_plan.cu")
+        # P5 routed experts: standalone clamp-SwiGLU * p_s -> MXFP8 (LoRA path).
+        cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
+        # P5-1 MXFP8 activation quantization (was JIT-only).
+        cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
@@ -444,7 +444,7 @@ def get_extensions():
             GpuExtension(
                 name="rl_engine._C",
                 sources=cuda_sources,
-                include_dirs=[],
+                include_dirs=[str(_PROJECT_ROOT / "csrc/rocm/include")] if is_rocm else [],
                 extra_compile_args={
                     "cxx": cxx_flags,
                     "nvcc": nvcc_flags,

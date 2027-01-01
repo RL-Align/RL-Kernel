@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from rl_engine.backends.extension import native_gpu_available
 from rl_engine.kernels.ops.pytorch.compressor import (
     dsv41_compress_main,
     dsv41_store_rows,
@@ -19,7 +20,7 @@ from .test_compress_main import EPS, K_BS, NOPE, Pool, _cos_sin
 
 
 def _ready() -> bool:
-    if not torch.cuda.is_available() or torch.version.hip is not None:
+    if not native_gpu_available():
         return False
     try:
         import rl_engine._C as ext

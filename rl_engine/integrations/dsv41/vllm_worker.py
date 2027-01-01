@@ -14,6 +14,8 @@ module first).
   the BF16 LoRA adapters only; they are installed on :class:`Dsv41Model`'s layers
   (``RlkDeepseekV41ForCausalLM.rlk_set_lora``), not through vLLM's LoRA manager. verl's
   ``model.lora_rank`` stays 0; the rank is the engine's (``rlkernel.lora_rank``).
+  A worker takes only the next sync (``weight_protocol``), reads the installed adapters back, and
+  refuses every request after a sync that failed.
 - Sleep: the base weights load once, from the checkpoint, and are never re-sent, so a sleep
   keeps them (level 1) even when verl asks for level 2.
 """
@@ -36,6 +38,10 @@ from verl.workers.rollout.vllm_rollout.utils import vLLMColocateWorkerExtension 
 from vllm.logger import init_logger  # noqa: E402
 from vllm.v1.worker.gpu_worker import Worker  # noqa: E402
 
+from rl_engine.integrations.orchestrators.verl.weight_protocol import (  # noqa: E402
+    descriptor,
+    read_stream,
+)
 from rl_engine.models.deepseek_v4.lora import adapters_from_tensors  # noqa: E402
 
 logger = init_logger(__name__)
@@ -79,15 +85,25 @@ class RlkWorkerExtension(vLLMColocateWorkerExtension):
         received: dict[str, torch.Tensor] = {}
 
         def on_bucket_received(weights, is_last: bool) -> None:
-            # Copy out of the reused IPC buffer.
+            # Copy out of the reused IPC buffer. The checks come later: verl's sender waits forever
+            # for a receiver that raises in here.
             received.update((name, t.to(self.device, copy=True)) for name, t in weights)
-            if is_last:
-                self.rlk_install(received, peft_config)
 
         receiver = BucketedWeightReceiver(
             zmq_handle=self._get_zmq_handle(), device=self.device, use_shm=use_shm
         )
+        model = _plugin_model(self.model_runner)
+        model.rlk_synced = False
         receiver.receive_weights(on_bucket_received=on_bucket_received)
+        tensors = read_stream(received, version=model.rlk_syncs, checkpoint=model.rlk_release)
+        self.rlk_install(tensors, peft_config)
+        model.rlk_syncs += 1
+        model.rlk_synced = True
+        graphs = model.rlk_graphs
+        if graphs is not None:  # a warning, because verl sets vLLM's log level to WARN
+            logger.warning(
+                "rlkernel: %d forwards from graphs, %d eager", graphs.replays, model.rlk_eager
+            )
 
     def rlk_install(self, tensors: dict, peft_config: dict) -> None:
         if os.environ.get(ENV_SKIP_SYNC) == "1":
@@ -97,4 +113,7 @@ class RlkWorkerExtension(vLLMColocateWorkerExtension):
         layers = [layer.index for layer in model.rlk_model.layers]
         alpha = float(peft_config["lora_alpha"])
         model.rlk_set_lora(adapters_from_tensors(tensors, layers, alpha))
+        installed = model.rlk_model.lora_parameters()  # in the order of the stream
+        if [descriptor(t) for t in installed] != [descriptor(t) for t in tensors.values()]:
+            raise RuntimeError("rlkernel: the installed adapters are not the actor's")
         logger.info("rlkernel: installed %d adapter tensors", len(tensors))

@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Pinned FlashMLA dependency and its fail-closed capability check (DSv4, SM90)."""
+"""Pinned FlashMLA dependency and its fail-closed capability check (DSv4, SM90).
+
+On gfx950 :func:`require_flashmla` returns RL-Kernel's own kernels behind FlashMLA's
+signatures, ``rl_engine.backends.rocm.attention.sparse_mla``.
+"""
 
 from __future__ import annotations
 
@@ -60,10 +64,22 @@ def _allow_unpinned() -> bool:
     return os.environ.get(ALLOW_UNPINNED_ENV, "0").strip().lower() in {"1", "true", "yes"}
 
 
+def _require_rocm(device_index: int) -> tuple[ModuleType, FlashMlaCapability]:
+    arch = torch.cuda.get_device_properties(device_index).gcnArchName.split(":")[0]
+    if arch != "gfx950":
+        raise FlashMlaUnavailable(f"the ROCm kernels are validated on gfx950 only, got {arch}")
+    from rl_engine.backends.rocm.attention import sparse_mla
+
+    capability = torch.cuda.get_device_capability(device_index)
+    return sparse_mla, FlashMlaCapability("rocm", True, capability)
+
+
 @lru_cache(maxsize=None)
 def _require(device_index: int) -> tuple[ModuleType, FlashMlaCapability]:
-    if torch.version.hip is not None or not torch.cuda.is_available():
+    if not torch.cuda.is_available():
         raise FlashMlaUnavailable("FlashMLA requires NVIDIA CUDA")
+    if torch.version.hip is not None:
+        return _require_rocm(device_index)
     capability = torch.cuda.get_device_capability(device_index)
     if capability[0] != 9:
         raise FlashMlaUnavailable(

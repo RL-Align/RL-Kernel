@@ -15,6 +15,7 @@ import importlib
 import pytest
 import torch
 
+from rl_engine.backends.extension import native_gpu_available
 from rl_engine.kernels.ops.pytorch.activation.silu_and_mul_clamp import (
     silu_and_mul_clamp,
     silu_and_mul_clamp_backward,
@@ -23,7 +24,7 @@ from rl_engine.kernels.ops.pytorch.quant import fp8_group_quant
 
 
 def _kernel_available() -> bool:
-    if not torch.cuda.is_available() or torch.version.hip is not None:
+    if not native_gpu_available():
         return False
     try:
         ext = importlib.import_module("rl_engine._C")

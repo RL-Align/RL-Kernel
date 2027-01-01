@@ -65,6 +65,10 @@ def _routed_backend():
     keeping every expert expanded (same bytes). Keeping them costs E x N x K bytes per
     weight, about 0.8 GB per layer per GPU at EP 8 on the real checkpoint, in the actor and
     in the rollout; 43 layers do not fit an H200 next to the rollout with it."""
+    if torch.version.hip is not None:
+        from rl_engine.backends.rocm.moe.packed_mlp import RocmPackedMoeMlp
+
+        return RocmPackedMoeMlp()
     from rl_engine.moe.backends.sm90_fused_mlp import Sm90FusedMoeMlp
 
     return Sm90FusedMoeMlp(persist_w8=os.environ.get("RL_KERNEL_DSV4_PERSIST_W8", "1") != "0")
@@ -274,8 +278,6 @@ class Dsv4MoE:
         return int(self.router.gate_weight.shape[0])
 
     def _expert_batch(self, rows: _Rows, hidden: int) -> tuple[ExpertBatch, MXTensor]:
-        from rl_engine.moe.backends.sm90_fused_mlp import PROFILE
-
         q = rows.codes.shape[0]
         x_q = MXTensor(rows.codes, rows.scales, "e4m3", (q, hidden))
         # P5 reads only x_q; ``x`` carries the shape for its checks (no storage).
@@ -288,7 +290,7 @@ class Dsv4MoE:
             w2=self.w2,
             lora=None,
             output_slot=torch.zeros(1, dtype=torch.int32, device=rows.codes.device).expand(q),
-            numeric_profile=PROFILE,
+            numeric_profile=self._routed.numeric_profile,
         )
         return batch, x_q
 

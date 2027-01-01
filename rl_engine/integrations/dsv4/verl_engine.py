@@ -60,14 +60,23 @@ from typing import Any, Callable, Optional
 import torch
 import torch.distributed as dist
 from tensordict import TensorDict
+from transformers import AutoConfig
 from verl.utils import tensordict_utils as tu
 from verl.workers.config import ActorConfig
 from verl.workers.config.engine import EngineConfig
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
 from verl.workers.engine.utils import detach_tree, postprocess_batch_func, prepare_micro_batches
 
+from rl_engine.integrations.orchestrators.verl import runtime_versions, weight_protocol
+
 BACKEND = "rlkernel"
 _MIN_TEMPERATURE = 1e-5
+
+# verl reads the model config with AutoConfig. A transformers without V4.1 gets vLLM's class.
+with contextlib.suppress(ImportError, ValueError):  # ValueError: transformers has its own
+    from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
+
+    AutoConfig.register("deepseek_v41", DeepseekV41Config)
 
 
 @dataclass
@@ -200,6 +209,7 @@ class RlkernelEngine(BaseEngine):
         self.ep_size = 1
         self._routed: list[int] = []  # master indices of the routed (EP-summed) adapters
         self.family = "dsv4"
+        self.syncs = 0  # adapter syncs so far: the number of the next one
 
     # ------------------------------------------------------------------ setup
     @property
@@ -236,6 +246,11 @@ class RlkernelEngine(BaseEngine):
         path = self.model_config.local_path or self.model_config.path
         self.family = model_family(path)
         if self.family == "dsv41":
+            if torch.version.hip:
+                packages = runtime_versions.RUNTIMES["gfx950"]
+                pins = {name: runtime_versions.PINS[name] for name in ("verl", "vllm")}
+                print("rlkernel: runtime", runtime_versions.reviewed_packages(packages, pins))
+            self.checkpoint = weight_protocol.release_id(path)
             self.model = _load_dsv41(path, self.device, self.ep_group, cfg.max_model_len)
         else:
             self.model = load_model(
@@ -523,7 +538,28 @@ class RlkernelEngine(BaseEngine):
                 yield f"{name}.lora_A", ad.a.detach()
                 yield f"{name}.lora_B", ad.b.detach()
 
+        if self.family == "dsv41":
+            return self._weight_stream(dict(gen())), self.peft_config()
         return gen(), self.peft_config()
+
+    def _weight_stream(self, tensors: dict):
+        """The adapters as a ``weight_protocol`` stream: with the number of this sync, the
+        checkpoint and a checksum per tensor. The DSv4.1 rollout refuses anything else."""
+        manifest = {name: weight_protocol.descriptor(t) for name, t in tensors.items()}
+        # Every rollout worker gets its adapters from the actor rank on its own GPU.
+        ranks = [None] * dist.get_world_size()
+        dist.all_gather_object(ranks, manifest)
+        if any(other != manifest for other in ranks):
+            raise RuntimeError("rlkernel: the actor ranks hold different adapters")
+        stream = weight_protocol.weight_stream(
+            tensors.items(),
+            manifest=manifest,
+            version=self.syncs,
+            checkpoint=self.checkpoint,
+            device=self.device,
+        )
+        self.syncs += 1
+        return stream
 
     def set_rollout_weight_quantizer(self, quantizer) -> None:
         """Accepted and unused: verl offers it for a quantized checkpoint (DSv4's FP8 / FP4),

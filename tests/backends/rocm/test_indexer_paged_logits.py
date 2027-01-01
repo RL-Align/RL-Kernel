@@ -159,6 +159,28 @@ def test_invariance_batch_placement_splits():
 
 
 @gpu
+@pytest.mark.parametrize("size", [32, 128])
+def test_other_page_sizes_between_other_data(size):
+    """DSv4.1's layout: each page lies inside a larger block."""
+    n, rows = 1000, 40
+    q, k, scale, weights = _operands(n, rows, heads=32, seed=3)
+    ends = torch.arange(n - rows + 1, n + 1, dtype=torch.int32, device="cuda")
+    expected = mod.paged_c4_logits_contiguous(q, weights, k, scale, torch.zeros_like(ends), ends)
+    pages = (n + size - 1) // size
+    cache = torch.full((pages, 3, size * 132), 255, dtype=torch.uint8, device="cuda")[:, 1]
+    table = torch.randperm(pages, device="cuda")
+    entry = torch.arange(n, device="cuda")
+    page, slot = table[entry // size], entry % size
+    cache[:, : size * 128].view(pages, size, 128)[page, slot] = k.view(torch.uint8)
+    cache[:, size * 128 :].view(torch.float32)[page, slot] = scale
+    got = mod.paged_c4_logits(
+        q, weights, cache.view(pages, size, 132), table.int().expand(rows, -1), ends, n,
+        torch.empty(rows, n, device="cuda"), n_splits=32, num_warps=1, num_stages=1,
+    )  # fmt: skip
+    bits(got, expected)
+
+
+@gpu
 def test_multi_segment_absolute_columns():
     # two "requests" in one key buffer, as the rollout prefill gathers them
     n0, n1 = 300, 500

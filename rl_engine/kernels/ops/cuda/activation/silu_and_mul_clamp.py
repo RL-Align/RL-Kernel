@@ -16,16 +16,16 @@ from typing import Literal, overload
 
 import torch
 from torch import Tensor
-from torch.version import hip as torch_hip
 
+from rl_engine.backends.extension import native_gpu_available
 from rl_engine.kernels.ops.pytorch.activation.silu_and_mul_clamp import SWIGLU_LIMIT
 
 _SYMBOLS = ("silu_and_mul_clamp_quant_forward", "silu_and_mul_clamp_backward")
 
 
 def _extension():
-    if torch_hip is not None or not torch.cuda.is_available():
-        raise RuntimeError("silu_and_mul_clamp requires NVIDIA CUDA")
+    if not native_gpu_available():
+        raise RuntimeError("silu_and_mul_clamp requires NVIDIA CUDA or gfx950")
     try:
         ext = importlib.import_module("rl_engine._C")
     except ImportError as exc:

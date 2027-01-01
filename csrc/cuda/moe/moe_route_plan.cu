@@ -19,6 +19,8 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 
+#include <cuda_fp8.h>  // for ROCm: csrc/rocm/include/cuda_fp8.h
+
 #include <cstdint>
 #include <vector>
 

@@ -9,10 +9,16 @@ from __future__ import annotations
 import pytest
 import torch
 
+from rl_engine.backends.extension import native_gpu_available
+
+ROCM = torch.version.hip is not None
+
 
 def _ready() -> bool:
-    if not torch.cuda.is_available() or torch.version.hip is not None:
+    if not native_gpu_available():
         return False
+    if ROCM:
+        return True
     try:
         import rl_engine._C as ext
     except ImportError:
@@ -20,7 +26,7 @@ def _ready() -> bool:
     return hasattr(ext, "stable_topk_per_row_out")
 
 
-pytestmark = pytest.mark.skipif(not _ready(), reason="CUDA rl_engine._C with stable_topk")
+pytestmark = pytest.mark.skipif(not _ready(), reason="gfx950 or CUDA rl_engine._C with stable_topk")
 
 
 def _rows(r, w, seed=0, ties=False):
@@ -57,45 +63,47 @@ def test_block_scores_match_reference():
 
 
 @pytest.mark.parametrize("ties", [False, True])
-def test_selection_matches_reference_and_is_batch_invariant(ties):
+@pytest.mark.parametrize("width, blocks", [(4000, 64), (20000, 2048)])
+def test_selection_matches_reference_and_is_batch_invariant(width, blocks, ties):
     from rl_engine.kernels.ops.cuda.topk.candidates import (
         candidate_block_scores,
         select_candidate_blocks,
     )
 
-    logits, ends = _rows(9, 4000, seed=2, ties=ties)
-    got = select_candidate_blocks(logits, ends, topk_blocks=64)
+    logits, ends = _rows(9, width, seed=2, ties=ties)
+    got = select_candidate_blocks(logits, ends, topk_blocks=blocks)
     scores = candidate_block_scores(logits, ends)
     for r in range(9):
         n = (int(ends[r]) + 7) // 8
         ids = list(range(n))
-        ids.sort(key=lambda b: (float(scores[r, b]), b), reverse=True)
-        want = ids[:64] + [-1] * (64 - min(64, n))
+        # Of tied blocks ROCm's kernel takes the smaller; it returns them by position.
+        ids.sort(key=lambda b: (float(scores[r, b]), -b if ROCM else b), reverse=True)
+        want = sorted(ids[:blocks], reverse=True) if ROCM else ids[:blocks]
+        want += [-1] * (blocks - len(want))
         assert got[r].tolist() == want, r
-        alone = select_candidate_blocks(logits[r : r + 1].clone(), ends[r : r + 1].clone(), 64)
+        alone = select_candidate_blocks(logits[r : r + 1].clone(), ends[r : r + 1].clone(), blocks)
         assert torch.equal(alone[0], got[r])
 
 
 def test_masked_dense_equals_gathered_candidates():
-    from rl_engine.kernels.ops.cuda.topk import stable_topk_per_row_cuda
     from rl_engine.kernels.ops.cuda.topk.candidates import (
+        indexer_topk,
         mask_to_candidates,
         select_candidate_blocks,
     )
 
     src, ends = _rows(7, 6000, seed=3)
     consumer = torch.randn_like(src)
-    blocks = select_candidate_blocks(src, ends, topk_blocks=40)
-    masked = mask_to_candidates(consumer, ends, blocks)
-    zeros = torch.zeros_like(ends)
-    dense = stable_topk_per_row_cuda(masked, zeros, ends, 512)
+    blocks = select_candidate_blocks(src, ends, topk_blocks=128)
+    masked = mask_to_candidates(consumer, blocks)
+    dense = indexer_topk(masked, ends, 512)
     for r in range(7):
         b = blocks[r][blocks[r] >= 0].long()
         cols = (b[:, None] * 8 + torch.arange(8, device="cuda")[None]).flatten()
         cols = cols[cols < int(ends[r])].sort().values
         vals = consumer[r, cols][None].contiguous()
         k = torch.tensor([cols.numel()], dtype=torch.int32, device="cuda")
-        sel = stable_topk_per_row_cuda(vals, torch.zeros_like(k), k, 512)[0]
+        sel = indexer_topk(vals, k, 512)[0]
         want = torch.where(sel >= 0, cols[sel.clamp(min=0).long()].int(), sel)
         # Columns outside the candidates are -inf in the dense row; the top-512 of the
         # dense row stops before them when there are at least 512 candidates.
