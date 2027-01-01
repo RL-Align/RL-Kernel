@@ -62,6 +62,21 @@ def fused_linear_logp_sm90_global_target(
     bias: torch.Tensor | None,
     vocab_start_index: int,
 ) -> list[torch.Tensor]: ...
+def fused_linear_logp_sm90_split_partials(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    vocab_start_index: int,
+    n_split: int,
+    temperature: torch.Tensor | None = None,
+    real_vocab_size: int = -1,
+    return_logits: bool = False,
+) -> list[torch.Tensor]: ...
+def fused_linear_logp_sm90_combine(
+    part_max: torch.Tensor,
+    part_sum: torch.Tensor,
+    part_zt: torch.Tensor,
+) -> list[torch.Tensor]: ...
 def fused_linear_logp_sm90_backward(
     grad_logp: torch.Tensor,
     hidden: torch.Tensor,

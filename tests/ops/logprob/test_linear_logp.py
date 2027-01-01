@@ -5,6 +5,7 @@ import queue
 import tempfile
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -24,6 +25,10 @@ try:
     _HAS_TRITON = True
 except ImportError:  # pragma: no cover
     _HAS_TRITON = False
+
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None, reason="requires CUDA"
+)
 
 requires_triton_cuda = pytest.mark.skipif(
     not (_HAS_TRITON and torch.cuda.is_available()),
@@ -803,6 +808,136 @@ def test_sm90_strict_contract_logits_return_and_padding_do_not_change_logp_bits(
     reference_logp = torch.log_softmax(reference_logits / temperature[:, None], dim=-1)
     reference_logp = reference_logp.gather(1, target[:, None]).squeeze(1)
     assert torch.allclose(plain_logp, reference_logp, atol=2e-2, rtol=2e-2)
+
+
+@requires_sm90
+@pytest.mark.parametrize("use_temperature", [False, True])
+@pytest.mark.parametrize("tp", [1, 2, 4, 8, 64])
+def test_sm90_split_partials_fold_to_the_unsharded_bits(tp, use_temperature):
+    """Every rank keeps the splits its shard owns, so the fold does not depend on TP."""
+    from rl_engine.backends.cuda.logprob.linear_logp import (
+        SM90_N_SPLIT_CONTRACT,
+        sm90_deterministic_linear_logp,
+    )
+    from rl_engine.backends.extension import _C
+
+    vocab = SM90_N_SPLIT_CONTRACT * 128  # two vocab tiles per split
+    gen = torch.Generator(device="cuda").manual_seed(121)
+    hidden = torch.randn(33, _SM90_D, generator=gen, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(vocab, _SM90_D, generator=gen, device="cuda", dtype=torch.bfloat16)
+    target = torch.randint(0, vocab, (33,), generator=gen, device="cuda")
+    temperature = torch.linspace(0.7, 1.3, 33, device="cuda") if use_temperature else None
+    expected = sm90_deterministic_linear_logp(hidden, weight, target, temperature=temperature)
+
+    shards = [
+        _C.fused_linear_logp_sm90_split_partials(
+            hidden,
+            shard.contiguous(),
+            target,
+            vocab_start_index=rank * (vocab // tp),
+            n_split=SM90_N_SPLIT_CONTRACT // tp,
+            temperature=temperature,
+        )
+        for rank, shard in enumerate(weight.chunk(tp))
+    ]
+    partials = [torch.cat(parts) for parts in zip(*shards, strict=True)]
+    actual = _C.fused_linear_logp_sm90_combine(*partials)
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+
+
+def _strict_backward(monkeypatch, device, *, trainable, tf32=False):
+    """Gradients of the strict log-prob with a PyTorch forward, so no Hopper GPU is needed.
+
+    Returns the gradients and the output shapes of the backward matmuls.
+    """
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from rl_engine.backends.cuda.logprob import linear_logp
+
+    def forward(hidden, weight, target, bias, temperature, return_target_logit, real_vocab_size):
+        # The kernel this replaces never uses cuBLAS, so TF32 must not reach the stand-in.
+        with linear_logp._ieee_fp32_matmul():
+            logits = torch.nn.functional.linear(hidden.float(), weight.float(), bias.float())
+        lse = torch.logsumexp(logits / temperature.reshape(-1, 1), dim=-1)
+        chosen = logits.gather(1, target[:, None])[:, 0] / temperature
+        return chosen - lse, lse
+
+    class Shapes(TorchDispatchMode):
+        def __init__(self):
+            super().__init__()
+            self.seen = []
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if func is torch.ops.aten.mm.default:
+                self.seen.append(tuple(out.shape))
+            return out
+
+    monkeypatch.setattr(
+        linear_logp, "_C", SimpleNamespace(fused_linear_logp_sm90=forward), raising=False
+    )
+    gen = torch.Generator().manual_seed(122)
+    hidden, weight, bias = (
+        torch.randn(shape, generator=gen).to(device=device, dtype=torch.bfloat16)
+        for shape in ((_N, _D), (_V, _D), (_V,))
+    )
+    target = torch.randint(0, _V, (_N,), generator=gen).to(device)
+    temperature = torch.linspace(0.7, 1.3, _N, device=device)
+    leaves = {"hidden": hidden, "weight": weight, "bias": bias}
+    for name in trainable:
+        leaves[name].requires_grad_()
+    saved = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("high" if tf32 else "highest")
+    try:
+        logp, lse = linear_logp._StrictLinearLogpAutograd.apply(
+            hidden, weight, bias, target, temperature, _V
+        )
+        with Shapes() as shapes:
+            (logp.sum() + 0.5 * lse.sum()).backward()
+        assert torch.get_float32_matmul_precision() == ("high" if tf32 else "highest")
+    finally:
+        torch.set_float32_matmul_precision(saved)
+    return {name: leaf.grad for name, leaf in leaves.items()}, shapes.seen
+
+
+_DEVICES = ["cpu", pytest.param("cuda", marks=requires_cuda)]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_strict_backward_computes_only_the_requested_gradients(monkeypatch, device):
+    full, shapes = _strict_backward(monkeypatch, device, trainable=("hidden", "weight", "bias"))
+    assert (_N, _D) in shapes and (_V, _D) in shapes
+    for name in full:
+        alone, shapes = _strict_backward(monkeypatch, device, trainable=(name,))
+        assert torch.equal(alone.pop(name), full[name])
+        assert all(grad is None for grad in alone.values())
+        # A frozen LM head (LoRA) pays for no [vocab, hidden] weight gradient.
+        assert ((_V, _D) in shapes) == (name == "weight")
+        assert ((_N, _D) in shapes) == (name == "hidden")
+
+
+@pytest.mark.parametrize("precision", ["highest", "high"])
+def test_strict_backward_restores_the_tf32_switch(precision):
+    matmul = torch.backends.cuda.matmul
+    saved = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision(precision)
+    try:
+        before = (torch.get_float32_matmul_precision(), matmul.allow_tf32)
+        with pytest.raises(ValueError, match="inside"), cuda_linear_logp._ieee_fp32_matmul():
+            raise ValueError("inside")
+        assert (torch.get_float32_matmul_precision(), matmul.allow_tf32) == before
+    finally:
+        torch.set_float32_matmul_precision(saved)
+
+
+@requires_cuda
+def test_strict_backward_ignores_the_process_wide_tf32_switch(monkeypatch):
+    trainable = ("hidden", "weight", "bias")
+    expected, _ = _strict_backward(monkeypatch, "cuda", trainable=trainable)
+    actual, _ = _strict_backward(monkeypatch, "cuda", trainable=trainable, tf32=True)
+    for name in trainable:
+        assert torch.equal(actual[name], expected[name]), name
 
 
 @requires_sm90

@@ -58,6 +58,22 @@ _TORCH_TO_CONTRACT_DTYPE = {
 }
 
 
+def _host_values_on(device: torch.device, values: Any, dtype: torch.dtype) -> torch.Tensor:
+    """A small tensor of host values on ``device``, enqueued without a host sync.
+
+    ``torch.tensor(values, device=<cuda>)`` copies from pageable memory, which blocks the
+    host until every kernel already queued on the stream has finished; called once per
+    sampling step, that serialises an inference server's overlap scheduler (the host can
+    no longer prepare the next batch while the GPU runs this one). The values go through
+    a pinned staging buffer instead (the caching host allocator keeps it alive until the
+    copy has run). Same values, same dtype.
+    """
+    host = torch.tensor(values, dtype=dtype)
+    if torch.device(device).type != "cuda":
+        return host.to(device)
+    return host.pin_memory().to(device, non_blocking=True)
+
+
 def _require_distributed_initialized():
     import torch.distributed as dist
 
@@ -318,10 +334,10 @@ def _gather_target_logit(
         dist.all_gather(gathered, local_contrib, group=tp_group)
         stacked = torch.stack(gathered, dim=0)
 
-    starts = torch.tensor(
+    starts = _host_values_on(
+        safe_target.device,
         [bound_start for bound_start, _ in sharding.vocab_shard_bounds],
-        device=safe_target.device,
-        dtype=torch.long,
+        torch.long,
     )
     owner = torch.bucketize(safe_target, starts, right=True) - 1
     return stacked[owner, rows]
@@ -601,9 +617,7 @@ def apply_with_kernels(
     _validate_invocation(local_logits, target_ids, contract, tp_group)
 
     target_1d = target_ids.reshape(-1).to(device=local_logits.device, dtype=torch.long)
-    active_mask = torch.tensor(
-        contract.mask.active_mask, dtype=torch.bool, device=local_logits.device
-    )
+    active_mask = _host_values_on(local_logits.device, contract.mask.active_mask, torch.bool)
     if validate:
         _validate_active_targets(target_1d, active_mask, contract.sharding.real_vocab_size)
         if contract.sharding.tp_world_size > 1:
@@ -742,9 +756,7 @@ class VocabParallelLogprobOp:
         _validate_invocation(local_logits, target_ids, contract, tp_group)
 
         target_1d = target_ids.reshape(-1).to(device=local_logits.device, dtype=torch.long)
-        active_mask = torch.tensor(
-            contract.mask.active_mask, dtype=torch.bool, device=local_logits.device
-        )
+        active_mask = _host_values_on(local_logits.device, contract.mask.active_mask, torch.bool)
         if validate:
             _validate_active_targets(target_1d, active_mask, contract.sharding.real_vocab_size)
             if contract.sharding.tp_world_size > 1:
