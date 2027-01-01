@@ -9,7 +9,7 @@ import importlib
 import io
 import os
 import pathlib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from types import MethodType, SimpleNamespace
 from typing import Any
 
@@ -1404,8 +1404,9 @@ def initialize_from_environment(
     plan: IntegrationPlan | None = None,
     readback_dir: str | None = None,
     transaction: MegatronInstallTransaction | None = None,
+    canonical_cp_targets_provider: Callable[[], tuple[Sequence[Any], Sequence[Any]]] | None = None,
 ) -> MegatronIntegration:
-    """Vime-compatible custom-init entry point backed by the shared plan env."""
+    """Megatron custom-init entry point backed by the shared plan env."""
 
     from rl_engine.runtime.plan import integration_plan_from_environment
 
@@ -1423,7 +1424,18 @@ def initialize_from_environment(
         if resolved_plan.implementation_for("attention", "training") is Implementation.RL_KERNEL:
             _precompile_strict_attention_training(args)
         if canonical:
-            canonical_cp.install(patch_attribute=tx.patch_attribute, is_active=is_active)
+            if canonical_cp_targets_provider is not None:
+                loss_owners, batch_owners = canonical_cp_targets_provider()
+            else:
+                from rl_engine.integrations.orchestrators.vime.canonical_cp import resolve_targets
+
+                loss_owners, batch_owners = resolve_targets()
+            canonical_cp.install(
+                patch_attribute=tx.patch_attribute,
+                is_active=is_active,
+                loss_owners=loss_owners,
+                batch_owners=batch_owners,
+            )
         tx.check_owner()
         if tx.integration is integration:
             tx.write_initial_readback = True
