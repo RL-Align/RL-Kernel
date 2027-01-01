@@ -286,10 +286,12 @@ def test_projections_are_replaceable():
 @pytest.mark.parametrize(
     ("wrong", "error", "match"),
     [
-        ("fp32_packed", TypeError, "swiglu_ffn: project_in must return bfloat16"),
-        ("fp16_packed", TypeError, "swiglu_ffn: project_in must return bfloat16"),
-        ("odd_packed_width", ValueError, "even last dimension"),
-        ("project_out_width", ValueError, "expected x"),
+        ("fp32_packed", TypeError, "^swiglu_ffn: project_in must return bfloat16"),
+        ("fp16_packed", TypeError, "^swiglu_ffn: project_in must return bfloat16"),
+        ("odd_packed_width", ValueError, "^swiglu_ffn: .*even last dimension"),
+        ("scalar_packed", ValueError, "^swiglu_ffn: .*at least one dimension"),
+        ("cpu_packed", RuntimeError, "^swiglu_ffn: .*device"),
+        ("project_out_width", ValueError, "^expected x"),
         ("fp32_x", TypeError, "bfloat16"),
         ("cpu_x", ValueError, "CUDA"),
     ],
@@ -304,6 +306,10 @@ def test_rejects_wrong_inputs(wrong, error, match):
         project_in = lambda t: token_linear(t, w_in).half()  # noqa: E731
     elif wrong == "odd_packed_width":
         project_in = partial(token_linear, weight=w_in[:-1])
+    elif wrong == "scalar_packed":
+        project_in = lambda t: token_linear(t, w_in).sum()  # noqa: E731
+    elif wrong == "cpu_packed":
+        project_in = lambda t: token_linear(t, w_in).cpu()  # noqa: E731
     elif wrong == "project_out_width":
         project_out = partial(token_linear, weight=w_out[:, :-1])
     elif wrong == "fp32_x":

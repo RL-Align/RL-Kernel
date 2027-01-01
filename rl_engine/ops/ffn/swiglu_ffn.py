@@ -24,5 +24,8 @@ def swiglu_ffn(
     packed = project_in(x)
     if packed.dtype != bfloat16:
         raise TypeError(f"swiglu_ffn: project_in must return bfloat16, got {packed.dtype}")
-    hidden = TritonSwiGLUOp()(packed_input=packed, packed_order=SwiGLUPackedOrder.GATE_UP)
+    try:
+        hidden = TritonSwiGLUOp()(packed_input=packed, packed_order=SwiGLUPackedOrder.GATE_UP)
+    except (RuntimeError, ValueError) as error:
+        raise type(error)(f"swiglu_ffn: {error}") from error
     return project_out(hidden)
