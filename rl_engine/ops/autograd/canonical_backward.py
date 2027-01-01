@@ -43,6 +43,59 @@ def _keys_are_canonical(keys: torch.Tensor) -> bool:
     return bool(torch.all(keys[:, 0] >= 0) & torch.all(greater))
 
 
+@dataclass(frozen=True)
+class CanonicalRowOrder:
+    """Lexicographic logical-key order of a batch of rows.
+
+    ``padding`` is set for a fixed-size order only: it keeps every physical row, puts the
+    padding rows (negative first key) last, and :meth:`select` zeroes them. No shape then
+    depends on the number of active rows, so the sort needs no host synchronization.
+    """
+
+    indices: torch.Tensor
+    padding: torch.Tensor | None = None
+
+    @classmethod
+    def from_keys(cls, keys: torch.Tensor, *, fixed_size: bool) -> CanonicalRowOrder:
+        """Sort ``keys``; a fixed-size order also rejects duplicate active keys."""
+        if fixed_size:
+            order, duplicate = cls.fixed_order(keys)
+            torch._assert_async(~duplicate, "duplicate active logical keys")
+            return order
+        active = torch.nonzero(keys[:, 0] >= 0, as_tuple=True)[0]
+        return cls(cls._sort(keys, active, padding_last=False))
+
+    @classmethod
+    def fixed_order(cls, keys: torch.Tensor) -> tuple[CanonicalRowOrder, torch.Tensor]:
+        """Sort every row on the device; also return whether two active keys are equal."""
+        indices = cls._sort(
+            keys, torch.arange(keys.shape[0], device=keys.device), padding_last=True
+        )
+        ordered = keys.index_select(0, indices)
+        padding = ordered[:, 0] < 0
+        duplicate = (ordered[1:] == ordered[:-1]).all(dim=1) & ~padding[1:]
+        return cls(indices, padding), duplicate.any()
+
+    @staticmethod
+    def _sort(keys: torch.Tensor, order: torch.Tensor, *, padding_last: bool) -> torch.Tensor:
+        for column in range(keys.shape[1] - 1, -1, -1):
+            values = keys[:, column].index_select(0, order)
+            if padding_last and column == 0:
+                # Flipping the sign bit sorts the negative padding keys after every
+                # active key, including the largest integer, without a sentinel.
+                values = values ^ torch.iinfo(values.dtype).min
+            order = order.index_select(0, torch.argsort(values, stable=True))
+        return order
+
+    def select(self, rows: torch.Tensor) -> torch.Tensor:
+        """Gather ``rows`` in this order, with zeros in the padding rows."""
+        ordered = rows.index_select(0, self.indices)
+        if self.padding is not None:
+            # Padding may hold NaN or Inf, which a zero in the other operand would not hide.
+            ordered.masked_fill_(self.padding[:, None], 0)
+        return ordered
+
+
 @dataclass
 class _Use:
     keys: torch.Tensor
@@ -179,17 +232,15 @@ class CanonicalBackwardSession:
             order = torch.arange(keys.shape[0], device=keys.device)
             normalized = order, self._concatenate(values).contiguous()
         else:
-            valid = torch.nonzero(keys[:, 0] >= 0, as_tuple=True)[0]
-            active_keys = keys.index_select(0, valid)
-            order = torch.arange(valid.numel(), device=keys.device)
-            for column in range(keys.shape[1] - 1, -1, -1):
-                column_values = active_keys.index_select(0, order)[:, column]
-                order = order.index_select(0, torch.argsort(column_values, stable=True))
-            order = valid.index_select(0, order)
+            order = CanonicalRowOrder.from_keys(keys, fixed_size=False).indices
             normalized = order, self._concatenate(values).index_select(0, order)
         if shared:
             self._normalized[signature] = normalized
         return normalized
+
+    def _fixed_order(self, entries: list[_Use]) -> CanonicalRowOrder:
+        keys = self._concatenate([item.keys for item in entries])
+        return CanonicalRowOrder.from_keys(keys, fixed_size=True)
 
     def submit_linear(
         self,
@@ -200,10 +251,13 @@ class CanonicalBackwardSession:
         reducer: WeightReducer,
         *,
         allow_empty: bool = False,
+        fixed_size: bool = False,
     ) -> torch.Tensor | None:
         """Hand in one use; the last use sorts the rows of all uses and reduces them.
 
-        With ``allow_empty`` the reducer also runs when every row is padding.
+        With ``allow_empty`` the reducer also runs when every row is padding. With
+        ``fixed_size`` it receives every row, the padding rows last and zeroed, so no
+        shape depends on the keys; two equal active keys are an error.
         """
 
         self.backward_started = True
@@ -225,6 +279,12 @@ class CanonicalBackwardSession:
         grads_by_use = [item.grads for item in entries if item.grads is not None]
         values = [item.rows for item in entries if item.rows is not None]
         _release(entries)
+        if fixed_size:
+            fixed = self._fixed_order(entries)
+            return reducer(
+                fixed.select(self._concatenate(values)),
+                fixed.select(self._concatenate(grads_by_use)),
+            )
         order, ordered_grads = self._normalize(parameter_id, grads_by_use)
         del grads_by_use
         if order.numel() == 0 and not allow_empty:
@@ -248,7 +308,11 @@ class CanonicalBackwardSession:
         slot: int,
         rows: torch.Tensor,
         reducer: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        fixed_size: bool = False,
     ) -> torch.Tensor | None:
+        """Like :meth:`submit_linear` for one operand per row, such as a bias."""
+
         self.backward_started = True
         entries = self.uses.get(parameter_id)
         if entries is None or slot >= len(entries):
@@ -257,7 +321,8 @@ class CanonicalBackwardSession:
         if entry.submitted:
             raise RuntimeError(f"duplicate canonical submission: {parameter_id}:{slot}")
         entry.submitted = True
-        entry.rows = rows.reshape(rows.shape[0], -1).detach()
+        # ``reshape(0, -1)`` is ambiguous, and a use may have no rows.
+        entry.rows = (rows.flatten(1) if rows.dim() > 1 else rows[:, None]).detach()
         if entry.rows.shape[0] != entry.keys.shape[0]:
             raise ValueError("logical key count does not match contribution rows")
         count = self.received.get(parameter_id, 0) + 1
@@ -266,6 +331,8 @@ class CanonicalBackwardSession:
             return None
         values = [item.rows for item in entries if item.rows is not None]
         _release(entries)
+        if fixed_size:
+            return reducer(self._fixed_order(entries).select(self._concatenate(values)))
         _, ordered_rows = self._normalize(parameter_id, values)
         del values
         return reducer(ordered_rows)
@@ -309,4 +376,9 @@ def canonical_backward_session() -> Iterator[CanonicalBackwardSession]:
         _ACTIVE.reset(token)
 
 
-__all__ = ["CanonicalBackwardSession", "active_session", "canonical_backward_session"]
+__all__ = [
+    "CanonicalBackwardSession",
+    "CanonicalRowOrder",
+    "active_session",
+    "canonical_backward_session",
+]

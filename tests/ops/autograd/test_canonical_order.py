@@ -9,6 +9,7 @@ import torch
 
 from rl_engine.ops.autograd.canonical_backward import (
     CanonicalBackwardSession,
+    CanonicalRowOrder,
     canonical_backward_session,
 )
 from rl_engine.ops.gemm.canonical_linear import canonical_linear_fp32
@@ -260,3 +261,71 @@ def test_direct_row_copy_matches_the_gathered_order(device, padding):
     order = order[:11] if padding else order
     actual = CanonicalBackwardSession._ordered_rows(values, order)
     assert torch.equal(actual, torch.cat(values).index_select(0, order))
+
+
+def _shuffled_batch(dtype, device):
+    """Three uses with shuffled keys, padding rows, and non-finite values in the padding."""
+    generator = torch.Generator().manual_seed(3)
+    keys = torch.stack((torch.arange(24) // 7, torch.arange(24) % 7), dim=1)
+    keys = keys[torch.randperm(24, generator=generator)].to(dtype)
+    keys[[2, 11, 12, 23], 0] = -1
+    rows = torch.randn(24, 5, generator=generator)
+    grads = torch.randn(24, 3, generator=generator)
+    rows[2], rows[11], grads[12], grads[23] = float("nan"), float("inf"), float("nan"), 1.0
+    return [value.to(device).split((9, 0, 15)) for value in (keys, rows, grads)]
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=needs_cuda)])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_fixed_size_reduction_matches_the_compacted_one(dtype, device):
+    """The active rows come first and in the same order; the padding rows are zero."""
+    seen = {}
+
+    def keep(name):
+        def reducer(*operands):
+            seen[name] = operands
+            return operands[0]
+
+        return reducer
+
+    keys, rows, grads = _shuffled_batch(dtype, device)
+    for fixed_size in (False, True):
+        session = CanonicalBackwardSession()
+        for name in ("weight", "bias"):
+            for use in keys:
+                session.register(name, use)
+        for slot in range(3):
+            session.submit_linear(
+                "weight", slot, rows[slot], grads[slot], keep("weight"), fixed_size=fixed_size
+            )
+            session.submit_rows("bias", slot, grads[slot], keep("bias"), fixed_size=fixed_size)
+        session.validate_complete()
+        assert all(use.rows is None and use.grads is None for use in session.uses["weight"])
+        seen[fixed_size] = (*seen.pop("weight"), *seen.pop("bias"))
+    for compact, fixed in zip(seen[False], seen[True], strict=True):
+        assert compact.shape[0] == 20 and fixed.shape[0] == 24
+        assert torch.equal(fixed[:20], compact)
+        assert not fixed[20:].any()
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_fixed_size_order_sorts_padding_after_the_largest_key(dtype):
+    largest = torch.iinfo(dtype).max
+    keys = torch.tensor([[-1, 0], [0, 1], [largest, 0], [0, -2], [-1, 0]], dtype=dtype)
+    order, duplicate = CanonicalRowOrder.fixed_order(keys)
+    assert order.indices.tolist() == [3, 1, 2, 0, 4]
+    assert order.padding.tolist() == [False, False, False, True, True]
+    # Equal padding keys are not duplicates; equal active keys are.
+    assert not duplicate
+    assert CanonicalRowOrder.fixed_order(keys[[0, 1, 1]])[1]
+
+
+def test_fixed_size_reduction_rejects_duplicate_keys_across_uses():
+    # On the CPU: the same device-side assertion would end a CUDA process.
+    keys = torch.tensor([[1, 2], [-1, -1]])
+    rows = torch.ones(2, 1)
+    session = CanonicalBackwardSession()
+    slots = [session.register("weight", keys) for _ in range(2)]
+    assert session.submit_linear("weight", slots[0], rows, rows, torch.mul, fixed_size=True) is None
+    with pytest.raises(RuntimeError, match="duplicate active logical keys"):
+        session.submit_linear("weight", slots[1], rows, rows, torch.mul, fixed_size=True)
