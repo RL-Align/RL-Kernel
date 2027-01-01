@@ -224,6 +224,8 @@ def test_get_op_constructs_backend_on_requested_device(monkeypatch):
     # requested SM120 device, not on the SM86 current device.
     assert entered and dev("cuda", 1) == dev("cuda", int(entered[0].index))
     assert OpBackend.CUDA_SM90_EMBEDDING.name not in registry._failed_backends
+
+
 class _FakeRMSNormExtension:
     rmsnorm_forward = object()
     rmsnorm_backward_dx = object()
