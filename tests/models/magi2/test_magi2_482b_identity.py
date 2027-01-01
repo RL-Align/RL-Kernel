@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -56,6 +57,14 @@ def test_482b_pinned_manifest_counts_and_sizes():
     assert len(MAGI2_482B_PUBLISHED_SHARDS) == MAGI2_482B_NUM_SHARDS == 41
     shard_total = sum(size for size, _ in MAGI2_482B_PUBLISHED_SHARDS.values())
     assert shard_total == MAGI2_482B_TOTAL_SHARD_FILE_BYTES
+    dtype_bytes = {"BF16": 2, "F32": 4}
+    payload_total = 0
+    for key in keys:
+        spec = expected_magi2_482b_tensor_spec(key)
+        assert spec is not None
+        dtype, shape = spec
+        payload_total += math.prod(shape) * dtype_bytes[dtype]
+    assert payload_total == MAGI2_482B_TOTAL_SIZE_BYTES
     # On-disk shard bytes include the 41 safetensors headers on top of metadata.total_size.
     assert shard_total > MAGI2_482B_TOTAL_SIZE_BYTES
     digests = [digest for _, digest in MAGI2_482B_PUBLISHED_SHARDS.values()]
@@ -91,7 +100,7 @@ def test_482b_tensor_ownership_and_missing_row_11():
             "mhc_mlp.proj.weight",
         )
     }
-    active = {7, 8, 9, 12, 13, 14, 15}
+    active = set(owner_map.values()) - {11}
     owner_map_no_11, unowned_no_11 = validate_magi2_482b_tensor_ownership(active_rows=active)
     assert len(unowned_no_11) == 160
     assert len(owner_map_no_11) == 856 - 160
@@ -281,6 +290,7 @@ def test_validator_enforces_metadata_extra_artifacts_header_keys_and_safe_paths(
                 "weight_map": {
                     "block.layers.0.mhc_attn.bias": "../escape.safetensors",
                     "block.layers.0.mhc_mlp.bias": "model-00001-of-00041.safetensors",
+                    "block.layers.1.mhc_attn.bias": ["bad-non-string"],
                 },
             }
         ),

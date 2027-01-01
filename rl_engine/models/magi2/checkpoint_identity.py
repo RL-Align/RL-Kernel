@@ -3015,13 +3015,18 @@ def validate_magi2_482b_checkpoint(
     keys_by_shard: dict[str, set[str]] = {}
     unsafe_shards: set[str] = set()
     for key, shard_name in weight_map.items():
-        if not _is_safe_relative_shard_name(shard_name) or not _SHARD_NAME_RE.match(shard_name):
-            if shard_name not in unsafe_shards:
-                unsafe_shards.add(shard_name)
+        if (
+            not isinstance(shard_name, str)
+            or not _is_safe_relative_shard_name(shard_name)
+            or not _SHARD_NAME_RE.match(shard_name)
+        ):
+            shard_token = shard_name if isinstance(shard_name, str) else repr(shard_name)
+            if shard_token not in unsafe_shards:
+                unsafe_shards.add(shard_token)
                 issues.append(
                     ValidationIssue(
                         "invalid_shard_name",
-                        shard_name,
+                        shard_token,
                         f"unsafe or invalid shard filename {shard_name!r}",
                     )
                 )
@@ -3049,7 +3054,11 @@ def validate_magi2_482b_checkpoint(
                     f"size {actual_size} bytes does not match pinned {expected_size} bytes",
                 )
             )
-        if hash_weights and sha256_file(shard_path) != expected_sha:
+        if (
+            hash_weights
+            and actual_size == expected_size
+            and sha256_file(shard_path) != expected_sha
+        ):
             issues.append(
                 ValidationIssue(
                     "sha256_mismatch",

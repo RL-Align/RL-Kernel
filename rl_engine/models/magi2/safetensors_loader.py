@@ -1125,13 +1125,16 @@ def read_ep_rank_slice(
     *,
     ep_rank: int,
     ep_size: int,
+    num_heads: int = _MAGI2_482B_MOE_NUM_HEADS,
     device: str | torch.device = "cpu",
 ) -> Tensor:
     """Read one evenly-divisible dim-0 EP rank slice for a 482B EP-sharded MoE tensor.
 
-    Rejects replicated (non-EP-sharded) keys with :class:`WeightLoadError` and rejects
-    ``ep_size`` values that split the 16 MoE heads. For padded Preview head topologies
-    (e.g., 12 heads over EP8), use ``ep_head_plan.build_ep_head_plan``.
+    Rejects replicated (non-EP-sharded) keys with :class:`WeightLoadError`, rejects
+    ``ep_size`` values that split the MoE heads (default ``num_heads=16`` for 482B),
+    and rejects the 12-head Preview ``dim 0 == 3072`` layout when ``num_heads=16``.
+    For padded Preview head topologies (e.g., 12 heads over EP8), use
+    ``ep_head_plan.build_ep_head_plan``.
     """
     if not key.endswith(_MAGI2_482B_EP_SHARDED_SUFFIXES):
         raise WeightLoadError(
@@ -1163,8 +1166,19 @@ def read_ep_rank_slice(
         ) from exc
     if not shape:
         raise ValueError(f"cannot EP-slice scalar tensor {key!r}")
+    if num_heads == _MAGI2_482B_MOE_NUM_HEADS and shape[0] == 12 * 256:
+        raise WeightLoadError(
+            [
+                ValidationIssue(
+                    "unsupported_ep_slice_key",
+                    key,
+                    f"{key!r} has dim 0 = 3072 (Preview 12-head layout); "
+                    "use ep_head_plan.build_ep_head_plan instead",
+                )
+            ]
+        )
     start, stop = ep_rank_slice_bounds(
-        shape[0], ep_rank=ep_rank, ep_size=ep_size, num_heads=_MAGI2_482B_MOE_NUM_HEADS
+        shape[0], ep_rank=ep_rank, ep_size=ep_size, num_heads=num_heads
     )
     return reader.read(key, rows=(start, stop), device=device)
 
