@@ -87,10 +87,11 @@ def with_nan(x):
     return x
 
 
-def check_count(name, actual, expected, wrong):
-    share = changed(actual, expected)
-    print(f"{name}: {share:.4%} changed")
-    assert share <= CHANGED, name
+def check_count(name, actual, expected, wrong, op="elementwise"):
+    share, error = changed(actual, expected), ratio(actual, expected, op)
+    print(f"{name}: {share:.4%} changed, x {error:.3f} of the {op} tier")
+    assert share <= CHANGED and error <= 1, name
+    assert ratio(with_nan(actual), expected, op) > 1, name
     assert changed(actual, with_nan(expected)) > CHANGED, name
     for label, value in {"a NaN": with_nan(actual), **wrong}.items():
         share = changed(value.to(BF16), expected)
@@ -179,7 +180,7 @@ def check_projection():
     joined = F.silu(vec.double()) @ weight.double().mT
     no_silu = vec.double() @ weight.double().mT
     wrong = {"SiLU joined with the projection": joined, "no SiLU": no_silu}
-    check_count("projection", actual[0], expected[0], wrong)
+    check_count("projection", actual[0], expected[0], wrong, "reduction")
     grade("vec", actual[1], expected[1], "reduction")
     grade("weight", actual[2], expected[2], "reduction")
 
