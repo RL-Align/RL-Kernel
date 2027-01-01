@@ -139,9 +139,19 @@ def route_backward_dx(
 ) -> Tensor:
     """``dL/dX`` through the frozen gate ``W`` ``[E, H]``: ``[T, H]`` in ``out_dtype``."""
     dsel = route_backward_logits(logits, ids, d_weights, routed_scaling_factor)
+    return gather_dgrad(dsel, ids, gate_weight, out_dtype)
+
+
+def gather_dgrad(
+    dsel: Tensor, ids: Tensor, gate_weight: Tensor, out_dtype: torch.dtype = torch.float32
+) -> Tensor:
+    """``sum_k dsel[:, k] * W[ids[:, k]]`` in ascending slot order, FP32, no FMA.
+
+    Shared by every top-k router (DSv4 K=6, Kimi-K3.1 K=16); BF16 or FP32 ``W``.
+    """
     w = gate_weight.to(torch.float32)
     idx = ids.long()
-    acc = torch.zeros(logits.shape[0], w.shape[1], dtype=torch.float32, device=logits.device)
+    acc = torch.zeros(dsel.shape[0], w.shape[1], dtype=torch.float32, device=dsel.device)
     for k in range(ids.shape[1]):
         acc = acc + dsel[:, k : k + 1] * w[idx[:, k]]
     return acc.to(out_dtype)

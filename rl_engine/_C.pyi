@@ -708,6 +708,22 @@ def dsv4_router_backward_dx(
     routed_scaling_factor: float,
     dx: torch.Tensor,
 ) -> None: ...
+def k31_gate_gemm(hidden: torch.Tensor, weight: torch.Tensor, config: int = -1) -> torch.Tensor: ...
+def k31_router_topk(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    routed_scaling_factor: float,
+    weights: torch.Tensor,
+    ids: torch.Tensor,
+) -> None: ...
+def k31_router_backward_dx(
+    logits: torch.Tensor,
+    ids: torch.Tensor,
+    d_weights: torch.Tensor,
+    gate_weight: torch.Tensor,
+    routed_scaling_factor: float,
+    dx: torch.Tensor,
+) -> None: ...
 def mxfp8_act_quant_forward(x: torch.Tensor, check_finite: bool = True) -> list[torch.Tensor]: ...
 def mxfp8_act_quant_ste_backward(dy: torch.Tensor) -> torch.Tensor: ...
 def dsv4_norm_rope_backward(
