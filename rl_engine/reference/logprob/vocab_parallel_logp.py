@@ -68,7 +68,7 @@ def _host_values_on(device: torch.device, values: Any, dtype: torch.dtype) -> to
     a pinned staging buffer instead (the caching host allocator keeps it alive until the
     copy has run). Same values, same dtype.
     """
-    host = torch.tensor(values, dtype=dtype)
+    host = torch.tensor(values, dtype=dtype, device="cpu")  # whatever the default device is
     if torch.device(device).type != "cuda":
         return host.to(device)
     return host.pin_memory().to(device, non_blocking=True)

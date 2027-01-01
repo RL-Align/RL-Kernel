@@ -41,8 +41,7 @@ requires_triton_musa = pytest.mark.skipif(
 )
 
 
-def _sm90_available():
-    """SM90 forward needs a Hopper GPU and the kernel compiled into the extension."""
+def _sm90_compiled():
     if not torch.cuda.is_available():
         return False
     try:
@@ -52,7 +51,12 @@ def _sm90_available():
             return False
     except Exception:  # pragma: no cover
         return False
-    return torch.cuda.get_device_capability()[0] == 9
+    return True
+
+
+def _sm90_available():
+    """SM90 forward needs a Hopper GPU and the kernel compiled into the extension."""
+    return _sm90_compiled() and torch.cuda.get_device_capability()[0] == 9
 
 
 requires_sm90 = pytest.mark.skipif(
@@ -844,6 +848,23 @@ def test_sm90_split_partials_fold_to_the_unsharded_bits(tp, use_temperature):
     actual = _C.fused_linear_logp_sm90_combine(*partials)
     for got, want in zip(actual, expected, strict=True):
         assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+
+
+@pytest.mark.skipif(not _sm90_compiled(), reason="needs the SM90 kernel in the extension")
+@pytest.mark.parametrize("entry", ["split_partials", "forward", "global_target"])
+def test_sm90_target_on_another_device_is_refused(entry):
+    """The kernel would read a host pointer. Refused before the launch, so any GPU can check it."""
+    from rl_engine.backends.extension import _C
+
+    hidden, weight, target, _ = _sm90_inputs(123)
+    args = (hidden, weight, target.cpu())
+    with pytest.raises(RuntimeError, match="target must be on the same device"):
+        if entry == "split_partials":
+            _C.fused_linear_logp_sm90_split_partials(*args, vocab_start_index=0, n_split=1)
+        elif entry == "forward":
+            _C.fused_linear_logp_sm90(*args)
+        else:
+            _C.fused_linear_logp_sm90_global_target(*args, vocab_start_index=0)
 
 
 def _strict_backward(monkeypatch, device, *, trainable, tf32=False):
