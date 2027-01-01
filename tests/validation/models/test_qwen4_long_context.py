@@ -220,7 +220,7 @@ def test_text_peak_growth_stops_before_128k(simulated_cuda, monkeypatch):
 
 def test_changed_free_memory_stops_before_next_allocation(simulated_cuda, monkeypatch):
     calls, validate = simulated_cuda
-    free = iter([14 << 30, 14 << 30, 1 << 30])
+    free = iter([14 << 30] * 4 + [1 << 30])
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda gpu: (next(free), 16 << 30))
     with pytest.raises(MemoryError, match="131072"):
         list(lc.measure_text_stages(validate, through=131072, headroom_bytes=1 << 30))
@@ -248,3 +248,53 @@ def test_bad_peak_blocks_next_stage(simulated_cuda, monkeypatch, peak):
 def test_short_or_synthetic_run_cannot_unlock_next_stage(simulated_cuda, result):
     with pytest.raises(ValueError, match="validated tokens"):
         list(lc.measure_text_stages(lambda n: result, through=131072, headroom_bytes=1 << 30))
+
+
+def test_allocated_growth_inside_flat_reservations_blocks_128k(simulated_cuda, monkeypatch):
+    calls, validate = simulated_cuda
+    # Cached blocks hide a 4 GiB increase in actual demand from the reserved peak.
+    allocated = iter([2 << 30, 6 << 30])
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda gpu: 7 << 30)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda gpu: next(allocated))
+    with pytest.raises(MemoryError, match="131072"):
+        list(lc.measure_text_stages(validate, through=131072, headroom_bytes=1 << 30))
+    assert calls == [4096, 32768]
+
+
+def test_final_stage_rechecks_headroom_after_external_allocation(simulated_cuda, monkeypatch):
+    calls, validate = simulated_cuda
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda gpu: (0 if calls else 14 << 30, 16 << 30)
+    )
+    with pytest.raises(MemoryError, match="4096"):
+        list(lc.measure_text_stages(validate, through=4096, headroom_bytes=1 << 30))
+    assert calls == [4096]
+
+
+def test_worker_cannot_switch_devices_between_stages(simulated_cuda, monkeypatch):
+    calls, validate = simulated_cuda
+    stages = lc.measure_text_stages(validate, through=32768, headroom_bytes=1 << 30)
+    next(stages)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    with pytest.raises(RuntimeError, match="device"):
+        next(stages)
+    assert calls == [4096]
+
+
+def test_device_switch_inside_callback_invalidates_peak(simulated_cuda, monkeypatch):
+    calls, validate = simulated_cuda
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: int(bool(calls)))
+    with pytest.raises(RuntimeError, match="device"):
+        list(lc.measure_text_stages(validate, through=4096, headroom_bytes=1 << 30))
+    assert calls == [4096]
+
+
+def test_allocated_projection_reuses_cached_blocks(simulated_cuda, monkeypatch):
+    calls, validate = simulated_cuda
+    allocated = iter([2 << 30, 4 << 30, 5 << 30])
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda gpu: 9 << 30)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda gpu: next(allocated))
+    rows = list(lc.measure_text_stages(validate, through=131072, headroom_bytes=1 << 30))
+    assert calls == [4096, 32768, 131072]
+    assert rows[-1]["estimated_bytes"] == (4 << 30) + 74899 * (131072 - 32768)
+    assert rows[-1]["end_limit_bytes"] == 15 << 30

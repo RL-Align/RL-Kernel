@@ -74,11 +74,17 @@ for measurement in measure_text_stages(
 ```
 
 A larger target always repeats the earlier stages in order in the same
-process. The guard adds the larger of logical KV growth and observed peak
-reservation growth per token to the previous high-water estimate. It stops
-before the next request if the estimate exceeds current free plus reusable
-PyTorch reservations minus the caller's headroom. It also stops on a missing
-or excessive peak, a truncated request or a failed validation.
+process. The guard projects reserved memory from the larger of the last peak
+and the current reservation. It uses the greater of logical KV growth and
+the highest observed reservation growth per token. Since cached blocks can
+hide growing demand, it also projects the last allocated peak using the
+highest observed allocation growth per token. The larger projection must
+fit within free memory plus reusable reservations minus headroom.
+
+The worker checks the current device and memory budget before and after each
+request. The reserved peak must fit both budgets (`limit_bytes` and
+`end_limit_bytes`). A device change at either check, missing or excessive
+peak, truncated request or failed validation stops the sequence.
 
 This is a scheduling heuristic. Nonlinear workspace changes can still cause
 an out-of-memory error. It cannot observe remote vLLM workers, memory allocated

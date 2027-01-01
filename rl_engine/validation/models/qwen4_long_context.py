@@ -324,35 +324,55 @@ def measure_text_stages(
         raise RuntimeError("text measurement requires NVIDIA CUDA")
 
     gpu = torch.cuda.current_device()
-    previous_length = previous_peak = 0
-    growth = kv_bytes(1)["total"]
-    for length in STAGES[: STAGES.index(through) + 1]:
+
+    def snapshot():
+        if torch.cuda.current_device() != gpu:
+            raise RuntimeError("CUDA device changed during text measurement")
         torch.cuda.synchronize(gpu)
         free, total = torch.cuda.mem_get_info(gpu)
-        # Existing Torch reservations are reusable. Exclude other allocations and
-        # leave the caller's safety margin for non-Torch and non-linear growth.
         reserved = torch.cuda.memory_reserved(gpu)
-        limit = min(total, free + reserved) - headroom_bytes
-        estimate = max(previous_peak, reserved) + growth * (length - previous_length)
+        return reserved, min(total, free + reserved) - headroom_bytes
+
+    previous_length = previous_peak = previous_allocated = 0
+    allocated_growth = 0
+    growth = kv_bytes(1)["total"]
+    for length in STAGES[: STAGES.index(through) + 1]:
+        reserved, limit = snapshot()
+        delta = length - previous_length
+        # Cached blocks can mask rising allocations. Project the two peaks
+        # independently so that reusable space is not counted twice.
+        estimate = max(
+            max(previous_peak, reserved) + growth * delta,
+            previous_allocated + allocated_growth * delta,
+        )
         if estimate > limit:
             raise MemoryError(f"{length} tokens need an estimated {estimate} bytes, limit {limit}")
         torch.cuda.reset_peak_memory_stats(gpu)
         checked = validate_prefix(length)
-        torch.cuda.synchronize(gpu)
+        final_reserved, final_limit = snapshot()
         if type(checked) is not int or checked != length:
             raise ValueError(f"expected {length} validated tokens, got {checked!r}")
         peak = torch.cuda.max_memory_reserved(gpu)
         allocated = torch.cuda.max_memory_allocated(gpu)
-        if not 0 < allocated <= peak <= limit or peak < reserved:
-            raise MemoryError(f"invalid or excessive CUDA peak at {length} tokens")
+        if not 0 < allocated <= peak <= min(limit, final_limit) or peak < max(
+            reserved, final_reserved
+        ):
+            raise MemoryError(
+                f"invalid or excessive CUDA peak at {length} tokens: "
+                f"allocated={allocated}, reserved={peak}, limits={limit}/{final_limit}"
+            )
         # From 32K on, account for the measured slope as well as logical KV growth.
         if previous_length:
-            growth = max(growth, ceil((peak - previous_peak) / (length - previous_length)))
-        previous_length, previous_peak = length, peak
+            growth = max(growth, ceil((peak - previous_peak) / delta))
+            allocated_growth = max(allocated_growth, ceil((allocated - previous_allocated) / delta))
+        previous_length, previous_peak, previous_allocated = length, peak, allocated
         yield {
             "length": length,
             "estimated_bytes": estimate,
             "limit_bytes": limit,
+            "end_limit_bytes": final_limit,
+            "headroom_bytes": headroom_bytes,
+            "cuda_device": gpu,
             "peak_allocated_bytes": allocated,
             "peak_reserved_bytes": peak,
         }
