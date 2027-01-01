@@ -5,7 +5,8 @@
 ``rope_cos_sin`` and ``apply_rope`` are copied below from the trainer model of Miles 300da2ae
 (Apache-2.0), ``miles/backends/fsdp_utils/models/native/flux3_image/modeling.py``. Set
 ``FLUX3_MILES`` to that file to compare with the file itself, and ``FLUX3_SGLANG`` to
-``stage_flux3_image.py`` of SGLang 9ac3a64545c4 (Apache-2.0) for its position IDs.
+``stages/model_specific_stages/flux3_image.py`` of SGLang 9ac3a64545c4 (Apache-2.0) for its
+position IDs.
 """
 
 from __future__ import annotations
@@ -128,6 +129,8 @@ def test_position_ids(device):
     literal += [[0, 0.5, 0, 0], [0, 0.5, 0.5, 0], [0, 0.5, 1, 0]]
     assert _differing(image, torch.tensor(literal, dtype=FP32, device=device)) == 0
     text = text_position_ids(3, device)
+    doubled = torch.tensor(literal, dtype=FP32, device=device) * 4
+    assert _differing(image_position_ids(2, 3, device, scale=2), doubled) == 0
     literal_text = [[0, 0, 0, 0], [0, 0, 0, 1], [0, 0, 0, 2]]
     assert _differing(text, torch.tensor(literal_text, device=device)) == 0
 
@@ -164,6 +167,7 @@ def test_table_bytes(case, device):
         assert part.is_contiguous() and not part.requires_grad and not part.is_inference()
     assert _differing(torch.cat((cos, sin), dim=-1), expected) == 0
     assert _differing(_table(ids[None]), expected[None]) == 0
+    assert _differing(_table(ids - 3), _miles_rope_cos_sin(ids[None] - 3)[0]) == 0
     with torch.autocast(device, BF16):
         assert _differing(_table(ids), expected) == 0
     compiled = torch.compile(rope_table, backend=COMPILER)
@@ -273,29 +277,58 @@ def test_rows_independent(device):
     assert _differing(_table(text_position_ids(50, device)), _table(text)[50:]) > 0
 
 
+IDS = text_position_ids(5, "cpu")
+
+
+def _ids_with(value, row, axis):
+    ids = IDS.float()
+    ids[row, axis] = value
+    return ids
+
+
+def _image(height, width, **scale):
+    return lambda: image_position_ids(height, width, "cpu", **scale)
+
+
+def _of_table(ids):
+    return lambda: rope_table(ids)
+
+
 REJECTED = {
-    "one dimension": (lambda ids: ids[0], ValueError, "shape"),
-    "four dimensions": (lambda ids: ids[None, None], ValueError, "shape"),
-    "three coordinates": (lambda ids: ids[:, :3], ValueError, "shape"),
-    "five coordinates": (lambda ids: ids[:, [0, 1, 2, 3, 3]], ValueError, "shape"),
-    "empty": (lambda ids: ids[:0], ValueError, "shape"),
-    "int32": (lambda ids: ids.int(), TypeError, "int64 or float32"),
-    "bf16": (lambda ids: ids.bfloat16(), TypeError, "int64 or float32"),
-    "fp64": (lambda ids: ids.double(), TypeError, "int64 or float32"),
-    "nan": (lambda ids: ids.float() * math.nan, ValueError, "finite"),
-    "inf": (lambda ids: ids.float() + math.inf, ValueError, "finite"),
-    "minus inf": (lambda ids: ids.float() - math.inf, ValueError, "finite"),
-    "requires grad": (lambda ids: ids.float().requires_grad_(), ValueError, "gradient"),
+    "one dimension": (_of_table(IDS[0]), ValueError, "shape"),
+    "four dimensions": (_of_table(IDS[None, None]), ValueError, "shape"),
+    "three coordinates": (_of_table(IDS[:, :3]), ValueError, "shape"),
+    "five coordinates": (_of_table(IDS[:, [0, 1, 2, 3, 3]]), ValueError, "shape"),
+    "empty": (_of_table(IDS[:0]), ValueError, "shape"),
+    "int32": (_of_table(IDS.int()), TypeError, "int64 or float32"),
+    "bf16": (_of_table(IDS.bfloat16()), TypeError, "int64 or float32"),
+    "fp64": (_of_table(IDS.double()), TypeError, "int64 or float32"),
+    "one nan": (_of_table(_ids_with(math.nan, -1, 2)), ValueError, "finite"),
+    "one inf": (_of_table(_ids_with(math.inf, 0, 3)), ValueError, "finite"),
+    "one minus inf": (_of_table(_ids_with(-math.inf, 2, 1)), ValueError, "finite"),
+    "requires grad": (_of_table(IDS.float().requires_grad_()), ValueError, "gradient"),
+    "fractional height": (_image(62.5, 4), TypeError, "height must be int"),
+    "fractional width": (_image(4, 62.5), TypeError, "width must be int"),
+    "bool height": (_image(True, 4), TypeError, "height must be int"),
+    "zero height": (_image(0, 5), ValueError, "height must be positive"),
+    "negative width": (_image(5, -1), ValueError, "width must be positive"),
+    "text scale": (_image(2, 3, scale="0.5"), TypeError, "scale must be int or float"),
+    "nan scale": (_image(2, 3, scale=math.nan), ValueError, "scale must be finite and positive"),
+    "inf scale": (_image(2, 3, scale=math.inf), ValueError, "scale must be finite and positive"),
+    "zero scale": (_image(2, 3, scale=0), ValueError, "scale must be finite and positive"),
+    "negative scale": (_image(2, 3, scale=-0.5), ValueError, "scale must be finite and positive"),
+    "fractional length": (lambda: text_position_ids(2.5, "cpu"), TypeError, "length must be int"),
+    "zero length": (lambda: text_position_ids(0, "cpu"), ValueError, "length must be positive"),
 }
 
 
 @pytest.mark.parametrize("name", REJECTED)
 def test_rejects(name):
-    wrong, error, message = REJECTED[name]
-    ids = text_position_ids(5, "cpu")
-    rope_table(ids)
+    call, error, message = REJECTED[name]
+    rope_table(text_position_ids(1, "cpu"))
+    image_position_ids(1, 1, "cpu")
     with pytest.raises(error, match=f"rope_4axis: .*{message}"):
-        rope_table(wrong(ids))
+        call()
 
 
 @on_backends
@@ -312,8 +345,9 @@ def test_inference_tables_train(backend):
         assert _differing(torch.cat(parts, dim=-1), _table(ids.clone())) == 0
 
     x = torch.randn(1, len(ids), 2, 128, device=device, requires_grad=True)
-    multi_axis_rope(x, cos, sin, backend=backend).sum().backward()
     expected = _rotate_fp64(torch.ones_like(x), ids[None].clone(), transpose=True)
-    assert _ratio(x.grad, expected, "gradient_accuracy") <= 1
+    for tables in ((cos, sin), traced):
+        (dx,) = torch.autograd.grad(multi_axis_rope(x, *tables, backend=backend).sum(), x)
+        assert _ratio(dx, expected, "gradient_accuracy") <= 1
     with pytest.raises(RuntimeError, match="Inference tensors cannot be saved for backward"):
         multi_axis_rope(x, unguarded, sin, backend=backend)

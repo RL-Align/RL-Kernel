@@ -11,11 +11,20 @@ Apache-2.0).
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 AXES_DIMS = (32, 32, 32, 32)
 THETA = 10000
 IMAGE_ROPE_SCALE = 0.5
+
+
+def _check_size(name: str, size: int) -> None:
+    if type(size) is not int:
+        raise TypeError(f"rope_4axis: {name} must be int, got {size!r}")
+    if size < 1:
+        raise ValueError(f"rope_4axis: {name} must be positive, got {size}")
 
 
 def image_position_ids(
@@ -25,6 +34,12 @@ def image_position_ids(
 
     ``height`` and ``width`` count latent tokens, and ``scale`` multiplies the row and column.
     """
+    _check_size("height", height)
+    _check_size("width", width)
+    if not isinstance(scale, (int, float)):
+        raise TypeError(f"rope_4axis: scale must be int or float, got {scale!r}")
+    if not 0 < scale < math.inf:
+        raise ValueError(f"rope_4axis: scale must be finite and positive, got {scale}")
     rows, columns = torch.meshgrid(
         torch.arange(height, device=device), torch.arange(width, device=device), indexing="ij"
     )
@@ -36,6 +51,7 @@ def image_position_ids(
 
 def text_position_ids(length: int, device: torch.device | str) -> torch.Tensor:
     """Return int64 ``[length, 4]`` position IDs of text tokens, counted on the fourth axis."""
+    _check_size("length", length)
     ids = torch.zeros((length, 4), dtype=torch.int64, device=device)
     ids[:, 3] = torch.arange(length, device=device)
     return ids
@@ -48,6 +64,8 @@ def rope_table(position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     backward, also when they are built under ``torch.inference_mode``.
     Whether the IDs are the scaled, global positions of the sample is not checked.
     Not handled: on CPU, the first multi-threaded ``cos`` or ``sin`` of a process can be inexact.
+    Not handled: CPU and CUDA tables can differ in the last bit.
+    Not handled: ``torch.compile(fullgraph=True)`` fails on the finite check.
     """
     shape = tuple(position_ids.shape)
     if len(shape) not in (2, 3) or shape[-1] != 4 or not position_ids.numel():
