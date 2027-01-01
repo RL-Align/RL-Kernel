@@ -168,3 +168,15 @@ def build_graph(num_layers: int = NUM_LAYERS) -> tuple[GraphNode, ...]:
             )
     nodes.extend(GraphNode(s[0], "output", None, *s) for s in OUTPUT_NODES)
     return tuple(nodes)
+
+
+_ROPE_TABLE = "rl_engine.ops.rope.multi_axis_rope:build_multi_axis_cos_sin"
+
+
+def node_entries(node: GraphNode) -> tuple[str, ...]:
+    """Operators that one forward pass calls at ``node``, in call order; empty if pending."""
+    if node.node == "time_embed":
+        return BINDINGS[node.row].entries * 2  # linear_1 and linear_2
+    if node.node == "rope_table":
+        return (_ROPE_TABLE,)  # built on the CPU; the binding of the row rotates Q and K
+    return BINDINGS[node.row].entries

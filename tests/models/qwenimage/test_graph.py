@@ -48,6 +48,16 @@ def test_bound_operators_exist(row):
         assert callable(getattr(importlib.import_module(module), attribute))
 
 
+def test_node_entries():
+    entries = {node.node: g.node_entries(node) for node in g.build_graph(1)}
+    assert entries["time_embed"] == g.BINDINGS["timestep_embed_mlp"].entries * 2
+    assert entries["img_q_rope"] == g.BINDINGS["multi_axis_rope"].entries
+    assert entries["attention"] == ()
+    (table,) = entries["rope_table"]
+    module, attribute = table.split(":")
+    assert callable(getattr(importlib.import_module(module), attribute))
+
+
 @pytest.mark.parametrize("layers", [0, -1, True, 2.0])
 def test_invalid_layer_count(layers):
     with pytest.raises(ValueError):
