@@ -400,15 +400,9 @@ def test_mlp_up_gemm_gelu_auto_keeps_the_static_order(monkeypatch):
         OpBackend.TRITON_MLP_UP_GEMM_GELU,
         OpBackend.CUDA_MLP_UP_GEMM_GELU,
     ]
-    assert registry._priority_map["rocm"]["mlp_up_gemm_gelu"] == [
-        OpBackend.TRITON_MLP_UP_GEMM_GELU
-    ]
-    assert registry._priority_map["musa"]["mlp_up_gemm_gelu"] == [
-        OpBackend.TRITON_MLP_UP_GEMM_GELU
-    ]
-    assert registry._priority_map["cpu"]["mlp_up_gemm_gelu"] == [
-        OpBackend.PYTORCH_MLP_UP_GEMM_GELU
-    ]
+    assert registry._priority_map["rocm"]["mlp_up_gemm_gelu"] == [OpBackend.TRITON_MLP_UP_GEMM_GELU]
+    assert registry._priority_map["musa"]["mlp_up_gemm_gelu"] == [OpBackend.TRITON_MLP_UP_GEMM_GELU]
+    assert registry._priority_map["cpu"]["mlp_up_gemm_gelu"] == [OpBackend.PYTORCH_MLP_UP_GEMM_GELU]
 
 
 def test_mlp_up_gemm_gelu_pin_follows_the_live_env(monkeypatch):
@@ -544,9 +538,7 @@ def test_mlp_up_gemm_gelu_pin_respects_hardware_eligibility(monkeypatch):
     monkeypatch.setenv(_MLP_UP_GEMM_GELU_ENV, "hopper")
     registry.get_op("mlp_up_gemm_gelu", device="cuda:0")
     assert loaded == [OpBackend.CUDA_MLP_UP_GEMM_GELU]
-    assert registry._priority_map["cuda"]["mlp_up_gemm_gelu"] == [
-        OpBackend.CUDA_MLP_UP_GEMM_GELU
-    ]
+    assert registry._priority_map["cuda"]["mlp_up_gemm_gelu"] == [OpBackend.CUDA_MLP_UP_GEMM_GELU]
 
 
 def test_mlp_up_gemm_gelu_unknown_pin_is_rejected(monkeypatch):

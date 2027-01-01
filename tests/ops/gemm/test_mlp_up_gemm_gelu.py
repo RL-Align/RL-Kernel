@@ -1220,7 +1220,9 @@ class TestCudaPathsAndContracts:
         :class:`TestTreeContractByteEquality`'s tail shapes.
         """
 
-        from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import mlp_up_gemm_gelu_cuda_contract_used
+        from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import (
+            mlp_up_gemm_gelu_cuda_contract_used,
+        )
 
         rows, k_dim, n_dim = shape
         checked = min(rows, TREE_REFERENCE_ROWS)
@@ -1258,7 +1260,9 @@ class TestCudaPathsAndContracts:
         and an unknown value is an error.
         """
 
-        from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import mlp_up_gemm_gelu_cuda_contract_used
+        from rl_engine.backends.cuda.gemm.mlp_up_gemm_gelu import (
+            mlp_up_gemm_gelu_cuda_contract_used,
+        )
 
         x, weight, bias = _inputs(SMALL)
         monkeypatch.setenv(BACKEND_ENV, "general")
