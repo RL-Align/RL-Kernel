@@ -217,6 +217,30 @@ jobs:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
             tests/integrations/engines/rollout/vllm/test_vllm_compile_cache_factors.py
 
+      - name: Run MiniMax-H3 Tests (CPU-safe)
+        run: |
+          python -m pytest -q \
+            tests/models/minimax_h3/ tests/reference/minimax_h3/ tests/reference/gemm/ \
+            tests/distributed/sp/ tests/distributed/test_h3_ws2_processes.py \
+            tests/distributed/tp/test_h3_tp_adaln.py \
+            tests/backends/cuda/test_h3_full_attention.py \
+            tests/backends/cuda/test_h3_projection_fp32.py \
+            tests/backends/shared/triton/gemm/test_h3_down_backend.py \
+            tests/ops/conditioning/ tests/ops/flow/ \
+            tests/ops/embedding/test_index_select.py \
+            tests/ops/gemm/test_h3_projections.py \
+            tests/ops/gemm/test_video_input_projection_fp32.py \
+            tests/ops/gemm/test_video_output_projection_fp32.py \
+            tests/ops/gemm/test_video_projections_fp32.py \
+            tests/ops/packing/test_packed_index_copy.py \
+            tests/ops/packing/test_video_patch_pack_unpack.py \
+            tests/ops/rope/test_h3_mm_rope.py \
+            tests/runtime/test_h3_sigma_schedule_dispatch.py \
+            tests/validation/operators/test_h3_*.py \
+            tests/benchmarks/test_h3_*.py \
+            tests/benchmarks/test_benchmark_conditioning_noise_mix.py \
+            tests/benchmarks/test_benchmark_packed_index_copy.py
+
   docs:
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,29 @@
+# RL-Kernel H3 grid engine (engine/config.py).
+_target_: rl_engine.integrations.verl_omni.engine.config.RLKernelH3EngineConfig
+strategy: rl_kernel_h3
+# Not supported by the grid engine.
+param_offload: false
+optimizer_offload: false
+forward_only: false
+# Tensor-, context- and data-parallel size on 8 ranks: 4x2x1, 4x1x2, 2x1x4 or 1x1x8 (same bytes).
+tp: 4
+cp: 2
+dp: 1
+# TP size of the rollout replicas (0: the actor's). With tp 1 x dp 8 also 2 or 4: a TP1 replica does not
+# fit on a GPU next to a TP1 actor.
+rollout_tp: 0
+# How the CP ranks split attention: ring or ulysses (same bytes).
+cp_mode: ring
+# Attention, in actor and rollout: h3_full, or fa4 (FlashAttention 4 with its deterministic backward,
+# ulysses only).
+attention: h3_full
+# LoRA products, in actor and rollout: ieee (FP32 arithmetic) or fast (BF16 tensor cores; other bytes).
+lora_gemm: ieee
+# Shard the residual-stream rows over the TP group: true (rows must divide), auto (where they do) or false.
+sequence_parallel: false
+# RL-Kernel's boundary modules (Hopper only, without the refiner LoRA) instead of Diffusers'.
+strict_boundaries: false
+# LoRA on the 2 token-refiner blocks too, as in the recipe.
+refiner_lora: true
+# Seed of RL-Kernel's LoRA A draw (B = 0); not peft's stream.
+lora_seed: 0
