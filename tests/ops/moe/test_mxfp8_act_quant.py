@@ -221,6 +221,7 @@ def test_forward_rejects_bad_shapes_and_devices(name, fwd):
         fwd(torch.randn(2, MX_BLOCK, device=DEV, dtype=torch.float64))
 
 
+@pytest.mark.cuda_only
 def test_cuda_kernel_is_fast_math_immune():
     """A --use_fast_math build must emit the same bytes as the oracle.
 

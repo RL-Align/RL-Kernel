@@ -568,6 +568,19 @@ def test_the_dsv4_actor_opens_the_one_microbatch_scope_only_for_its_own_passes(p
     assert seen == [True, False] and not schedule_hook._SELECTED.get()
 
 
+def test_reviewed_packages_refuses_other_versions(monkeypatch):
+    from rl_engine.integrations.orchestrators.verl import runtime_versions as versions
+
+    pins = {"verl": versions.PINS["verl"]}
+    monkeypatch.setattr(versions.metadata, "version", lambda name: "3.8.0")
+    monkeypatch.setattr(versions, "source_revision", lambda name, module: pins[name][1])
+    assert versions.reviewed_packages({"triton": "3.8.0"}, pins)["triton"] == "3.8.0"
+    with pytest.raises(ValueError, match="triton 3.8.0 != pinned 3.8.1"):
+        versions.reviewed_packages({"triton": "3.8.1"}, pins)
+    with pytest.raises(ValueError, match="actual source"):
+        versions.reviewed_packages({}, {"verl": ("verl", "0" * 40)})
+
+
 def test_worker_extension_import_version_and_failed_update(monkeypatch):
     from tests.integrations.common.test_verl_plugin_weights import CHECKPOINT, Wrapper, stream
 
@@ -647,6 +660,85 @@ def test_rollout_worker_refuses_mxfp4_indexer_keys(monkeypatch):
     worker.vllm_config = None
     with pytest.raises(ValueError, match="indexer_kv_dtype=fp8"):
         worker.load_model()
+
+
+def test_dsv41_worker_takes_only_the_actors_next_adapters(monkeypatch):
+    from rl_engine.integrations.dsv41 import vllm_model
+    from rl_engine.models.deepseek_v41.model import Dsv41Model
+    from tests.integrations.common.test_verl_plugin_weights import CHECKPOINT, stream
+
+    received = []
+
+    class Receiver:
+        def __init__(self, **kwargs):
+            pass
+
+        def receive_weights(self, on_bucket_received):
+            for pair in received:
+                on_bucket_received([pair], pair is received[-1])
+                pair[1].zero_()  # verl reuses its buffer
+            received.clear()  # verl's sender gets its last acknowledgement here
+
+    class Model:
+        rlk_set_lora = vllm_model.RlkDeepseekV41ForCausalLM.rlk_set_lora
+        forward = vllm_model.RlkDeepseekV41ForCausalLM.forward
+        rlk_release, rlk_graphs, rlk_syncs, rlk_synced = CHECKPOINT, None, 0, True
+
+    verl, vllm = "verl.workers.rollout.vllm_rollout.", "vllm."
+    extension = type("Extension", (), {"_get_zmq_handle": lambda self: "ipc://test"})
+    logger = types.SimpleNamespace(info=print)
+    doubles = {
+        verl + "bucketed_weight_transfer": dict(BucketedWeightReceiver=Receiver),
+        verl + "utils": dict(vLLMColocateWorkerExtension=extension),
+        vllm + "logger": dict(init_logger=lambda name: logger),
+        vllm + "v1.worker.gpu_worker": dict(Worker=object),
+        vllm + "forward_context": dict(get_forward_context=None),
+    }
+    for name, members in doubles.items():
+        monkeypatch.setitem(sys.modules, name, types.SimpleNamespace(**members))
+    monkeypatch.setattr(vllm_model, "register", lambda: None)
+    monkeypatch.setenv("RL_KERNEL_DSV41_ROLLOUT", "1")  # the import sets it
+    name = "rl_engine.integrations.dsv41.vllm_worker"
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    worker = importlib.import_module(name).RlkWorkerExtension()
+    del sys.modules[name]
+    attn = types.SimpleNamespace(w=types.SimpleNamespace(lora={}))
+    moe = types.SimpleNamespace(lora=None, lora_params=lambda: [])
+    layer = types.SimpleNamespace(index=0, attn=attn, moe=moe)
+    model = Model()
+    model.rlk_model = Dsv41Model(config=None, embed=None, layers=[layer], norm=None)
+    worker.device = torch.device("cpu")
+    worker.model_runner = types.SimpleNamespace(get_model=lambda: model)
+
+    def adapters(value, **header):
+        a, b = torch.full((2, 4, 4), value, dtype=torch.bfloat16)
+        name = "layers.0.attn.wq_b.lora_"
+        return stream({name + "A": a, name + "B": b}, **header)
+
+    def sync(pairs):
+        received[:] = pairs
+        worker.update_weights_from_ipc(peft_config={"lora_alpha": 8}, base_sync_done=True)
+
+    sync(adapters(1.0, version=0))
+    assert model.rlk_synced and all((t == 1).all() for t in model.rlk_model.lora_parameters())
+    changed = adapters(2.0)
+    changed[1][1][0, 0] = 3
+    for pairs, error in (
+        (adapters(2.0, version=0), "stale weights"),
+        (adapters(2.0, checkpoint="b" * 64), "another checkpoint"),
+        (adapters(2.0)[:-1], "header or trailer"),
+        (changed, "differ from the manifest"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            sync(pairs)
+        assert not received  # refused after the transfer, or verl's sender would wait forever
+        with pytest.raises(RuntimeError, match="adapter sync failed"):
+            model.forward(None, None)
+    sync(adapters(2.0))
+    assert model.rlk_synced and all((t == 2).all() for t in model.rlk_model.lora_parameters())
+    model.rlk_set_lora = lambda adapters: None
+    with pytest.raises(RuntimeError, match="not the actor's"):
+        sync(adapters(3.0, version=2))
 
 
 def test_q_up_binding_replaces_vllms_triton_gemm(monkeypatch):

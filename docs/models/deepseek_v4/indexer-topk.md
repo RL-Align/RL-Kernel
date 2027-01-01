@@ -12,7 +12,7 @@ scores[M,N] FP32, lengths[M] int -> ids[M,512] int32
 
 Kernel: one Triton program per row. Keys pack aiter `fpval_to_key(score)` and
 the inverted column into a uint64 (item 31 scheme); `tl.topk` merges 512-column
-blocks. gfx942 only, no Graph capture.
+blocks. gfx942 and gfx950. `IndexerTopK` refuses Graph capture.
 
 ```python
 ids = IndexerTopK()(record.scores, lengths)   # record from IndexerScore
@@ -26,5 +26,5 @@ python benchmarks/benchmark_indexer_topk.py --output benchmark.json
 
 Results: `reports/indexer-topk-mi308x-20261115.md`.
 
-Not covered: gfx950, CUDA Graph, DCP, vLLM/Megatron wiring (they still select
+Not covered: CUDA Graph, DCP, vLLM/Megatron wiring (they still select
 their own Top-K and keep the old read order).

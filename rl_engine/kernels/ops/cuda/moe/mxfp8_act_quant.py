@@ -11,7 +11,7 @@ The compiled ``rl_engine._C`` extension is used when it exports the symbols. A
 source tree without a built extension falls back to a JIT build of that single
 ``.cu`` file (``torch.utils.cpp_extension.load``) so the alignment tests and
 the benchmark run without rebuilding the whole extension. The fallback is
-CUDA-only (ROCm must register its own numeric profile), a failed build stays
+CUDA-only (on ROCm, rebuild the extension), a failed build stays
 failed for the process, and it is refused when ``RL_KERNEL_REQUIRE_EXT=1`` —
 the repo's existing "the compiled extension must be present" switch, which
 the GPU CI sets — so it can never paper over a missing AOT symbol there.
@@ -27,7 +27,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+from rl_engine.backends.extension import _C, _EXT_AVAILABLE, native_gpu_available
 from rl_engine.kernels.ops.moe_common import (
     finalize_act_quant,
     validate_act_quant_input,
@@ -64,10 +64,7 @@ def _jit_load() -> Any:
             "disabled because RL_KERNEL_REQUIRE_EXT=1."
         )
     if torch.version.hip is not None:
-        raise RuntimeError(
-            "CUDA mxfp8_act_quant has no ROCm build: the source needs cuda_fp8.h. "
-            "ROCm must register its own P5 numeric profile."
-        )
+        raise RuntimeError("mxfp8_act_quant has no JIT fallback on ROCm; rebuild rl_engine._C.")
     if not _CU_SOURCE.exists():
         raise RuntimeError(f"P5-1 CUDA source not found at {_CU_SOURCE}")
     from torch.utils.cpp_extension import load
@@ -93,6 +90,8 @@ def backend() -> Any:
     global _impl, _impl_error
     if _impl is not None:
         return _impl
+    if not native_gpu_available():
+        raise RuntimeError("mxfp8_act_quant requires NVIDIA CUDA or gfx950")
     with _lock:
         if _impl is not None:
             return _impl

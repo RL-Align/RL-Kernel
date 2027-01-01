@@ -36,7 +36,8 @@ def test_equals_the_reference_kernel():
     ref = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ref)
     x = _x().cuda()
-    want = ref.act_quant(x.clone(), 32, "ue8m0", torch.float8_e8m0fnu, True)
+    # FP32 scales: their storage does not reach the result, and TileLang has no E8M0 on HIP.
+    want = ref.act_quant(x.clone(), 32, "ue8m0", torch.float32, True)
     got = mxfp8_fake_quant(x)
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
@@ -45,6 +46,7 @@ def test_row_local_and_idempotent():
     dev = "cuda" if CUDA else "cpu"
     x = _x(64, 1024, 1).to(dev)
     y = mxfp8_fake_quant(x)
+    assert torch.equal(y.cpu().view(torch.int16), mxfp8_fake_quant(x.cpu()).view(torch.int16))
     assert torch.equal(mxfp8_fake_quant(x[10:11]), y[10:11])
     assert torch.equal(mxfp8_fake_quant(y), y)
     rel = ((y.float() - x.float()).abs() / x.float().abs().clamp(min=1e-30)).nan_to_num()

@@ -41,6 +41,10 @@ def mxfp8_fake_quant(x: Tensor, block: int = 32) -> Tensor:
     """
     if x.shape[-1] % block:
         raise ValueError(f"last dim {x.shape[-1]} is not a multiple of {block}")
+    if torch.version.hip is not None and x.is_cuda and block == 32:
+        from rl_engine.backends.rocm.gemm.mxfp8_fake_quant import mxfp8_fake_quant_32
+
+        return mxfp8_fake_quant_32(x)
     shape = x.shape
     xf = x.float().reshape(*shape[:-1], shape[-1] // block, block)
     amax = xf.abs().amax(-1).clamp(min=1e-4)

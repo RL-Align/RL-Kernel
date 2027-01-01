@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
+from rl_engine.backends.extension import native_gpu_available
 from rl_engine.kernels.ops.cuda.attention.flashmla import require_flashmla
 from rl_engine.kernels.ops.cuda.matmul.deepgemm import require_deepgemm
 from rl_engine.kernels.ops.cuda.matmul.fp8_linear import Fp8BlockWeight, Fp8Linear
@@ -204,12 +205,22 @@ def build_compact(
     swa_len = torch.clamp(pos + 1, max=window)
     ws = torch.empty(tokens * rows, HEAD_DIM, dtype=torch.bfloat16, device=device)
     slots = torch.full((tokens, rows), -2, dtype=torch.long, device=device)
-    w = torch.arange(window, device=device)[None]
-    win_pos = pos[:, None] - swa_len[:, None] + 1 + w
-    slots[:, top_k:] = paged_slots(
-        swa_block_table, req[:, None], win_pos, swa_block_size, w < swa_len[:, None]
-    )
-    ds_mla_gather(swa_cache, swa_block_size, slots.view(-1), ws)
+    if torch.version.hip is not None:
+        from vllm.models.deepseek_v41.common.ops.cache_utils import dequantize_and_gather_k_cache
+
+        # The rows past swa_len stay unwritten: no index names them.
+        with torch.cuda.device(device):
+            dequantize_and_gather_k_cache(
+                ws.view(tokens, rows, HEAD_DIM), swa_cache, pos + 1, swa_len,
+                swa_block_table[req], swa_block_size, top_k,
+            )  # fmt: skip
+    else:
+        w = torch.arange(window, device=device)[None]
+        win_pos = pos[:, None] - swa_len[:, None] + 1 + w
+        slots[:, top_k:] = paged_slots(
+            swa_block_table, req[:, None], win_pos, swa_block_size, w < swa_len[:, None]
+        )
+        ds_mla_gather(swa_cache, swa_block_size, slots.view(-1), ws)
     if top_k:
         slots[:, top_k:] = -2
         slots[:, :top_k] = paged_slots(
@@ -234,6 +245,8 @@ def sparse_attention(
 
 
 def _ext():
+    if not native_gpu_available():
+        raise RuntimeError("the DSv4 attention kernels require NVIDIA CUDA or gfx950")
     ext = importlib.import_module("rl_engine._C")
     names = ("dsv4_q_norm_rope_kv_insert", "dsv4_inv_rope_fp8", "dsv4_ds_mla_gather")
     missing = [n for n in names if not hasattr(ext, n)]

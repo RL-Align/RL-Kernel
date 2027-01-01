@@ -53,7 +53,7 @@ def run_vllm(args, dump: pathlib.Path) -> None:
         enable_prefix_caching=False,
         gpu_memory_utilization=args.gpu_util,
         enforce_eager=True,
-        logprobs_mode="processed_logprobs",  # verl's: log softmax(z / T)
+        logprobs_mode=args.logprobs_mode,
         generation_config="vllm",  # no checkpoint sampling defaults (top-k / top-p)
         skip_tokenizer_init=True,
         seed=args.seed,
@@ -173,6 +173,8 @@ def compare(args, dump: pathlib.Path) -> dict:
             rows = ref_hidden[q][p - 1 : p - 1 + n]
             tgt = torch.tensor(seq[p : p + n], device="cuda")
             t = args.temperature if args.temperature > 0 else 1.0
+            if args.logprobs_mode == "raw_logprobs":
+                t = 1.0
             ref = model.selected_logprob(rows, tgt, t)[0]
             vl = torch.tensor(got, dtype=torch.float32, device="cuda")
             neq = ref.view(torch.int32) != vl.view(torch.int32)
@@ -207,6 +209,7 @@ def main() -> int:
     ap.add_argument("--max-len", type=int, default=2048)
     ap.add_argument("--gpu-util", type=float, default=0.4)
     ap.add_argument("--temperature", type=float, default=0.8, help="0 = greedy")
+    ap.add_argument("--logprobs-mode", default="processed_logprobs", help="or raw_logprobs: T = 1")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument(
         "--graph",

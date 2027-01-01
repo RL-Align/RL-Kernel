@@ -19,8 +19,8 @@ import importlib
 
 import torch
 from torch import Tensor
-from torch.version import hip as torch_hip
 
+from rl_engine.backends.extension import native_gpu_available
 from rl_engine.kernels.ops.pytorch.mhc import (
     HC_EPS,
     NORM_EPS,
@@ -42,8 +42,8 @@ _SYMBOLS = (
 
 
 def _extension():
-    if torch_hip is not None or not torch.cuda.is_available():
-        raise RuntimeError("DSv4 mHC requires NVIDIA CUDA")
+    if not native_gpu_available():
+        raise RuntimeError("DSv4 mHC requires NVIDIA CUDA or gfx950")
     try:
         ext = importlib.import_module("rl_engine._C")
     except ImportError as exc:

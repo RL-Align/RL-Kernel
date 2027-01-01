@@ -49,7 +49,7 @@ class TritonIndexerTopKBackend:
         require(torch.version.hip is not None and torch.cuda.is_available(), "requires a ROCm GPU")
         self.device = torch.device("cuda", torch.cuda.current_device())
         arch = torch.cuda.get_device_properties(self.device).gcnArchName.split(":")[0]
-        require(arch == "gfx942", f"unvalidated architecture {arch}")
+        require(arch in ("gfx942", "gfx950"), f"unvalidated architecture {arch}")
         key = importlib.import_module(KEY_MODULE)
         self.provenance = {
             "backend": self.backend_id,

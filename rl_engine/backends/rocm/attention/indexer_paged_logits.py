@@ -5,8 +5,8 @@ Decode scores keys with ``_fp8_paged_mqa_logits_decode_kernel`` (k-scale applied
 head sum). The flydsl prefill kernel applies it per head before ReLU, so prefill and decode
 rounded differently and Top-512 flipped rarely. Routing every prefill (actor and rollout)
 through this one kernel makes each (query, key) logit a pure function of the Q row, the
-weights row, and the key bytes/scale: tiles are disjoint 64-key pages, so neither N_SPLITS,
-the batch, nor page placement changes the bits.
+weights row, and the key bytes/scale: no tile of at most 64 keys crosses a page, so neither
+N_SPLITS, the batch, the page size, nor page placement changes the bits.
 """
 
 import inspect
@@ -16,7 +16,7 @@ import torch
 PAGE = 64
 HEAD_DIM = 128
 ROW_BYTES = HEAD_DIM + 4
-# Fixed (never shape-derived) so that every caller launches the same grid recipe.
+# Defaults (never shape-derived) so that every DSv4 caller launches the same grid recipe.
 N_SPLITS = 8
 BLOCK_KV = 64
 NUM_WARPS = 4
@@ -79,16 +79,28 @@ def _fp8_dtype():
 
 
 def paged_c4_logits(
-    q_fp8, weights, cache_u8, block_table, ctx_lens, max_len, out, *, n_splits=N_SPLITS
+    q_fp8,
+    weights,
+    cache_u8,
+    block_table,
+    ctx_lens,
+    max_len,
+    out,
+    *,
+    n_splits=N_SPLITS,
+    num_warps=NUM_WARPS,
+    num_stages=NUM_STAGES,
 ):
     """Logits [R, max_len] into ``out``; columns >= ctx are -inf.
 
-    q_fp8 [R,H,D] fp8, weights [R,H] fp32, cache_u8 [P,64,132] uint8 block-flat
-    (64*128 fp8 bytes then 64 fp32 scales per page), block_table [R, max_pages] int32
-    (column stride 1; row stride may be 0), ctx_lens [R] int32.
+    q_fp8 [R,H,D] fp8, weights [R,H] fp32, cache_u8 [P,E,132] uint8 block-flat
+    (E*128 fp8 bytes then E fp32 scales per page; E is 32, 64 or 128; any page stride),
+    block_table [R, max_pages] int32 (column stride 1; row stride may be 0), ctx_lens [R]
+    int32. The launch options change only the speed.
     """
     kernel = _kernel()
     rows, heads, dim = q_fp8.shape
+    page = cache_u8.shape[1]
     if (
         dim != HEAD_DIM
         or heads & (heads - 1)
@@ -98,8 +110,9 @@ def paged_c4_logits(
         or weights.shape != (rows, heads)
         or weights.stride(-1) != 1
         or cache_u8.dtype != torch.uint8
-        or cache_u8.shape[1:] != (PAGE, ROW_BYTES)
-        or not cache_u8.is_contiguous()
+        or page not in (32, 64, 128)
+        or cache_u8.shape[2:] != (ROW_BYTES,)
+        or cache_u8.stride()[1:] != (ROW_BYTES, 1)
         or block_table.dtype != torch.int32
         or block_table.shape[0] != rows
         or block_table.stride(1) != 1
@@ -110,6 +123,15 @@ def paged_c4_logits(
         or out.stride(1) != 1
     ):
         raise ValueError("unexpected paged C4 logits operands")
+    limit = (2**31 - 1) // out.stride(0)
+    if rows > limit:  # the kernel's offsets are int32
+        parts = (t.split(limit) for t in (q_fp8, weights, block_table, ctx_lens, out))
+        for q, w, table, lens, part in zip(*parts):
+            paged_c4_logits(
+                q, w, cache_u8, table, lens, max_len, part,
+                n_splits=n_splits, num_warps=num_warps, num_stages=num_stages,
+            )  # fmt: skip
+        return out
     out.fill_(float("-inf"))
     if rows == 0 or max_len == 0:
         return out
@@ -132,20 +154,20 @@ def paged_c4_logits(
         weights.stride(0),
         kv_val.stride(0),
         kv_scale.stride(0),
-        (PAGE * dim) // 4,
+        (page * dim) // 4,
         block_table.stride(0),
         out.stride(0),
         block_table.shape[1],
         max_len,
         NUM_HEADS=heads,
         HEAD_SIZE=dim,
-        BLOCK_SIZE=PAGE,
-        BLOCK_KV=BLOCK_KV,
+        BLOCK_SIZE=page,
+        BLOCK_KV=min(BLOCK_KV, page),
         N_SPLITS=n_splits,
         NEXT_N=1,
         CTX_PER_ROW=True,
-        num_warps=NUM_WARPS,
-        num_stages=NUM_STAGES,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return out
 

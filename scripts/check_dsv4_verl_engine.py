@@ -20,7 +20,7 @@ data contract, without Ray: data-parallel ranks under torchrun, each with its ow
 6. Activation recompute (``--recompute``): the same checks, and against a ``--dump`` of a
    run without it the same ``--compare`` holds. Each training step prints its peak memory.
 
-    torchrun --nproc-per-node 2 scripts/check_dsv4_verl_engine.py --model <dsv4 checkpoint>
+    torchrun --nproc-per-node 2 scripts/check_dsv4_verl_engine.py --model <dsv4(.1) checkpoint>
     torchrun --nproc-per-node 2 scripts/check_dsv4_verl_engine.py --model M --dump D
     torchrun --nproc-per-node 2 scripts/check_dsv4_verl_engine.py --model M --ep 2 --compare D
     torchrun --nproc-per-node 2 scripts/check_dsv4_verl_engine.py --model M --recompute --compare D
@@ -84,13 +84,22 @@ def same(a, b):
 
 
 def alone(engine, ids, temps):
-    """Each sequence alone through Dsv4Model (one request, full prefill)."""
+    """Each sequence alone through Dsv4Model or Dsv41Model (one request, full prefill)."""
+    from rl_engine.integrations.dsv4.verl_engine import _engram_windows
+    from rl_engine.models.deepseek_v41.attention import Dsv41Batch
+
     model = engine.model
     out = []
     for x, t in zip(ids, temps):
         x = x.cuda()
+        n = [x.numel()]
         caches = model.new_caches(1, x.numel(), seed=11)
-        hidden = model.forward(x, [x.numel()], [x.numel()], caches)
+        if engine.family == "dsv41":
+            batch = Dsv41Batch.from_lens(n, n, model.config.sliding_window)
+            windows = _engram_windows(x, n, model.config.engram_max_ngram_size)
+            hidden = model.forward_batch(x, batch, caches, engram_windows=windows)
+        else:
+            hidden = model.forward(x, n, n, caches)
         out.append(model.selected_logprob(hidden, torch.roll(x, -1), t)[0])
     return out
 
@@ -112,6 +121,7 @@ def main() -> int:
     from verl.workers.config.optimizer import FSDPOptimizerConfig
 
     from rl_engine.integrations.dsv4.verl_engine import RlkEngineConfig, RlkernelEngine
+    from rl_engine.integrations.orchestrators.verl.weight_protocol import read_stream
 
     model_config = types.SimpleNamespace(
         path=args.model, local_path=args.model, lora_rank=0, lora={}
@@ -199,6 +209,8 @@ def main() -> int:
 
     gen, peft = engine.get_per_tensor_param(base_sync_done=True)
     exported = dict(gen)
+    if engine.family == "dsv41":
+        exported = read_stream(exported, version=0, checkpoint=engine.checkpoint)
     check("export: 2 tensors per adapter", len(exported) == 2 * len(engine.adapters))
     check(
         "export: the adapters' bytes",

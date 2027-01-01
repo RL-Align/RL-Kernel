@@ -62,15 +62,8 @@ def reviewed_commit(value):
     return value
 
 
-def runtime_identity(profile):
-    import torch
-
-    packages = dict(RUNTIMES[profile_architecture(profile)])
-    build = packages.pop("torch")
-    if torch.__version__ != build or not torch.version.hip:
-        raise ValueError(f"{profile['name']} requires the pinned ROCm torch {build} build")
-    pins = dict(PINS)
-    pins["RL-Kernel"] = ("rl_engine", reviewed_commit(os.environ.get("RL_KERNEL_COMMIT", "")))
+def reviewed_packages(packages, pins):
+    """Check the versions of ``packages`` and the source revisions of ``pins``, and return them."""
     versions = {}
     for distribution, (module, expected) in pins.items():
         revision = source_revision(distribution, module)
@@ -82,6 +75,19 @@ def runtime_identity(profile):
         if actual != expected:
             raise ValueError(f"{distribution} {actual} != pinned {expected}")
         versions[distribution] = actual
+    return versions
+
+
+def runtime_identity(profile):
+    import torch
+
+    packages = dict(RUNTIMES[profile_architecture(profile)])
+    build = packages.pop("torch")
+    if torch.__version__ != build or not torch.version.hip:
+        raise ValueError(f"{profile['name']} requires the pinned ROCm torch {build} build")
+    pins = dict(PINS)
+    pins["RL-Kernel"] = ("rl_engine", reviewed_commit(os.environ.get("RL_KERNEL_COMMIT", "")))
+    versions = reviewed_packages(packages, pins)
     hip = ctypes.CDLL("libamdhip64.so")
     for name in ("hipRuntimeGetVersion", "hipDriverGetVersion"):
         function = getattr(hip, name)

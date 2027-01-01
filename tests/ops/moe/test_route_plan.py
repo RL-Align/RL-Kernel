@@ -7,6 +7,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from rl_engine.backends.extension import native_gpu_available
 from rl_engine.kernels.ops.pytorch.moe.route_plan import (
     build_plan,
     combine,
@@ -19,7 +20,7 @@ from rl_engine.kernels.ops.pytorch.moe.route_plan import (
 
 
 def _ready() -> bool:
-    if not torch.cuda.is_available() or torch.version.hip is not None:
+    if not native_gpu_available():
         return False
     try:
         import rl_engine._C as ext

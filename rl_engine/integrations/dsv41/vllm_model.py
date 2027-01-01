@@ -182,7 +182,10 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
 
     def __init__(self, *, vllm_config, prefix: str = ""):
         super().__init__()
-        from vllm.models.deepseek_v41.nvidia.model import _select_dsv4_attn_cls
+        if torch.version.hip:  # NVIDIA's selector would return FlashMLA's class here
+            from vllm.models.deepseek_v41.amd.model import _select_dsv4_attn_cls
+        else:
+            from vllm.models.deepseek_v41.nvidia.model import _select_dsv4_attn_cls
 
         from rl_engine.models.deepseek_v41 import Dsv41Config
 
@@ -222,7 +225,10 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
         self.rlk_model: Any = None  # Dsv41Model, built in load_weights
         self.rlk_dump_step = 0
         self.rlk_graphs: Any = None  # decode_graphs.DecodeGraphs, with RL_KERNEL_DSV41_GRAPH=1
+        self.rlk_eager = 0  # forwards that no decode graph could run
         self.rlk_max_seqs = vllm_config.scheduler_config.max_num_seqs
+        self.rlk_syncs = 0  # adapter syncs so far: the number of the next one
+        self.rlk_synced = True  # False from the start of an adapter sync until it has succeeded
 
         # vLLM's attention layers, built on the meta device: they register their caches
         # (SWA, compressed KV, indexer K, compressor ring) under these prefixes.
@@ -288,10 +294,12 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
         vLLM's loader may check (the attention layers have none left)."""
         from vllm.distributed import get_ep_group
 
+        from rl_engine.integrations.orchestrators.verl.weight_protocol import release_id
         from rl_engine.models.deepseek_v41.engram import build_compressed_token_map
         from rl_engine.models.deepseek_v41.loader import load_model
 
         del weights
+        self.rlk_release = release_id(self.rlk_dir)
         ep = None
         pc = self.vllm_config.parallel_config
         if pc.enable_expert_parallel and get_ep_group().world_size > 1:
@@ -428,12 +436,15 @@ class RlkDeepseekV41ForCausalLM(nn.Module):
 
         if inputs_embeds is not None:
             raise NotImplementedError("RL-Kernel DSv4.1 rollout: prompt embeddings")
+        if not self.rlk_synced:
+            raise RuntimeError("RL-Kernel DSv4.1 rollout: the last adapter sync failed")
         m = self.rlk_model
         md = get_forward_context().attn_metadata
         if self.rlk_graphs is not None:
             out = self._graph_forward(md, input_ids, lookback_token_ids)
             if out is not None:
                 return out
+            self.rlk_eager += 1
         if not isinstance(md, dict) or f"{self.rlk_prefixes[0]}.swa_cache" not in md:
             return self._scratch_forward(input_ids, lookback_token_ids)
         swa = md[f"{self.rlk_prefixes[0]}.swa_cache"]

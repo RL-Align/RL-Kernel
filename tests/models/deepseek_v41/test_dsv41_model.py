@@ -10,9 +10,11 @@ from __future__ import annotations
 import pytest
 import torch
 
+from rl_engine.backends.extension import native_gpu_available
+
 
 def _ready() -> bool:
-    if not torch.cuda.is_available():
+    if not native_gpu_available():
         return False
     try:
         import rl_engine._C as ext
@@ -32,7 +34,9 @@ def model():
     from rl_engine.models.deepseek_v41 import Dsv41Config, toy_config
     from rl_engine.models.deepseek_v41.loader import load_model, random_checkpoint
 
-    cfg = Dsv41Config.from_dict({**toy_config(vocab_size=VOCAB), "moe_intermediate_size": 256})
+    # A small top-k, so that the scores decide which entries are read.
+    small = {"moe_intermediate_size": 256, "index_topk": 64}
+    cfg = Dsv41Config.from_dict({**toy_config(vocab_size=VOCAB), **small})
     ckpt = random_checkpoint(cfg, seed=0)
     return load_model(ckpt, cfg, max_model_len=MAX_LEN, token_map=list(range(VOCAB)))
 

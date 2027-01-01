@@ -18,7 +18,7 @@ from rl_engine.kernels.ops.cuda.matmul.deepgemm import deepgemm_available
 
 
 def _ready() -> bool:
-    if not (torch.cuda.is_available() and deepgemm_available() and flashmla_available()):
+    if not (torch.version.cuda and deepgemm_available() and flashmla_available()):
         return False
     from rl_engine.kernels.ops.cuda.attention.dsa_backward import cudnn_dsa_available
 

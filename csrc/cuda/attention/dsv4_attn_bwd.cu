@@ -38,6 +38,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>  // for ROCm: csrc/rocm/include/cuda_fp8.h
 
 #include <cstdint>
 #include <type_traits>

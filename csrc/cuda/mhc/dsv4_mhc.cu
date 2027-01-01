@@ -35,6 +35,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>  // for ROCm: csrc/rocm/include/cuda_fp8.h
 
 #include <algorithm>
 #include <cstdint>
@@ -258,12 +259,19 @@ constexpr int kMixThreads = 128;
 constexpr int kCtlThreads = 160;
 constexpr int kBarPre = 1, kBarMix = 2, kBarDpre = 3;
 
+#if defined(USE_ROCM)
+// A HIP block has one barrier, which counts only the waves that have not ended. Warp 4 is a wave
+// of its own: a barrier among warps 0-3 completes once warp 4 has joined it or ended.
+__device__ __forceinline__ void bar_sync(int, int) { __syncthreads(); }
+__device__ __forceinline__ void bar_arrive(int, int) { __syncthreads(); }
+#else
 __device__ __forceinline__ void bar_sync(int id, int n) {
   asm volatile("bar.sync %0, %1;\n" ::"r"(id), "r"(n) : "memory");
 }
 __device__ __forceinline__ void bar_arrive(int id, int n) {
   asm volatile("bar.arrive %0, %1;\n" ::"r"(id), "r"(n) : "memory");
 }
+#endif
 template <int BAR>
 __device__ __forceinline__ void mix_sync() {
   if (BAR == 0) __syncthreads();
@@ -666,6 +674,11 @@ pre_bwd_kernel(const TG* __restrict__ dz, const float* __restrict__ dpost,
       else if (lane >= 16) gin = dcomb[static_cast<int64_t>(t) * kHc * kHc + lane - 16];
     }
     if (own) {
+#if defined(USE_ROCM)
+      // Join mix_grad's barriers: one reduction, or three with a norm, of two barriers each.
+      const int barriers = norm_w != nullptr ? 6 : 2;
+      for (int i = 0; i < barriers; ++i) __syncthreads();
+#endif
       bar_sync(kBarDpre, kCtlThreads);
       if (lane < kHc) gin = s_dpre[lane];
     } else if (lane < kHc) {
@@ -767,6 +780,18 @@ struct Vec<4> {
   }
 };
 
+#if defined(USE_ROCM)
+// ROCm has no cp.async. A plain copy gains nothing from running ahead, hence one slot.
+constexpr int kGemmDepth = 1;
+template <int BYTES>
+__device__ __forceinline__ void cp_async_n(void* dst, const void* src) {
+  __builtin_memcpy(dst, src, BYTES);
+}
+__device__ __forceinline__ void cp_commit() {}
+template <int N>
+__device__ __forceinline__ void cp_wait() {}
+#else
+constexpr int kGemmDepth = 6;
 template <int BYTES>
 __device__ __forceinline__ void cp_async_n(void* dst, const void* src) {
   const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(dst));
@@ -780,6 +805,7 @@ template <int N>
 __device__ __forceinline__ void cp_wait() {
   asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 }
+#endif
 
 // Block: 256 threads over k (4 consecutive k each), TOK tokens (16 below 1024 tokens so
 // small batches still fill the GPU, 64 above so fn is reloaded less). The thread's 24 x 4
@@ -787,7 +813,6 @@ __device__ __forceinline__ void cp_wait() {
 // kGemmDepth - 1 tokens are staged in shared memory by cp.async: each thread fetches and
 // reads only its own elements, so no block barrier is needed, and enough bytes stay in
 // flight without more registers (register prefetch would halve the occupancy).
-constexpr int kGemmDepth = 6;
 template <int N, int TOK, typename TD, typename TO>
 __global__ void __launch_bounds__(256)
 gemm_bwd_kernel(const __nv_bfloat16* __restrict__ res, const float* __restrict__ fn,
@@ -923,6 +948,10 @@ void dispatch_out(bool bf16, torch::Tensor& o, F&& f) {
 template <typename... K, typename... A>
 void launch_pdl(void (*kernel)(K...), unsigned grid, unsigned block, cudaStream_t stream,
                 A&&... args) {
+#if defined(USE_ROCM)
+  // HIP has no such launch attribute.
+  kernel<<<grid, block, 0, stream>>>(std::forward<A>(args)...);
+#else
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(grid);
   cfg.blockDim = dim3(block);
@@ -934,6 +963,7 @@ void launch_pdl(void (*kernel)(K...), unsigned grid, unsigned block, cudaStream_
   cfg.attrs = attr;
   cfg.numAttrs = 1;
   C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, std::forward<A>(args)...));
+#endif
 }
 
 // Optional BF16 [H] RMSNorm weight -> device pointer or nullptr.

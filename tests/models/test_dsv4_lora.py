@@ -38,6 +38,7 @@ def test_lora_apply_batch_invariant_and_accurate(rank, io):
     assert float((y.float() - ref).norm() / ref.norm()) < 1e-2
 
 
+@pytest.mark.cuda_only
 @pytest.mark.skipif(not flashmla_available(), reason="pinned FlashMLA")
 @pytest.mark.parametrize("ratio", [4, 1])
 def test_attention_with_lora_is_batch_invariant(ratio):

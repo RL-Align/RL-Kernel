@@ -18,7 +18,7 @@ The DSv4 layer (``rl_engine.models.deepseek_v4.attention``) with DSv4.1's change
   their logits to them (``kernels.ops.cuda.topk.candidates``).
 
 Every row's bytes depend only on its own request: the indexer logits of a prefill are
-gathered into request-local rows before the candidate mask and the top-k, so prefill and
+request-local rows before the candidate mask and the top-k, so prefill and
 decode run one selector (design doc rule 14).
 """
 
@@ -38,8 +38,11 @@ from rl_engine.kernels.ops.cuda.compressor import (
 from rl_engine.kernels.ops.cuda.indexer import indexer_q_rope_fp8_cuda
 from rl_engine.kernels.ops.cuda.indexer.select import indexer_logits_decode, indexer_logits_prefill
 from rl_engine.kernels.ops.cuda.matmul.bf16_linear import Bf16Linear, mxfp8_fake_quant
-from rl_engine.kernels.ops.cuda.topk import stable_topk_per_row_cuda
-from rl_engine.kernels.ops.cuda.topk.candidates import mask_to_candidates, select_candidate_blocks
+from rl_engine.kernels.ops.cuda.topk.candidates import (
+    indexer_topk,
+    mask_to_candidates,
+    select_candidate_blocks,
+)
 from rl_engine.models.deepseek_v4.attention import KV_BLOCK, STATE_BLOCK, LayerCaches, _bf16_gemm
 
 __all__ = [
@@ -208,7 +211,7 @@ class Dsv41Batch:
         """A decode step (one token per request) built on the device only, for a CUDA graph:
         ``seq_lens`` int32 ``[R]`` (lengths after the step). Packed-entry layouts have a
         fixed ``max_model_len // ratio`` entries per request; columns past a request's count
-        are masked by ``ends`` wherever they are read, so the bytes are :meth:`from_lens`'s."""
+        are masked by ``ends`` before any is chosen, so the bytes are :meth:`from_lens`'s."""
         dev = seq_lens.device
         reqs = seq_lens.shape[0]
         s = seq_lens.long()
@@ -405,7 +408,7 @@ class Dsv41Attention:
         tokens = hidden.shape[0]
         positions, req = batch.positions, batch.token_req
         assert w.idx_wq_b is not None and w.idx_weights_proj is not None
-        assert caches.idx_k is not None
+        assert caches.idx_k is not None and caches.idx_k_table is not None
         weights = _bf16_gemm(hidden.contiguous(), w.idx_weights_proj, torch.bfloat16)
         iq = w.idx_wq_b(qr).view(tokens, c.index_heads, c.index_head_dim)
         q8, w_out = indexer_q_rope_fp8_cuda(
@@ -413,9 +416,22 @@ class Dsv41Attention:
         )
         ratio = c.ratio
         ends = ((positions + 1) // ratio).int()
+        block = block_sizes(caches)[2]
+        if torch.version.hip is not None:
+            from rl_engine.backends.rocm.attention.indexer_paged_logits import paged_c4_logits
+
+            # Reads the pages in place: prefill and decode run one kernel.
+            pages = caches.idx_k.view(caches.idx_k.shape[0], block, 132)
+            width = max(batch.entries[ratio][3], 1)
+            with torch.cuda.device(hidden.device):
+                local = paged_c4_logits(
+                    q8, w_out, pages, caches.idx_k_table[req], ends, width,
+                    torch.empty(tokens, width, device=hidden.device),
+                    n_splits=32, num_warps=1, num_stages=1,
+                )  # fmt: skip
         # DeepGEMM's paged MQA logits (pinned build) take 64-entry blocks; other block sizes
         # gather the entries and run the prefill logits, which the gate holds byte-equal.
-        if batch.decode and block_sizes(caches)[2] == KV_BLOCK:
+        elif batch.decode and block == KV_BLOCK:
             context = (batch.seq_lens // ratio).view(-1, 1).contiguous()
             local = indexer_logits_decode(
                 q8.view(tokens, 1, c.index_heads, c.index_head_dim).contiguous(),
@@ -448,8 +464,8 @@ class Dsv41Attention:
                 local, ends, c.candidate_topk_blocks, c.candidate_block_size
             )
         elif c.uses_candidates:
-            local = mask_to_candidates(local, ends, shared["candidates"], c.candidate_block_size)
-        return stable_topk_per_row_cuda(local, torch.zeros_like(ends), ends, c.index_topk)
+            local = mask_to_candidates(local, shared["candidates"], c.candidate_block_size)
+        return indexer_topk(local, ends, c.index_topk)
 
 
 def new_group_caches(

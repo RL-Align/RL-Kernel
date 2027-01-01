@@ -41,9 +41,13 @@ __device__ __forceinline__ float to_float<__half>(__half v) {
 }
 
 __device__ __forceinline__ float div_rn_no_ftz(float a, float b) {
+#if defined(USE_ROCM)
+  return a / b;  // correctly rounded with subnormals kept, the hipcc default
+#else
   float r;
   asm("div.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
   return r;
+#endif
 }
 
 // |x| as bits; NaN maps to 0 so it never wins the max (fmaxf semantics).

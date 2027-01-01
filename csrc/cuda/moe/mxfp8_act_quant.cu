@@ -115,9 +115,13 @@ __device__ __forceinline__ bool is_nonfinite_bits(unsigned int abs) {
 // IEEE round-to-nearest division with the non-.ftz opcode spelled out; the
 // __fdiv_rn intrinsic turns into div.rn.ftz.f32 under --use_fast_math.
 __device__ __forceinline__ float div_rn_no_ftz(float a, float b) {
+#if defined(USE_ROCM)
+  return a / b;  // correctly rounded with subnormals kept, the hipcc default
+#else
   float r;
   asm("div.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
   return r;
+#endif
 }
 
 // E8M0 shared-scale code for one block, matching e8m0_scale_from_amax().

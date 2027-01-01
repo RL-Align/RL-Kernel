@@ -36,6 +36,16 @@ def checkpoint_identity(directory):
     return hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest()
 
 
+def release_id(directory):
+    """SHA-256 of the first MiB of every shard: the releases of DeepSeek-V4.1-Flash have the same
+    config, tensor names and shapes, only the values tell them apart."""
+    sha = hashlib.sha256()
+    for shard in sorted(Path(directory).glob("*.safetensors")):
+        with shard.open("rb") as stream:
+            sha.update(stream.read(1 << 20))
+    return sha.hexdigest()
+
+
 def encode_metadata(value, device):
     raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     return torch.tensor(list(raw), dtype=torch.uint8, device=device)
@@ -116,6 +126,21 @@ def weight_stream(tensors, *, manifest, version, checkpoint, device):
     if seen != set(manifest):
         raise ValueError(f"missing exported tensors: {set(manifest) - seen}")
     yield TRAILER, encode_metadata(dict(version=version, tensors=len(seen)), device)
+
+
+def read_stream(received, *, version, checkpoint):
+    """The tensors of a complete :func:`weight_stream` that arrived as ``{name: tensor}``."""
+    if HEADER not in received or TRAILER not in received:
+        raise ValueError("weight stream without its header or trailer")
+    header = validate_header(decode_metadata(received[HEADER]))
+    if header["version"] != version:
+        raise ValueError(f"stale weights: version {header['version']}, expected {version}")
+    if header["checkpoint"] != checkpoint:
+        raise ValueError("the sender trains another checkpoint")
+    tensors = {name: t for name, t in received.items() if name not in (HEADER, TRAILER)}
+    if {name: descriptor(t) for name, t in tensors.items()} != header["manifest"]:
+        raise ValueError("the received tensors differ from the manifest")
+    return tensors
 
 
 class WeightTransaction:
