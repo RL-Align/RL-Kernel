@@ -37,7 +37,10 @@ class MaskedFlowObjective:
         self.target = torch.where(self.generated, clean - noise, 0.0)
 
     def loss(self, prediction: torch.Tensor) -> torch.Tensor:
-        """A fully fixed sample contributes zero and retains its weight in the batch."""
+        """Pass raw_prediction.float() to keep the BF16 DiT connected to the FP32 loss.
+
+        A fully fixed sample contributes zero and retains its weight in the batch.
+        """
         if prediction.shape != self.target.shape or prediction.dtype != torch.float32:
             raise ValueError("expected an FP32 prediction matching the latents")
         error = torch.where(self.generated, prediction - self.target, 0.0)
