@@ -161,13 +161,20 @@ def test_runs_on_the_device_of_its_operands(name):
     ready = [t.to("cuda:1") for t in operands]
     late = [torch.zeros_like(t) for t in ready]
     busy = torch.eye(8192, device="cuda:1")
+    with torch.cuda.device(1):  # kernels loaded and memory cached: the call below returns at once
+        call(*ready)
+        busy = busy @ busy
     torch.cuda.synchronize(1)
     assert torch.cuda.current_device() == 0
     for _ in range(20):
         busy = busy @ busy
     for dst, src in zip(late, ready):
         dst.copy_(src)
+    filled = torch.cuda.current_stream(1).record_event()
     got = call(*late)
+    assert (
+        not filled.query()
+    ), "the operands were ready before the call returned: nothing was tested"
     assert torch.cuda.current_device() == 0
     assert got.device == torch.device("cuda:1")
     assert want.count_nonzero() and torch.equal(_bits(got.to("cuda:0")), _bits(want))
