@@ -88,6 +88,10 @@ def reference_images(fixture: dict[str, Any]) -> list[np.ndarray]:
     planes = (x * 255 // (width - 1), y * 255 // (height - 1), (x // 16 + y // 16) % 2 * 255)
     image = np.stack(np.broadcast_arrays(*planes), axis=-1).astype(np.uint8)
     count = fixture["latent"]["frames"] - (pixels["frames"] + 3) // 4
+    if count > 3:  # the fourth roll of three channels repeats the first image
+        raise identity.CheckpointIdentityError(
+            f"{fixture['fixture_id']}: at most 3 distinct reference images, got {count}"
+        )
     images = [np.roll(image, i, axis=-1) for i in range(count)]
     digests = [hashlib.sha256(image.tobytes()).hexdigest() for image in images]
     if digests != fixture.get("reference_images"):

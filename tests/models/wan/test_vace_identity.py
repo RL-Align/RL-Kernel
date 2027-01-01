@@ -215,3 +215,8 @@ def test_reference_images():
     for wrong in (digests[::-1], digests[:1], digests * 2, []):
         with pytest.raises(identity.CheckpointIdentityError, match="reference images differ"):
             reference_images(fixture | {"reference_images": wrong})
+    # Three rolls of the channels are distinct; a fourth repeats the first image.
+    for count, error in ((3, "images differ"), (4, "at most 3 distinct")):
+        latent = fixture["latent"] | {"frames": fixture["latent"]["frames"] - 2 + count}
+        with pytest.raises(identity.CheckpointIdentityError, match=error):
+            reference_images(fixture | {"latent": latent})
