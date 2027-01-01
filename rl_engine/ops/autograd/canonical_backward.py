@@ -8,9 +8,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Callable, Iterator
+from typing import TYPE_CHECKING, Callable, Iterator
 
 import torch
+
+if TYPE_CHECKING:
+    from rl_engine.distributed.algorithms.sequence_parallel import SequenceShard
 
 WeightReducer = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
@@ -20,6 +23,27 @@ class _Use:
     keys: torch.Tensor
     rows: torch.Tensor | None = None
     grads: torch.Tensor | None = None
+    shard: SequenceShard | None = None
+
+    def gather_shard(self) -> None:
+        """Replace this rank's contribution by the rows of every sequence-parallel rank."""
+        if self.shard is None:
+            return
+        tensors = [t for t in (self.keys, self.rows, self.grads) if t is not None]
+        # Each token may own several rows (samples, heads); the keys travel with them, so the
+        # sort by logical key restores the single-GPU order.
+        tokens = self.shard.layout.local_length
+        gathered = iter(
+            value.flatten(0, 1)
+            for value in self.shard.gather(*(t.reshape(tokens, -1, t.shape[-1]) for t in tensors))
+        )
+        self.keys = next(gathered)
+        self.rows = None if self.rows is None else next(gathered)
+        self.grads = None if self.grads is None else next(gathered)
+
+    def release(self) -> None:
+        # The session outlives the whole backward; rows that are already folded must not.
+        self.rows = self.grads = None
 
 
 @dataclass
@@ -33,14 +57,34 @@ class CanonicalBackwardSession:
     collective_tails: dict[object, torch.Tensor] = field(
         default_factory=dict, repr=False, compare=False
     )
+    _shard: SequenceShard | None = field(default=None, repr=False, compare=False)
+
+    @contextmanager
+    def sequence_shard(self, shard: SequenceShard) -> Iterator[None]:
+        """Mark the rows registered in this block as one rank's part of a split sequence.
+
+        Their parameter gradients are folded over the rows of all ranks, so every rank gets
+        the complete gradient. Keep operators on replicated rows (text, request conditions)
+        outside: each rank already has all of those rows and must count them once. Logical
+        keys must hold global token positions.
+        """
+        if self._shard is not None:
+            raise RuntimeError("sequence shards cannot be nested")
+        self._shard = shard
+        try:
+            yield
+        finally:
+            self._shard = None
 
     def register(self, parameter_id: str, keys: torch.Tensor) -> int:
         if self.backward_started:
             raise RuntimeError("cannot register canonical rows after backward started")
         if keys.dim() != 2 or keys.shape[1] not in (2, 3):
             raise ValueError("logical keys must have shape [rows, 2] or [rows, 3]")
+        if self._shard is not None and keys.shape[0] % self._shard.layout.local_length:
+            raise ValueError("sequence-sharded rows must be a multiple of the local token count")
         slot = len(self.uses.setdefault(parameter_id, []))
-        self.uses[parameter_id].append(_Use(keys=keys.detach()))
+        self.uses[parameter_id].append(_Use(keys=keys.detach(), shard=self._shard))
         return slot
 
     def submit_linear(
@@ -60,6 +104,7 @@ class CanonicalBackwardSession:
         entry.grads = grads.reshape(-1, grads.shape[-1]).detach()
         if entry.rows.shape[0] != entry.keys.shape[0]:
             raise ValueError("logical key count does not match linear rows")
+        entry.gather_shard()
         count = self.received.get(parameter_id, 0) + 1
         self.received[parameter_id] = count
         if count != len(entries):
@@ -67,6 +112,8 @@ class CanonicalBackwardSession:
         all_keys = torch.cat([item.keys for item in entries], dim=0)
         all_rows = torch.cat([item.rows for item in entries if item.rows is not None], dim=0)
         all_grads = torch.cat([item.grads for item in entries if item.grads is not None], dim=0)
+        for item in entries:
+            item.release()
         valid = all_keys[:, 0] >= 0
         all_keys = all_keys[valid]
         all_rows = all_rows[valid]
@@ -94,12 +141,15 @@ class CanonicalBackwardSession:
         entry.rows = rows.reshape(rows.shape[0], -1).detach()
         if entry.rows.shape[0] != entry.keys.shape[0]:
             raise ValueError("logical key count does not match contribution rows")
+        entry.gather_shard()
         count = self.received.get(parameter_id, 0) + 1
         self.received[parameter_id] = count
         if count != len(entries):
             return None
         all_keys = torch.cat([item.keys for item in entries], dim=0)
         all_rows = torch.cat([item.rows for item in entries if item.rows is not None], dim=0)
+        for item in entries:
+            item.release()
         valid = all_keys[:, 0] >= 0
         all_keys, all_rows = all_keys[valid], all_rows[valid]
         order = torch.arange(all_keys.shape[0], device=all_keys.device)
