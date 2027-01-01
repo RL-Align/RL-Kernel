@@ -11,8 +11,6 @@ Apache-2.0).
 
 from __future__ import annotations
 
-import math
-
 import torch
 
 AXES_DIMS = (32, 32, 32, 32)
@@ -36,16 +34,18 @@ def image_position_ids(
     """
     _check_size("height", height)
     _check_size("width", width)
-    if not isinstance(scale, (int, float)):
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)):
         raise TypeError(f"rope_4axis: scale must be int or float, got {scale!r}")
-    if not 0 < scale < math.inf:
-        raise ValueError(f"rope_4axis: scale must be finite and positive, got {scale}")
+    fp32 = torch.finfo(torch.float32)
+    smallest, largest = fp32.tiny, fp32.max / max(height, width)
+    if not smallest <= scale <= largest:
+        raise ValueError(f"rope_4axis: scale must be in [{smallest}, {largest}], got {scale}")
     rows, columns = torch.meshgrid(
         torch.arange(height, device=device), torch.arange(width, device=device), indexing="ij"
     )
     zeros = torch.zeros_like(rows)
     ids = torch.stack((zeros, rows, columns, zeros), dim=-1).reshape(-1, 4).float()
-    ids[:, 1:3] *= scale
+    ids[:, 1:3] *= float(scale)
     return ids
 
 

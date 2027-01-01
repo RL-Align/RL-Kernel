@@ -138,6 +138,12 @@ def test_position_ids(device):
     wide = torch.tensor(wide, dtype=FP32, device=device)
     assert _differing(image_position_ids(48, 80, device), wide) == 0
     assert _differing(image_position_ids(48, 80, device, scale=1.0), wide) > 0
+    for height, width in ((48, 80), (80, 48)):
+        for scale in (FP32_TINY, FP32_MAX / 80):
+            ids = image_position_ids(height, width, device, scale=scale)
+            assert torch.isfinite(ids).all() and len(ids.unique(dim=0)) == height * width
+    huge_int = image_position_ids(2, 3, device, scale=10**30)
+    assert _differing(huge_int, image_position_ids(2, 3, device, scale=1e30)) == 0
     assert _differing(image_position_ids(80, 48, device), wide) > 0
 
     latent_ids = _pinned("FLUX3_SGLANG", "latent_ids")
@@ -148,6 +154,7 @@ def test_position_ids(device):
             assert _differing(image_position_ids(height, width, device), pinned) == 0
 
 
+FP32_TINY, FP32_MAX = 2.0**-126, (2 - 2**-23) * 2.0**127
 TABLE_CASES = ((64, 64), (48, 80), (80, 48), (512,), (8192,))
 
 
@@ -313,10 +320,27 @@ REJECTED = {
     "zero height": (_image(0, 5), ValueError, "height must be positive"),
     "negative width": (_image(5, -1), ValueError, "width must be positive"),
     "text scale": (_image(2, 3, scale="0.5"), TypeError, "scale must be int or float"),
-    "nan scale": (_image(2, 3, scale=math.nan), ValueError, "scale must be finite and positive"),
-    "inf scale": (_image(2, 3, scale=math.inf), ValueError, "scale must be finite and positive"),
-    "zero scale": (_image(2, 3, scale=0), ValueError, "scale must be finite and positive"),
-    "negative scale": (_image(2, 3, scale=-0.5), ValueError, "scale must be finite and positive"),
+    "bool scale": (_image(2, 3, scale=True), TypeError, "scale must be int or float"),
+    "nan scale": (_image(2, 3, scale=math.nan), ValueError, "scale must be in"),
+    "inf scale": (_image(2, 3, scale=math.inf), ValueError, "scale must be in"),
+    "zero scale": (_image(2, 3, scale=0), ValueError, "scale must be in"),
+    "negative scale": (_image(2, 3, scale=-0.5), ValueError, "scale must be in"),
+    "scale that FP32 rounds to zero": (_image(2, 3, scale=1e-50), ValueError, "scale must be in"),
+    "subnormal scale": (_image(2, 3, scale=FP32_TINY / 2), ValueError, "scale must be in"),
+    "scale above FP32": (_image(1, 1, scale=1e39), ValueError, "scale must be in"),
+    "int scale above FP32": (_image(2, 3, scale=10**39), ValueError, "scale must be in"),
+    "int scale above float": (_image(2, 3, scale=10**400), ValueError, "scale must be in"),
+    "overflowing product": (_image(48, 80, scale=1e37), ValueError, "scale must be in"),
+    "scale above a wide grid": (
+        _image(48, 80, scale=math.nextafter(FP32_MAX / 80, math.inf)),
+        ValueError,
+        "scale must be in",
+    ),
+    "scale above a tall grid": (
+        _image(80, 48, scale=math.nextafter(FP32_MAX / 80, math.inf)),
+        ValueError,
+        "scale must be in",
+    ),
     "fractional length": (lambda: text_position_ids(2.5, "cpu"), TypeError, "length must be int"),
     "zero length": (lambda: text_position_ids(0, "cpu"), ValueError, "length must be positive"),
 }
