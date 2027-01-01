@@ -284,17 +284,31 @@ def check_final_at(seed):
     assert ratio(other_eps.to(BF16), ref) > 1
     for name, got, want in zip(("x", "vec", "weight"), actual[1:], expected[1:]):
         grade(name, got, want)
-    return normed, token_linear(F.silu(vec), weight), expected[0]
+
+
+def check_final_tie():
+    """A ``scale`` just above a BF16 tie: an FP32 sum loses the excess and token_linear gives -1."""
+    x, vec, weight = draw(26, 1, IMAGE, H), draw(27, 1, H), projection_weight(28, 2)
+    columns = [0, 1, 2, 3, H - 1]
+    vec[0, columns] = 16.0  # SiLU gives 16 in BF16
+    weight[[0, H]] = 0  # the shift and scale rows of column 0
+    # times 16: 1024 - 1 + 2^-9 + 2^-20 - 1024, whose FP32 partial sum drops the 2^-20
+    weight[H, columns] = torch.tensor(
+        [64.0, -(2.0**-4), 2.0**-13, 2.0**-24, -64.0], dtype=BF16, device="cuda"
+    )
+    x[0, 0, 0] = 64.0  # LayerNorm stays large there
+    x64 = x.double()
+    expected = ref_final(x64, vec.double(), weight.double())
+    assert ratio(final_norm(x, vec, weight), expected) <= 1
+    shift, scale = token_linear(F.silu(vec), weight).double()[:, None].chunk(2, -1)
+    wrong = rounded(rounded(ref_layer_norm(x64)) * rounded(1 + scale)) + shift
+    assert ratio(wrong.to(BF16), expected) > 1
 
 
 def check_final():
-    check_final_at(21)
-    for seed in (2021, 4021, 13021):
-        normed, rows, ref = check_final_at(seed)
-        shift, scale = rows.double()[:, None].chunk(2, -1)
-        # Right in its own tier, token_linear takes the output past the elementwise one here.
-        by_token_linear = rounded(normed * rounded(1 + scale)) + shift
-        assert ratio(by_token_linear.to(BF16), ref) > 1, seed
+    for seed in (21, 2021, 4021, 13021):
+        check_final_at(seed)
+    check_final_tie()
 
 
 CASES = {
