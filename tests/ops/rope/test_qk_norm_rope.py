@@ -32,16 +32,16 @@ def _backend(device):
     return "triton" if device == "cuda" else "reference"
 
 
-def _inputs(device, tokens, batch=1, seed=0):
+def _inputs(device, tokens, batch=1, seed=0, heads=24, width=128):
     """Q, weight, one table per sample and an output gradient."""
     generator = torch.Generator().manual_seed(seed)
 
     def normal(*shape):
         return torch.randn(shape, generator=generator)
 
-    x, weight = normal(batch, tokens, 24, 128), 1 + 0.3 * normal(128)
-    angles = 3 * normal(batch, tokens, 64)
-    grad = normal(batch, tokens, 24, 128)
+    x, weight = normal(batch, tokens, heads, width), 1 + 0.3 * normal(width)
+    angles = 3 * normal(batch, tokens, width // 2)
+    grad = normal(batch, tokens, heads, width)
     return [
         tensor.to(device) for tensor in (x.to(BF16), weight.to(BF16), angles.cos(), angles.sin())
     ] + [grad.to(device, BF16)]
@@ -141,6 +141,8 @@ def test_output(monkeypatch, device):
         _assert_bits(public(), value.to(BF16))
     with torch.inference_mode():
         _assert_bits(public(), value.to(BF16))
+    narrow = _inputs(device, 8, heads=1, width=12)[:4]
+    _assert_bits(ops.qk_norm_rope(*narrow, eps=EPS, backend=backend), _miles(*narrow))
     rotate = ops.multi_axis_rope
     wrong = {
         "eps = 0": lambda: ops._norm_rope(x, weight, cos, sin, 0.0, backend, FP32),
@@ -294,7 +296,7 @@ _ARGUMENTS = {
     "sin": _zeros(3, 4, dtype=FP32),
     "eps": EPS,
 }
-_TABLES = "cos and sin must both be"
+_TABLES = r"cos and sin must both be \[3, 4\] or \[2, 3, 4\]"
 
 
 @pytest.mark.parametrize(
@@ -305,17 +307,6 @@ _TABLES = "cos and sin must both be"
         ({"x": _zeros(2, 3, 0, 8)}, ValueError, "x must be"),
         ({"x": _zeros(2, 3, 4, 7), "weight": _zeros(7)}, ValueError, "D must be"),
         ({"x": _zeros(2, 3, 4, 0), "weight": _zeros(0)}, ValueError, "D must be"),
-        (
-            {
-                "x": _zeros(2, 3, 4, 12),
-                "weight": _zeros(12),
-                "cos": _zeros(3, 6, dtype=FP32),
-                "sin": _zeros(3, 6, dtype=FP32),
-                "backend": "triton",
-            },
-            ValueError,
-            "D / 2 must be a power of two",
-        ),
         ({"weight": _zeros(8, dtype=FP32)}, TypeError, "weight must be bfloat16"),
         ({"weight": _zeros(6)}, ValueError, "weight must be"),
         ({"weight": _zeros(1, 8)}, ValueError, "weight must be"),

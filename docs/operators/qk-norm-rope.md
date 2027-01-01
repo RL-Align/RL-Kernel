@@ -37,15 +37,16 @@ arguments and returns the value before the rounding.
 | `cos`, `sin` | `[S, D/2]` or `[B, S, D/2]` | FP32, without gradient |
 | output | as `x` | BF16 (`_fp32`: FP32) |
 
-All tensors are on one device, and `eps` is finite and positive. Other inputs raise an error that
-starts with `qk_norm_rope:`. Tensor values, also NaN and Inf, are not checked. Inputs need not be
-contiguous. Gradients flow to `x` and `weight`.
+All tensors are on one device, and `eps` is finite and positive. Tensors and `eps` that break these
+rules raise an error that starts with `qk_norm_rope:`. Tensor values, also NaN and Inf, are not
+checked. Inputs need not be contiguous. Gradients flow to `x` and `weight`.
 
 ## Backends
 
-`backend` is passed to `multi_axis_rope`: `"triton"` (default, CUDA only, `D/2` a power of two)
-or, on the CPU, `"reference"`. A missing backend raises; nothing is chosen in its place. The norm
-is PyTorch.
+`backend` is passed to `multi_axis_rope`, whose errors name that operator. The tests run `"triton"`
+(default) on CUDA and `"reference"` on the CPU. `"cuda"` needs the built `rl_engine._C` and raises
+without it; `"auto"` takes the registry's choice. Neither is tested with this operator. The norm is
+PyTorch.
 
 ## Accuracy and limits
 

@@ -29,8 +29,7 @@ def qk_norm_rope(
     """Normalize each head of Q or K, multiply by ``weight``, rotate and round once to BF16.
 
     ``x`` is BF16 ``[B, S, H, D]`` and ``weight`` BF16 ``[D]``; ``cos`` and ``sin`` are FP32
-    ``[S, D/2]`` or ``[B, S, D/2]``; ``backend`` is that of ``multi_axis_rope``, and with
-    ``"triton"`` ``D/2`` is a power of two.
+    ``[S, D/2]`` or ``[B, S, D/2]``; ``backend`` is that of ``multi_axis_rope``.
     Tensor values, also NaN and Inf, are not checked.
     """
     _validate(x, weight, cos, sin, eps, backend)
@@ -72,10 +71,6 @@ def _validate(x, weight, cos, sin, eps, backend):
     require(x.ndim == 4 and x.shape[2] > 0, f"x must be [B, S, H, D], got {tuple(x.shape)}")
     width = x.shape[3]
     require(width > 0 and width % 2 == 0, f"D must be positive and even, got {width}")
-    require(
-        backend != "triton" or not width // 2 & (width // 2 - 1),
-        f"D / 2 must be a power of two for triton, got D = {width}",
-    )
     require(weight.shape == (width,), f"weight must be [{width}], got {tuple(weight.shape)}")
     tables = ((x.shape[1], width // 2), (x.shape[0], x.shape[1], width // 2))
     require(
