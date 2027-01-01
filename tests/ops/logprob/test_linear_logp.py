@@ -132,6 +132,30 @@ def test_strict_logp_canonical_tp_rejects_coarser_partition(monkeypatch):
         )
 
 
+def test_merge_tp_local_logp_local_only_merges_multiple_summaries(monkeypatch):
+    from rl_engine.reference.logprob.linear_logp import _merge_tp_local_logp
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    logits = torch.tensor(
+        [[0.2, -0.5, 0.9, -0.1, 0.4, 0.3], [-0.4, 0.6, 0.1, 0.8, -0.2, 0.5]],
+        dtype=torch.float32,
+    )
+    targets = torch.tensor([5, 0], dtype=torch.long)
+    local_lse = torch.stack(
+        [torch.logsumexp(logits[:, i : i + 2], dim=-1) for i in range(0, 6, 2)], dim=0
+    )
+    local_target = torch.zeros_like(local_lse)
+    local_target[2, 0] = logits[0, 5]
+    local_target[0, 1] = logits[1, 0]
+
+    logp, global_lse = _merge_tp_local_logp(local_lse, local_target, tp_group=None, local_only=True)
+
+    expected_lse = torch.logsumexp(logits, dim=-1)
+    expected_logp = logits.gather(1, targets.unsqueeze(1)).squeeze(1) - expected_lse
+    torch.testing.assert_close(global_lse, expected_lse)
+    torch.testing.assert_close(logp, expected_logp)
+
+
 def test_strict_logp_pads_to_canonical_vocab_boundaries(monkeypatch):
     class FakeDist:
         @staticmethod

@@ -124,7 +124,7 @@ from the transport that moves data between ranks.
 | rl_engine/integrations/engines/train/deepspeed/ | DeepSpeed adapter ownership; validate the specific behavior your PR adds |
 | rl_engine/integrations/common/ | Logic and state actually shared between integrations, including weights and shared adapters |
 | rl_engine/integrations/orchestrators/&lt;framework&gt;/ | Coordination of rollout, training, weight publication, and experiment lifecycle |
-| rl_engine/integrations/orchestrators/vime/providers/ | VIME-specific providers |
+| rl_engine/integrations/orchestrators/vime/providers/ | Thin Vime entry points; `logp` and `linear_logp_provider` are shims over the common providers, while `attention.py` remains ROCm-only |
 | rl_engine/integrations/orchestrators/vime/experiments/ | VIME experiment runners and reproducibility logic |
 | rl_engine/integrations/orchestrators/vime/patches/ | Versioned companion patches and their application instructions |
 

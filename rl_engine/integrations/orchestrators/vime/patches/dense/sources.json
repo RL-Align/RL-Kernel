@@ -3,10 +3,11 @@
     "repository": "https://github.com/RL-Align/vime.git",
     "base": "c80200e7aef08edc918e50a3998ea981bd689934",
     "tested_commit": "4a25438f5172aa75a076a51574a0564937757aa1",
-    "sha256": "7c0a0d5941bc09ec0b30daed3ea8ccdc56e5f8a893319525209d9690b85203a4",
-    "tree": "f1e20b7ab0af3c50890eb4008e46f479984135a2",
+    "sha256": "cab950e7363abf5e20cf660d6be1777f1f70c0f076ca4304f289533d2bbc31a7",
+    "tree": "98e5ff8585e2b93216c05b386acbf48aa0f2b309",
     "base_publicly_available": true,
-    "patch_applies_and_recreates_tree": true
+    "patch_applies_and_recreates_tree": true,
+    "tested_tree": "f1e20b7ab0af3c50890eb4008e46f479984135a2"
   },
   "megatron": {
     "repository": "https://github.com/NVIDIA/Megatron-LM.git",

@@ -3,12 +3,12 @@
 
 import torch
 
-from rl_engine.integrations.engines.train.megatron.runtime import (
-    _patch_strict_attention_projections,
-)
+from rl_engine.integrations.engines.train.megatron import runtime
 
 
-def test_strict_attention_runtime_core_does_not_pollute_state_dict():
+def test_strict_attention_runtime_core_does_not_pollute_state_dict(monkeypatch):
+    monkeypatch.setattr(runtime, "get_active_integration", lambda framework: object())
+
     class CoreAttention(torch.nn.Module):
         def get_extra_state(self):
             return {"runtime": True}
@@ -46,7 +46,7 @@ def test_strict_attention_runtime_core_does_not_pollute_state_dict():
             self.linear_proj = RowLinear()
             self.core_attention = CoreAttention()
 
-    _patch_strict_attention_projections(
+    runtime._patch_strict_attention_projections(
         self_attention_cls=SelfAttention,
         column_linear_cls=ColumnLinear,
         row_linear_cls=RowLinear,

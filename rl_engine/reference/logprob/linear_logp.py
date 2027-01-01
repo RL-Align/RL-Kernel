@@ -187,9 +187,11 @@ def _validate_even_tp_vocab_partition_local(
 ) -> int:
     """Validate the strict equal-shard contract without a data-plane collective."""
 
-    dist = _require_distributed_initialized()
-    rank = dist.get_rank(group=tp_group)
-    world_size = dist.get_world_size(group=tp_group)
+    rank, world_size = 0, 1
+    if tp_group is not None:
+        dist = _require_distributed_initialized()
+        rank = dist.get_rank(group=tp_group)
+        world_size = dist.get_world_size(group=tp_group)
     expected_global_size = local_vocab_size * world_size
     expected_start = rank * local_vocab_size
     if local_vocab_size <= 0:
@@ -313,6 +315,7 @@ def _merge_tp_local_logp(
     local_target_logit: torch.Tensor,
     *,
     tp_group: Any,
+    local_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge one or more contiguous vocab summaries in global vocab order.
 
@@ -321,8 +324,8 @@ def _merge_tp_local_logp(
     physical rank then local summary preserves ascending global-vocab order.
     The historical one-summary-per-rank path keeps its original tensor layout.
     """
-    dist = _require_distributed_initialized()
-    world_size = dist.get_world_size(group=tp_group)
+    dist = None if local_only else _require_distributed_initialized()
+    world_size = 1 if dist is None else dist.get_world_size(group=tp_group)
     if local_lse.shape != local_target_logit.shape:
         raise ValueError("local LSE and selected-logit summaries must have matching shapes")
     if local_lse.ndim == 1:
@@ -358,6 +361,7 @@ def _merge_tp_local_logp(
             validate_signature=False,
         ).reshape(world_size, *local_stats.shape)
     else:
+        assert dist is not None
         gathered = torch.empty(
             (world_size, *local_stats.shape),
             device=local_stats.device,

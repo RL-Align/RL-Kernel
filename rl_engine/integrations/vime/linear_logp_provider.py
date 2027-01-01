@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compatibility import; the canonical module is loaded below."""
+"""Compatibility import for the Vime logprob provider."""
 
 import importlib
 import sys

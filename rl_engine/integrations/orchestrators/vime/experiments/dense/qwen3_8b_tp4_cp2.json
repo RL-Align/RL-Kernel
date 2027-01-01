@@ -26,7 +26,7 @@
     "logp": {
       "training": "rl-kernel-provider",
       "rollout": "vllm-native-processed-logprobs",
-      "required_runtime_marker": "linear_logp provider active"
+      "required_runtime_evidence": "worker_provider_identity"
     },
     "attention": {
       "training": "runtime-readback-required",
