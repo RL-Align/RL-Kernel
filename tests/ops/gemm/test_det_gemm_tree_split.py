@@ -161,8 +161,10 @@ def test_runs_on_the_device_of_its_operands(name):
     ready = [t.to("cuda:1") for t in operands]
     late = [torch.zeros_like(t) for t in ready]
     busy = torch.eye(8192, device="cuda:1")
-    with torch.cuda.device(1):  # kernels loaded and memory cached: the call below returns at once
-        call(*ready)
+    # Load the kernels and cache the memory first, so that the call below returns at once. With
+    # zeros: the call's own copies reuse these blocks, and must not find the right values there.
+    with torch.cuda.device(1):
+        call(*late)
         busy = busy @ busy
     torch.cuda.synchronize(1)
     assert torch.cuda.current_device() == 0
