@@ -19,8 +19,8 @@ from rl_engine.reference.gemm.mlp_up_gemm_gelu import (
     mlp_up_gemm_gelu_reference_gate,
     mlp_up_gemm_gelu_reference_pre,
 )
-
 from tests.helpers.mlp_up_gemm_gelu import (
+    _REFERENCE_CACHE,
     ANCHOR_TOKENS,
     BACKEND_ENV,
     BIT_EXACT_MAX_K,
@@ -40,7 +40,6 @@ from tests.helpers.mlp_up_gemm_gelu import (
     TREE_CONTRACT,
     TREE_REFERENCE_ROWS,
     TXT_MLP_UP_SHAPE,
-    _REFERENCE_CACHE,
     _byte_mismatches,
     _deviation,
     _gate_deviation,
@@ -54,8 +53,8 @@ from tests.helpers.mlp_up_gemm_gelu import (
     _run_reference,
     _saturating_inputs,
     _ulp_of_max_magnitude,
-    pinned_backend as _backend,
 )
+from tests.helpers.mlp_up_gemm_gelu import pinned_backend as _backend
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA backend requires a GPU")
 

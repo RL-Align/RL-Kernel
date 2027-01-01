@@ -49,8 +49,8 @@ from tests.helpers.mlp_up_gemm_gelu import (
     _run_reference,
     _saturating_inputs,
     _ulp_of_max_magnitude,
-    pinned_backend as _pinned,
 )
+from tests.helpers.mlp_up_gemm_gelu import pinned_backend as _pinned
 
 try:
     import triton  # noqa: F401
