@@ -51,7 +51,7 @@ class _TritonLMHeadFn(torch.autograd.Function):
                 .to(hidden.dtype)
             )
         if ctx.needs_input_grad[1]:
-            grad_weight = _triton_gemm(grad_2d.t().contiguous(), hidden_2d).to(weight.dtype)
+            grad_weight = _triton_gemm(grad_2d.t(), hidden_2d).to(weight.dtype)
         if ctx.has_bias and ctx.needs_input_grad[2]:
             rows = grad_output.reshape(-1, weight.size(0)).float()
             acc = torch.zeros((rows.shape[1],), device=rows.device, dtype=torch.float32)

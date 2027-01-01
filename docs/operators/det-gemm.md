@@ -26,7 +26,7 @@ rows around it.
 | Backend | Deterministic | Notes |
 |---|---|---|
 | CUDA (`DetGemmOp`) | yes | Hand-written kernel. First milestone is a naive FP32 implementation (correctness first); a tensor-core (`mma.sync`) pass matching `prefix_shared_attention.cu` follows. NVIDIA SM80+. |
-| Triton (`TritonDetGemmOp`) | yes | Autotune/split-K disabled. CUDA fuses canonical leaf groups; SM12x uses an FP32 IEEE dot leaf, other CUDA keeps the established schedule. ROCm keeps the swept gfx942 leaf table. |
+| Triton (`TritonDetGemmOp`) | yes | Autotune/split-K disabled. CUDA fuses canonical leaf groups; SM12x uses an FP32 IEEE dot leaf, other CUDA keeps the established schedule. ROCm keeps the swept gfx942 leaf table; gfx950 evaluates the whole tree in one launch. |
 | Ascend (`DetGemmAscendOp`) | yes | Ascend C (CANN) forward + backward. Mirrors the CUDA kernel's mid-split K tree: 32-element FP32 leaves rounded to BF16, merged with BF16 adds in fixed ascending leaf order; every output row-tile is reduced end-to-end by one AI-core block with a `MAX_BLOCKS`-capped strided launch, so no split-K merge exists. |
 | PyTorch (`NativeGemmOp`) | **no** | Plain `torch.matmul`. Reference & benchmark target ONLY — cuBLAS is not batch-invariant. Excluded from registry dispatch. |
 
@@ -127,3 +127,13 @@ same workspace cap as the baseline. `python -m pytest
 tests/ops/gemm/test_det_gemm.py -q -k triton` checks the fused and legacy
 schedules against the sequential FP32/BF16 oracle bit-for-bit, including
 backward and chunked shapes.
+
+### One launch for the whole tree (gfx950)
+
+On gfx950 one program evaluates the whole K tree of its output tile and keeps the
+open nodes, one per level, in registers. `det_gemm_backend_id()` is
+`rlkernel.det_gemm.triton_tree_gfx950.v1` there. This contract covers all finite inputs: a
+leaf is a chain of 32 FP32 fused multiply-adds from +0 in ascending K, with zeros after
+the last value of a shorter leaf. Calls with `fused=False`, which only tests and
+benchmarks make, still launch once per level with the scalar leaf. It can give other
+bits, but only where a product overflows or underflows in FP32.

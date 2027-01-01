@@ -33,6 +33,7 @@ _BACKEND_ENV = "RL_KERNEL_DET_GEMM_BACKEND"
 _AUTO_BACKEND = "auto"
 # ``triton_tree``: scalar-FMA leaves plus the canonical BF16 midpoint K-tree
 # (TP-degree invariant, matches the native reference kernel bit for bit).
+# On gfx950 the leaves are MFMA, with a contract of their own: ``tree_gemm.py``.
 # ``triton_mfma``: pinned-order MFMA accumulation with FP32 chunk partials
 # (batch invariant and train/rollout bitwise on one fixed TP sharding, several
 # times faster).  ``auto`` selects MFMA on gfx942 and the tree elsewhere.
@@ -68,6 +69,7 @@ def _requested_det_gemm_backend() -> str:
 
 _REQUESTED_BACKEND = _requested_det_gemm_backend()
 _RESOLVED_BACKEND: str | None = None
+_RESOLVED_BACKEND_ID: str | None = None
 
 
 def _mfma_supported() -> bool:
@@ -100,9 +102,15 @@ def det_gemm_fallback_reason() -> str | None:
 
 
 def det_gemm_backend_id() -> str:
-    if _use_mfma():
-        return MFMA_GEMM_CONTRACT_ID
-    return "rlkernel.det_gemm.triton_tree_rocm.v1"
+    global _RESOLVED_BACKEND_ID
+    if _RESOLVED_BACKEND_ID is None:  # once: torch.compile traces some of the callers
+        if _use_mfma():
+            _RESOLVED_BACKEND_ID = MFMA_GEMM_CONTRACT_ID
+        elif torch.cuda.is_available() and _device_arch(torch.cuda.current_device()) == "gfx950":
+            _RESOLVED_BACKEND_ID = "rlkernel.det_gemm.triton_tree_gfx950.v1"
+        else:
+            _RESOLVED_BACKEND_ID = "rlkernel.det_gemm.triton_tree_rocm.v1"
+    return _RESOLVED_BACKEND_ID
 
 
 def _tensor_version(tensor: torch.Tensor) -> int | None:
@@ -502,7 +510,7 @@ class RocmDetGemmOp:
     """Batch-invariant deterministic GEMM backed by the selected ROCm Triton path."""
 
     def __init__(self):
-        det_gemm_backend()
+        det_gemm_backend_id()
         self._triton = TritonDetGemmOp()
         self.op = self._triton
         self.has_hardware_op = True
