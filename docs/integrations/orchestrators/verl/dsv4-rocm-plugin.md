@@ -1,5 +1,8 @@
 # Native DSV4 ROCm verl Engine Plugin
 
+For one node with eight MI355X GPUs, see [below](#one-node-with-eight-mi355x-gpus). The rest
+of this page is about two gfx942 nodes.
+
 M2F-1 is an executable **candidate**, guarded by runtime preflight and per-worker
 checks. **GPU regression: NOT_RUN.** Other M2F/M4 layouts remain blocked. AMD's
 historical M2F-1–3 success was reported by the project owner; the source, image
@@ -143,3 +146,48 @@ HIP IPC, zero-mismatch GRPO and matched AMD performance comparison remain
 NOT_RUN until AMD executes this candidate. The previous
 [audit](dsv4-rocm-plugin-audit.md) and [validation report](dsv4-rocm-plugin-validation.md)
 describe the CPU scaffolding on which this follow-up is built.
+
+## One node with eight MI355X GPUs
+
+`M1F-1` (one TP8 rollout engine) and `M1F-2` (two TP4 engines) run on one gfx950 node.
+As in M2F-1, only the BF16 and FP32 tensors are trained, about 0.5% of the parameters,
+without LoRA. The host needs 100 GB of disk for the image, 170 GB for `/data` and 540 GB of
+free memory (`M1F-2`: 850 GB). The launcher accepts only the packages of this image:
+
+```bash
+git clone https://github.com/RL-Align/RL-Kernel && cd RL-Kernel
+docker build -f docker/Dockerfile.rocm_dsv4_gfx950 -t rl-kernel:dsv4-gfx950 .
+docker run -it --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined \
+  --shm-size 256g --ulimit nofile=1048576 \
+  -v "$PWD:/workspace/RL-Kernel" -v /data:/data -w /workspace/RL-Kernel rl-kernel:dsv4-gfx950 bash
+```
+
+In the container, install RL-Kernel and get the weights (160 GB) and the 24 prompts:
+
+```bash
+pip install --no-deps --no-build-isolation -e .
+hf download deepseek-ai/DeepSeek-V4-Flash --revision 60d8d70770c6776ff598c94bb586a859a38244f1 \
+  --local-dir /data/DeepSeek-V4-Flash
+hf download BytedTsinghua-SIA/DAPO-Math-17k --repo-type dataset \
+  --revision 65877096c24ffa7abc4e4fa5edb95cf3413a5674 --local-dir /data/DAPO-Math-17k
+python3 -c 'import pyarrow.parquet as pq; pq.write_table(pq.read_table(
+  "/data/DAPO-Math-17k/data/dapo-math-17k.parquet").slice(128, 24), "/data/dapo-128-151.parquet")'
+```
+
+Then start Ray and three GRPO updates of 128 answers each. For the other layout, set
+`--profile M1F-2`. No other process may use the GPUs:
+
+```bash
+export RL_KERNEL_COMMIT=$(git rev-parse HEAD) NODE_IP=$(hostname -i | awk '{print $1}')
+ray start --head --node-ip-address=$NODE_IP --num-gpus=8 --port=6379 --disable-usage-stats
+python3 -m rl_engine.integrations.orchestrators.verl.plugin_launch --profile M1F-1 \
+  --checkpoint /data/DeepSeek-V4-Flash \
+  --train /data/dapo-128-151.parquet --validation /data/dapo-128-151.parquet \
+  --node-ips $NODE_IP --ray-address $NODE_IP:6379 --output /data/runs/m1f-1 --steps 3 \
+  --learning-rate 1e-4 --weight-decay 0 --lr-decay-style linear --fixed-data-order
+```
+
+A run takes about 1 hour 40 minutes. It stops if the FP32 log-prob of a response token differs
+between rollout and actor; a good run ends with `RECEIPTS_VERIFIED` in `qualification.json` of
+its output folder. The trained weights are not saved. Before another run, call `ray stop` and
+choose a new `--output`.

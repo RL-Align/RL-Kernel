@@ -1,0 +1,23 @@
+# docker/Dockerfile.rocm_dsv4_gfx950
+# DeepSeek-V4-Flash with verl on MI355X: the gfx950 pins of
+# rl_engine/integrations/orchestrators/verl/runtime_versions.py.
+# build: docker build -f docker/Dockerfile.rocm_dsv4_gfx950 -t rl-kernel:dsv4-gfx950 .
+
+FROM verlai/verl:rocm7.14_torch2.12_release_1112@sha256:81b7937cfb9e99051a036a25fd00d33d779accc84cd270d74556e7560b42c559
+RUN cd /workspace/vllm && git checkout -q -f c07d58dc82d75f7d1a947b3264b460384ec3e18d \
+ && rm -rf build && find vllm -name '*.so' -delete \
+ && MAX_JOBS=$(nproc) python3 setup.py develop --no-deps && rm -rf build
+# The launcher runs git in the mounted checkout, which belongs to another user.
+RUN git config --system --add safe.directory '*' \
+ && pip uninstall -y verl \
+ && pip install --no-deps --no-cache-dir --no-build-isolation \
+      flydsl==0.4.2 megatron-bridge==0.7.0 xgrammar==0.2.9 compressed-tensors==0.20.1 \
+      https://stable.repo.amd.com/rocm/pytorch/whl-next/triton/triton-3.8.0%2Bgit669b31ac.rocm10.0.0-cp312-cp312-linux_x86_64.whl \
+      https://repo.amd.com/rocm/whl-multi-arch/rocm_sdk_core-7.14.1-py3-none-linux_x86_64.whl \
+      https://github.com/ROCm/aiter/releases/download/v0.1.29/amd_aiter-0.1.29%2Brocm7.14.manylinux.2.28-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl \
+      "megatron-core @ git+https://github.com/NVIDIA/Megatron-LM@97b50bdd936022ef58031c35db6d10581c181be0" \
+      "verl @ git+https://github.com/verl-project/verl@cc35929bf8eedf5f3eb7c4ace3441dfd9f6d4c0e"
+# Megatron-Core refuses the opposite values, which the base image has.
+ENV NVTE_FLASH_ATTN=1 NVTE_FUSED_ATTN=0
+# RL-Kernel and FlyDSL load HIP by this name.
+RUN ln -s libamdhip64.so.7 "${ROCM_CORE}/lib/libamdhip64.so"
