@@ -146,6 +146,7 @@ class TestMusaPlatform:
             ],
             "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
             "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
+            "h3_ode_step": [OpBackend.TRITON_H3_ODE_STEP],
         }
         for op_name, candidates in expected.items():
             assert registry._priority_map["musa"][op_name] == candidates
@@ -318,6 +319,52 @@ def test_get_op_raises_on_an_unvalidated_architecture(monkeypatch, op_type, back
     _fake_rocm_gpu(monkeypatch, "gfx90a")
     with pytest.raises(RuntimeError, match=f"No functional backend found for {op_type} on rocm"):
         registry.get_op(op_type, device="cuda")
+
+
+H3_OPS = (
+    "timestep_sinusoid_h3",
+    "timestep_mlp_fp32",
+    "adaln_projection_3mod",
+    "adaln_row_gather",
+    "h3_rmsnorm",
+    "h3_qk_rmsnorm_d128",
+    "adaln_gate_residual",
+    "final_adaln_out",
+)
+
+
+@pytest.mark.parametrize("op_name", H3_OPS)
+def test_h3_ops_prefer_cuda_and_fall_back_to_pytorch_reference(op_name):
+    """Prefer H3 CUDA backends on CUDA and use their PyTorch fallbacks elsewhere."""
+
+    registry = KernelRegistry()
+    cuda_chain = registry._priority_map["cuda"][op_name]
+    assert cuda_chain[0].name.startswith("CUDA_H3_")
+    assert cuda_chain[-1].name.startswith("PYTORCH_H3_")
+    for platform in ("rocm", "musa", "cpu", "npu"):
+        chain = registry._priority_map[platform][op_name]
+        assert [backend.name for backend in chain] == [cuda_chain[-1].name]
+
+
+def test_h3_timestep_falls_back_when_the_build_omits_the_kernel(monkeypatch):
+    # An extension without the timestep binding: dispatch must pick the PyTorch reference.
+    from rl_engine.backends.cuda.model_specific.minimax_h3 import timestep_sinusoid
+    from rl_engine.reference.minimax_h3.timestep_sinusoid import NativeH3TimestepSinusoidOp
+
+    # Simulate the omitted binding itself (an extension without the symbol), not the probe that
+    # looks for it, so the test follows the real trigger.
+    class ExtensionWithoutH3:
+        pass
+
+    monkeypatch.setattr(timestep_sinusoid, "_C", ExtensionWithoutH3())
+    monkeypatch.setattr(timestep_sinusoid, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+
+    registry = KernelRegistry()
+    op = registry.get_op("timestep_sinusoid_h3", device="cuda:0")
+
+    assert isinstance(op, NativeH3TimestepSinusoidOp)
+    assert "CUDA_H3_TIMESTEP_SINUSOID" in registry._failed_backends
 
 
 def test_npu_available_handles_runtime_failure(monkeypatch):

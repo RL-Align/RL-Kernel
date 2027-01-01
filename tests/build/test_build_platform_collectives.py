@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import runpy
+import shutil
+import subprocess
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -14,7 +16,12 @@ import torch
 from torch.utils import cpp_extension
 
 from build_tools import extensions
-from build_tools.extensions import _resolve_package_data_source, get_cmdclass
+from build_tools.extensions import (
+    H3_BITWISE_SOURCES,
+    H3_KERNELS_DEFINE,
+    _resolve_package_data_source,
+    get_cmdclass,
+)
 
 
 def _load_extension_config(
@@ -164,3 +171,100 @@ def test_package_data_real_json_is_not_reinterpreted(tmp_path) -> None:
 
     assert _resolve_package_data_source(source, project_root=tmp_path) == source
     assert "build_py" in get_cmdclass()
+
+
+_NVCC = shutil.which("nvcc", path=f"{cpp_extension.CUDA_HOME}/bin")
+_NVCC_ENV = ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "TORCH_NVCC_FLAGS")
+
+
+@pytest.fixture(autouse=True)
+def _clean_build_env(monkeypatch) -> None:
+    # The build reads these variables; a runner that sets one must not change what a test sees.
+    for name in ("RL_KERNEL_H3_STRICT", *_NVCC_ENV):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize("hip", [None, "test"])
+def test_h3_kernels_and_their_define_are_built_on_cuda_only(monkeypatch, hip) -> None:
+    (extension,) = _load_extension_config(monkeypatch, hip=hip)
+    flags = extension["extra_compile_args"]
+
+    built = {source for source in extension["sources"] if source.startswith("csrc/cuda/h3/")}
+    assert built == (set(H3_BITWISE_SOURCES) if hip is None else set())
+    for compiler in ("cxx", "nvcc"):
+        assert (H3_KERNELS_DEFINE in flags[compiler]) == (hip is None)
+    # the flags built here pass the check made for the ones from the environment
+    monkeypatch.setenv("NVCC_APPEND_FLAGS", " ".join(flags["nvcc"]))
+    extensions.envs.check_h3_nvcc_env()
+
+
+_RELAXED_MATH_FLAGS = (
+    "--use_fast_math",
+    "-O2 -use_fast_math",
+    "--ftz=true",
+    "-ftz true",
+    "--prec-div=false",
+    "-prec-div\tfalse -O2",
+    "--prec-sqrt=false",
+    "-prec-sqrt  false",
+    "-optf relaxed.opts",
+    "--options-file=relaxed.opts",
+)
+_EXACT_MATH_FLAGS = (
+    "-lineinfo --fmad=false",
+    "--ftz=false --prec-div=true --prec-sqrt=true",
+    "-ftz false -prec-div true -prec-sqrt true",
+)
+
+
+@pytest.mark.parametrize("variable", _NVCC_ENV)
+@pytest.mark.parametrize("flags", _RELAXED_MATH_FLAGS)
+def test_relaxed_math_from_the_environment_is_refused(monkeypatch, variable, flags) -> None:
+    monkeypatch.setenv(variable, flags)
+    with pytest.raises(RuntimeError, match=f"{variable} contains .*MiniMax-H3"):
+        _load_extension_config(monkeypatch, hip=None)
+
+
+@pytest.mark.parametrize("flags", _EXACT_MATH_FLAGS)
+def test_other_nvcc_flags_from_the_environment_are_accepted(monkeypatch, flags) -> None:
+    monkeypatch.setenv("NVCC_APPEND_FLAGS", flags)
+    (extension,) = _load_extension_config(monkeypatch, hip=None)
+
+    assert set(H3_BITWISE_SOURCES) <= set(extension["sources"])
+
+
+@pytest.mark.skipif(_NVCC is None, reason="needs nvcc")
+@pytest.mark.parametrize("flags", [*_RELAXED_MATH_FLAGS, *_EXACT_MATH_FLAGS])
+def test_nvcc_relaxes_math_for_the_refused_flags_only(monkeypatch, tmp_path, flags) -> None:
+    # ``--dryrun`` prints the cicc command, whose options say how FP32 math is compiled.
+    (tmp_path / "relaxed.opts").write_text("--ftz=true\n")
+    (tmp_path / "k.cu").write_text("__global__ void k(float* a) { a[0] = 1.0f / a[1]; }\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NVCC_APPEND_FLAGS", flags)
+    done = subprocess.run(
+        [_NVCC, "-ptx", "k.cu", "-o", "k.ptx", "--dryrun"], capture_output=True, text=True
+    )
+    (cicc,) = [line.split() for line in done.stderr.splitlines() if "cicc" in line]
+
+    exact = {"-ftz=0", "-prec_div=1", "-prec_sqrt=1"} <= set(cicc)
+    assert exact is (flags in _EXACT_MATH_FLAGS), cicc
+
+
+@pytest.mark.parametrize("hip", [None, "test"])
+@pytest.mark.parametrize(
+    ("version", "standard"),
+    [
+        ("2.9.1", "c++17"),
+        ("2.10.0+cu128", "c++17"),  # 10 > 9 as numbers, not as strings
+        ("2.13.0+cu130", "c++17"),
+        ("2.14.0a0+git1234567", "c++20"),
+        ("3.0.0", "c++20"),
+    ],
+)
+def test_host_cxx_standard_follows_torch(monkeypatch, hip, version, standard) -> None:
+    # torch 2.14 headers stop with "C++20 or later compatible compiler is required".
+    monkeypatch.setattr(torch, "__version__", version)
+    (extension,) = _load_extension_config(monkeypatch, hip=hip)
+
+    cxx = extension["extra_compile_args"]["cxx"]
+    assert [flag for flag in cxx if flag.startswith("-std=")] == [f"-std={standard}"]

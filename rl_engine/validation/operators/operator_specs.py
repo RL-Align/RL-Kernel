@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,7 +32,74 @@ def _load_object(path: str) -> Any:
     return getattr(module, object_name)
 
 
+def _reference_spec(name, op_class, reference, grad_input_names, **candidates):
+    """An operator whose FP32 reference is both the gold and the ``pytorch`` candidate.
+
+    The harness calls the candidate through ``forward`` (public entry, dtype cast and
+    validation) and the gold through ``forward_fp32``, so the ``pytorch`` comparison covers
+    that path rather than discriminating numerics.
+    """
+    return OperatorSpec(
+        name=name,
+        op_class=op_class,
+        gold_path=reference,
+        gold_method="forward_fp32",
+        candidate_paths={"pytorch": reference, **candidates},
+        grad_input_names=grad_input_names,
+    )
+
+
+_H3_CUDA = "rl_engine.backends.cuda.model_specific.minimax_h3."
+
 OP_SPECS = {
+    "h3_mm_rope_3axis_partial": _reference_spec(
+        "h3_mm_rope_3axis_partial",
+        "elementwise",
+        "rl_engine.reference.rope.h3_mm_rope.NativeH3MMRoPEOp",
+        ("x",),
+        triton="rl_engine.backends.shared.triton.rope.h3_mm_rope.TritonH3MMRoPEOp",
+    ),
+    "h3_full_attention": OperatorSpec(
+        name="h3_full_attention",
+        op_class="attention",
+        gold_path=("rl_engine.reference.attention.standard_attn.H3FullAttentionReference"),
+        gold_method="forward_fp32",
+        candidate_paths={
+            "cuda": "rl_engine.backends.cuda.attention.h3_full_attention.H3FullAttentionOp",
+        },
+        grad_input_names=("q", "k", "v"),
+    ),
+    "video_input_projection_fp32": _reference_spec(
+        "video_input_projection_fp32",
+        "reduction",
+        "rl_engine.reference.gemm.video_input_projection_fp32.NativeVideoInputProjectionFP32Op",
+        ("x", "weight", "bias"),
+        triton=(
+            "rl_engine.backends.shared.triton.gemm.video_input_projection_fp32."
+            "TritonVideoInputProjectionFP32Op"
+        ),
+    ),
+    "video_output_projection_fp32": _reference_spec(
+        "video_output_projection_fp32",
+        "reduction",
+        "rl_engine.reference.gemm.video_output_projection_fp32.NativeVideoOutputProjectionFP32Op",
+        ("x", "weight", "bias"),
+        triton=(
+            "rl_engine.backends.shared.triton.gemm.video_output_projection_fp32."
+            "TritonVideoOutputProjectionFP32Op"
+        ),
+    ),
+    "index_select": OperatorSpec(
+        name="index_select",
+        op_class="reduction",
+        gold_path="rl_engine.reference.embedding.index_select.NativeIndexSelectOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.embedding.index_select.NativeIndexSelectOp",
+        },
+        # The integer indices and selection mode only route the gradient back to x.
+        grad_input_names=("x",),
+    ),
     "rms_norm": OperatorSpec(
         name="rms_norm",
         op_class="reduction",
@@ -256,6 +324,20 @@ OP_SPECS = {
         },
         grad_input_names=("x",),
     ),
+    "conditioning_noise_mix": OperatorSpec(
+        name="conditioning_noise_mix",
+        op_class="elementwise",
+        gold_path="rl_engine.reference.conditioning.conditioning_noise_mix."
+        "NativeConditioningNoiseMixOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.conditioning.conditioning_noise_mix."
+            "NativeConditioningNoiseMixOp",
+            "cuda": "rl_engine.backends.cuda.conditioning.conditioning_noise_mix."
+            "ConditioningNoiseMixCudaOp",
+        },
+        grad_input_names=("sample", "noise"),
+    ),
     "batch_invariant_logp": OperatorSpec(
         name="batch_invariant_logp",
         op_class="logprob",
@@ -282,6 +364,67 @@ OP_SPECS = {
         },
         grad_input_names=("logits",),
     ),
+    # MiniMax-H3 (RFC #420) conditioning path. The op is FP32 end to end, so
+    # its FP32 rows are the declared contract; other dtypes only change the
+    # timestep input's storage dtype.
+    "timestep_sinusoid_h3": _reference_spec(
+        "timestep_sinusoid_h3",
+        "elementwise",
+        "rl_engine.reference.minimax_h3.timestep_sinusoid.NativeH3TimestepSinusoidOp",
+        ("timestep",),
+        cuda=_H3_CUDA + "timestep_sinusoid.H3TimestepSinusoidCudaOp",
+    ),
+    "timestep_mlp_fp32": _reference_spec(
+        "timestep_mlp_fp32",
+        "reduction",
+        "rl_engine.reference.minimax_h3.timestep_mlp.NativeH3TimestepMLPOp",
+        ("x", "w1", "b1", "w2", "b2"),
+        cuda=_H3_CUDA + "timestep_mlp.H3TimestepMLPCudaOp",
+    ),
+    "adaln_projection_3mod": _reference_spec(
+        "adaln_projection_3mod",
+        "reduction",
+        "rl_engine.reference.minimax_h3.adaln_projection.NativeH3AdaLNProjectionOp",
+        ("temb", "weight", "bias"),
+        cuda=_H3_CUDA + "adaln_projection.H3AdaLNProjectionCudaOp",
+    ),
+    # The gather's forward is a copy (asserted bitwise in tests/models/minimax_h3), but its VJP
+    # sums every packed position of a table row, so it is judged as a reduction.
+    "adaln_row_gather": _reference_spec(
+        "adaln_row_gather",
+        "reduction",
+        "rl_engine.reference.minimax_h3.adaln_row_gather.NativeH3AdaLNRowGatherOp",
+        ("rows",),
+        cuda=_H3_CUDA + "adaln_row_gather.H3AdaLNRowGatherCudaOp",
+    ),
+    "h3_rmsnorm": _reference_spec(
+        "h3_rmsnorm",
+        "reduction",
+        "rl_engine.reference.minimax_h3.rmsnorm.NativeH3RMSNormOp",
+        ("x", "weight"),
+        cuda=_H3_CUDA + "rmsnorm.H3RMSNormCudaOp",
+    ),
+    "h3_qk_rmsnorm_d128": _reference_spec(
+        "h3_qk_rmsnorm_d128",
+        "reduction",
+        "rl_engine.reference.minimax_h3.qk_rmsnorm.NativeH3QKRMSNormOp",
+        ("x", "weight"),
+        cuda=_H3_CUDA + "qk_rmsnorm.H3QKRMSNormCudaOp",
+    ),
+    "adaln_gate_residual": _reference_spec(
+        "adaln_gate_residual",
+        "reduction",  # forward is elementwise; the gate VJP sums positions
+        "rl_engine.reference.minimax_h3.gate_residual.NativeH3GateResidualOp",
+        ("residual", "y", "gate"),
+        cuda=_H3_CUDA + "gate_residual.H3GateResidualCudaOp",
+    ),
+    "final_adaln_out": _reference_spec(
+        "final_adaln_out",
+        "reduction",
+        "rl_engine.reference.minimax_h3.final_adaln_out.NativeH3FinalAdaLNOutOp",
+        ("x", "norm_weight", "temb", "weight", "bias"),
+        cuda=_H3_CUDA + "final_adaln_out.H3FinalAdaLNOutCudaOp",
+    ),
     "pack": OperatorSpec(
         name="pack",
         op_class="elementwise",
@@ -292,7 +435,67 @@ OP_SPECS = {
         },
         grad_input_names=("x",),
     ),
+    "packed_index_copy": _reference_spec(
+        "packed_index_copy",
+        "elementwise",
+        "rl_engine.reference.packing.packed_index_copy.NativePackedIndexCopyOp",
+        ("text", "video", "audio"),
+        cuda="rl_engine.backends.cuda.packing.packed_index_copy.PackedIndexCopyCudaOp",
+    ),
+    "video_patch_pack_unpack": OperatorSpec(
+        name="video_patch_pack_unpack",
+        op_class="elementwise",
+        gold_path="rl_engine.validation.operators.operator_specs.GtestVideoPatchPackUnpackOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": (
+                "rl_engine.reference.packing.video_patch_pack_unpack.NativeVideoPatchPackUnpackOp"
+            ),
+        },
+        grad_input_names=("x",),
+    ),
+    # MiniMax-H3 deterministic rectified-flow Euler step (RFC #420 h3_ode_step).
+    # Element-wise, no reduction: Axis-A batch invariance is expected bitwise.
+    "h3_ode_step": _reference_spec(
+        "h3_ode_step",
+        "elementwise",
+        "rl_engine.reference.flow.ode_step.NativeH3OdeStepOp",
+        ("xt", "v"),
+        triton="rl_engine.backends.shared.triton.flow.ode_step.H3OdeStepTritonOp",
+    ),
 }
+
+
+class GtestVideoPatchPackUnpackOp:
+    """Adapt the two video permutation methods to the callable gtest interface."""
+
+    def __init__(self, candidate: Any = None) -> None:
+        if candidate is None:
+            from rl_engine.reference.packing.video_patch_pack_unpack import (
+                NativeVideoPatchPackUnpackOp,
+            )
+
+            candidate = NativeVideoPatchPackUnpackOp()
+        self._op = candidate
+
+    def __call__(
+        self, x: torch.Tensor, shape: tuple[int, int, int, int, int], unpack: bool
+    ) -> torch.Tensor:
+        return self._op.unpack(x, shape) if unpack else self._op.pack(x)
+
+    def forward_fp32(
+        self, x: torch.Tensor, shape: tuple[int, int, int, int, int], unpack: bool
+    ) -> torch.Tensor:
+        from rl_engine.reference.packing.video_patch_pack_unpack import (
+            pack_video_patch_reference,
+            unpack_video_patch_reference,
+        )
+
+        return (
+            unpack_video_patch_reference(x.float(), shape)
+            if unpack
+            else pack_video_patch_reference(x.float())
+        )
 
 
 class GtestPackOp:
@@ -395,11 +598,19 @@ def make_candidate(args: argparse.Namespace) -> CandidateSpec:
         candidate_op = _load_object(spec.candidate_paths[candidate_name])()
         if args.op == "logp" and candidate_name == "cuda-sm90":
             candidate_op = _LogpSM90CandidateAdapter(candidate_op)
+        elif args.op == "video_patch_pack_unpack":
+            candidate_op = GtestVideoPatchPackUnpackOp(candidate_op)
         return CandidateSpec(
             name=f"{candidate_name}-{args.op}",
             backend=candidate_name,
             arch_key=args.arch_key,
             fn=candidate_op,
+            backward_context_factory=(
+                _canonical_validation_context
+                if args.op in {"video_input_projection_fp32", "video_output_projection_fp32"}
+                and candidate_name != "pytorch"
+                else None
+            ),
         )
 
     supported = sorted([*spec.candidate_paths, "native"])
@@ -407,3 +618,14 @@ def make_candidate(args: argparse.Namespace) -> CandidateSpec:
         f"unsupported candidate {args.candidate!r} for op {args.op!r}; "
         f"supported candidates: {', '.join(supported)}"
     )
+
+
+@contextmanager
+def _canonical_validation_context():
+    """Keep the session active for forward/backward and check contributions on exit."""
+
+    from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
+
+    with canonical_backward_session() as session:
+        yield session
+        session.validate_complete()

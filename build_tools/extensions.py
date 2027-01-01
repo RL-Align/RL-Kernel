@@ -16,6 +16,19 @@ from setuptools.command.build_py import build_py as _BuildPy
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
+# MiniMax-H3 (RFC #420) kernels promise bitwise parity with diffusers' eager FP32 math:
+# relaxed math is refused below and in envs.check_h3_nvcc_env. ROCm builds have no H3 kernels;
+# KERNEL_ALIGN_WITH_H3_KERNELS gates their bindings.
+H3_BITWISE_SOURCES = (
+    "csrc/cuda/h3/timestep_sinusoid.cu",
+    "csrc/cuda/h3/det_linear.cu",
+    "csrc/cuda/h3/adaln_row_gather.cu",
+    "csrc/cuda/h3/rmsnorm_modulate.cu",
+    "csrc/cuda/h3/gate_residual.cu",
+    "csrc/cuda/h3/fp32_fused.cu",
+)
+H3_KERNELS_DEFINE = "-DKERNEL_ALIGN_WITH_H3_KERNELS"
+
 
 def _resolve_package_data_source(
     filename: str | os.PathLike[str],
@@ -111,6 +124,7 @@ def _native_extension_required() -> bool:
     """Whether the caller explicitly requested a native extension build."""
     return (
         envs.env_flag(envs.RL_KERNEL_REQUIRE_EXT)
+        or envs.env_flag(envs.RL_KERNEL_H3_STRICT)
         or bool(os.environ.get("PYTORCH_ROCM_ARCH", "").strip())
         or bool(os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip())
         or envs.env_flag("FORCE_CUDA")
@@ -170,6 +184,7 @@ def _cxx_std(torch) -> str:
 
 
 def get_extensions():
+    h3_flags = envs.h3_strict_cuda_flags()
     torch, _, GpuExtension = _load_torch_extension_tools()
     if torch is None:
         message = (
@@ -193,6 +208,9 @@ def get_extensions():
     if os.environ.get("KERNEL_ALIGN_DEV_RPATH") == "1":
         torch_rpath.append(f"-Wl,-rpath,{torch_lib_dir}")
     is_rocm = getattr(torch.version, "hip", None) is not None
+
+    if h3_flags and (is_rocm or _musa_build_available(torch)):
+        raise RuntimeError("RL_KERNEL_H3_STRICT currently qualifies NVIDIA CUDA only")
 
     if _musa_build_available(torch):
         extensions.append(
@@ -250,6 +268,9 @@ def get_extensions():
             # CUDA IPC and the fixed-tree collective implementation are not
             # part of the ROCm extension.
             cuda_sources.append("csrc/cuda/collectives/deterministic_collective.cu")
+            cuda_sources.append("csrc/cuda/packing/packed_index_copy.cu")
+            envs.check_h3_nvcc_env()
+            cuda_sources.extend(H3_BITWISE_SOURCES)
             # This source contains NVIDIA PTX (cp.async, ldmatrix, and mma.sync).
             # The ROCm dispatcher falls back to PyTorch SDPA for this operator.
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
@@ -283,6 +304,7 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
             cuda_sources.append("csrc/cuda/moe/mxfp8_act_quant.cu")
+            cuda_sources.append("csrc/cuda/conditioning/conditioning_noise_mix.cu")
 
         nvcc_flags = ["-O3", "-Xfatbin", "-compress-all"]
         # Rejected on ROCm too: hipcc defines __FAST_MATH__, not nvcc's
@@ -386,6 +408,8 @@ def get_extensions():
             extra_link_args.append("-lcuda")
 
         if not is_rocm:
+            cxx_flags.append(H3_KERNELS_DEFINE)
+            nvcc_flags.append(H3_KERNELS_DEFINE)
             sm90_srcs = [
                 "csrc/cuda/logprob/fused_logp_sm90.cu",
                 "csrc/cuda/logprob/fused_linear_logp_sm90.cu",  # TMA + WGMMA fused linear log-prob
@@ -452,6 +476,28 @@ def get_extensions():
                 extra_link_args=extra_link_args,
             )
         )
+
+        if h3_flags:
+            # Separate DSO: strict arithmetic never changes other operators.
+            extensions.append(
+                GpuExtension(
+                    name="rl_engine._H3_C",
+                    sources=[
+                        "csrc/bindings/h3_ops.cpp",
+                        "csrc/cuda/attention/deterministic_attention.cu",
+                    ],
+                    extra_compile_args={
+                        "cxx": ["-O3"],
+                        "nvcc": [
+                            "-O3",
+                            *h3_flags,
+                            "--expt-relaxed-constexpr",
+                            "--expt-extended-lambda",
+                        ],
+                    },
+                    extra_link_args=torch_rpath,
+                )
+            )
 
     extensions.extend(_ascend_extensions())
 

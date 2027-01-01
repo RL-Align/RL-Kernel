@@ -81,6 +81,13 @@ the legacy SM90 LogP backend when `RL_KERNEL_ENABLE_EXPERIMENTAL_SM90_LOGP=1` is
 set. The fused linear logp SM90 backend is gated separately and remains the
 default linear logp backend when the extension is built on Hopper.
 
+## H3 Sigma Schedule
+
+`sigma_schedule_h3` has one implementation, the PyTorch reference, on every
+platform, CUDA included: CPU construction plus transfer is faster than building
+the grid on the device at typical H3 sizes. See
+[H3 Sigma Schedule](../operators/h3-sigma-schedule.md).
+
 ## Relevant Files
 
 - `rl_engine/runtime/registry.py`
