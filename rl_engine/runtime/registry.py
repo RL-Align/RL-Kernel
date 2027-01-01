@@ -1395,10 +1395,10 @@ class KernelRegistry:
             if torch.device(device).type not in ("cpu", "cuda"):
                 raise RuntimeError(f"{op_type} is unsupported on {device}; no implicit fallback")
         platform = self._platform_for_device(device)
+        platform_ops = self._priority_map.get(platform, {})
         if op_type == "mlp_up_gemm_gelu":
             pin = self._mlp_up_gemm_gelu_pin()
             if pin is not None:
-                platform_ops = self._priority_map.get(platform, {})
                 baseline = platform_ops.get("mlp_up_gemm_gelu", [])
                 candidates = [
                     backend
@@ -1453,7 +1453,6 @@ class KernelRegistry:
             "cuda",
         ):
             raise RuntimeError(f"{op_type} is unsupported on {platform}; no implicit fallback")
-        platform_ops = self._priority_map.get(platform, {})
         cpu_reference = _CUDA_OP_CPU_REFERENCES.get(op_type)
         if cpu_reference is not None:
             requested = torch.device(device).type if device is not None else platform

@@ -391,11 +391,14 @@ def _fake_backend_loader(registry, monkeypatch, *, failing=()):
     return loaded
 
 
-def test_mlp_up_gemm_gelu_auto_keeps_the_static_order(monkeypatch):
+def test_mlp_up_gemm_gelu_pin_follows_the_live_env(monkeypatch):
+    """The priority rows stay static and the selector is read live at dispatch."""
+
+    if torch.version.hip is not None:
+        pytest.skip("the row's selector is CUDA-only")
+
     monkeypatch.delenv(_MLP_UP_GEMM_GELU_ENV, raising=False)
-
     registry = KernelRegistry()
-
     assert registry._priority_map["cuda"]["mlp_up_gemm_gelu"] == [
         OpBackend.TRITON_MLP_UP_GEMM_GELU,
         OpBackend.CUDA_MLP_UP_GEMM_GELU,
@@ -403,16 +406,6 @@ def test_mlp_up_gemm_gelu_auto_keeps_the_static_order(monkeypatch):
     assert registry._priority_map["rocm"]["mlp_up_gemm_gelu"] == [OpBackend.TRITON_MLP_UP_GEMM_GELU]
     assert registry._priority_map["musa"]["mlp_up_gemm_gelu"] == [OpBackend.TRITON_MLP_UP_GEMM_GELU]
     assert registry._priority_map["cpu"]["mlp_up_gemm_gelu"] == [OpBackend.PYTORCH_MLP_UP_GEMM_GELU]
-
-
-def test_mlp_up_gemm_gelu_pin_follows_the_live_env(monkeypatch):
-    """The registry must not freeze a construction-time snapshot of the selector."""
-
-    if torch.version.hip is not None:
-        pytest.skip("the row's selector is CUDA-only")
-
-    monkeypatch.delenv(_MLP_UP_GEMM_GELU_ENV, raising=False)
-    registry = KernelRegistry()
     loaded = _fake_backend_loader(registry, monkeypatch)
 
     # Pinned after construction: dispatch honors it and never selects the mma path.

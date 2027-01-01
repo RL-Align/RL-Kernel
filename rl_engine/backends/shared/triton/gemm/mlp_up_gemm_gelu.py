@@ -488,10 +488,8 @@ def _launch_forward(
     if rows == 0 or n_dim == 0:
         # A zero grid dimension is not a portable launch; the result is empty.
         return out, pre
-    if emit_pre:
-        pre_arg, stride_pm, stride_pn = pre, pre.stride(0), pre.stride(1)
-    else:
-        pre_arg, stride_pm, stride_pn = x2d, x2d.stride(0), x2d.stride(1)
+    pre_arg = pre if emit_pre else x2d
+    stride_pm, stride_pn = pre_arg.stride(0), pre_arg.stride(1)
     grid = (triton.cdiv(rows, tile.block_m), triton.cdiv(n_dim, tile.block_n))
     # The kernel indexes the bias at unit stride, so a view has to be made
     # contiguous here -- exactly as the CUDA backend's ``bias->to(kFloat)`` does.
@@ -716,22 +714,12 @@ class _TritonMlpUpGemmGeluFunction(torch.autograd.Function):
         return grad_x, grad_w, grad_b, None
 
 
-def _requested_backend() -> str:
-    raw = os.environ.get(_BACKEND_ENV, "auto").strip().lower()
-    if raw not in ("auto", "hopper", "general"):
-        logger.warning("Unknown %s=%r; using 'auto'.", _BACKEND_ENV, raw)
-        return "auto"
-    return raw
-
-
 def _report_route_once() -> None:
     """Emit the row's route line for the default Triton path, once per process.
 
-    ``auto`` dispatches here first on CUDA, and this backend serves
-    ``mlp-up-gemm-gelu-mma`` on every CUDA arch. Under ``general`` the registry
-    narrows dispatch to the CUDA tree backend; if the Triton op is constructed
-    directly anyway it still runs the mma order, so the line marks the unserved
-    selector and warns instead of claiming the pinned tree contract.
+    ``auto`` dispatches here first on CUDA, and this backend serves the mma
+    contract on every CUDA arch. A directly constructed op under ``general``
+    still runs mma, so the line marks the selector as unserved and warns.
     """
 
     global _ROUTE_REPORTED
@@ -741,7 +729,10 @@ def _report_route_once() -> None:
         if _ROUTE_REPORTED:
             return
         _ROUTE_REPORTED = True
-    requested = _requested_backend()
+    requested = os.environ.get(_BACKEND_ENV, "auto").strip().lower()
+    if requested not in ("auto", "hopper", "general"):
+        logger.warning("Unknown %s=%r; using 'auto'.", _BACKEND_ENV, requested)
+        requested = "auto"
     fell_back = requested == "general"
     if fell_back:
         logger.warning(

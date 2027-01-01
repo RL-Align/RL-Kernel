@@ -175,14 +175,9 @@ def _report_route_once(x: torch.Tensor, weight: torch.Tensor) -> None:
 def mlp_up_gemm_gelu_cuda_backend_used(x: torch.Tensor, weight: torch.Tensor) -> str:
     """Which *CUDA backend* path these operands take: ``"hopper"`` or ``"general"``.
 
-    This helper covers this CUDA backend only: the row's default registry
-    dispatch may select the Triton backend, which always serves
-    ``mlp-up-gemm-gelu-mma`` even when this CUDA backend would take the portable
-    tree. Together with :func:`mlp_up_gemm_gelu_backend` (what was requested)
-    this reports the requested/actual backend and fallback state;
-    :func:`mlp_up_gemm_gelu_cuda_contract_used` names the arithmetic the CUDA
-    path implements. Under a pin this helper classifies without raising, so a
-    monitor can still report the route.
+    Covers the CUDA backend only: the row's default dispatch may select Triton,
+    which always serves the mma contract. Under a pin this classifies without
+    raising, so a monitor can still report the route.
     """
 
     return "hopper" if _sm90_usable(x, weight, strict=False) else "general"
@@ -191,14 +186,12 @@ def mlp_up_gemm_gelu_cuda_backend_used(x: torch.Tensor, weight: torch.Tensor) ->
 def mlp_up_gemm_gelu_cuda_contract_used(x: torch.Tensor, weight: torch.Tensor) -> str:
     """Which arithmetic contract a *CUDA backend* call with these operands takes.
 
-    Covers this CUDA backend only (the row's default dispatch may run Triton's
-    ``mlp-up-gemm-gelu-mma`` instead). ``mlp-up-gemm-gelu-mma`` when the Hopper
-    TMA + wgmma kernel serves the contraction (byte-identical to the Triton
-    backend, within the declared tolerance of the fp32 CPU reference),
+    Covers the CUDA backend only. Returns ``mlp-up-gemm-gelu-mma`` when the
+    Hopper TMA + wgmma kernel serves the contraction and
     ``mlp-up-gemm-gelu-tree`` when the portable fp32 tree kernel does (its
-    pre-activation is byte-equal to that reference by construction). The two are
-    different association orders of the same sum, so a consumer that needs a
-    stable contract should pin ``RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=hopper``.
+    pre-activation is byte-equal to the fp32 CPU reference by construction).
+    The two are different association orders of the same sum, so pin
+    ``RL_KERNEL_MLP_UP_GEMM_GELU_BACKEND=hopper`` for a stable contract.
     """
 
     return MMA_CONTRACT if _sm90_usable(x, weight, strict=False) else TREE_CONTRACT
@@ -330,22 +323,19 @@ class _MlpUpGemmGeluFunction(torch.autograd.Function):
         grad_b: Optional[torch.Tensor] = None
         needs_x, needs_w, needs_b = ctx.needs_input_grad[:3]
         if needs_x or needs_w or (bias is not None and needs_b):
-            # The gate -- the activation's gradient at the gradient dtype
-            # boundary -- is shared by both CUDA paths and therefore by dx, dW
-            # and db.
+            # The gate is shared by both CUDA paths and therefore by dx/dW/db.
             gate = _C.mlp_up_gemm_gelu_cuda_gate(g, pre)
+            dx_fn = (
+                _C.mlp_up_gemm_gelu_cuda_dx_sm90 if ctx.use_sm90 else _C.mlp_up_gemm_gelu_cuda_dx
+            )
+            dw_fn = (
+                _C.mlp_up_gemm_gelu_cuda_dw_sm90 if ctx.use_sm90 else _C.mlp_up_gemm_gelu_cuda_dw
+            )
             if needs_x:
-                if ctx.use_sm90:
-                    grad_x = _C.mlp_up_gemm_gelu_cuda_dx_sm90(gate, weight)
-                else:
-                    grad_x = _C.mlp_up_gemm_gelu_cuda_dx(gate, weight)
+                grad_x = dx_fn(gate, weight)
             if needs_w:
-                if ctx.use_sm90:
-                    grad_w = _C.mlp_up_gemm_gelu_cuda_dw_sm90(gate, x2d)
-                else:
-                    grad_w = _C.mlp_up_gemm_gelu_cuda_dw(gate, x2d)
+                grad_w = dw_fn(gate, x2d)
             if bias is not None and needs_b:
-                # Ascending-row fp32 fold of the gate, shared by both CUDA paths.
                 grad_b = _C.mlp_up_gemm_gelu_cuda_db(gate).to(bias.dtype)
         record_backward(
             "mlp_up_gemm_gelu",
