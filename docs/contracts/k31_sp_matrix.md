@@ -85,7 +85,7 @@ for CP 2/4/8 x SP 2/4/8. Qualifying SP x CP needs the CP chain.
 | `nc_rank_lse` | per-rank LSE merge in the logp | caught at `selected_logp` |
 | `nc_fault_rs_row` | one bit of one reduce-scatter row on the last rank | localized to layer 1 `kda.o_proj_reduced`, that row, that SP rank |
 | `pa_nccl_rs` | `torch.distributed.reduce_scatter_tensor` (the call Megatron-Core SP uses) | measured |
-| `pa_975_fp32_tree` | #975 `k31_det_fixed_order_reduce` FIXED_TREE (FP32 tree, one rounding) | measured |
+| `pa_975_fp32_tree` | #975 fixed tree: one FP32 tree, one rounding (measured with #975's kernel; `fp32_tree` gives the same bits) | measured |
 
 ## Hardware
 

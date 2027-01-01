@@ -39,10 +39,10 @@ bounds checks while keeping the same 64 × 128 × 64 reduction tiles.
 
 ## Performance
 
-The [benchmark summary](perf.json) lists CUDA-event and wall-clock
+The [data table](perf-table.md) lists CUDA-event and wall-clock
 medians and incremental memory peaks for all 30 forward cases and the
-gather backward comparison. Forward arrays follow `tokens` order (1, 8,
-64, 512, 2,048 and 4,096). Each case used five warmups and 20 synchronized
+gather backward comparison, at 1, 8, 64, 512, 2,048 and 4,096 tokens.
+Each case used five warmups and 20 synchronized
 samples. The table shows CUDA-event times at 4,096 tokens and peak
 PyTorch allocations above resident inputs.
 

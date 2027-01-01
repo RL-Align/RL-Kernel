@@ -261,8 +261,6 @@ forward 4 / 4, forward + dx 11 / 8):
 | kv_a 512 | 23 % / 34 % / 82 % | 12 % / 34 % / 91 % |
 | routed 3584 | 11 % / 76 % / 98 % | 7 % / 68 % / 80 % |
 
-![roofline](../assets/validation/kimi-k31-embedding-norm/embedding-norm-roofline.png)
-
 - `k31-rmsnorm-v1` is at 82-99 % of the copy roof at 16K tokens and 1.2-2.4x faster than the
   row-tree kernel there; forward + dx is 1.1-2.6x faster than row-tree and 4.6-12x faster than the
   native trainer formula. `round_then_weight` now costs the same as `fp32_epilogue`.

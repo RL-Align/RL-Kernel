@@ -1,6 +1,6 @@
 # ablation.json
 
-Data table for the charts `attnres-accuracy.png`, `attnres-consistency.png`, `attnres-perf.png`, `attnres-roofline-fwdbwd.png`, `attnres-roofline.png`. Generated mechanically from the measurement json; the raw file is not committed.
+Data table for the charts `attnres-accuracy.png`, `attnres-consistency.png`, `attnres-perf.png`. Generated mechanically from the measurement json; the raw file is not committed.
 
 ## Values
 
