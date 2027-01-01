@@ -8,6 +8,7 @@ import sys
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 import setuptools
 import torch
 from torch.utils import cpp_extension
@@ -95,3 +96,21 @@ def test_package_data_real_json_is_not_reinterpreted(tmp_path) -> None:
 
     assert _resolve_package_data_source(source, project_root=tmp_path) == source
     assert "build_py" in get_cmdclass()
+
+
+@pytest.mark.parametrize(
+    ("version", "standard"),
+    [
+        ("2.13.0+cu130", "-std=c++17"),
+        ("2.14.0.dev20260101+cu130", "-std=c++20"),
+        ("2.14.0a0+git1234567", "-std=c++20"),
+        ("2.14.0rc1", "-std=c++20"),
+        ("2.14.1+cu130", "-std=c++20"),
+    ],
+)
+def test_cuda_host_cxx_standard_follows_torch(monkeypatch, version, standard) -> None:
+    monkeypatch.setattr(torch, "__version__", version)
+    extension = _load_extension_config(monkeypatch, hip=None)
+    cxx = extension["extra_compile_args"]["cxx"]
+    assert [flag for flag in cxx if flag.startswith("-std=")] == [standard]
+    assert not any(flag.startswith("-std=") for flag in extension["extra_compile_args"]["nvcc"])
