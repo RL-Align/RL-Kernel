@@ -300,11 +300,18 @@ __device__ __forceinline__ void mma_m16n8k16(const uint32_t A[4], const uint32_t
                  "f"(D[0]), "f"(D[1]), "f"(D[2]), "f"(D[3]));
 }
 
+// TMA + mma.sync are SM90+ only. The device body is compiled only for
+// sm_90/sm_120, so a multi-arch build (e.g. TORCH_CUDA_ARCH_LIST="8.6;9.0" with
+// KERNEL_ALIGN_DET_GEMM_SM90=1, which also emits a plain sm_86 image via
+// also_plain) still compiles: the pre-Hopper pass carries the other plain
+// sources while this kernel degrades to an empty body there. The runtime
+// sm_major() >= 9 gate keeps it from ever being launched pre-Hopper.
 template <typename output_t, bool TRANSPOSE_OUTPUT>
 __global__ void det_gemm_sm90_kernel(const __grid_constant__ CUtensorMap a_tmap,
                                      const __grid_constant__ CUtensorMap bt_tmap,
                                      output_t* __restrict__ C,
                                      int M, int N, int K) {
+#if __CUDA_ARCH__ >= 900
   const int tid = threadIdx.x;
   const int warp = tid / 32;
   const int lane = tid % 32;
@@ -453,6 +460,7 @@ __global__ void det_gemm_sm90_kernel(const __grid_constant__ CUtensorMap a_tmap,
       }
     }
   }
+#endif  // __CUDA_ARCH__ >= 900
 }
 
 template <typename output_t, bool TRANSPOSE_OUTPUT>

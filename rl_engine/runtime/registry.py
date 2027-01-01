@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import math
 import os
@@ -217,6 +218,17 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_NATIVE_EMBEDDING = "rl_engine.kernels.ops.pytorch.linear.embedding.NativeEmbeddingOp"
     CUDA_SM90_LM_HEAD = "rl_engine.kernels.ops.cuda.linear.lm_head.SM90LMHeadOp"
     CUDA_SM90_EMBEDDING = "rl_engine.kernels.ops.cuda.linear.embedding.SM90EmbeddingOp"
+
+
+# Backends whose compiled kernel exists only for specific CUDA architecture
+# majors. ``get_op`` resolves the *requested* device's capability (not the
+# process's current device) for these, so a mixed SM120+SM86 process never hands
+# an SM86 tensor to an SM120-only kernel (which would raise in the op's forward
+# instead of falling through to the native backend).
+_ARCH_GATED_CUDA_BACKENDS: dict[OpBackend, frozenset[int]] = {
+    OpBackend.CUDA_SM90_EMBEDDING: frozenset({9, 12}),
+    OpBackend.CUDA_SM90_LM_HEAD: frozenset({9, 12}),
+}
 
 
 # The topology of the batch-invariant linear and the mHC descriptors: they are tested
@@ -779,8 +791,12 @@ class KernelRegistry:
     """
 
     def __init__(self):
-        self._instance_cache: Dict[str, Any] = {}
-        self._failed_backends: Set[str] = set()
+        # Keyed by (backend name, CUDA device index): an arch-gated backend that
+        # fails to instantiate on one device must not disable it on another in a
+        # mixed SM120/SM86 process. Non-CUDA / default dispatch uses key index
+        # None (resolved to the current CUDA index when CUDA is available).
+        self._instance_cache: Dict[tuple[str, Optional[int]], Any] = {}
+        self._failed_backends: Set[tuple[str, Optional[int]]] = set()
         self.semantic = SemanticOperatorCatalog(_default_semantic_descriptors())
 
         common_roles = frozenset({AttentionRole.TRAIN, AttentionRole.INFER})
@@ -1397,13 +1413,19 @@ class KernelRegistry:
                     "using generic linear-logp backend."
                 )
             sm90_embedding_compiled = _EXT_AVAILABLE and hasattr(_C, "embedding_sm90_forward")
-            if sm90_embedding_compiled and cc_major == 9:
+            if (
+                sm90_embedding_compiled
+                and cc_major in _ARCH_GATED_CUDA_BACKENDS[OpBackend.CUDA_SM90_EMBEDDING]
+            ):
                 embedding_list = self._priority_map["cuda"]["embedding"]
                 if OpBackend.CUDA_SM90_EMBEDDING not in embedding_list:
                     embedding_list.insert(0, OpBackend.CUDA_SM90_EMBEDDING)
 
             sm90_lm_head_compiled = _EXT_AVAILABLE and hasattr(_C, "lm_head_sm90_forward")
-            if sm90_lm_head_compiled and cc_major == 9:
+            if (
+                sm90_lm_head_compiled
+                and cc_major in _ARCH_GATED_CUDA_BACKENDS[OpBackend.CUDA_SM90_LM_HEAD]
+            ):
                 lm_head_list = self._priority_map["cuda"]["lm_head"]
                 if OpBackend.CUDA_SM90_LM_HEAD not in lm_head_list:
                     lm_head_list.insert(0, OpBackend.CUDA_SM90_LM_HEAD)
@@ -1428,11 +1450,89 @@ class KernelRegistry:
         candidates = self._priority_map.get(platform, {}).get(op_type, [OpBackend.PYTORCH_NATIVE])
 
         for backend in candidates:
-            op_instance = self._get_or_create_backend(backend)
+            if not self._backend_runs_on_device(backend, device):
+                continue
+            op_instance = self._get_or_create_backend(backend, device)
             if op_instance is not None:
                 return op_instance
 
         raise RuntimeError(f"No functional backend found for {op_type} on {platform}")
+
+    @staticmethod
+    def _op_construction_context(device: torch.device | str | None):
+        """CUDA device context for ``device``, else a no-op context.
+
+        Lets a backend constructor's launch probe run on the device the op is
+        being created for rather than the current device.
+        """
+        if device is None or not torch.cuda.is_available():
+            return contextlib.nullcontext()
+        try:
+            resolved = torch.device(device)
+        except (TypeError, RuntimeError):
+            return contextlib.nullcontext()
+        if resolved.type != "cuda":
+            return contextlib.nullcontext()
+        return torch.cuda.device(resolved)
+
+    @staticmethod
+    def _device_cache_key(device: torch.device | str | None) -> Optional[int]:
+        """Device dimension of the backend instance/failure cache key.
+
+        Returns the CUDA device index for a CUDA ``device`` (resolving
+        ``device=None`` to the current device), else ``None`` for non-CUDA.
+        """
+        if not torch.cuda.is_available():
+            return None
+        if device is None:
+            try:
+                return torch.cuda.current_device()
+            except Exception:
+                return None
+        try:
+            resolved = torch.device(device)
+        except (TypeError, RuntimeError):
+            return None
+        if resolved.type != "cuda":
+            return None
+        if resolved.index is not None:
+            return resolved.index
+        try:
+            return torch.cuda.current_device()
+        except Exception:
+            return None
+
+    @staticmethod
+    def _backend_runs_on_device(backend: OpBackend, device: torch.device | str | None) -> bool:
+        """Whether an arch-gated backend can run on ``device``'s capability.
+
+        Only the CUDA SM90/SM120 embedding/lm-head backends are gated; every
+        other backend (and any non-CUDA / undeterminable device) is eligible, so
+        this never changes existing dispatch.
+        """
+        required_majors = _ARCH_GATED_CUDA_BACKENDS.get(backend)
+        if required_majors is None:
+            return True
+        if device is None:
+            # Default dispatch uses the current platform/device; resolve its
+            # capability so an arch-gated kernel is never handed to an
+            # incompatible current device in a mixed-capability process.
+            if not torch.cuda.is_available():
+                return True
+            device = torch.device("cuda", torch.cuda.current_device())
+        try:
+            resolved = torch.device(device)
+        except (TypeError, RuntimeError):
+            return True
+        if resolved.type != "cuda":
+            return True
+        try:
+            major = torch.cuda.get_device_capability(resolved)[0]
+        except Exception:
+            # Treat an undeterminable capability as ineligible so the caller
+            # falls back to a safe backend rather than a kernel that may not run.
+            return False
+        return major in required_majors
 
     def _platform_for_device(self, device: torch.device | str | None) -> str:
         if device is None:
@@ -1711,23 +1811,30 @@ class KernelRegistry:
             return "musa"
         return "cpu"
 
-    def _get_or_create_backend(self, backend: OpBackend) -> Optional[Any]:
-        if backend.name in self._instance_cache:
-            return self._instance_cache[backend.name]
-        if backend.name in self._failed_backends:
+    def _get_or_create_backend(
+        self, backend: OpBackend, device: torch.device | str | None = None
+    ) -> Optional[Any]:
+        key = (backend.name, self._device_cache_key(device))
+        if key in self._instance_cache:
+            return self._instance_cache[key]
+        if key in self._failed_backends:
             return None
 
         op_class = self._load_backend(backend)
         if op_class is None:
-            self._failed_backends.add(backend.name)
+            self._failed_backends.add(key)
             return None
         try:
-            op = op_class()
+            # Construct on the target device so a constructor launch probe (e.g.
+            # the SM90/SM120 embedding/lm-head ops) probes the device the op will
+            # run on, not the process current device.
+            with self._op_construction_context(device):
+                op = op_class()
         except Exception as exc:
             logger.error(f"Failed to instantiate {backend.name}: {exc}")
-            self._failed_backends.add(backend.name)
+            self._failed_backends.add(key)
             return None
-        self._instance_cache[backend.name] = op
+        self._instance_cache[key] = op
         return op
 
     def _load_backend(self, backend: OpBackend) -> Optional[Type]:

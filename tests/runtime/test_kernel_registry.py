@@ -132,6 +132,148 @@ def test_sm90_linear_ops_do_not_prioritize_cuda_on_non_hopper(monkeypatch):
     assert OpBackend.CUDA_SM90_LM_HEAD not in registry._priority_map["cuda"]["lm_head"]
 
 
+def test_sm90_linear_ops_prioritized_on_sm120(monkeypatch):
+    # Counterpart to the non-Hopper case: on an SM120 device with the extension
+    # symbols present, the SM90/SM120 embedding/lm-head backends must be
+    # registered/prioritized (exercises the registration path, not just get_op).
+    from rl_engine.backends import extension as base_module
+
+    class FakeExtension:
+        embedding_sm90_forward = object()
+        lm_head_sm90_forward = object()
+
+    monkeypatch.setattr(registry_module.device_ctx, "device_type", "cuda")
+    monkeypatch.setattr(registry_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", lambda: (12, 0))
+    monkeypatch.setattr(base_module, "_EXT_AVAILABLE", True)
+    monkeypatch.setattr(base_module, "_C", FakeExtension())
+
+    registry = KernelRegistry()
+
+    assert registry._priority_map["cuda"]["embedding"][0] is OpBackend.CUDA_SM90_EMBEDDING
+    assert registry._priority_map["cuda"]["lm_head"][0] is OpBackend.CUDA_SM90_LM_HEAD
+
+
+def test_arch_gated_backend_respects_requested_device(monkeypatch):
+    # Mixed SM120 + SM86 process: the arch-gated embedding/lm-head kernels must
+    # only be eligible on the requested device's capability, never on a global
+    # (current-device) basis.
+    caps = {0: (12, 0), 1: (8, 6)}
+
+    def fake_cap(device=None):
+        idx = getattr(device, "index", None)
+        return caps[idx if idx is not None else 0]
+
+    monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", fake_cap)
+    registry = KernelRegistry()
+    dev = registry_module.torch.device
+
+    assert registry._backend_runs_on_device(OpBackend.CUDA_SM90_EMBEDDING, dev("cuda", 0))
+    assert not registry._backend_runs_on_device(OpBackend.CUDA_SM90_EMBEDDING, dev("cuda", 1))
+    assert registry._backend_runs_on_device(OpBackend.CUDA_SM90_LM_HEAD, dev("cuda", 0))
+    assert not registry._backend_runs_on_device(OpBackend.CUDA_SM90_LM_HEAD, dev("cuda", 1))
+    # Non-arch-gated backends and unknown devices stay eligible.
+    assert registry._backend_runs_on_device(OpBackend.PYTORCH_NATIVE_EMBEDDING, dev("cuda", 1))
+    assert registry._backend_runs_on_device(OpBackend.CUDA_SM90_EMBEDDING, None)
+
+
+def test_get_op_constructs_backend_on_requested_device(monkeypatch):
+    # In a mixed SM120 + SM86 process the SM90/SM120 backends run a launch probe
+    # in __init__. That probe must run on the *requested* device, not the current
+    # device, or a lower-capability current device poisons the process-wide
+    # failure cache and silently disables a usable SM120 device (regression for
+    # the #1084 review finding; full per-device caching tracked in #1715).
+    dev = registry_module.torch.device
+    caps = {0: (8, 6), 1: (12, 0)}  # request cuda:1 (SM120) while current is SM86
+
+    def fake_cap(device=None):
+        idx = getattr(device, "index", None)
+        return caps[idx if idx is not None else 0]
+
+    entered = []
+
+    class _RecCtx:
+        def __init__(self, d):
+            self.d = d
+
+        def __enter__(self):
+            entered.append(self.d)
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", fake_cap)
+    monkeypatch.setattr(registry_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(registry_module.torch.cuda, "device", lambda d: _RecCtx(d))
+
+    registry = KernelRegistry()
+    registry._priority_map["cuda"]["embedding"] = [
+        OpBackend.CUDA_SM90_EMBEDDING,
+        OpBackend.PYTORCH_NATIVE_EMBEDDING,
+    ]
+
+    class _FakeOp:
+        pass
+
+    monkeypatch.setattr(registry, "_load_backend", lambda backend: _FakeOp)
+
+    got = registry.get_op("embedding", dev("cuda", 1))
+    assert isinstance(got, _FakeOp)
+    # Construction (and therefore the constructor probe) ran on cuda:1, the
+    # requested SM120 device, not on the SM86 current device.
+    assert entered and dev("cuda", 1) == dev("cuda", int(entered[0].index))
+    assert (OpBackend.CUDA_SM90_EMBEDDING.name, 1) not in registry._failed_backends
+
+
+def test_backend_instance_and_failure_cache_are_per_device(monkeypatch):
+    # #1715 problem 1: the backend instance/failure cache must be keyed per
+    # device so a backend that fails to construct on one device (e.g. an
+    # incompatible cubin) does not disable it on another in a mixed process.
+    dev = registry_module.torch.device
+    state = {"cur": 0}
+
+    class _Ctx:
+        def __init__(self, d):
+            self.d = d
+
+        def __enter__(self):
+            self.prev = state["cur"]
+            idx = getattr(self.d, "index", None)
+            if idx is not None:
+                state["cur"] = idx
+            return self
+
+        def __exit__(self, *exc):
+            state["cur"] = self.prev
+            return False
+
+    monkeypatch.setattr(registry_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(registry_module.torch.cuda, "device", lambda d: _Ctx(d))
+    monkeypatch.setattr(registry_module.torch.cuda, "current_device", lambda: state["cur"])
+    monkeypatch.setattr(registry_module.torch.cuda, "get_device_capability", lambda *a: (12, 0))
+
+    registry = KernelRegistry()
+
+    class _Op:
+        def __init__(self):
+            if registry_module.torch.cuda.current_device() == 0:
+                raise RuntimeError("no kernel image available for this device")
+
+    monkeypatch.setattr(registry, "_load_backend", lambda backend: _Op)
+
+    # Device 0 fails to construct -> failure recorded only for key (name, 0).
+    assert registry._get_or_create_backend(OpBackend.CUDA_SM90_EMBEDDING, dev("cuda", 0)) is None
+    assert (OpBackend.CUDA_SM90_EMBEDDING.name, 0) in registry._failed_backends
+
+    # Device 1 constructs fine -> independent cache entry, not poisoned by device 0.
+    op1 = registry._get_or_create_backend(OpBackend.CUDA_SM90_EMBEDDING, dev("cuda", 1))
+    assert op1 is not None
+    assert (OpBackend.CUDA_SM90_EMBEDDING.name, 1) not in registry._failed_backends
+    assert registry._instance_cache[(OpBackend.CUDA_SM90_EMBEDDING.name, 1)] is op1
+    assert registry._get_or_create_backend(OpBackend.CUDA_SM90_EMBEDDING, dev("cuda", 1)) is op1
+
+
 class _FakeRMSNormExtension:
     rmsnorm_forward = object()
     rmsnorm_backward_dx = object()

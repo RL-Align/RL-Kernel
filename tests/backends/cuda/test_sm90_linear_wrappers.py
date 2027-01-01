@@ -15,7 +15,7 @@ def _sm90_linear_available() -> bool:
             _EXT_AVAILABLE
             and hasattr(_C, "embedding_sm90_forward")
             and hasattr(_C, "lm_head_sm90_forward")
-            and torch.cuda.get_device_capability()[0] == 9
+            and torch.cuda.get_device_capability()[0] in (9, 12)
         )
     except Exception:
         return False
@@ -23,10 +23,7 @@ def _sm90_linear_available() -> bool:
 
 requires_sm90_linear = pytest.mark.skipif(
     not _sm90_linear_available(),
-    reason=(
-        "SM90 embedding/lm_head kernels require an H200/Hopper-class GPU and "
-        "KERNEL_ALIGN_FORCE_SM90=1."
-    ),
+    reason=("SM90/SM120 embedding/lm_head kernels require a Hopper/Blackwell-class GPU."),
 )
 
 
@@ -40,6 +37,8 @@ def test_sm90_embedding_rejects_non_hopper_fallback(monkeypatch):
 
     monkeypatch.setattr(embedding_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(embedding_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(embedding_module, "_probe_embedding_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         embedding_module.SM90EmbeddingOp,
         "_can_use_sm90",
@@ -68,6 +67,8 @@ def test_sm90_embedding_wrapper_calls_extension_symbol(monkeypatch):
 
     monkeypatch.setattr(embedding_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(embedding_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(embedding_module, "_probe_embedding_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         embedding_module.SM90EmbeddingOp,
         "_can_use_sm90",
@@ -97,6 +98,8 @@ def test_sm90_embedding_backward_accumulates_duplicate_ids_deterministically(mon
 
     monkeypatch.setattr(embedding_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(embedding_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(embedding_module, "_probe_embedding_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         embedding_module.SM90EmbeddingOp,
         "_can_use_sm90",
@@ -148,6 +151,8 @@ def test_sm90_lm_head_wrapper_calls_extension_symbol(monkeypatch):
 
     monkeypatch.setattr(lm_head_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(lm_head_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(lm_head_module, "_probe_lm_head_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         lm_head_module.SM90LMHeadOp,
         "_can_use_sm90",
@@ -188,6 +193,8 @@ def test_sm90_lm_head_bf16_backward_uses_fp32_reference_vjp(monkeypatch):
 
     monkeypatch.setattr(lm_head_module, "_EXT_AVAILABLE", True)
     monkeypatch.setattr(lm_head_module, "_C", FakeExtension)
+    # construction probe would add a fake-extension call; stub it in this dispatch-only test
+    monkeypatch.setattr(lm_head_module, "_probe_lm_head_kernel_runnable", lambda: None)
     monkeypatch.setattr(
         lm_head_module.SM90LMHeadOp,
         "_can_use_sm90",
@@ -246,3 +253,33 @@ def test_sm90_lm_head_forward_is_slice_batch_invariant_on_h200_hopper():
 
     assert torch.equal(op.forward(hidden[2:3], weight, bias=bias), full[2:3])
     assert torch.equal(op.forward_fp32(hidden[2:3], weight, bias=bias), full_fp32[2:3])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_sm90_lm_head_blackwell_mixed_dtype_matches_native():
+    # BF16 hidden + FP32 weight must delegate to native on Blackwell (SM120).
+    # The deterministic CUDA backward is BF16-only, so taking the CUDA path here
+    # would round the FP32 weight to BF16 and silently drift dHidden (issue
+    # #1084: native 2**-8 vs CUDA 0.0). Reproduces that repro.
+    from rl_engine.backends.cuda.embedding.lm_head import SM90LMHeadOp
+    from rl_engine.reference.embedding.lm_head import NativeLMHeadOp
+
+    device = torch.device("cuda")
+    if torch.cuda.get_device_capability(device)[0] != 12:
+        pytest.skip("mixed-precision delegation is the Blackwell (SM120) behaviour")
+
+    def _run(op):
+        hidden = torch.tensor([[1.0]], dtype=torch.bfloat16, device=device, requires_grad=True)
+        weight = torch.tensor(
+            [[1.0 + 2**-8], [-1.0]], dtype=torch.float32, device=device, requires_grad=True
+        )
+        out = op.forward_fp32(hidden, weight)
+        out.backward(torch.ones_like(out))
+        return out.detach(), hidden.grad.detach()
+
+    cuda_out, cuda_dhidden = _run(SM90LMHeadOp())
+    native_out, native_dhidden = _run(NativeLMHeadOp())
+
+    assert torch.equal(cuda_out, native_out)
+    assert torch.equal(cuda_dhidden, native_dhidden)
+    assert cuda_dhidden.item() == 2**-8

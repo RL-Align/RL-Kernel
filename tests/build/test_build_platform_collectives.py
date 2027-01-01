@@ -43,6 +43,9 @@ def _load_extension_config(
     monkeypatch.delenv("KERNEL_ALIGN_DET_GEMM_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_MOE_SM90", raising=False)
     monkeypatch.delenv("KERNEL_ALIGN_USE_FAST_MATH", raising=False)
+    # Keep the default host-based gencode deterministic; tests opt into an arch
+    # list explicitly via ``env``.
+    monkeypatch.delenv("TORCH_CUDA_ARCH_LIST", raising=False)
     for name, value in (env or {}).items():
         monkeypatch.setenv(name, value)
     if hip is None:
@@ -73,6 +76,123 @@ def test_cuda_build_keeps_existing_ipc_collective(monkeypatch) -> None:
     assert "-DKERNEL_ALIGN_WITH_CUDA" in extension["extra_compile_args"]["cxx"]
     assert "-DKERNEL_ALIGN_WITH_ROCM" not in extension["extra_compile_args"]["cxx"]
     assert "-lcuda" in extension["extra_link_args"]
+
+
+EMBEDDING_LM_HEAD_SOURCE = "csrc/cuda/embedding/embedding_lm_head_sm90.cu"
+
+
+def test_torch_cuda_arch_list_drives_gencode_targets(monkeypatch) -> None:
+    # Targeting 12.0 on an SM80 host must emit sm_120 (not the host's sm_80/86),
+    # and the arch-list gate must still pull in the embedding/lm-head source.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "12.0"}, capability=(8, 0)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+
+    assert "-gencode=arch=compute_120,code=sm_120" in nvcc
+    assert "-gencode=arch=compute_80,code=sm_80" not in nvcc
+    assert "-gencode=arch=compute_86,code=sm_86" not in nvcc
+    assert EMBEDDING_LM_HEAD_SOURCE in extension["sources"]
+
+
+def test_torch_cuda_arch_list_named_alias_drives_gencode_and_inclusion(monkeypatch) -> None:
+    # A named alias mixed with a numeric target must expand for both -gencode and
+    # the embedding source-inclusion gate, overriding the SM86 build host.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "8.6;Hopper"}, capability=(8, 6)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
+    assert "-gencode=arch=compute_90,code=sm_90" in nvcc
+    assert EMBEDDING_LM_HEAD_SOURCE in extension["sources"]
+
+
+def test_cuda_build_named_alias_ending_in_a_is_not_native(monkeypatch) -> None:
+    # Aliases are words: "Ada" and "Volta" end in the letter 'a' but must NOT be
+    # treated as the arch-native 'a' suffix (no sm_89a / sm_70a exist). Only a
+    # numeric token like "9.0a" may request the native image.
+    for alias, (maj, minr) in (("Ada", (8, 9)), ("Volta", (7, 0))):
+        (extension,) = _load_extension_config(
+            monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": alias}, capability=(8, 6)
+        )
+        joined = " ".join(extension["extra_compile_args"]["nvcc"])
+        arch = f"{maj}{minr}"
+        assert f"-gencode=arch=compute_{arch},code=sm_{arch}" in joined
+        # No arch-native image for a plain alias.
+        assert f"sm_{arch}a" not in joined
+        assert f"compute_{arch}a" not in joined
+
+
+def test_cuda_build_preserves_plus_ptx(monkeypatch) -> None:
+    # ``12.0+PTX`` must emit both the SASS image and a PTX (compute_120) image so
+    # forward compatibility is not lost when we emit explicit -gencode flags.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "12.0+PTX"}, capability=(8, 0)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_120,code=sm_120" in nvcc
+    assert "-gencode=arch=compute_120,code=compute_120" in nvcc
+
+
+def test_force_sm90_native_restricted_to_hopper(monkeypatch) -> None:
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_FORCE_SM90": "1", "TORCH_CUDA_ARCH_LIST": "9.0;12.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc
+    assert not any("sm_120a" in flag for flag in nvcc)
+
+
+def test_force_sm90_without_hopper_target_raises(monkeypatch) -> None:
+    with pytest.raises(RuntimeError, match="KERNEL_ALIGN_FORCE_SM90 requires a build target"):
+        _load_extension_config(
+            monkeypatch,
+            hip=None,
+            env={"KERNEL_ALIGN_FORCE_SM90": "1", "TORCH_CUDA_ARCH_LIST": "12.0"},
+            capability=(9, 0),
+        )
+
+
+def test_det_gemm_sm90_does_not_emit_plain_sm90(monkeypatch) -> None:
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_DET_GEMM_SM90": "1", "TORCH_CUDA_ARCH_LIST": "9.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc
+    assert "-gencode=arch=compute_90,code=sm_90" not in nvcc
+
+
+def test_cuda_build_preserves_arch_native_suffix(monkeypatch) -> None:
+    # A plain build must keep the per-token arch-native ``a`` suffix: "9.0a"
+    # emits sm_90a instead of being silently downgraded to plain sm_90.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "9.0a"}, capability=(8, 0)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc
+    assert "-gencode=arch=compute_90,code=sm_90" not in nvcc
+
+
+def test_det_gemm_sm90_keeps_plain_images_for_other_arches(monkeypatch) -> None:
+    # det_gemm enabled on a multi-arch list must keep the non-native targets as
+    # plain images (so e.g. sm_86 sources are not dropped) while emitting sm_90a.
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_DET_GEMM_SM90": "1", "TORCH_CUDA_ARCH_LIST": "8.6;9.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
+    assert "-gencode=arch=compute_90,code=sm_90" not in nvcc
 
 
 SM90_MOE_SOURCE = "csrc/cuda/moe/sm90_fused_moe_mlp.cu"
@@ -164,3 +284,34 @@ def test_package_data_real_json_is_not_reinterpreted(tmp_path) -> None:
 
     assert _resolve_package_data_source(source, project_root=tmp_path) == source
     assert "build_py" in get_cmdclass()
+
+
+def test_cuda_build_accepts_native_token(monkeypatch) -> None:
+    # TORCH_CUDA_ARCH_LIST=native is a valid PyTorch token; it must resolve to
+    # the build host instead of raising at configure time.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "native"}, capability=(9, 0)
+    )
+    joined = " ".join(extension["extra_compile_args"]["nvcc"])
+    assert "-gencode=arch=compute_90,code=sm_90" in joined
+
+
+def test_det_gemm_with_moe_sm90_restricts_to_hopper(monkeypatch) -> None:
+    # MoE wgmma sources are Hopper-only (unguarded PTX); enabling them must force
+    # the det_gemm block to Hopper-only so no sm_100a/sm_120a or plain sm120 leaks
+    # onto those sources and breaks ptxas.
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={
+            "KERNEL_ALIGN_DET_GEMM_SM90": "1",
+            "KERNEL_ALIGN_MOE_SM90": "1",
+            "TORCH_CUDA_ARCH_LIST": "9.0;12.0",
+        },
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    joined = " ".join(nvcc)
+    assert "-gencode=arch=compute_90a,code=sm_90a" in joined
+    assert "sm_120a" not in joined and "sm_100a" not in joined
+    assert "-gencode=arch=compute_120,code=sm_120" not in nvcc
