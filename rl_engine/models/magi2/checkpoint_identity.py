@@ -3073,7 +3073,7 @@ def validate_magi2_482b_checkpoint(
             if not shard_path.is_file():
                 continue
             try:
-                header, _, _ = _read_safetensors_header_with_sizes(shard_path)
+                header, header_len, file_size = _read_safetensors_header_with_sizes(shard_path)
             except (ValueError, OSError) as exc:
                 issues.append(
                     ValidationIssue(
@@ -3105,21 +3105,81 @@ def validate_magi2_482b_checkpoint(
                         f"{extra_in_header[:5]}",
                     )
                 )
+            payload_size = file_size - (8 + header_len)
+            spans: list[tuple[int, int, str]] = []
             for key in sorted(header_keys & expected_shard_keys):
                 entry = header[key]
                 expected_spec = expected_magi2_482b_tensor_spec(key)
                 if expected_spec is None:
                     continue
+                if not isinstance(entry, Mapping):
+                    issues.append(
+                        ValidationIssue(
+                            "invalid_shard_header",
+                            f"{shard_name}[{key!r}]",
+                            f"expected mapping header entry, got {type(entry).__name__}",
+                        )
+                    )
+                    continue
                 exp_dtype, exp_shape = expected_spec
-                if entry.get("dtype") != exp_dtype or tuple(entry.get("shape", ())) != exp_shape:
+                raw_shape = entry.get("shape")
+                if entry.get("dtype") != exp_dtype or not isinstance(raw_shape, (list, tuple)) or (
+                    tuple(raw_shape) != exp_shape
+                ):
                     issues.append(
                         ValidationIssue(
                             "incompatible_tensor",
                             f"{shard_name}[{key!r}]",
-                            f"got {entry.get('dtype')}{entry.get('shape')}, "
+                            f"got {entry.get('dtype')}{raw_shape}, "
                             f"expected {exp_dtype}{list(exp_shape)}",
                         )
                     )
+                    continue
+                offsets = entry.get("data_offsets")
+                if (
+                    not isinstance(offsets, (list, tuple))
+                    or len(offsets) != 2
+                    or not all(isinstance(v, int) and not isinstance(v, bool) for v in offsets)
+                ):
+                    issues.append(
+                        ValidationIssue(
+                            "invalid_shard_header",
+                            f"{shard_name}[{key!r}]",
+                            f"invalid data_offsets {offsets!r}",
+                        )
+                    )
+                    continue
+                start_off, end_off = offsets
+                expected_nbytes = math.prod(exp_shape) * _SAFETENSORS_DTYPE_BYTES[exp_dtype]
+                if (
+                    start_off < 0
+                    or end_off < start_off
+                    or end_off > payload_size
+                    or (end_off - start_off) != expected_nbytes
+                ):
+                    issues.append(
+                        ValidationIssue(
+                            "invalid_shard_header",
+                            f"{shard_name}[{key!r}]",
+                            f"invalid data_offsets [{start_off}, {end_off}] for "
+                            f"payload_size={payload_size}, expected_nbytes={expected_nbytes}",
+                        )
+                    )
+                    continue
+                spans.append((start_off, end_off, key))
+            prev_end = 0
+            prev_key = ""
+            for start_off, end_off, key in sorted(spans):
+                if start_off < prev_end:
+                    issues.append(
+                        ValidationIssue(
+                            "invalid_shard_header",
+                            f"{shard_name}[{key!r}]",
+                            f"data_offsets overlap with {prev_key!r}",
+                        )
+                    )
+                prev_end = max(prev_end, end_off)
+                prev_key = key
 
     return len(issues) == 0, tuple(issues)
 
