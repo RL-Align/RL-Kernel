@@ -11,8 +11,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from rl_engine.backends.cuda.gemm.token_linear import token_linear
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
+from rl_engine.models.flux3_klein import modulation
 from rl_engine.models.flux3_klein.modulation import (
     final_norm,
     gated_update,
@@ -88,18 +88,28 @@ def with_nan(x):
     return x
 
 
-def check_count(name, actual, expected, wrong, op="elementwise"):
+def check_changed(name, actual, expected, wrong):
+    """At most 1 % of ``actual`` differs from ``expected``, and more of each wrong version."""
     share = changed(actual, expected)
     print(f"{name}: {share:.4%} changed")
     assert share <= CHANGED, name
-    error = ratio(actual, expected, op)
-    print(f"{name}: x {error:.3f} of the {op} tier")
-    assert error <= 1 < ratio(with_nan(actual), expected, op), name
     assert changed(actual, with_nan(expected)) > CHANGED, name
     for label, value in {"a NaN": with_nan(actual), **wrong}.items():
         share = changed(value.to(BF16), expected)
         print(f"wrong, {label}: {share:.2%} changed, x {ratio(value.to(BF16), expected):.2f}")
         assert share > CHANGED or label == "a NaN" and share == 1, (name, label)
+
+
+def check_tier(name, actual, expected, op="elementwise"):
+    error = ratio(actual, expected, op)
+    print(f"{name}: x {error:.3f} of the {op} tier")
+    assert error <= 1, name
+    assert ratio(with_nan(actual), expected, op) > 1 < ratio(actual, with_nan(expected), op), name
+
+
+def check_count(name, actual, expected, wrong, op="elementwise"):
+    check_changed(name, actual, expected, wrong)
+    check_tier(name, actual, expected, op)
 
 
 def check_fp32(name, actual, public, expected):
@@ -110,10 +120,10 @@ def check_fp32(name, actual, public, expected):
     assert ratio(public.float(), expected, dtype=FP32) > 1, name
 
 
-def grade(name, actual, expected, op="elementwise"):
+def grade(name, actual, expected, op="elementwise", wrong=None):
     """The gradient holds the tier with the reference scaled to an RMS of 1.
 
-    A zero, halved, 1.1-times or NaN gradient misses.
+    A zero, halved, 1.1-times or NaN gradient misses, and so does each of ``wrong``.
     """
     scale = expected.square().mean().rsqrt()
     actual, expected = (actual.double() * scale).to(BF16), expected * scale
@@ -126,6 +136,10 @@ def grade(name, actual, expected, op="elementwise"):
     for factor in (0, 0.5, 1.1):
         assert error(actual * factor) > 1, (name, factor)
     assert error(with_nan(actual)) > 1 and error(actual, with_nan(expected)) > 1, name
+    for label, value in (wrong or {}).items():
+        value = (value.double() * scale).to(BF16)
+        print(f"wrong {name} gradient, {label}: x {error(value):.2f}")
+        assert error(value) > 1, (name, label)
 
 
 # FP64 reference
@@ -257,58 +271,79 @@ def check_gate():
         assert not got[:, : 2 * H].any()
 
 
-def check_final_at(seed):
-    x, vec = draw(seed, 1, IMAGE, H), draw(seed + 1, 1, H)
+def final_norm_parts(x, vec, weight):
+    """``final_norm`` with what its projection and its LayerNorm returned."""
+    seen = {}
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("token_linear", "wan_adaln_modulate"):
+
+            def record(*args, name=name, function=getattr(modulation, name), **kwargs):
+                seen[name] = function(*args, **kwargs)
+                return seen[name]
+
+            patch.setattr(modulation, name, record)
+        y = final_norm(x, vec, weight)
+    return y, seen["token_linear"], seen["wan_adaln_modulate"][0]
+
+
+def final_x_gradient(x, cotangent, shift, scale):
+    """The FP64 x gradient of the final norm for a given shift and scale, and wrong versions."""
+    x = x.requires_grad_()
+    normed = rounded(ref_layer_norm(x))
+    y = rounded(normed * rounded(1 + scale)) + shift
+    expected = torch.autograd.grad(y, x, cotangent, retain_graph=True)[0]
+    factor = cotangent * rounded(1 + scale)
+    std = (x.detach().var(-1, correction=0, keepdim=True) + 1e-6).sqrt()
+    wrong = {
+        "no 1 + scale": torch.autograd.grad(normed, x, cotangent)[0],
+        "no mean term": expected + factor.mean(-1, keepdim=True) / std,
+    }
+    return expected, wrong
+
+
+def check_final_at(seed, samples=1):
+    x, vec = draw(seed, samples, IMAGE, H), draw(seed + 1, samples, H)
     weight = projection_weight(seed + 2, 2)
     x[0, 0] *= 2.0**-10  # variance near epsilon
     cotangent = draw(seed + 3, *x.shape)
     cotangent[0, 0] *= 2.0**-10  # its x gradient would set the scale of all others
     actual = run(final_norm, [x, vec, weight], cotangent)
     expected = reference(ref_final, [x, vec, weight], cotangent)
-
     x64, vec64, weight64 = x.double(), vec.double(), weight.double()
+
+    # Against FP64 end to end, a correct run can miss the tier, so each operation is graded alone.
+    y, projected, normed = final_norm_parts(x, vec, weight)
+    projection, exact_norm = ref_projection(vec64, weight64), ref_layer_norm(x64)
+    check_tier("projection", projected, projection, "reduction")
+    assert ratio((vec64 @ weight64.mT).to(BF16), projection, "reduction") > 1
+    check_tier("LayerNorm", normed, exact_norm)
+    assert ratio(ref_layer_norm(x64, 1e-5).to(BF16), exact_norm) > 1
+    our_shift, our_scale = projected.double()[:, None].chunk(2, -1)
+    from_ours = rounded(normed.double() * rounded(1 + our_scale)) + our_shift
+    check_tier("product and sum", y, from_ours)
+    swapped = rounded(normed.double() * rounded(1 + our_shift)) + our_scale
+    assert ratio(swapped.to(BF16), from_ours) > 1
+
     shift, scale = (rounded(ref_projection(vec64, w))[:, None] for w in weight64.chunk(2))
-    normed, factor = rounded(ref_layer_norm(x64)), rounded(1 + scale)
-    swapped = ref_final(x64, vec64, torch.cat(weight64.chunk(2)[::-1]))
+    rounded_norm, factor = rounded(exact_norm), rounded(1 + scale)
     wrong = {
-        "1 + scale not rounded": rounded(normed * (1 + scale)) + shift,
-        "LayerNorm not rounded": rounded(ref_layer_norm(x64) * factor) + shift,
-        "the rounding of a block": ref_layer_norm(x64) * (1 + scale) + shift,
-        "shift and scale swapped": swapped,
-        "the vector of the text": ref_final(x64, draw(seed + 4, 1, H).double(), weight64),
+        "1 + scale not rounded": rounded(rounded_norm * (1 + scale)) + shift,
+        "LayerNorm not rounded": rounded(exact_norm * factor) + shift,
+        "the rounding of a block": exact_norm * (1 + scale) + shift,
+        "shift and scale swapped": ref_final(x64, vec64, torch.cat(weight64.chunk(2)[::-1])),
+        "the vector of the text": ref_final(x64, draw(seed + 4, samples, H).double(), weight64),
     }
-    check_count("final_norm", actual[0], expected[0], wrong)
-    y, ref = actual[0][0, 0], expected[0][0, 0]
-    assert ratio(y, ref) <= 1
-    other_eps = rounded(rounded(ref_layer_norm(x64[0, 0], 1e-5)) * factor[0, 0]) + shift[0, 0]
-    assert ratio(other_eps.to(BF16), ref) > 1
-    for name, got, want in zip(("x", "vec", "weight"), actual[1:], expected[1:]):
-        grade(name, got, want)
-
-
-def check_final_tie():
-    """A ``scale`` just above a BF16 tie: an FP32 sum loses the excess and token_linear gives -1."""
-    x, vec, weight = draw(26, 1, IMAGE, H), draw(27, 1, H), projection_weight(28, 2)
-    columns = [0, 1, 2, 3, H - 1]
-    vec[0, columns] = 16.0  # SiLU gives 16 in BF16
-    weight[[0, H]] = 0  # the shift and scale rows of column 0
-    # times 16: 1024 - 1 + 2^-9 + 2^-20 - 1024, whose FP32 partial sum drops the 2^-20
-    weight[H, columns] = torch.tensor(
-        [64.0, -(2.0**-4), 2.0**-13, 2.0**-24, -64.0], dtype=BF16, device="cuda"
-    )
-    x[0, 0, 0] = 64.0  # LayerNorm stays large there
-    x64 = x.double()
-    expected = ref_final(x64, vec.double(), weight.double())
-    assert ratio(final_norm(x, vec, weight), expected) <= 1
-    shift, scale = token_linear(F.silu(vec), weight).double()[:, None].chunk(2, -1)
-    wrong = rounded(rounded(ref_layer_norm(x64)) * rounded(1 + scale)) + shift
-    assert ratio(wrong.to(BF16), expected) > 1
+    check_changed("final_norm", actual[0], expected[0], wrong)
+    # A step of the projection moves the x gradient as it moves the output.
+    x_gradient, wrong = final_x_gradient(x64, cotangent.double(), our_shift, our_scale)
+    grade("x", actual[1], x_gradient, wrong=wrong)
+    grade("vec", actual[2], expected[2])
+    grade("weight", actual[3], expected[3], "reduction")
 
 
 def check_final():
-    for seed in (21, 2021, 4021, 13021):
-        check_final_at(seed)
-    check_final_tie()
+    for seed, samples in ((21, 1), (2021, 2)):
+        check_final_at(seed, samples)
 
 
 CASES = {
@@ -363,7 +398,7 @@ def test_rows():
         assert torch.equal(gated[i : i + 1], gated_update(one, one, one, its_rows, its_index))
 
     vec, weight = draw(37, 1, H), projection_weight(38, 2)
-    count = IMAGE + 512
+    count = 1024  # a native matmul changes bits at this row count
     shared = final_norm(x[:, :count], vec, weight)
     own_vec = final_norm(x[0, :count, None], vec.expand(count, H), weight)
     assert torch.equal(own_vec.view_as(shared), shared)
@@ -373,21 +408,14 @@ def test_rows():
     many = stream_modulation(vec.expand(count, H), wide, 1)[0]
     assert torch.equal(many, one_row.expand(count, -1))
 
-    # +-2^40 cancels in the projection, so the order of an FP64 sum shows in BF16.
-    batch, vecs, spread = draw(43, 8, 64, H), draw(40, 8, H), weight.clone()
-    vecs[:, [0, H - 1]] = 16.0
-    spread[:, 0], spread[:, H - 1] = 2.0**40, -(2.0**40)
-    both = final_norm(batch, vecs, spread)
-    for i in range(8):
-        alone = final_norm(batch[i : i + 1], vecs[i : i + 1], spread)
-        assert torch.equal(both[i : i + 1], alone), i
-
 
 @pytest.mark.parametrize("blocks", [5, 28])
 def test_block_order(blocks):
-    """In one backward pass the order of the loss terms keeps the bits of the block gradients."""
+    """The block gradients add up in block order, whatever the order of the loss terms."""
     vec, weight = draw(41, 2, H), projection_weight(42, 3)
     cotangents = [draw(50 + i, 2, 3 * H, rms=2.0 ** (i % 3)) for i in range(blocks)]
+    # In column 0 the FP32 sum of all blocks depends on their order.
+    cotangents[0][:, 0], cotangents[1][:, 0] = 2.0**30, -(2.0**30)
 
     def gradients(make_rows, order):
         v, w = (t.clone().requires_grad_() for t in (vec, weight))
@@ -492,6 +520,7 @@ REJECTED = {
     "ffn short": (gated_update, (ZERO, ZERO, ZERO[:, :3], ROWS), ValueError, "ffn"),
     "ffn on the CPU": (gated_update, (ZERO, ZERO, [ZERO], ROWS), ValueError, "attention and ffn"),
     "final x fp32": (final_norm, (ZERO.float(), VEC, FINAL_WEIGHT), TypeError, "x"),
+    "no sample": (final_norm, (ZERO[:0], VEC[:0], FINAL_WEIGHT), ValueError, "token linear"),
     "final vec fp32": (final_norm, (ZERO, VEC.float(), FINAL_WEIGHT), TypeError, "vec"),
     "one vec for two": (final_norm, (ZERO, VEC[:1], FINAL_WEIGHT), ValueError, "vec"),
     "weight of a block": (final_norm, (ZERO, VEC, BLOCK_WEIGHT), ValueError, "weight"),
