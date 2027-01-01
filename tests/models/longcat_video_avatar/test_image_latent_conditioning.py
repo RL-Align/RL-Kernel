@@ -4,15 +4,29 @@
 import os
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
 from rl_engine.models.longcat_video_avatar.image_latent_conditioning import (
     ImageLatentConditioner,
+    _image_tensor,
     frame_timesteps,
 )
 from rl_engine.models.longcat_video_avatar.schedule_phase_plan import SchedulePhasePlan
 from rl_engine.models.longcat_video_avatar.video_latent_layout import VideoLatentLayout
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_image_tensor(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    # Exhaust all 8-bit values against the pipeline's CPU division and per-image view.
+    rgb = np.arange(16 * 16 * 3, dtype=np.uint8).reshape(16, 16, 3)
+    pixels = torch.from_numpy(rgb.astype(np.float32) / 255.0).permute(2, 0, 1)
+    expected = (pixels * 2 - 1).to(device).unsqueeze(0).unsqueeze(2)
+    actual = _image_tensor(rgb, torch.tensor(255.0, device=device), torch.float32)
+    assert torch.equal(actual, expected) and actual.stride() == expected.stride()
 
 
 def test_frame_timesteps():
@@ -66,7 +80,10 @@ def test_image_conditioning():
     assert actual.shape == (1, 16, 24, 60, 104) and actual.dtype == torch.float32
     assert torch.equal(actual, expected)
     assert torch.equal(noise, original)
+    constants = native._constants
+    native.bfloat16()
     assert torch.equal(actual, native(image, noise.contiguous(), layout))
+    assert native._constants is constants
     # Probe both sides and the exact midpoints between adjacent 480p buckets.
     for h in (549, 550, 551, 624, 625, 626):
         candidate = image.resize((1000, h))
