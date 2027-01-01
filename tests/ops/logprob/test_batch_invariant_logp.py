@@ -570,9 +570,14 @@ class TestRowInvariance:
         vocab, device = case.vocab, case.device
         logits = torch.randn(16, vocab, device=device, dtype=case.bulk_dtype)
         target = torch.randint(0, vocab, (16,), device=device)
-        baseline = op(logits, target).clone()
+        # Keep every output alive so a recycled allocation cannot hide a missing store.
+        outputs = [op(logits, target)]
+        # Snapshot once on the comparison device, even if the op reuses its own buffer.
+        baseline = outputs[0].to("cpu", copy=True)
+        assert baseline.shape == target.shape
         for _ in range(49):
-            _assert_same_bits(op(logits, target), baseline)
+            outputs.append(op(logits, target))
+            _assert_same_bits(outputs[-1], baseline)
 
 
 @requires_triton_cuda
