@@ -47,6 +47,7 @@ def rope_table(position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     The IDs are finite int64 or FP32. The tables are on their device and can be saved for a
     backward, also when they are built under ``torch.inference_mode``.
     Whether the IDs are the scaled, global positions of the sample is not checked.
+    Not handled: on CPU, the first multi-threaded ``cos`` or ``sin`` of a process can be inexact.
     """
     shape = tuple(position_ids.shape)
     if len(shape) not in (2, 3) or shape[-1] != 4 or not position_ids.numel():

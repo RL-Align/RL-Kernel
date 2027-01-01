@@ -45,6 +45,12 @@ PINNED = {
 }
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _discard_the_first_cos():
+    # torch 2.13: the first multi-threaded cos or sin of a CPU process can be inexact.
+    torch.ones(1 << 20, dtype=FP64).cos()
+
+
 def _miles_rope_cos_sin(ids, axes_dim=AXES, theta=THETA):
     angles = []
     for axis, dim in enumerate(axes_dim):
