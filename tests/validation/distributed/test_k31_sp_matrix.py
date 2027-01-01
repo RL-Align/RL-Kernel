@@ -40,6 +40,14 @@ _REDUCED = tpm.K31TPGeometry.reduced()
 # --------------------------------------------------------------------------- CPU
 
 
+def test_fp32_tree_adds_pairs_and_rounds_once():
+    parts = [torch.tensor([v], dtype=torch.bfloat16) for v in (256.0, 1.0, 1.0, -256.0, 0.5)]
+    # ((256 + 1) + (1 - 256)) + 0.5 in FP32; rounding 256 + 1 to BF16 first would lose the 1.
+    assert spm.fp32_tree(parts).tolist() == [2.5]
+    assert spm.fp32_tree(parts).dtype == torch.bfloat16
+    assert spm.fp32_tree(parts[:1]).tolist() == [256.0]
+
+
 def _layout(**kw):
     kw.setdefault("geometry", _FULL)
     kw.setdefault("tokens", 3072)

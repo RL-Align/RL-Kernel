@@ -6,10 +6,10 @@ and FP32 accumulation. The strict path always applies routing weights in
 SiTU before the BF16 store. The home combine folds the 16 returned slots
 in router order without another multiplication.
 
-The [validation summary](summary.json) covers the paired kernel run,
+The [data table](summary-table.md) covers the paired kernel run,
 the separate BMM comparison, both full-owner runs and the checkpoint
-audit. For the 16-expert measurements, each array follows `tokens` order
-(1, 8, 64, 512, 2,048 and 4,096). Memory peaks are incremental MiB above
+audit. The 16-expert measurements use 1, 8, 64, 512, 2,048 and 4,096
+tokens. Memory peaks are incremental MiB above
 resident tensors.
 
 ## Comparing the two kernels
@@ -30,7 +30,7 @@ vector-Jacobian product (VJP) for the owner inputs and route weights on a
 retained graph. All timings are median CUDA-event milliseconds after three
 warmups and seven samples. The last column counts changed BF16 elements
 in the combined forward output (`T × 3584` elements). The table shows the
-smallest and largest batches. The summary includes all six sizes.
+smallest and largest batches. The data table includes all six sizes.
 
 | Profile | T | v2 forward | v3 forward | v2 VJP | v3 VJP | BF16 changes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

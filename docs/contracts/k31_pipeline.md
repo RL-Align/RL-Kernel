@@ -48,7 +48,7 @@ each stage's part and adding the sums afterwards would give a different BF16 sum
 | `assign_checkpoint_keys`, `stage_footprint_bytes` | per-stage key lists; checkpoint bytes per stage (#970 planner formulas) |
 | `rl_engine.validation.models.k31_pipeline` | the 13-layer fixture decoder, `StageModule`, `Pipeline` (`torch.distributed.pipelining`), `run_serial` (one device), digests, negative controls |
 | `tools/validation/distributed/ws2_k31_pp_matrix.py` | one matrix cell (torchrun) |
-| `tools/validation/distributed/ws2_k31_pp_compare.py`, `ws2_k31_pp_plot.py` | comparison vs PP1, charts, 93-layer map report |
+| `tools/validation/distributed/ws2_k31_pp_compare.py` | comparison vs PP1 |
 
 ## Fail-closed rules
 
@@ -117,8 +117,7 @@ land, their layer replaces `K31PipelineFixture.layer`, and the same matrix re-qu
 - `k31pp-footprint.png`: checkpoint GiB per stage for PP2/4/8.
 - `full93_stage_maps.json`: the validated PP2/4/8 block-aligned and PP16 even-layer maps.
 
-To regenerate: run `ws2_k31_pp_matrix.py` per cell, then `ws2_k31_pp_compare.py --ref <pp1>`,
-then `ws2_k31_pp_plot.py --summary <cmp>/summary.json`.
+To regenerate: run `ws2_k31_pp_matrix.py` per cell, then `ws2_k31_pp_compare.py --ref <pp1>`.
 
 ## Tests
 
