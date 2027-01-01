@@ -47,6 +47,8 @@ from miles.backends.torchtitan_utils.models.inkling2.layers import (
 from torch.distributed.tensor import DTensor
 from torchtitan.models.common.moe import MoE, RoutedExperts
 
+from rl_engine.integrations.common.inkling2_routing_replay import strict_selection
+
 STRICT_PACKAGE = "rl_engine.models.inkling2.strict"
 # sha256 of the dedented source of the Miles forwards that ARITH=v3 replaces (Miles 1e1d3fe8);
 # a different Miles fails the v3 build instead of silently diverging from its composition
@@ -298,6 +300,7 @@ class StrictMoE(MoE):
             _local(bias),
             top_k=router.top_k,
             route_scale=router.route_scale,
+            select=strict_selection(router),  # Miles routing replay (R3), None when off
         )
         # route() slices its descending sort: make the [T, K] tensors dense for the dispatcher
         ids, weights = ids.contiguous(), weights.contiguous()

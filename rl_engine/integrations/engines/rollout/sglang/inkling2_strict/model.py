@@ -16,6 +16,9 @@ CUDA graphs stay on only with ``RL_KERNEL_INKLING2_SGLANG_DECODE_GRAPH=1`` under
 ARITH v2/v3 (the graph-safe decode), and are off otherwise. ``--tp-size N`` splits
 attention heads and experts over N ranks with the bits of one GPU (``parallel.py``);
 data, pipeline and context parallelism are refused.
+
+Both modes fill SGLang's ``--enable-return-routed-experts`` rows with one route per logical
+visit (``route_capture.py``).
 """
 
 import itertools
@@ -141,12 +144,19 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
 
     def __init__(self, config, quant_config=None, prefix: str = ""):
         super().__init__(config, quant_config=quant_config, prefix=prefix)
+        from sglang.srt.runtime_context import get_exec
+
         from . import env
+        from .route_capture import capture_native, size_by_visits
 
         self.rlk_mode = env.selected_mode()
         logger.info("RL-Kernel Inkling2 SGLang model package active, mode=%s", self.rlk_mode)
         self.rlk_strict: StrictInkling2Model | None = None
         self.rlk_loads = 0
+        if get_exec().features.enable_return_routed_experts:
+            size_by_visits(Inkling2LoopForConditionalGeneration)
+            if self.rlk_mode == "passthrough":
+                capture_native(self.llm.layers, config.text_config)
         if self.rlk_mode == "strict":
             from rl_engine.models.inkling2.strict import StrictInkling2Config
 
@@ -276,6 +286,7 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
         from . import env
         from .cache import SGLangStrictCache
         from .recorder import record_forward, replay_emitter
+        from .route_capture import store_routes
 
         if input_embeds is not None or forward_batch.contains_mm_inputs():
             raise RuntimeError("strict Inkling2 serves token ids only")
@@ -321,6 +332,7 @@ class Inkling2LoopForConditionalGeneration(_NativeInkling2Loop):
                     )
                     del clone, cloned
                 _save_weight_layout(capture_dir, self.rlk_views)
+        store_routes(out.routes)
         # evidence is checked when the forward runs in Python (eager, or at capture); a
         # replay emits its readback line from the sampler hook, outside the graph
         record_forward(forward_batch, cache, out, emit=not capturing)

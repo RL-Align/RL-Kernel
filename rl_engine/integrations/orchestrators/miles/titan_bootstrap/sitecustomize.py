@@ -16,10 +16,14 @@ forwards ``PYTHONPATH`` to its Ray workers). It does two things only:
   ``..._STEP_DIGEST_DIR``, ``..._WEIGHT_SYNC_CHECK``; any of them also turns the
   two hooks above on), hands ``miles.backends.torchtitan_utils.actor`` to
   ``rl_engine.integrations.common.inkling2_ws2.patch_actor`` once Miles imports it;
-* when ``RL_KERNEL_INKLING2_STRICT=1`` (not the diagnostic mode alone) and the
-  checkout has the strict SGLang package, sets SGLang's own
-  ``SGLANG_EXTERNAL_MODEL_PACKAGE`` to it (``setdefault``), so the rollout side
-  also needs nothing but the switch.
+* hands Miles' routing replay (R3) and argument modules to
+  ``rl_engine.integrations.common.inkling2_routing_replay``, which gives the looped
+  model one replay stream per logical visit; without ``--use-rollout-routing-replay``
+  only ``args.num_layers`` differs (48 visits), which Miles then does not use;
+* when ``RL_KERNEL_INKLING2_STRICT=1`` (not the diagnostic trainer mode alone) or
+  ``RL_KERNEL_INKLING2_SGLANG_MODE`` is set, and the checkout has the strict SGLang
+  package, sets SGLang's own ``SGLANG_EXTERNAL_MODEL_PACKAGE`` to it (``setdefault``),
+  so the rollout side also needs nothing but the switch.
 
 ``--titan-model-name inkling2`` then resolves to ``<MODEL_ROOT>.inkling2`` while
 the launch command and ``scripts/run_inkling2_mini.py`` stay byte-identical to
@@ -39,6 +43,7 @@ from typing import Any, Callable
 PREFIX = "RL_KERNEL_INKLING2_"
 STRICT_ENV = PREFIX + "STRICT"
 TRAIN_MODE_ENV = PREFIX + "TRAIN_MODE"
+SGLANG_MODE_ENV = PREFIX + "SGLANG_MODE"
 MODEL_ROOT = "rl_engine.integrations.orchestrators.miles.titan_models"
 TARGET = "miles.backends.torchtitan_utils.config"
 # Miles builds the Ray job's runtime_env from this module's train_env_vars()
@@ -117,10 +122,30 @@ def patch_ws2_actor(actor_module) -> None:
     importlib.import_module(WS2_MODULE).patch_actor(actor_module)
 
 
+# INK-25 / INK-60: one Miles replay stream per logical visit of the looped model
+REPLAY_TARGET = "miles.backends.torchtitan_utils.routing_replay"
+ARGUMENTS_TARGET = "miles.utils.arguments"
+REPLAY_MODULE = "rl_engine.integrations.common.inkling2_routing_replay"
+
+
+def patch_replay(replay_module) -> None:
+    import importlib
+
+    importlib.import_module(REPLAY_MODULE).patch_replay(replay_module)
+
+
+def patch_arguments(arguments_module) -> None:
+    import importlib
+
+    importlib.import_module(REPLAY_MODULE).patch_arguments(arguments_module)
+
+
 HOOKS: dict[str, Callable[[Any], None]] = {
     TARGET: prepend_model_root,
     ENV_TARGET: forward_strict_env,
     WS2_TARGET: patch_ws2_actor,
+    REPLAY_TARGET: patch_replay,
+    ARGUMENTS_TARGET: patch_arguments,
 }
 
 
@@ -171,13 +196,14 @@ _SGLANG_PACKAGE_INIT = os.path.join(
 
 
 def select_sglang_package(env=os.environ) -> None:
-    """With the strict switch on, point SGLang's external-model hook at the strict rollout package.
+    """With the strict switch or an SGLang mode set, point SGLang's model hook at our package.
 
     SGLang reads ``SGLANG_EXTERNAL_MODEL_PACKAGE`` when its model registry is first imported, in
     the engine processes, so setting it at interpreter start is early enough. An explicit value
     wins; a checkout without the package leaves SGLang alone (the rollout then stays native).
     """
-    if env.get(STRICT_ENV, "0") == "1" and os.path.isfile(_SGLANG_PACKAGE_INIT):
+    wanted = env.get(STRICT_ENV, "0") == "1" or bool(env.get(SGLANG_MODE_ENV))
+    if wanted and os.path.isfile(_SGLANG_PACKAGE_INIT):
         env.setdefault(SGLANG_PACKAGE_ENV, SGLANG_PACKAGE)
 
 

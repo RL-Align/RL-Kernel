@@ -10,10 +10,10 @@ same directory); ``miles_run_report --readback`` aggregates them per step.
 
 ``RL_KERNEL_INKLING2_SGLANG_ROUTES_DIR``: one ``fwd-<pid>-<n>.pt`` per forward
 holding, per request, its ``rid``, the positions of its rows and their routes
-(``[rows, 48, 8]``, selection order). The routes come from the strict gate, not
-from SGLang's routed-experts capturer, which indexes 24 physical layers so the
-three core passes would overwrite each other. INK-59 ``export_selected_logprob``
-consumes them after the caller aligns them with its token rows.
+(``[rows, 48, 8]``, selection order), straight from the strict gate. INK-59
+``export_selected_logprob`` consumes them after the caller aligns them with its token
+rows. Requests get the same routes from SGLang's own ``return_routed_experts``
+(``route_capture.py``), which Miles' routing replay uses.
 """
 
 from __future__ import annotations
