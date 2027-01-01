@@ -232,13 +232,28 @@ def _check_rows(project_in, project_out, x, dy):
             _same(f"{name} at {count} rows", part, whole[-count:])
 
 
+def _one_row_adds_two_sums(t, weight):
+    if len(t) > 1:
+        return token_linear(t, weight)
+    first, second = map(token_linear, t.chunk(2, dim=-1), weight.chunk(2, dim=-1))
+    return first + second
+
+
+def _one_row_splits_the_outputs(t, weight):
+    """Same output bytes for one row, but its input gradient is a sum of two rounded parts."""
+    if len(t) > 1:
+        return token_linear(t, weight)
+    return torch.cat([token_linear(t, half) for half in weight.chunk(2)], dim=-1)
+
+
 def test_row_count_does_not_change_a_row():
     x, w_in, w_out, dy = _inputs(4096)
     w_in, w_out = w_in.detach(), w_out.detach()
-    _check_rows(partial(token_linear, weight=w_in), partial(token_linear, weight=w_out), x, dy)
-    # The vendor BLAS takes another route for few rows.
-    with pytest.raises(AssertionError, match="^y at 1 rows"):
-        _check_rows(partial(F.linear, weight=w_in), partial(F.linear, weight=w_out), x, dy)
+    project_out = partial(token_linear, weight=w_out)
+    _check_rows(partial(token_linear, weight=w_in), project_out, x, dy)
+    for wrong, rejected_by in ((_one_row_adds_two_sums, "y"), (_one_row_splits_the_outputs, "dx")):
+        with pytest.raises(AssertionError, match=f"^{rejected_by} at 1 rows"):
+            _check_rows(partial(wrong, weight=w_in), project_out, x, dy)
 
 
 def test_projections_are_replaceable():
