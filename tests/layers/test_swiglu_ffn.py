@@ -353,7 +353,9 @@ def test_only_second_order_is_refused(projections, trained):
         linear = F.linear if projections == "f_linear" else token_linear
         project_in, project_out = partial(linear, weight=w_in), partial(linear, weight=w_out)
     if projections == "fp32_result":
-        project_out = lambda t: token_linear(t, w_out).float()
+
+        def project_out(t):
+            return token_linear(t, w_out).float()
 
     def kernel_alone(x):
         packed = project_in(x)
