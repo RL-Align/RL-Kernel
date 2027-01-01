@@ -273,7 +273,7 @@ class TestAssertTreeCloseContract:
         n = 1_000_000
         ref = torch.zeros(1, n)
         out = ref.clone()
-        out[0, : _MAX_LEAF_ROUNDING_OUTLIER_ABS] = _ATOL + 0.5
+        out[0, :_MAX_LEAF_ROUNDING_OUTLIER_ABS] = _ATOL + 0.5
         _assert_tree_close(out, ref, self._leaf(), num_leaves=4)
 
     def test_accepts_single_leaf_ulp_cancellation(self):
