@@ -202,11 +202,12 @@ def test_first_timestep_cast_changes_bytes():
     assert not torch.equal(released, (sigmas * 1000 / 1000).to(torch.bfloat16))
 
 
-def test_cfg_formula_equals_the_released_expression():
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_cfg_formula_equals_the_released_expression(dtype):
     generator = torch.Generator().manual_seed(0)
     noise_pred, neg_noise_pred = torch.randn(
         2, 2, 33, 64, generator=generator, dtype=torch.float32
-    ).to(torch.bfloat16)
+    ).to(dtype)
     # pipeline_qwenimage.py
     comb_pred = neg_noise_pred + 4.0 * (noise_pred - neg_noise_pred)
     cond_norm = torch.norm(noise_pred, dim=-1, keepdim=True)
@@ -219,7 +220,6 @@ def test_cfg_formula_equals_the_released_expression():
         true_cfg_scale=4.0,
         norm=lambda x: torch.norm(x, dim=-1, keepdim=True),
     )["velocity"]
-    assert ours.dtype == torch.bfloat16
     assert _bytes(ours) == _bytes(released)
 
 

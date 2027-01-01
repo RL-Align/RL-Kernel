@@ -37,7 +37,7 @@ from rl_engine.models.qwenimage.graph import (
 )
 
 SCHEMA_VERSION = "rlkernel.qwenimage.arch_fingerprint.v1"
-FINGERPRINT_SHA256 = "b8298ef56d435821e4978fbf2b7d5998d5d7817f686bfc0fbbe686b129ede7e6"
+FINGERPRINT_SHA256 = "ebd8217ee76ffa96a95c1d821f58eebad458caaf4261c0c3ebfc15af6868e662"
 PINNED_CHECKPOINT_PATH = Path(__file__).with_name("pinned_checkpoint.json")
 
 ARCHITECTURE = "QwenImageTransformer2DModel"
@@ -70,7 +70,9 @@ TIMESTEP_FORMULA: _Formula = (
     ("timestep", "bf16(sigma * num_train_timesteps)"),
     ("timestep", "timestep / num_train_timesteps"),
 )
-# ``norm`` is the L2 norm of one token over its channels. There is no epsilon.
+# ``norm`` is the L2 norm of one token over its channels. There is no epsilon. Only the order
+# of the operations is pinned: the dtypes of the intermediate results and of ``velocity``
+# belong to the row ``cfg_combine_renorm``.
 CFG_FORMULA: _Formula = (
     ("comb", "neg + true_cfg_scale * (cond - neg)"),
     ("velocity", "comb * (norm(cond) / norm(comb))"),
@@ -88,7 +90,8 @@ SDE_FORMULA: _Formula = (
     ("tau", "std * sqrt(-1 * dt)"),
     ("next_sample", "mean + tau * noise"),
 )
-# ``next_sample`` is a constant here: no gradient flows through it.
+# ``next_sample`` is a constant here: no gradient flows through it. The reduction order of the
+# mean belongs to the row ``flow_sde_step_logp``.
 LOGP_FORMULA: _Formula = (
     (
         "density",
@@ -107,13 +110,13 @@ FLOW_GRPO: Mapping[str, str] = {
 DTYPE_POLICY: Mapping[str, str] = {
     "parameters": "bf16",
     "model_input": "bf16",  # latents, prompt embeddings and timestep
-    "velocity": "bf16",
-    "cfg": "bf16",  # every stored result; the norms accumulate in FP32
+    "model_output": "bf16",  # one CFG branch, before the combine
     "sigmas": "fp32",
     "noise": "fp32",
     "sde_step": "fp32",
     "logp": "fp32",
-    # Flow-GRPO rounds x_t to BF16 after the step, so its replay cannot return the same logp.
+    # Undecided, FP32 for now. Flow-GRPO computes logp first and rounds x_t to BF16 after it, so
+    # its replay cannot return the same logp. The alternative is to round before logp.
     "latents": "fp32",
 }
 
