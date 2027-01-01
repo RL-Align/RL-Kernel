@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU checks of the TP-exact gather permutation and int-bit embedding combine."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from rl_engine.integrations.engines.rollout.vllm.tp_exact import (
+    assert_eager,
     bits_to_dtype,
     capacity_bytes,
     combine_owner_bits,
@@ -12,6 +15,23 @@ from rl_engine.integrations.engines.rollout.vllm.tp_exact import (
     int_bits,
     last_dim_from_gathered,
 )
+
+
+def test_only_graphs_of_decode_steps_are_accepted_and_only_on_request():
+    def config(graphs, eager=False, tokens=None):
+        model = SimpleNamespace(enforce_eager=eager, max_model_len=tokens)
+        compilation = SimpleNamespace(mode=None, cudagraph_mode=SimpleNamespace(name=graphs))
+        return SimpleNamespace(model_config=model, compilation_config=compilation)
+
+    assert_eager(config("NONE", eager=True))  # RL-Align/verl calls it like this
+    assert_eager(config("FULL_DECODE_ONLY", tokens=65536), decode_graphs=True)
+    with pytest.raises(RuntimeError, match="enforce_eager"):
+        assert_eager(config("NONE"))
+    for graphs, allowed in (("FULL_DECODE_ONLY", False), ("FULL", True)):
+        with pytest.raises(RuntimeError, match="CUDA graphs"):
+            assert_eager(config(graphs, eager=True), decode_graphs=allowed)
+    with pytest.raises(RuntimeError, match="max_model_len"):
+        assert_eager(config("FULL_DECODE_ONLY", tokens=65537), decode_graphs=True)
 
 
 def _simulate_gather(shards):

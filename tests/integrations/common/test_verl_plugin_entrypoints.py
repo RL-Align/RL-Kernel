@@ -387,6 +387,8 @@ def test_real_hydra_composition():
                 config.actor_rollout_ref.rollout.tensor_model_parallel_size
                 == profile["rollout"]["tp"]
             )
+            eager = name not in ("M1F-1", "M1F-2")
+            assert config.actor_rollout_ref.rollout.enforce_eager is eager
             assert config.actor_rollout_ref.model.path == "/models/original 43l"
 
 
@@ -626,6 +628,10 @@ def test_worker_extension_import_version_and_failed_update(monkeypatch):
         with pytest.raises(RuntimeError):
             with worker._rlk_worker.request(1):
                 pass
+        rollout = module.DSV4ROCmWorker()
+        rollout._rlk_admission_started, rollout._rlk_verified = True, False
+        with pytest.raises(RuntimeError, match="verified initial"):
+            rollout.execute_model(None)
     finally:
         sys.modules.pop(name, None)
 

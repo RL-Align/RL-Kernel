@@ -26,7 +26,7 @@ import torch
 from rl_engine.integrations.common.original_checkpoint import OriginalCheckpointSource
 
 NUM_EXPERTS = 256
-_STATE = {"calls": 0, "fallbacks": 0}
+_STATE = {"calls": 0}
 
 
 def slice_bounds(total, size, rank, what="dimension"):
@@ -171,16 +171,12 @@ def bind_tp_exact_routed_experts(ffn, model_path, layer_index):
     return slices
 
 
-def expert_offsets(experts, num_experts=NUM_EXPERTS):
-    counts = torch.bincount(experts, minlength=num_experts)
-    return torch.cat((counts.new_zeros(1), counts.cumsum(0))).to(torch.int64)
-
-
-def tp_exact_unfused_apply(backend, output, hidden_states, routing_data, activation, mod):
+def tp_exact_unfused_apply(backend, output, hidden_states, topk_ids, topk_weights, activation, mod):
     """Replacement body for ``UnfusedOAITritonExperts.apply`` at TP>1 (no vLLM matmuls)."""
     from vllm.model_executor.layers.fused_moe.utils import swiglu_limit_func
 
     from rl_engine.backends.rocm.moe.packed_w4a16 import packed_w4a16
+    from rl_engine.backends.rocm.moe.route_rows import route_rows
 
     from .routed_combine import fixed_combine_rows
     from .tp_exact import gather_last_dim, tp_info
@@ -202,42 +198,24 @@ def tp_exact_unfused_apply(backend, output, hidden_states, routing_data, activat
     if K != slices.hidden:
         raise RuntimeError("hidden size differs from the checkpoint")
 
-    tokens = routing_data._rlk_row_tokens
-    experts = routing_data._rlk_row_experts
-    valid = routing_data._rlk_row_valid
-    gammas = routing_data.gate_scal.to(torch.float32).contiguous()
-    offsets = expert_offsets(experts)
+    tokens, experts, gammas, offsets, rows = route_rows(topk_ids, topk_weights, NUM_EXPERTS)
     _STATE["calls"] += 1
     run_id = f"vllm-tp-exact-routed-L{slices.layer_index}-{_STATE['calls']}"
 
     with torch.no_grad():
         x = hidden_states.reshape(M, K)[tokens].contiguous()
-        z = packed_w4a16(x, slices.gate_up_codes, slices.gate_up_scales, offsets)
+        z = packed_w4a16(x, slices.gate_up_codes, slices.gate_up_scales, offsets, trusted=True)
         act = torch.empty((z.shape[0], z.shape[1] // 2), device=z.device, dtype=z.dtype)
         # Same call as the actor's _SwiGLU; gate_j/up_j pair inside the I/TP slice.
         swiglu_limit_func(act, z, 10.0)
         act = gather_last_dim(act.contiguous())
-        down = packed_w4a16(act, slices.down_codes, slices.down_scales, offsets, gammas)
+        down = packed_w4a16(
+            act, slices.down_codes, slices.down_scales, offsets, gammas, trusted=True
+        )
         width = down.shape[1]
         local = torch.empty((M, width), device=down.device, dtype=torch.bfloat16)
-        if routing_data._rlk_all_valid:
-            fixed_combine_rows(down, tokens, experts, valid, M, run_id, local, True)
-        else:
-            # Warm-up/dummy batches with -1 slots: same per-slice pipeline, FP32 index_add_
-            # over valid rows restricted to the local column slice (no cross-rank reduction).
-            _STATE["fallbacks"] += 1
-            print(
-                "RLK_ROLLOUT_TP_ROUTED_COMBINE_FALLBACK",
-                _STATE["calls"],
-                "M",
-                M,
-                "invalid",
-                int((~valid).sum()),
-                flush=True,
-            )
-            acc = torch.zeros((M, width), dtype=torch.float32, device=down.device)
-            acc.index_add_(0, tokens[valid], down[valid].to(torch.float32))
-            local.copy_(acc.to(torch.bfloat16))
+        # A padded token has six rows too, with weight zero.
+        fixed_combine_rows(down, tokens, experts, None, M, run_id, local, all_valid=True, rows=rows)
         full = gather_last_dim(local)
     output.view(M, K).copy_(full)
     if not _STATE.get("executed"):

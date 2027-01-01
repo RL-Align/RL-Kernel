@@ -1,4 +1,4 @@
-# Native DSV4 sparse decode on gfx942
+# Native DSV4 sparse decode on ROCm
 
 The pinned AMD vLLM model selected fused paged decode plus inverse RoPE, while
 native MCore used the fixed sparse prefill math and a BF16 boundary before
@@ -7,15 +7,18 @@ four-layer capture differed in 1,467/32,768 group-projection input elements.
 The first difference was 1.8046875 (`0x3fe7`) versus 1.8125 (`0x3fe8`).
 
 `bind_rollout_decode` binds only the real model instance's decode sparse call.
-It reads the actual CSR/dense selection, hybrid paged FNUZ sliding cache and OCP
-compressed cache, preserves the selected set and canonical chronological order,
-and independently executes `NativeSparseAttention`. The original standalone
+It reads the actual CSR selection, hybrid paged sliding cache (FNUZ on gfx942, OCP
+on gfx950) and OCP compressed cache, preserves the selected set and canonical
+chronological order, and independently executes `NativeSparseAttention`. The original standalone
 inverse RoPE executes once after the BF16 attention result. No actor tensors or
 scores enter rollout computation. The original FP4/FP8 checkpoint is retained.
-The scope is ordinary eager one-token decode, gfx942, TP=PP=EP=CP=1.
+The scope is ordinary one-token decode with PP=EP=CP=1: eager, or on gfx950 at TP=4
+and TP=8 in vLLM's graphs of whole decode steps (`FULL_DECODE_ONLY`). A request has at
+most 128 window rows and 512 compressed entries (65,536 tokens); with graphs, a larger
+`max_model_len` is refused at start-up.
 
 Warmup can expose zero-length CSR segments and sink-only rows. Such rows retain
-all `-1` selection entries. A zero workspace row is never selected. Hybrid cache
+all `-1` selection entries. An unused workspace row is never selected. Hybrid cache
 allocation uses each layer's logical packed-page size with the allocator's
 larger physical stride; it must not treat the physical stride as payload size.
 

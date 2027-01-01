@@ -18,6 +18,8 @@ def bind_rollout_compressor_projection(attention):
             return compressor_projection(x, self.weight)
 
         owner.fused_wkv_wgate.forward = MethodType(forward, owner.fused_wkv_wgate)
+    # While it captures a graph, vLLM's multi-stream path calls torch.mm for these projections.
+    attention.aux_stream_list = None
     original = attention._run_parallel_input_projections
 
     def projections(self, x):

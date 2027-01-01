@@ -6,7 +6,6 @@ import torch
 
 from rl_engine.integrations.engines.rollout.vllm.routed_experts_tp import (
     expert_key,
-    expert_offsets,
     load_tp_expert_slices,
     slice_bounds,
 )
@@ -94,10 +93,3 @@ def test_activation_pairing_is_per_column_under_slicing():
         zs = torch.cat((gate[:, r * w : (r + 1) * w], up[:, r * w : (r + 1) * w]), dim=1)
         out.append(torch.nn.functional.silu(zs[:, :w]) * zs[:, w:])
     assert torch.equal(torch.cat(out, dim=1), ref)
-
-
-def test_expert_offsets_tile_rows():
-    experts = torch.tensor([0, 0, 2, 2, 2, 5], dtype=torch.int64)
-    off = expert_offsets(experts, 8)
-    assert off.dtype == torch.int64
-    assert off.tolist() == [0, 2, 2, 5, 5, 5, 6, 6, 6]

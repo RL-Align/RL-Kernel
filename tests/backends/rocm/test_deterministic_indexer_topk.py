@@ -297,3 +297,18 @@ def test_gpu_ties_deterministic_and_lower_index():
     row[0, :10] = 1.0
     out = run_prefill(row, starts[:1], torch.tensor([513], dtype=torch.int32, device="cuda"), 512)
     assert out.cpu().tolist()[0] == list(range(512))
+
+
+@gpu
+def test_gpu_kernel_ranks_special_values_like_the_cpu():
+    g = torch.Generator().manual_seed(0)
+    logits = torch.randn(64, 3000, generator=g)
+    largest = torch.finfo(torch.float32).max
+    special = torch.tensor([float("nan"), float("-inf"), float("inf"), largest, -0.0, 0.0])
+    where = torch.randint(0, 8, logits.shape, generator=g)
+    logits = torch.where(where < 6, special[where.clamp(max=5)], logits)
+    starts = torch.randint(0, 80, (64,), generator=g, dtype=torch.int32)
+    ends = torch.randint(0, 3001, (64,), generator=g, dtype=torch.int32)
+    want = run_prefill(logits, starts, ends, 512)
+    got = run_prefill(logits.cuda(), starts.cuda(), ends.cuda(), 512)
+    assert torch.equal(got.cpu(), want)

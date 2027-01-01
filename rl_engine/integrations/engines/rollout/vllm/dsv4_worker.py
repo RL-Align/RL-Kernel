@@ -415,6 +415,9 @@ class RLKDeepSeekV4Worker(Worker):
 
             down_kernel.apply_block_scaled_mm = types.MethodType(paired_shared_down, down_kernel)
 
+        from .indexer_topk_det import bind_rollout_deterministic_indexer_topk
+
+        bind_rollout_deterministic_indexer_topk()  # bind_rollout_decode needs its order
         for i in range(model.start_layer, model.end_layer):
             attn = model.layers[i].attn
             runner = model.layers[i].ffn.experts
