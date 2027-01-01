@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.contracts.operators.activation import SwiGLUPackedOrder
@@ -318,3 +319,54 @@ def test_rejects_wrong_inputs(wrong, error, match):
         x, project_in = x.cpu(), partial(token_linear, weight=w_in.cpu())
     with pytest.raises(error, match=match):
         swiglu_ffn(x, project_in, project_out)
+
+
+@pytest.mark.parametrize(
+    ("projections", "trained"),
+    [
+        ("token_linear", "x"),
+        ("token_linear", "w_in"),
+        ("token_linear", "w_out"),
+        ("f_linear", "x"),
+        ("identity", "x"),
+    ],
+)
+def test_only_second_order_is_refused(projections, trained):
+    x, w_in, w_out, _ = _inputs(8, 384 if projections == "identity" else 64, 192)
+    leaves = {"x": x, "w_in": w_in, "w_out": w_out}
+    for name, value in leaves.items():
+        value.requires_grad_(name == trained)
+    leaf = leaves[trained]
+    if projections == "identity":
+        project_in = project_out = lambda t: t
+    else:
+        linear = token_linear if projections == "token_linear" else F.linear
+        project_in, project_out = partial(linear, weight=w_in), partial(linear, weight=w_out)
+
+    def kernel_alone(x):
+        packed = project_in(x)
+        return project_out(TritonSwiGLUOp()(packed_input=packed, packed_order=ORDER))
+
+    def first_order(forward):
+        leaf.grad = None
+        y = forward(x)
+        y.float().square().sum().backward()
+        return y, leaf.grad
+
+    ffn = partial(swiglu_ffn, project_in=project_in, project_out=project_out)
+    forwards = [ffn]
+    if trained == "x":  # a reentrant checkpoint needs a tensor input with a gradient
+        forwards += [partial(checkpoint, ffn, use_reentrant=mode) for mode in (False, True)]
+    y, gradient = first_order(kernel_alone)
+    for forward in forwards:
+        actual_y, actual_gradient = first_order(forward)
+        _same("y", actual_y, y)
+        _same("gradient", actual_gradient, gradient)
+
+    # A reentrant checkpoint runs its own first-order backward, which hides create_graph.
+    for forward in forwards[:2]:
+        message = "^swiglu_ffn: create_graph=True is not supported"
+        with pytest.raises(RuntimeError, match=message):
+            torch.autograd.grad(forward(x).float().square().sum(), leaf, create_graph=True)
+        with pytest.raises(RuntimeError, match=message):
+            forward(x).float().square().sum().backward(create_graph=True)

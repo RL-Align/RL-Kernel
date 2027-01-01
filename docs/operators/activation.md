@@ -100,7 +100,8 @@ on NVIDIA CUDA only.
 - SiLU and the product run in FP32 and round once to BF16, before `project_out`.
 - `project_out` rounds as it chooses: its result and dtype are returned unchanged.
 - The projections are callables, for example `partial(token_linear, weight=w)`.
-- Only first-order gradients are supported.
+- Only first-order gradients are supported. A backward with `create_graph=True` raises an error
+  naming `swiglu_ffn`, except through a reentrant checkpoint, which hides the flag.
 
 ## Backends
 
