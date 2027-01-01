@@ -10,7 +10,7 @@ import socket
 from rl_engine.models.wan import checkpoint_identity as identity
 from tools.weights import verify_wan_checkpoint as cli
 
-from .helpers import recorded_header_bytes, write_tiny_snapshot
+from .helpers import PROFILES, recorded_header_bytes, write_tiny_snapshot
 from .stub_hub import StubHub
 
 REAL_13B = "wan2.1-t2v-1.3b"
@@ -28,8 +28,11 @@ def test_cli_root_and_wrong_bf16_pin(tmp_path, monkeypatch, capsys):
     document = copy.deepcopy(tiny["document"])
     document["checkpoints"]["tiny"]["bf16_sha256"] = "0" * 64
     tiny["manifest"].write_text(json.dumps(document))
-    assert cli.main(["--root", str(tiny["root"]), "--profile", "tiny"]) == 1
-    assert "bf16_sha256" in capsys.readouterr().err
+    for extra in ([], ["--require-bf16-digest"]):
+        assert cli.main(["--root", str(tiny["root"]), "--profile", "tiny", *extra]) == 1
+        error = capsys.readouterr().err
+        assert "bf16_sha256" in error
+        assert "is not pinned" not in error
 
 
 def _resolve_redirect(hub: StubHub, path: str, repo: str, rev: str) -> str:
@@ -38,6 +41,7 @@ def _resolve_redirect(hub: StubHub, path: str, repo: str, rev: str) -> str:
 
 def test_remote_metadata_default_hub_path_and_cdn_redirect(monkeypatch, capsys):
     monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(cli, "PROFILES", PROFILES)
     original = socket.getaddrinfo
 
     def fake_getaddrinfo(host, port, *args, **kwargs):

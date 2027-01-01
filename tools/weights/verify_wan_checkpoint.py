@@ -23,7 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 from rl_engine.models.wan import checkpoint_identity as identity  # noqa: E402
 from rl_engine.models.wan.bf16_digest import weights_digest_from_shards  # noqa: E402
 
-PROFILES = ("wan2.1-t2v-1.3b", "wan2.2-ti2v-5b")
+PROFILES = ("wan2.1-t2v-1.3b", "wan2.2-ti2v-5b", "wan2.1-vace-1.3b", "wan2.1-vace-14b")
 _MAX_META = 8 * 1024 * 1024
 _require = identity._require
 
@@ -95,6 +95,11 @@ def _verify_remote(profile):
         identity.verify_header_pin(profile, path, header)
         if path.startswith("transformer/"):
             headers[path] = header
+    before, _, rest = contents.get("README.md", b"").partition(b"---\n")
+    front_matter, end, _ = rest.partition(b"---\n")
+    license_line = f"license: {profile['license'].lower()}".encode()
+    ok = not before and end and license_line in front_matter.splitlines()
+    _require(ok, f"{repo}: README.md: license is not {profile['license']}")
     config = json.loads(contents[identity.CONFIG_PATH])
     index = json.loads(contents[identity.INDEX_PATH])
     identity.verify_config_and_weights(profile, config, index, headers)
@@ -108,7 +113,15 @@ def main(argv=None):
     mode.add_argument("--root", type=Path, help="local snapshot root directory")
     mode.add_argument("--remote-metadata", action="store_true", help="verify pinned Hub metadata")
     parser.add_argument("--profile", default="all", help="checkpoint profile id or 'all'")
+    parser.add_argument(
+        "--require-bf16-digest",
+        action="store_true",
+        help="with --root: fail if the profile pins no BF16 digest. The digest of "
+        "wan2.1-vace-14b comes with RFC #1353 row 14",
+    )
     args = parser.parse_args(argv)
+    if args.require_bf16_digest and args.root is None:
+        parser.error("--require-bf16-digest requires --root")
     profile_ids = list(PROFILES) if args.profile == "all" else [args.profile]
     try:
         if args.root is not None:
@@ -121,11 +134,14 @@ def main(argv=None):
                 if path.startswith("transformer/") and path.endswith(".safetensors")
             ]
             digest = weights_digest_from_shards(shards)
+            pinned = profile.get("bf16_sha256")
+            _require(pinned in (None, digest), f"{profile_ids[0]}: bf16_sha256 {digest} mismatch")
             _require(
-                digest == profile["bf16_sha256"],
-                f"{profile_ids[0]}: bf16_sha256 {digest} mismatch",
+                pinned or not args.require_bf16_digest,
+                f"{profile_ids[0]}: snapshot ok, but bf16_sha256 {digest} is not pinned",
             )
-            print(f"{profile_ids[0]}: snapshot ok; bf16_sha256 {digest} ok")
+            state = "ok" if pinned else "not pinned"
+            print(f"{profile_ids[0]}: snapshot ok; bf16_sha256 {digest} {state}")
             return 0
         ok = True
         for checkpoint_id in profile_ids:
