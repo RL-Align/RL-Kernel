@@ -912,6 +912,25 @@ class StrictInkling2Model:
             ctx.trace.record(visit.logical, "partial", partial, backend=BACKEND_ID, kernel=kernel)
 
     # ---------------------------------------------------------------- forward
+    def _embed(self, tokens: torch.Tensor, version: str) -> torch.Tensor:
+        cfg, w = self.config, self.weights
+        if version in ("v2", "v3"):
+            from rl_engine.models.inkling2.token_embedding import token_embedding_triton
+
+            embedded = token_embedding_triton(tokens, w.embed, validate=debug_checks())
+        else:
+            embedded = w.embed[tokens]
+        if version == "v3":
+            return rmsnorm_tree(embedded, w.embed_norm, eps=cfg.norm_eps)
+        return rmsnorm(embedded, w.embed_norm, cfg.norm_eps)
+
+    def embed(self, tokens: torch.Tensor) -> torch.Tensor:
+        """Token embedding and embed norm, ``[N, hidden]``: what a forward starts from.
+
+        Image rows replace rows of it; pass the result to a forward as ``decoder_input``.
+        """
+        return self._embed(tokens.to(device=self.device, dtype=torch.long), self._backends()[0])
+
     def _run(
         self,
         tokens: torch.Tensor,
@@ -924,6 +943,7 @@ class StrictInkling2Model:
         capture: bool,
         recorder: Any,
         mutation: Any = None,
+        decoder_input: torch.Tensor | None = None,
     ) -> StrictForwardOutput:
         cfg, w = self.config, self.weights
         if self.parallel is not None and torch.is_grad_enabled():
@@ -945,16 +965,16 @@ class StrictInkling2Model:
         tokens = tokens.to(device=self.device, dtype=torch.long)
         if debug_checks() and bool(((tokens < 0) | (tokens >= cfg.vocab_size)).any()):
             raise ValueError("token id outside the embedding table")
-        if ctx.v2:
-            from rl_engine.models.inkling2.token_embedding import token_embedding_triton
-
-            embedded = token_embedding_triton(tokens, w.embed, validate=debug_checks())
+        if decoder_input is None:
+            partial = self._embed(tokens, version)
         else:
-            embedded = w.embed[tokens]
-        if ctx.v3:
-            partial = rmsnorm_tree(embedded, w.embed_norm, eps=cfg.norm_eps)
-        else:
-            partial = rmsnorm(embedded, w.embed_norm, cfg.norm_eps)
+            expected = (tokens.shape[0], w.embed.shape[1])
+            if tuple(decoder_input.shape) != expected or decoder_input.dtype != torch.bfloat16:
+                raise ValueError(
+                    f"decoder_input must be BF16 {expected}, got {decoder_input.dtype} "
+                    f"{tuple(decoder_input.shape)}"
+                )
+            partial = decoder_input
         blocks: list[torch.Tensor] = []
         visits = cfg.visits()
         core = cfg.core_start
@@ -1157,13 +1177,15 @@ class StrictInkling2Model:
         recorder: Any = None,
         mutation: Any = None,
         cu_seqlens: torch.Tensor | None = None,
+        decoder_input: torch.Tensor | None = None,
     ) -> StrictForwardOutput:
         """Packed training forward; ``positions`` restart at 0 at every document.
 
         ``targets[i]`` is the token whose logprob row ``i`` scores (``-100``
         to skip). Autograd flows through every operator when enabled. Passing
         ``cu_seqlens`` (document boundaries on the device) avoids the host sync
-        that finds them from ``positions``.
+        that finds them from ``positions``. ``decoder_input`` replaces :meth:`embed`
+        of ``tokens`` (image rows placed).
         """
         if tokens.shape != positions.shape or tokens.ndim != 1:
             raise ValueError("tokens and positions must be matching 1-D tensors")
@@ -1177,6 +1199,7 @@ class StrictInkling2Model:
             capture=capture,
             recorder=recorder,
             mutation=mutation,
+            decoder_input=decoder_input,
         )
 
     def forward_cached(
@@ -1192,6 +1215,7 @@ class StrictInkling2Model:
         recorder: Any = None,
         mutation: Any = None,
         decode: bool = False,
+        decoder_input: torch.Tensor | None = None,
     ) -> StrictForwardOutput:
         """Inference forward of new rows (prefill chunks and decode) against ``cache``.
 
@@ -1204,6 +1228,8 @@ class StrictInkling2Model:
         synchronization and no host-derived value, so it can be captured in a
         CUDA graph (build the cache tables at a fixed width beforehand and warm
         up once eagerly). Rows are bitwise equal to the segments path.
+
+        ``decoder_input`` replaces :meth:`embed` of ``tokens`` (image rows placed).
         """
         cfg = self.config
         if decode:
@@ -1243,6 +1269,7 @@ class StrictInkling2Model:
                 capture=capture,
                 recorder=recorder,
                 mutation=mutation,
+                decoder_input=decoder_input,
             )
 
     def new_sequence(self, pool: StrictKVPool) -> StrictSequenceState:

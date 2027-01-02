@@ -73,7 +73,8 @@ does; the probes' recompute does). Readback lines record the ptxas used.
 * `parallel.py`: the supported tensor-parallel shape and the weights every rank keeps whole
   (next section).
 
-Text only, no speculative decoding, no mixed prefill/decode chunks.
+Text, and images with `RL_KERNEL_INKLING2_IMAGES=1` on one GPU per engine
+([image-text](inkling2-image-text.md)). No speculative decoding, no mixed prefill/decode chunks.
 
 ## Tensor parallelism
 

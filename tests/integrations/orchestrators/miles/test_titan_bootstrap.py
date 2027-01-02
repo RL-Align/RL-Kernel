@@ -74,6 +74,7 @@ NATIVE_ROOTS = ["miles.backends.torchtitan_utils.models", "torchtitan.models"]
     [
         ({strict_env.STRICT: "1"}, True),
         ({strict_env.TRAIN_MODE: "passthrough"}, True),
+        ({"RL_KERNEL_INKLING2_IMAGES": "1"}, True),
         ({}, False),
         ({strict_env.STRICT: "0"}, False),
     ],

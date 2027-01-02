@@ -180,6 +180,45 @@ def test_separate_local_page_table(model):
     assert torch.equal(_bits(torch.cat(rows)), _bits(full))
 
 
+def test_decoder_input_replaces_the_embedding(model):
+    """``embed(tokens)`` is what a forward computes itself; replaced (image) rows give the same
+    bits in a whole-sequence forward, packed, and in chunks that cut the replaced span."""
+    from rl_engine.models.inkling2.strict import StrictKVPool
+
+    doc, other = _doc(21, 150), _doc(22, 60)
+    pos, tgt = torch.arange(150, device="cuda"), _targets(doc)
+    _, (text,) = _full(model, [doc])
+    with torch.no_grad():
+        rows = model.embed(doc)
+        same = model.forward_full(doc, pos, targets=tgt, decoder_input=rows).logprob
+        assert torch.equal(_bits(same), _bits(text))
+        rows = rows.clone()
+        rows[20:90] = rows[20:90].flip(0) * 2  # stands for image rows
+        full = model.forward_full(doc, pos, targets=tgt, decoder_input=rows).logprob
+        assert not torch.equal(_bits(full), _bits(text))
+        packed = model.forward_full(
+            torch.cat((other, doc)),
+            torch.cat((torch.arange(60, device="cuda"), pos)),
+            targets=torch.cat((_targets(other), tgt)),
+            decoder_input=torch.cat((model.embed(other), rows)),
+        ).logprob
+        assert torch.equal(_bits(packed[60:]), _bits(full))
+        for chunk in (64, 33):
+            state = model.new_sequence(StrictKVPool(model.config, num_pages=4, page_size=128))
+            got = [
+                model.prefill_chunk(
+                    [state],
+                    [doc[i : i + chunk]],
+                    targets=[tgt[i : i + chunk]],
+                    decoder_input=rows[i : i + chunk],
+                ).logprob
+                for i in range(0, 150, chunk)
+            ]
+            assert torch.equal(_bits(torch.cat(got)), _bits(full)), chunk
+        with pytest.raises(ValueError, match="decoder_input"):
+            model.forward_full(doc, pos, decoder_input=rows[:-1])
+
+
 def test_mutation_hook_identity_and_evidence(model):
     """Diagnostics hook: identity mutation keeps bits, but never counts as strict evidence."""
     doc = _doc(11, 70)
