@@ -53,5 +53,10 @@ stochastic_rounding_seed: 0
 # rounding mode, base seed, per-parameter offset/seed/route/reason, adapter checksums.
 update_manifest_path: ""
 
+# Compute per-parameter SHA-256 checksums and all-gather replica checksums every optimizer
+# step. Off by default: it copies every adapter tensor to the host and adds a world
+# collective. Also enabled when update_manifest_path is set.
+update_manifest_checksum: False
+
 # Longest sequence the model serves (RoPE tables)
 max_model_len: 65536

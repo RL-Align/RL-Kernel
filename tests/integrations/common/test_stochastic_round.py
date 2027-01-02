@@ -563,6 +563,32 @@ def test_cpu_mix_seed_preserves_distinct_offsets():
     assert not torch.equal(first, second)
 
 
+def test_copy_parameter_masters_can_skip_checksums(monkeypatch):
+    updated, _, _ = _sub_ulp_case()
+    parameter = torch.zeros_like(updated, dtype=torch.bfloat16)
+
+    def fail_checksums(_):
+        raise AssertionError("checksums should not be computed when disabled")
+
+    monkeypatch.setattr(sr_module, "_parameter_checksums", fail_checksums)
+    manifest = copy_parameter_masters_(
+        [parameter],
+        [updated],
+        enabled=True,
+        base_seed=3,
+        step=1,
+        compute_checksum=False,
+    )
+    assert "checksum" not in manifest
+    assert "sha256" not in manifest["parameters"][0]
+    assert manifest["step"] == 1
+    assert manifest["parameters"][0]["seed"] == derive_seed(3, 1, 0)
+    assert torch.equal(
+        parameter,
+        stochastic_round(updated, torch.bfloat16, seed=derive_seed(3, 1, 0)),
+    )
+
+
 def test_adapter_checksum_frames_order_and_boundaries():
     first = torch.tensor([1.0, 2.0], dtype=torch.bfloat16)
     second = torch.tensor([3.0], dtype=torch.bfloat16)

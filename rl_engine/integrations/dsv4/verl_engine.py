@@ -97,8 +97,11 @@ class RlkEngineConfig(EngineConfig):
     to the engine's ``seed`` when left at zero. Both rollout and training read the same
     BF16 tensor, so this changes no train/rollout log-probability byte. Each optimizer
     update returns an update manifest (rounding mode, base seed, per-parameter
-    offset/seed/route/reason, adapter checksum); when ``update_manifest_path`` is set,
-    rank 0 appends one JSON line per update there. Checkpoint resume restores the saved
+    offset/seed/route/reason). ``update_manifest_checksum`` (or setting
+    ``update_manifest_path``) adds per-parameter SHA-256 checksums and a replica
+    ``all_gather_object``; that copies every adapter to the host each step, so it is
+    off by default. When ``update_manifest_path`` is set, rank 0 appends one JSON
+    line per update there. Checkpoint resume restores the saved
     BF16 bytes and validates mode/seed, but future stochastic writes are bitwise
     reproducible only on the same rounding route (Triton vs fallback); a route change
     logs a warning.
@@ -118,6 +121,7 @@ class RlkEngineConfig(EngineConfig):
     stochastic_rounding: bool = True
     stochastic_rounding_seed: int = 0
     update_manifest_path: str = ""
+    update_manifest_checksum: bool = False
 
     def __post_init__(self):
         assert self.strategy == BACKEND, f"strategy {self.strategy} is not {BACKEND}"
@@ -485,6 +489,12 @@ class RlkernelEngine(BaseEngine):
         cfg = self.engine_config
         return int(getattr(cfg, "stochastic_rounding_seed", 0) or getattr(cfg, "seed", 0) or 0)
 
+    def _update_checksum_enabled(self) -> bool:
+        cfg = self.engine_config
+        return bool(getattr(cfg, "update_manifest_checksum", False)) or bool(
+            getattr(cfg, "update_manifest_path", "") or ""
+        )
+
     def _adapter_parameter_names(self) -> list[str]:
         names = []
         for name, _ in self.adapters:
@@ -511,6 +521,7 @@ class RlkernelEngine(BaseEngine):
 
     def _copy_masters_to_parameters(self) -> None:
         cfg = self.engine_config
+        with_checksum = self._update_checksum_enabled()
         manifest = copy_parameter_masters_(
             self.model.lora_parameters(),
             self.master,
@@ -518,22 +529,24 @@ class RlkernelEngine(BaseEngine):
             base_seed=self._rounding_seed(),
             step=self._rounding_step,
             names=self._adapter_parameter_names(),
+            compute_checksum=with_checksum,
         )
-        checksum = manifest["checksum"]
-        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-            gathered: list[Optional[str]] = [None] * dist.get_world_size()
-            dist.all_gather_object(gathered, checksum)
-            replica_checksums = [str(item) for item in gathered]
-        else:
-            replica_checksums = [str(checksum)]
-        manifest["replica_checksums"] = replica_checksums
-        manifest["replica_checksum_match"] = len(set(replica_checksums)) == 1
-        if not manifest["replica_checksum_match"]:
-            logger.warning(
-                "rlkernel update manifest checksum differs across replicas at step %s: %s",
-                manifest["step"],
-                replica_checksums,
-            )
+        if with_checksum:
+            checksum = manifest["checksum"]
+            if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+                gathered: list[Optional[str]] = [None] * dist.get_world_size()
+                dist.all_gather_object(gathered, checksum)
+                replica_checksums = [str(item) for item in gathered]
+            else:
+                replica_checksums = [str(checksum)]
+            manifest["replica_checksums"] = replica_checksums
+            manifest["replica_checksum_match"] = len(set(replica_checksums)) == 1
+            if not manifest["replica_checksum_match"]:
+                logger.warning(
+                    "rlkernel update manifest checksum differs across replicas at step %s: %s",
+                    manifest["step"],
+                    replica_checksums,
+                )
         self._last_update_manifest = manifest
         self._rounding_step += 1
         self._append_update_manifest(manifest)
@@ -699,10 +712,14 @@ class RlkernelEngine(BaseEngine):
         saved_adapters = state.get("adapters")
         manifest = state.get("update_manifest")
         if manifest is not None:
-            if saved_adapters is None or len(saved_adapters) != len(parameters):
-                raise ValueError("checkpoint update manifest has no matching adapter snapshot")
-            if adapter_checksum(saved_adapters) != manifest.get("checksum"):
-                raise ValueError("checkpoint adapter snapshot does not match its update manifest")
+            manifest_checksum = manifest.get("checksum")
+            if manifest_checksum is not None:
+                if saved_adapters is None or len(saved_adapters) != len(parameters):
+                    raise ValueError("checkpoint update manifest has no matching adapter snapshot")
+                if adapter_checksum(saved_adapters) != manifest_checksum:
+                    raise ValueError(
+                        "checkpoint adapter snapshot does not match its update manifest"
+                    )
             saved_route = manifest.get("route")
             if current_rounding and parameters and saved_route in ("triton", "fallback", "rne"):
                 selected_route = rounding_route(parameters[0].device, parameters[0].dtype)

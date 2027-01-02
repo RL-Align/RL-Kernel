@@ -21,7 +21,8 @@ onto 32 bits for a fixed seed, keeping streams disjoint through distinct mixed
 seeds rather than counter ranges. ``param_offset`` is
 validated in ``[0, 2**31)``; out-of-range values are rejected instead of being
 silently truncated. The manifest also records each parameter's rounding
-route/reason and checksum, plus the aggregate checksum of the rounded parameters.
+route/reason and, when checksums are requested, its checksum and the aggregate
+adapter checksum.
 This module only changes the FP32 to BF16/FP16 write; it is not part of any
 forward or backward numerical contract.
 """
@@ -404,13 +405,16 @@ def copy_parameter_masters_(
     step: int,
     names: list[str] | None = None,
     param_offsets: list[int] | None = None,
+    compute_checksum: bool = True,
 ) -> dict[str, Any]:
     """Write FP32 ``masters`` back into ``parameters`` for one optimizer step.
 
     Returns an update manifest recording the configured ``rounding`` mode, the
     base ``seed``, and for every parameter its cumulative ``param_offset``, the
-    derived ``seed``, the applied ``rounding``/``route``/``reason``, and the
-    ``sha256`` of the written bytes, plus the aggregate adapter ``checksum``.
+    derived ``seed``, the applied ``rounding``/``route``/``reason``. When
+    ``compute_checksum`` is true (the default), the manifest also records each
+    parameter's ``sha256`` and the aggregate adapter ``checksum``; computing them
+    copies every parameter to the host, so per-step callers can disable it.
 
     ``param_offsets`` defaults to cumulative element offsets of ``parameters``.
     Callers may supply explicit offsets so replicated parameters share an offset
@@ -467,10 +471,6 @@ def copy_parameter_masters_(
                 }
             )
 
-    checksums, checksum = _parameter_checksums(parameters)
-    for entry, parameter_checksum in zip(entries, checksums, strict=True):
-        entry["sha256"] = parameter_checksum
-
     routes = {str(entry["route"]) for entry in entries}
     if len(routes) == 1:
         route_summary = next(iter(routes))
@@ -478,12 +478,17 @@ def copy_parameter_masters_(
         route_summary = _ROUTE_MIXED
     else:
         route_summary = _ROUTE_NONE
-    return {
+    manifest: dict[str, Any] = {
         "schema_version": UPDATE_MANIFEST_SCHEMA,
         "step": int(step),
         "rounding": _ROUNDING_STOCHASTIC if enabled else _ROUNDING_RNE,
         "seed": int(base_seed),
         "route": route_summary,
-        "checksum": checksum,
         "parameters": entries,
     }
+    if compute_checksum:
+        checksums, checksum = _parameter_checksums(parameters)
+        for entry, parameter_checksum in zip(entries, checksums, strict=True):
+            entry["sha256"] = parameter_checksum
+        manifest["checksum"] = checksum
+    return manifest
