@@ -278,21 +278,25 @@ class TestAscendAttentionCorrectness:
         for grad in grads[1:]:
             assert torch.count_nonzero(grad.cpu()[:, :, ~mask[0].cpu()]) == 0
 
-    def test_causal_future_tiles_have_zero_gradients(self, dtype):
-        # Query 63 sees exactly the first 64 keys. The next two tiles are future keys.
+    @pytest.mark.parametrize("visible", [1, 63, 64, 65, 127, 128])
+    def test_causal_future_tiles_have_zero_gradients(self, dtype, visible):
+        # A partial causal tile must behave exactly like a physical KV tail.
+        # Test both sides of each tile boundary and the first query.
         op = _get_op()
         qkv = _make_qkv(1, 2, 1, 129, 129, dtype)
         q, k, v = (x.requires_grad_() for x in qkv)
-        out = op(q, k, v, causal=True)
+        out, lse = op.forward_with_lse(q, k, v, causal=True)
         dout = torch.zeros_like(out)
-        dout[:, :, :64] = 1
+        dout[:, :, :visible] = 1
         dq, dk, dv = torch.autograd.grad(out, qkv, dout)
-        prefix = tuple(x[:, :, :64].contiguous() for x in qkv)
-        ref = op(*prefix, causal=True)
+        prefix = tuple(x[:, :, :visible].contiguous() for x in qkv)
+        ref, ref_lse = op.forward_with_lse(*prefix, causal=True)
+        _assert_same_bits(out[:, :, :visible], ref)
+        _assert_same_bits(lse[:, :, :visible], ref_lse)
         grads = torch.autograd.grad(ref, prefix, torch.ones_like(ref))
         for actual, expected in zip((dq, dk, dv), grads, strict=True):
-            _assert_same_bits(actual[:, :, :64], expected)
-            assert torch.count_nonzero(actual[:, :, 64:].cpu()) == 0
+            _assert_same_bits(actual[:, :, :visible], expected)
+            assert torch.count_nonzero(actual[:, :, visible:].cpu()) == 0
 
     def test_explicit_scale(self, dtype):
         op = _get_op()
