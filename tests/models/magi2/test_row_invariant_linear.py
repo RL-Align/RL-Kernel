@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import inspect
+from typing import Any
 
 import pytest
 import torch
@@ -383,6 +384,74 @@ def test_preview_det_linear_forwarding_structure_is_single_implementation() -> N
     assert not hasattr(ops, "ENV")
 
 
+def test_quack_path_calls_gemm_tuned_with_fixed_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+    import sys
+    import types
+
+    calls: dict[str, Any] = {}
+    sentinel_config = object()
+
+    def default_config(device: torch.device):
+        calls["config_device"] = device
+        return sentinel_config
+
+    def gemm_tuned_fn(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, **kwargs: object):
+        calls["args"] = (a, b, out)
+        calls["kwargs"] = kwargs
+        out.fill_(1.0)
+
+    def unexpected_gemm(*args: object, **kwargs: object):
+        raise AssertionError("gemm() must not be called directly; use gemm_tuned.fn")
+
+    quack_pkg = types.ModuleType("quack")
+    gemm_iface = types.ModuleType("quack.gemm_interface")
+    gemm_iface.default_config = default_config  # type: ignore[attr-defined]
+    gemm_iface.gemm_tuned = types.SimpleNamespace(fn=gemm_tuned_fn)  # type: ignore[attr-defined]
+    gemm_iface.gemm = unexpected_gemm  # type: ignore[attr-defined]
+    quack_pkg.gemm_interface = gemm_iface  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "quack", quack_pkg)
+    monkeypatch.setitem(sys.modules, "quack.gemm_interface", gemm_iface)
+    monkeypatch.setattr(ops.torch.cuda, "device", lambda device: contextlib.nullcontext())
+
+    a = torch.randn((4, 16), dtype=torch.bfloat16)
+    w = torch.randn((8, 16), dtype=torch.bfloat16)
+    out, kernel_id = ops._det_gemm(a, w, out_dtype=torch.bfloat16, b_t=True, impl="quack")
+
+    assert kernel_id == ops.QUACK_KERNEL_ID
+    assert out.shape == (4, 8)
+    assert out.dtype == torch.bfloat16
+    assert torch.equal(out, torch.ones_like(out))
+    assert calls["config_device"] == a.device
+    assert calls["kwargs"] == {"split_k": 1, "config": sentinel_config}
+    arg_a, arg_b, arg_out = calls["args"]
+    assert arg_a is a and arg_out is out
+    assert arg_b.shape == (16, 8) and arg_b.stride() == (1, 16)
+
+    # Ineligible layouts still fall back to the fixed Triton kernel.
+    triton_calls: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def fake_triton(a_: torch.Tensor, b_: torch.Tensor, **_kwargs: object) -> torch.Tensor:
+        triton_calls.append((a_, b_))
+        return torch.zeros((a_.shape[0], b_.shape[1]), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(ops.triton_ops, "bf16_det_gemm", fake_triton)
+    calls.clear()
+    a_odd = torch.randn((4, 16), dtype=torch.bfloat16)
+    b_odd = torch.randn((16, 7), dtype=torch.bfloat16)
+    out_odd, kernel_id_odd = ops._det_gemm(a_odd, b_odd, out_dtype=torch.bfloat16, impl="quack")
+    assert kernel_id_odd == ops.TRITON_KERNEL_ID
+    assert out_odd.shape == (4, 7)
+    assert len(triton_calls) == 1
+    assert calls == {}
+
+    # A missing QuACK install fails loudly instead of silently calling gemm().
+    monkeypatch.setitem(sys.modules, "quack", None)
+    monkeypatch.setitem(sys.modules, "quack.gemm_interface", None)
+    with pytest.raises(RuntimeError, match="quack is not importable"):
+        ops._quack_gemm_fixed_config(a, w.t(), torch.bfloat16)
+
+
 # ---------------------------------------------------------------------------
 # CUDA / H20 tests (skip on CPU-only machines)
 # ---------------------------------------------------------------------------
@@ -479,12 +548,16 @@ def _check_against_reference(
             assert s > 0.0, label
             torch.testing.assert_close(dw.float() / s, dw_ref / s, **WS1_GRAD_BF16)
         else:
+            assert modality_ids is not None
+            present = torch.bincount(modality_ids.to(torch.int64), minlength=weight.shape[0]) > 0
             for m in range(weight.shape[0]):
-                if not torch.any(dw[m] != 0.0):
+                if not bool(present[m]):
                     assert torch.equal(ref.raw_bits(dw[m]), ref.raw_bits(torch.zeros_like(dw[m])))
                     continue
                 s = _rms(dw_ref[m])
-                assert s > 0.0, f"{label} modality {m}"
+                if s == 0.0:
+                    torch.testing.assert_close(dw[m].float(), dw_ref[m], **WS1_GRAD_BF16)
+                    continue
                 torch.testing.assert_close(dw[m].float() / s, dw_ref[m] / s, **WS1_GRAD_BF16)
 
 
@@ -505,11 +578,14 @@ def test_row09_all_shapes_probe_token_invariance_and_reference(
         seed=1654 + shape.out_features + shape.in_features,
     )
     probe_rows = (0, 1, 2, 6) if shape.num_weights == 3 else (0, 3)
-    probe_rows = tuple(r for r in probe_rows if r < min(token_counts))
+    if mod_full is not None:
+        assert {int(mod_full[r]) for r in probe_rows} == set(range(ref.NUM_MODALITIES))
 
     seen_probe: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     batch_probe: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
     for token_count in token_counts:
+        rows = [r for r in probe_rows if r < token_count]
+        assert 0 in rows, f"{shape.name} M={token_count} must compare at least token 0"
         x_m = x_full[:token_count]
         mod_m = None if mod_full is None else mod_full[:token_count]
         dy_m = dy_full[:token_count]
@@ -522,9 +598,7 @@ def test_row09_all_shapes_probe_token_invariance_and_reference(
         )
         assert y_m.dtype == torch.bfloat16
         assert dx_m is not None and dx_m.dtype == torch.bfloat16
-        for row in probe_rows:
-            if row >= token_count:
-                continue
+        for row in rows:
             entry = seen_probe.get(row)
             y_row = y_m[row : row + 1].clone()
             dx_row = dx_m[row : row + 1].clone()
@@ -539,6 +613,9 @@ def test_row09_all_shapes_probe_token_invariance_and_reference(
                     dx_row, entry[1], label=f"{shape.name} dx row={row} M={token_count}"
                 )
         del y_m, dx_m
+
+    expected_probes = {(r, c) for c in token_counts for r in probe_rows if r < c}
+    assert set(batch_probe) == expected_probes
 
     # Token alone (M=1) vs the packed batch, for every probe modality.
     for row in probe_rows:
@@ -706,6 +783,52 @@ def test_modal_linear_dw_isolation_chunked_order_and_determinism() -> None:
     for m in range(3):
         s = _rms(dw_f32_ref[m])
         torch.testing.assert_close(dw_f32[m].float() / s, dw_f32_ref[m] / s, **WS1_GRAD_BF16)
+
+
+def test_modal_linear_dw_reduces_tokens_in_original_order() -> None:
+    _require_cuda()
+    gen = torch.Generator(device="cuda").manual_seed(9035)
+    t_len, k, n = 37, 256, 128
+    x = torch.randn((t_len, k), generator=gen, device="cuda", dtype=torch.float32).to(
+        torch.bfloat16
+    )
+    w = (
+        torch.randn((3, n, k), generator=gen, device="cuda", dtype=torch.float32) * (k**-0.5)
+    ).to(torch.bfloat16)
+    mod = _make_modality_ids(t_len, device="cuda")
+    dy = torch.randn((t_len, n), generator=gen, device="cuda", dtype=torch.float32).to(
+        torch.bfloat16
+    )
+
+    # Make the per-modality reduction order observable in dW[0, 0]: two huge
+    # opposing products cancel, and the small terms survive only in original order.
+    big = float(2**25)
+    for m in range(3):
+        ids = (mod == m).nonzero(as_tuple=False).flatten()
+        x[ids, 0] = 1.0
+        dy[ids, 0] = 1.0
+        dy[ids[0], 0] = big
+        dy[ids[1], 0] = -big
+
+    *_, dw = _run_once(x, w, mod, dy)
+    assert dw is not None
+    for m in range(3):
+        ids = (mod == m).nonzero(as_tuple=False).flatten()
+        x_m = x.index_select(0, ids)
+        dy_m = dy.index_select(0, ids)
+        _, _, dw_m = _run_once(x_m, w[m], None, dy_m)
+        assert dw_m is not None
+        ref.assert_same_bits(dw[m], dw_m, label=f"three-weight vs single-weight dW[{m}]")
+
+        # Sanity check that this data makes the reduction order observable.
+        ids_rev = ids.flip(0)
+        _, _, dw_rev = _run_once(
+            x.index_select(0, ids_rev), w[m], None, dy.index_select(0, ids_rev)
+        )
+        assert dw_rev is not None
+        assert not ref.raw_bits_equal(
+            dw_m, dw_rev
+        ), f"test data must make dW order-sensitive for modality {m}"
 
 
 def test_one_weight_linear_reference_and_requires_grad_flags() -> None:

@@ -26,9 +26,9 @@ _AUTO_CAPABILITIES = ((9, 0), (10, 0))
 
 
 def _quack_gemm():
-    from quack.gemm_interface import gemm as quack_gemm
+    from quack.gemm_interface import gemm_tuned
 
-    return quack_gemm
+    return gemm_tuned
 
 
 @functools.lru_cache(maxsize=None)

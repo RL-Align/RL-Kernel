@@ -27,8 +27,8 @@ Contract ``magi2-row-invariant-linear-v1``:
   Preview ``_DetLinearNoBiasFn`` forwarding bridge.  Preview resolves its own
   legacy backend (``triton`` or explicit/auto ``quack``); the strict row 09 API
   never enables QuACK and never falls back to cuBLAS.  The legacy QuACK call
-  passes a pinned per-architecture ``GemmConfig`` with ``split_k=1`` and
-  ``tuned=False`` so it cannot invoke ``nvMatmulHeuristics`` per token count.
+  runs ``gemm_tuned.fn`` with ``split_k=1`` and ``default_config(device)`` so
+  it cannot invoke ``nvMatmulHeuristics`` per token count.
 """
 
 from __future__ import annotations
@@ -76,23 +76,16 @@ def _tma_layout(t: torch.Tensor) -> bool:
 def _quack_gemm_fixed_config(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype):
     """Run QuACK with a fixed per-arch config (no per-M heuristic selection)."""
     try:
-        from quack.gemm_interface import default_config
-        from quack.gemm_interface import gemm as quack_gemm
+        from quack.gemm_interface import default_config, gemm_tuned
     except ImportError as exc:  # pragma: no cover - depends on optional QuACK install
         raise RuntimeError(
             "row_invariant_linear: the legacy Preview QuACK path was selected but "
             f"quack is not importable: {exc}"
         ) from exc
-    config = default_config(a.device)
+    out = torch.empty((a.shape[0], b.shape[1]), dtype=out_dtype, device=a.device)
     with torch.cuda.device(a.device):
-        return quack_gemm(
-            a,
-            b,
-            out_dtype=out_dtype,
-            tuned=False,
-            split_k=1,
-            config=config,
-        )
+        gemm_tuned.fn(a, b, out, split_k=1, config=default_config(a.device))
+    return out
 
 
 def _det_gemm(
