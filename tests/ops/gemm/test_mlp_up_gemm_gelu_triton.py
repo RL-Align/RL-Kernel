@@ -641,6 +641,22 @@ class TestBackward:
         assert db.dtype is torch.bfloat16
         assert torch.equal(db.cpu(), ref_db.to(torch.bfloat16))
 
+    def test_dw_keeps_the_last_row_of_a_partial_tile(self):
+        """M = 33 (one row past dW's 32-row tile) must still contribute.
+
+        Only the final row of ``x`` is non-zero, so dropping the single row in
+        dW's last tile yields an all-zero dW instead of the expected 0.5.
+        """
+
+        rows, k_dim, n_dim = 33, 96, MODEL_N
+        x = torch.zeros(rows, k_dim, dtype=torch.bfloat16, device="cuda")
+        x[-1] = 1.0
+        weight = torch.zeros(n_dim, k_dim, dtype=torch.bfloat16, device="cuda")
+        bias = torch.zeros(n_dim, dtype=torch.bfloat16, device="cuda")
+        grad = torch.ones(rows, n_dim, dtype=torch.bfloat16, device="cuda")
+        _, dw, _ = _grads(TritonMlpUpGemmGeluOp(), x, weight, bias, grad)
+        assert torch.equal(dw, torch.full_like(dw, 0.5))
+
     @pytest.mark.parametrize("rows", [REF_TOKENS[1], REF_TOKENS[2]])
     def test_backward_at_the_reference_shapes(self, rows):
         """Large-token backward parity with Hopper + fp32 ``db`` fold."""
