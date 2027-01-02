@@ -64,12 +64,14 @@ def test_released_form(heads: int, channels: int, device: str) -> None:
     positions = _make_positions(512, device)
     kept, turned = rows.split((channels - WIDTH, WIDTH), -1)
     released = torch.cat((kept, _rotation(turned, _make_angles(positions))), -1)
+    default = torch.get_default_dtype()
     torch.set_default_dtype(torch.bfloat16)  # as an engine has it while it runs the model
     try:
         rotated = _rotate(rows, positions)
     finally:
-        torch.set_default_dtype(torch.float32)
+        torch.set_default_dtype(default)
     assert bits_equal(rotated, released)
+    assert bits_equal(rotated, _rotate(rows, positions.double()))
     assert bits_equal(
         *(torch.autograd.grad(output, rows, grad)[0] for output in (rotated, released))
     )
