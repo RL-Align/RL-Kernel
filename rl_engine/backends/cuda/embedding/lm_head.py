@@ -76,21 +76,45 @@ class _SM90LMHeadFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         hidden, weight, bias = ctx.saved_tensors
+        grad_2d = grad_output.reshape(-1, weight.size(0)).contiguous()
+        hidden_2d = hidden.reshape(-1, hidden.size(-1)).contiguous()
+        weight_c = weight.contiguous()
+
+        grad_hidden = grad_weight = grad_bias = None
+        if ctx.output_fp32:
+            # FP32-output forward still receives BF16 operands, but its backward
+            # must accumulate in FP32: casting the upstream gradient to BF16
+            # before the reduction loses small terms (e.g. [1 + 2**-9, -1] -> 0
+            # instead of 2**-9). Accumulate in FP32 instead of the BF16
+            # deterministic GEMM for this path.
+            g = grad_2d.float()
+            w = weight_c.float()
+            h = hidden_2d.float()
+            if ctx.needs_input_grad[0]:
+                grad_hidden = (g @ w).reshape_as(hidden).to(hidden.dtype)
+            if ctx.needs_input_grad[1]:
+                grad_weight = (g.t().contiguous() @ h).to(weight.dtype)
+            if ctx.has_bias and ctx.needs_input_grad[2]:
+                grad_bias = g.sum(dim=0).to(bias.dtype)
+            record_backward(
+                "lm_head",
+                kernel_id="rl_engine.backends.cuda.embedding.lm_head.fp32_accumulate",
+                impl="fp32_matmul",
+                family="cuda",
+            )
+            return grad_hidden, grad_weight, grad_bias, None
+
         if not _EXT_AVAILABLE or not hasattr(_C, "det_gemm_fwd"):
             raise RuntimeError(
                 "SM90 LM-head backward requires _C.det_gemm_fwd; "
                 "torch.matmul / cuBLAS fallback is forbidden"
             )
-        grad_2d = grad_output.reshape(-1, weight.size(0)).contiguous()
-        hidden_2d = hidden.reshape(-1, hidden.size(-1)).contiguous()
-        weight_c = weight.contiguous()
         if grad_2d.dtype != torch.bfloat16:
             grad_2d = grad_2d.to(torch.bfloat16)
         if hidden_2d.dtype != torch.bfloat16:
             hidden_2d = hidden_2d.to(torch.bfloat16)
         if weight_c.dtype != torch.bfloat16:
             weight_c = weight_c.to(torch.bfloat16)
-        grad_hidden = grad_weight = grad_bias = None
         if ctx.needs_input_grad[0]:
             grad_hidden = _C.det_gemm_fwd(grad_2d, weight_c).reshape_as(hidden).to(hidden.dtype)
         if ctx.needs_input_grad[1]:

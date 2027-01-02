@@ -350,3 +350,18 @@ def test_torch_cuda_arch_list_named_alias_drives_gencode_and_inclusion(monkeypat
     assert "-gencode=arch=compute_86,code=sm_86" in nvcc
     assert "-gencode=arch=compute_90,code=sm_90" in nvcc
     assert EMBEDDING_LM_HEAD_SOURCE in extension["sources"]
+
+
+def test_det_gemm_sm90_suppresses_pre_sm90_ptx(monkeypatch) -> None:
+    # A +PTX pre-Hopper det_gemm target keeps its plain sm_86 SASS but must not
+    # emit compute_86 PTX (empty arch-guarded TC body -> empty kernel on JIT).
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_DET_GEMM_SM90": "1", "TORCH_CUDA_ARCH_LIST": "8.6+PTX;9.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
+    assert "-gencode=arch=compute_86,code=compute_86" not in nvcc
+    assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc

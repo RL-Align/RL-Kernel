@@ -256,6 +256,7 @@ def _cuda_gencode_flags(
     *,
     native_majors: set[int] | None = None,
     also_plain: bool = False,
+    suppress_pre_hopper_ptx: bool = False,
 ) -> list[str]:
     """-gencode flags for TORCH_CUDA_ARCH_LIST (incl. +PTX), else ``[]``.
 
@@ -277,7 +278,17 @@ def _cuda_gencode_flags(
         elif major in native_majors:
             _add_gencode(flags, f"{major}{minor}a", want_ptx)
         elif also_plain:
-            _add_gencode(flags, f"{major}{minor}", want_ptx)
+            # Pre-Hopper plain targets keep their SASS image so the other sources
+            # still run there, but suppress their +PTX: an arch-guarded kernel
+            # (e.g. det_gemm TC, body only for __CUDA_ARCH__ >= 900) has an empty
+            # body in a compute_<90 PTX image, and JIT-ing that PTX on an SM90+
+            # device would launch an empty kernel. suppress_pre_hopper_ptx avoids
+            # that route.
+            _add_gencode(
+                flags,
+                f"{major}{minor}",
+                want_ptx and (major >= 9 or not suppress_pre_hopper_ptx),
+            )
     return flags
 
 
@@ -288,6 +299,7 @@ def _native_gencode_flags(
     label: str,
     *,
     also_plain: bool = False,
+    suppress_pre_hopper_ptx: bool = False,
 ) -> list[str]:
     """Arch-native gencode, honoring TORCH_CUDA_ARCH_LIST or the validated host.
 
@@ -309,7 +321,8 @@ def _native_gencode_flags(
             f"TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST')!r} selects none"
         )
     return _cuda_gencode_flags(
-        cc_major, cc_minor, native_majors=native_majors, also_plain=also_plain
+        cc_major, cc_minor, native_majors=native_majors, also_plain=also_plain,
+        suppress_pre_hopper_ptx=suppress_pre_hopper_ptx,
     )
 
 
@@ -607,6 +620,7 @@ def get_extensions():
                     det_native,
                     "KERNEL_ALIGN_DET_GEMM_SM90",
                     also_plain=not wgmma_hopper_only,
+                    suppress_pre_hopper_ptx=True,
                 ):
                     if flag not in nvcc_flags:
                         nvcc_flags.append(flag)
