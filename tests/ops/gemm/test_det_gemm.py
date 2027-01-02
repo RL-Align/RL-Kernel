@@ -40,7 +40,9 @@ try:
     )
 
     _HAS_TRITON = True
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name != "triton":
+        raise
     _HAS_TRITON = False
 
 torch.backends.cuda.matmul.allow_tf32 = False

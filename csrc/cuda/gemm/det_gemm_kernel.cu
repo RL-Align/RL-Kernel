@@ -17,6 +17,7 @@
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
 #include <cstdint>
 
@@ -501,10 +502,16 @@ void check_in(const torch::Tensor& t, const char* n) {
   TORCH_CHECK(t.scalar_type() == torch::kBFloat16, n, " must be bf16");
 }
 
+c10::Device gemm_device(const torch::Tensor& a, const torch::Tensor& rhs) {
+  TORCH_CHECK(a.device() == rhs.device(), "det_gemm: operands must be on the same CUDA device");
+  return a.device();
+}
+
 torch::Tensor gemm_dispatch(const torch::Tensor& a, const torch::Tensor& rhs,
                             RhsLayout rhs_layout = RhsLayout::kKN,
                             OutputLayout output_layout = OutputLayout::kMN,
                             bool output_fp32 = false) {
+  const c10::cuda::CUDAGuard guard(gemm_device(a, rhs));
   const int M = a.size(0), K = a.size(1);
   const int N = rhs_layout == RhsLayout::kKN ? rhs.size(1) : rhs.size(0);
   const bool transpose_output = output_layout == OutputLayout::kNM;
@@ -614,8 +621,9 @@ torch::Tensor det_gemm_fwd_fp32(torch::Tensor a, torch::Tensor b) {
   a = a.contiguous(); b = b.contiguous();
   TORCH_CHECK(a.dim() == 2 && b.dim() == 2, "det_gemm_fwd_fp32: expect 2D [M,K]@[K,N]");
   TORCH_CHECK(b.size(0) == a.size(1), "det_gemm_fwd_fp32: K mismatch");
-  // Keep the FP32 running sum; only the final store is BF16.
-  return gemm_dispatch(a, b);
+  // Preserve every BF16 leaf/node rounding point; widen the tree root at
+  // the final store. Full FP32 accumulation is a separate numerical profile.
+  return gemm_dispatch(a, b, RhsLayout::kKN, OutputLayout::kMN, true);
 }
 
 torch::Tensor det_gemm_da(torch::Tensor dc, torch::Tensor b) {
@@ -653,6 +661,7 @@ torch::Tensor det_gemm_db_transposed(torch::Tensor a, torch::Tensor dc) {
   // scalar fallback dominates the actual outer-product work. The tiled path
   // reads A directly and preserves the same ascending-token reduction order.
   if (tokens > 0 && tokens < SMALL_K_TILE && in_features > 0 && out_features > 0) {
+    const c10::cuda::CUDAGuard guard(gemm_device(a, dc));
     a = a.contiguous();
     dc = dc.contiguous();
     auto output = torch::empty({out_features, in_features}, a.options());

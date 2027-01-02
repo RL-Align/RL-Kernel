@@ -229,7 +229,7 @@ torch::Tensor embedding_sm90_forward_impl(torch::Tensor token_ids, torch::Tensor
 
 torch::Tensor lm_head_sm90_forward_impl(torch::Tensor hidden, torch::Tensor weight,
                                         torch::optional<torch::Tensor> bias,
-                                        bool output_fp32) {
+                                        bool output_fp32, bool rowwise_gemm = false) {
     check_cuda_same_device(hidden, weight, "hidden", "weight");
     TORCH_CHECK(hidden.dim() >= 2, "hidden must have shape [..., hidden]");
     TORCH_CHECK(weight.dim() == 2, "lm_head weight must be [vocab, hidden]");
@@ -242,6 +242,11 @@ torch::Tensor lm_head_sm90_forward_impl(torch::Tensor hidden, torch::Tensor weig
     c10::cuda::CUDAGuard device_guard(hidden.device());
     check_sm90_device();
     const int64_t hidden_size = hidden.size(-1);
+    // An empty GEMM reduction (including dB for an empty batch) sums to zero.
+    // Keep the device/dtype checks above and the LM-head contract below.
+    if (rowwise_gemm && hidden_size == 0) {
+        return torch::zeros({hidden.size(0), weight.size(0)}, hidden.options().dtype(at::kFloat));
+    }
     TORCH_CHECK(hidden_size > 0, "lm_head hidden dimension must be non-zero");
     const int64_t vocab_size = weight.size(0);
     const int64_t num_tokens = hidden.numel() / hidden_size;
@@ -323,5 +328,6 @@ torch::Tensor det_gemm_rowwise_fwd_fp32(torch::Tensor a, torch::Tensor b) {
     // fixed 256-thread block reduction. Passing B^T as [N,K] exposes that
     // deterministic rowwise reduction as a general GEMM configuration.
     return lm_head_sm90_forward_impl(
-        a, b.transpose(0, 1).contiguous(), torch::optional<torch::Tensor>{}, true);
+        a, b.transpose(0, 1).contiguous(), torch::optional<torch::Tensor>{},
+        /*output_fp32=*/true, /*rowwise_gemm=*/true);
 }
