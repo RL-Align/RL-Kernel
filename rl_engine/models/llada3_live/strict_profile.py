@@ -61,8 +61,12 @@ OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
     "audio_attention": (torch.bfloat16, {(20, 64)}),
 }
 
-# The form of the released model. The row of an operator replaces its entry by the strict kernel.
-KERNELS: dict[str, str] = dict.fromkeys(OPERATORS, "pytorch-eager")
+# The form of the released model where an operator has no strict kernel yet.
+KERNELS: dict[str, str] = {
+    **dict.fromkeys(OPERATORS, "pytorch-eager"),
+    # FP32 angles and rotation, one rounding, the output in two halves.
+    "rope": "interleaved-rope-fp32:halves",
+}
 
 PACKAGES = ("torch", "triton", "transformers")
 

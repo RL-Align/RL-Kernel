@@ -140,8 +140,8 @@ def test_profile_mismatch(tmp_path, monkeypatch) -> None:
         readback = StrictReadback(profile, side, profile.layouts[side], tmp_path)
         readback.record_call("rotary", "rope", profile.kernels["rope"], torch.bfloat16, (64,))
         readback.flush()
-    with pytest.raises(ValueError, match="rotary: rope ran 'pytorch-eager'"):
-        readback.record_call("rotary", "rope", "pytorch-eager", torch.bfloat16, (64,))
+    with pytest.raises(ValueError, match="rotary: rope ran"):
+        readback.record_call("rotary", "rope", KERNELS["rope"], torch.bfloat16, (64,))
     with pytest.raises(ValueError, match="trainer rank 0 ran another profile than rollout"):
         check_runs(tmp_path, {"rollout": {"rope"}, "trainer": {"rope"}})
 

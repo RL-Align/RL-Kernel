@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Strict interleaved (GPT-J pair) RoPE. The rotation runs in FP32 and rounds once."""
+"""Strict RoPE on interleaved input pairs. The rotation runs in FP32 and rounds once."""
 
 from __future__ import annotations
 
@@ -8,32 +8,47 @@ import torch
 from torch import Tensor
 
 
-def _rotate_pairs_fp32(x: Tensor, cos: Tensor, sin: Tensor, *, inverse: bool) -> Tensor:
-    """Rotate GPT-J pairs on the last dimension in FP32 (no rounding here)."""
-    half = x.shape[-1] // 2
-    pairs = x.unflatten(-1, (half, 2))
-    x0 = pairs[..., 0]
-    x1 = pairs[..., 1]
-    if inverse:
-        out0 = x0 * cos + x1 * sin
-        out1 = x1 * cos - x0 * sin
-    else:
-        out0 = x0 * cos - x1 * sin
-        out1 = x1 * cos + x0 * sin
-    return torch.stack((out0, out1), dim=-1).flatten(-2)
+def _rotate_pairs(rows: Tensor, cos: Tensor, sin: Tensor, halves: bool) -> Tensor:
+    first, second = rows.float().unflatten(-1, (-1, 2)).unbind(-1)
+    rotated = (first * cos - second * sin, second * cos + first * sin)
+    joined = torch.cat(rotated, -1) if halves else torch.stack(rotated, -1).flatten(-2)
+    return joined.to(rows.dtype)
 
 
-class _InterleavedRoPEFunction(torch.autograd.Function):
+def _unrotate_pairs(grad: Tensor, cos: Tensor, sin: Tensor, halves: bool) -> Tensor:
+    wide = grad.float()
+    first, second = wide.chunk(2, -1) if halves else wide.unflatten(-1, (-1, 2)).unbind(-1)
+    pairs = (first * cos + second * sin, second * cos - first * sin)
+    return torch.stack(pairs, -1).flatten(-2).to(grad.dtype)
+
+
+class _InterleavedRoPE(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
-        rope_dim = 2 * cos.shape[-1]
-        rotated = _rotate_pairs_fp32(x[..., -rope_dim:].float(), cos, sin, inverse=False)
+    def forward(ctx, rows: Tensor, cos: Tensor, sin: Tensor, halves: bool) -> Tensor:
         ctx.save_for_backward(cos, sin)
-        return torch.cat((x[..., :-rope_dim], rotated.to(x.dtype)), dim=-1)
+        ctx.halves = halves
+        kept = rows.shape[-1] - 2 * cos.shape[-1]
+        return torch.cat((rows[..., :kept], _rotate_pairs(rows[..., kept:], cos, sin, halves)), -1)
 
     @staticmethod
-    def backward(ctx, grad_out: Tensor):
+    def backward(ctx, grad: Tensor) -> tuple[Tensor, None, None, None]:
         cos, sin = ctx.saved_tensors
-        rope_dim = 2 * cos.shape[-1]
-        grad = _rotate_pairs_fp32(grad_out[..., -rope_dim:].float(), cos, sin, inverse=True)
-        return torch.cat((grad_out[..., :-rope_dim], grad.to(grad_out.dtype)), dim=-1), None, None
+        kept = grad.shape[-1] - 2 * cos.shape[-1]
+        rotated = _unrotate_pairs(grad[..., kept:], cos, sin, ctx.halves)
+        return torch.cat((grad[..., :kept], rotated), -1), None, None, None
+
+
+def interleaved_rope(
+    rows: Tensor, positions: Tensor, *, width: int, theta: float, halves: bool
+) -> Tensor:
+    """Rotate the last ``width`` channels of ``rows`` [T, heads, D] by ``positions`` [T].
+
+    Pair i is channels 2i and 2i + 1. With ``halves`` the output holds all first members and then
+    all second members, as ``_rotate`` of LLaDA3.0-Live writes it, else the pairs stay in place.
+    Every angle comes from its own FP32 position and frequency, so a token has the same bits in any
+    batch and at any offset.
+    """
+    exponents = torch.arange(0, width, 2, device=rows.device, dtype=torch.float32)
+    frequencies = theta ** (-exponents / width)
+    angles = positions[:, None, None].float() * frequencies
+    return _InterleavedRoPE.apply(rows, angles.cos(), angles.sin(), halves)
