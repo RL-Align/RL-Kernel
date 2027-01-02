@@ -1,12 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""Qwen4-35B-A3B model package (QW4-01 + QW4-56 preprocess + QW4-57/58)."""
+"""Qwen4-35B-A3B model spec, operator qualification, vision preprocessing, ViT and merger."""
 
+from rl_engine.models.qwen4.reuse_qualification import (
+    COVERAGE,
+    GEOMETRY,
+    PROJECTION_MAP,
+    PROJECTIONS,
+    STATUSES,
+    bitwise_equal,
+    case_key,
+    evaluate_release_gate,
+    expected_case_keys,
+)
 from rl_engine.models.qwen4.spec import (
     HF_MODEL_ID,
     HF_REVISION,
-    MODELSCOPE_REVISION,
     MODEL_ID,
+    MODELSCOPE_REVISION,
     REVISIONS,
     VISION_PROFILE,
     Qwen4Spec,
@@ -29,11 +40,11 @@ from rl_engine.models.qwen4.vision_preprocess import (
     PYPROJECT_TRANSFORMERS_PIN,
     Qwen4VisionPreprocessBatch,
     assert_batches_bitwise_equal,
+    assert_fps_matches_pin,
     assert_geo3k_verl_sample,
     assert_hf_revision_artifacts,
     assert_processor_config_pins,
     assert_subprocessor_class_pins,
-    assert_fps_matches_pin,
     assert_video_fps_pin,
     assert_video_metadata_pins,
     assert_vision_config_matches_profile,
@@ -61,6 +72,15 @@ from rl_engine.models.qwen4.vision_vit import (
 )
 
 __all__ = [
+    "COVERAGE",
+    "GEOMETRY",
+    "PROJECTION_MAP",
+    "PROJECTIONS",
+    "STATUSES",
+    "bitwise_equal",
+    "case_key",
+    "evaluate_release_gate",
+    "expected_case_keys",
     "MODEL_ID",
     "REVISIONS",
     "HF_MODEL_ID",
