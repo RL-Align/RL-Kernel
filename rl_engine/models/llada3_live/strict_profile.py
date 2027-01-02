@@ -61,8 +61,12 @@ OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
     "audio_attention": (torch.bfloat16, {(20, 64)}),
 }
 
-# The form of the released model. The row of an operator replaces its entry by the strict kernel.
-KERNELS: dict[str, str] = dict.fromkeys(OPERATORS, "pytorch-eager")
+# The form of the released model where an operator has no strict kernel yet.
+KERNELS: dict[str, str] = {
+    **dict.fromkeys(OPERATORS, "pytorch-eager"),
+    # One FP32 sum per logit, ties to the lowest group and expert, epsilon as the smallest divisor.
+    "grouped_router": "grouped-router-fp32:floor",
+}
 
 PACKAGES = ("torch", "triton", "transformers")
 
