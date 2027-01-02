@@ -24,6 +24,7 @@ from typing import Any
 from rl_engine.integrations.orchestrators.areal.experiments.outcome import capture
 
 BENCHES = {"math500": 4, "aime2024": 32, "gsm8k": 1}
+PROBLEMS = {"math500": 500, "aime2024": 30, "gsm8k": 1319}
 CADENCE = 10
 STARTUP_S = 300.0
 SAVE_S = 20.0  # checkpoint save at every evaluation step; excluded from the clock
@@ -194,6 +195,8 @@ def write_run(root: Path, a: Arm) -> Path:
                 "std_over_samples": a.eval_std if k > 1 else 0.0,
                 "mean_response_tokens": 1400.0,
                 "truncation_rate": 0.002,
+                "samples": k * PROBLEMS[bench],
+                "protocol": spec["protocol"],
                 "grader_sha256": "3d69b1df",
             }
             (out / f"step_{updates:05d}.json").write_text(json.dumps(payload))

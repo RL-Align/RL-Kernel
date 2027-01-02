@@ -423,7 +423,7 @@ def test_start_keeps_the_queue_order_when_called_directly(tmp_path, view):
     fc.finish(queue, "full_async-B0-s1", view)
     with pytest.raises(SystemExit, match="full_async-B0-s1 is needs_owner"):
         fc.start(queue, "full_async-B1-s1")
-    fc.owner_decision(queue, "full_async-B0-s1", "retain", "test")
+    fc.owner_decision(queue, "full_async-B0-s1", "retain", "test", view)
     assert fc.start(queue, "full_async-B1-s1")["attempt"] == 1
 
 
@@ -472,7 +472,7 @@ def test_a_cell_reports_a_rejected_run_only_after_the_owner_retained_it(
 
     assert cell()["state"] == "needs_owner" and cell()["primary"] is None
     assert cell()["decisions"] == []
-    fc.owner_decision(queue, item["cell"], "retain", "reported")
+    fc.owner_decision(queue, item["cell"], "retain", "reported", view)
     assert cell()["primary"] == item["run_id"] and cell()["decisions"][0]["reason"] == "reported"
     # Its arms are matched against that run, not against B0's plan, once it has its settings.
     assert fc.next_item(queue, view)["reference"] is None
@@ -480,13 +480,42 @@ def test_a_cell_reports_a_rejected_run_only_after_the_owner_retained_it(
     assert fc.next_item(queue, view)["reference"] == str(queue.run_dir(item["run_id"]))
 
 
+def test_a_decision_updates_the_files_task_21_reads(tmp_path, view, capsys):
+    queue = fc.Queue(tmp_path)
+    fc.init(queue, _plan(view))
+    # An arm that was started out of order has no native run to name yet.
+    fc.start(queue, "full_async-B1-s1", "second allocation")
+    _fake_run(queue.run_dir("full_async-B1-s1"))
+    fc.finish(queue, "full_async-B1-s1", view)
+    item, _ = _run(queue, view, gate="FAIL")
+
+    def cell():
+        report = json.loads((tmp_path / "comparison.json").read_text())
+        return report["phases"]["full_async"]["seeds"]["1"]["arms"]["B0"]
+
+    def pair():
+        path = queue.run_dir("full_async-B1-s1") / "manifest.json"
+        return json.loads(path.read_text())["pair"]["native_run_id"]
+
+    assert (cell()["state"], cell()["primary"], pair()) == ("needs_owner", None, None)
+    command = ["--root", str(tmp_path), "--cell", item["cell"], "--reason", "reported"]
+    assert fc.main(["requeue", *command]) == 0
+    assert (cell()["state"], cell()["primary"]) == ("pending", None)
+    second, _ = _run(queue, view, gate="FAIL")
+    assert fc.main(["retain", *command]) == 0
+    assert (cell()["state"], cell()["primary"]) == ("retained", second["run_id"])
+    assert [d["action"] for d in cell()["decisions"]] == ["requeue", "retain"]
+    assert pair() == second["run_id"]
+    assert "retained" in capsys.readouterr().out
+
+
 def test_a_retained_run_is_evaluated(tmp_path, view):
     queue = fc.Queue(tmp_path)
     fc.init(queue, _plan(view))
     item, _ = _run(queue, view, gate="FAIL")
-    fc.owner_decision(queue, item["cell"], "requeue", "again")
+    fc.owner_decision(queue, item["cell"], "requeue", "again", view)
     second, _ = _run(queue, view, gate="FAIL")
-    fc.owner_decision(queue, item["cell"], "retain", "reported")
+    fc.owner_decision(queue, item["cell"], "retain", "reported", view)
     for _ in range(2):  # the arms of the seed
         _run(queue, view)
     # The run the cell reports, not the attempt that was replaced.
@@ -505,7 +534,7 @@ def test_a_seed_whose_native_failed_twice_waits_for_the_owner(tmp_path, view):
     assert "failed 2 times" in blocked["note"] and "seed 1" in blocked["note"]
     with pytest.raises(SystemExit, match="native cell full_async-B0-s1 is exhausted"):
         fc.start(queue, "full_async-B1-s1")
-    fc.owner_decision(queue, "full_async-B0-s1", "requeue", "node replaced")
+    fc.owner_decision(queue, "full_async-B0-s1", "requeue", "node replaced", view)
     item, _ = _run(queue, view)
     assert item["run_id"] == "full_async-B0-s1-a3"
     assert fc.next_item(queue, view)["reference"] == str(queue.run_dir(item["run_id"]))
@@ -537,7 +566,7 @@ def test_rerun_policy_one_rerun_cancel_does_not_count(tmp_path, view):
     arms = report["phases"]["full_async"]["seeds"]["1"]["arms"]
     entry = next(v for v in arms.values() if v["cell"] == cell)
     assert entry["state"] == "exhausted" and entry["primary"] is None
-    fc.owner_decision(queue, cell, "retain", "failed twice")
+    fc.owner_decision(queue, cell, "retain", "failed twice", view)
     assert fc.primary_run(queue.state(), cell) == item["run_id"]
     assert [a["outcome"] for a in entry["attempts"]] == [
         "failed",
@@ -573,15 +602,15 @@ def test_owner_outcomes_block_the_queue_until_requeue_or_retain(tmp_path, view):
     blocked = fc.next_item(queue, view)
     assert blocked["kind"] == "blocked" and blocked["cell"] == item["cell"]
     with pytest.raises(SystemExit):
-        fc.owner_decision(queue, item["cell"], "requeue", "")
+        fc.owner_decision(queue, item["cell"], "requeue", "", view)
     fc.owner_decision(
-        queue, item["cell"], "requeue", "longer limit, owner 2026-12-09", limit_min=480
+        queue, item["cell"], "requeue", "longer limit, owner 2026-12-09", view, limit_min=480
     )
     nxt = fc.next_item(queue, view)
     assert nxt["cell"] == item["cell"] and nxt["time_limit_min"] == 480
     _, gate = _run(queue, view, gate="FAIL")
     assert gate["outcome"] == "gate_failed"
-    fc.owner_decision(queue, item["cell"], "retain", "finding reported to the owner")
+    fc.owner_decision(queue, item["cell"], "retain", "finding reported to the owner", view)
     assert queue.state()["cells"][item["cell"]]["state"] == "retained"
     assert fc.next_item(queue, view)["kind"] == "train"
 
@@ -631,7 +660,9 @@ def test_evaluation_items_follow_their_seed_and_count_files(tmp_path, view):
     assert not ev["done"] and (ev["files"], ev["expected"]) == (91, 93)
     assert ev["missing"] == ["gsm8k/step_0", "math500/step_300"]
     assert ev["unexpected"] == ["aime2024/step_320", "math500/step_310"]
-    assert ev["problem"] == "missing gsm8k/step_0, math500/step_300"
+    assert ev["problem"] == (
+        "missing gsm8k/step_0, math500/step_300; unexpected aime2024/step_320, math500/step_310"
+    )
     shutil.rmtree(run / "eval")
     _fake_run(run, evals=points)
     ev = fc.finish_eval(queue, item["run_id"], view)
@@ -660,6 +691,38 @@ def test_an_unreadable_evaluation_file_is_not_done(tmp_path, view):
     broken.write_text(json.dumps({"updates": 0, "score": 0.5}))
     ev = fc.finish_eval(queue, item["run_id"], view)
     assert ev["done"] and ev["problem"] is None
+
+
+def test_unexpected_evaluation_files_are_not_done_and_are_named(tmp_path, view, capsys):
+    queue = fc.Queue(tmp_path)
+    fc.init(queue, _plan(view))
+    extra = {("math500", 5)}  # off the cadence: it would enter the scores of the report
+    for _ in range(3):
+        item, _ = _run(queue, view, evals=fc.eval_expected(view, 300) | extra)
+    command = ["finish-eval", "--root", str(tmp_path), "--run-id", item["run_id"]]
+    assert fc.main(command) == 0
+    assert "93/93 files (unexpected math500/step_5)" in capsys.readouterr().out
+    ev = queue.state()["evals"][item["run_id"]]
+    assert not ev["done"] and ev["missing"] == [] and ev["unexpected"] == ["math500/step_5"]
+    for run_id in ("full_async-B0-s1", "full_async-B0-s1"):
+        fc.finish_eval(queue, run_id, view)
+    blocked = fc.next_item(queue, view)
+    assert blocked["kind"] == "blocked" and "unexpected math500/step_5" in blocked["note"]
+    (queue.run_dir(item["run_id"]) / "eval" / "math500" / "step_00005.json").unlink()
+    assert fc.finish_eval(queue, item["run_id"], view)["done"]
+
+
+def test_an_unreadable_evaluation_of_a_compared_run_is_reported(tmp_path, view):
+    queue = fc.Queue(tmp_path)
+    fc.init(queue, _plan(view))
+    for _ in range(3):  # B0 and the arms of seed 1, so the matched checks read every run
+        item, _ = _run(queue, view, evals=fc.eval_expected(view, 300))
+    (queue.run_dir(item["run_id"]) / "eval" / "math500" / "step_00000.json").write_text("{")
+    ev = fc.finish_eval(queue, item["run_id"], view)
+    assert not ev["done"] and "unreadable" in ev["problem"]
+    arms = fc.matched_checks(queue, view)["full_async"]["per_seed"]["1"]["arms"]
+    notes = arms[item["arm"]]["notes"]
+    assert any("eval/math500/step_00000.json" in note for note in notes), notes
 
 
 def test_plan_is_pinned_once(tmp_path, view):

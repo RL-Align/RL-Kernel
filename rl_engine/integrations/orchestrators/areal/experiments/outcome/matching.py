@@ -246,6 +246,16 @@ def data_fingerprint(train_data: str | Path | None) -> dict[str, Any] | None:
     }
 
 
+def read_object(path: Path) -> dict[str, Any] | None:
+    """The JSON object in ``path``, or ``None`` if the file does not hold one."""
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:  # not JSON, or not UTF-8
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 @dataclass
 class RunArtefacts:
     """What one run directory records about its settings."""
@@ -258,6 +268,7 @@ class RunArtefacts:
     code: dict[str, Any] | None = None
     data: dict[str, Any] | None = None
     graders: list[str] = field(default_factory=list)
+    unreadable_evals: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dir(
@@ -278,12 +289,14 @@ class RunArtefacts:
         code = load("code_fingerprint.json") or None
         if code is None and tree is not None:
             code = code_fingerprint(tree)
-        graders = sorted(
-            {
-                str(json.loads(p.read_text(encoding="utf-8")).get("grader_sha256"))
-                for p in (run_dir / "eval").rglob("step_*.json")
-            }
-        ) if (run_dir / "eval").is_dir() else []  # fmt: skip
+        graders: set[str] = set()
+        unreadable = []
+        for path in sorted((run_dir / "eval").rglob("step_*.json")):
+            payload = read_object(path)
+            if payload is None:
+                unreadable.append(path.relative_to(run_dir).as_posix())
+            else:
+                graders.add(str(payload.get("grader_sha256")))
         return cls(
             name=run_dir.name,
             spec=spec,
@@ -292,7 +305,8 @@ class RunArtefacts:
             arm=load("arm.json"),
             code=code,
             data=data_fingerprint(spec.get("train_data")) if data else None,
-            graders=graders,
+            graders=sorted(graders),
+            unreadable_evals=unreadable,
         )
 
 
@@ -451,6 +465,10 @@ def compare(
         controls["reward_and_grader"]["differences"].append(
             {"key": "eval.grader_sha256", **graders}
         )
+    for run in (reference, candidate):
+        if run.unreadable_evals:
+            files = ", ".join(run.unreadable_evals)
+            notes.append(f"{run.name}: evaluation files that cannot be read: {files}")
     for name in CONTROLS:
         controls[name]["matched"] = not controls[name]["differences"]
     mismatched = [name for name in CONTROLS if not controls[name]["matched"]]

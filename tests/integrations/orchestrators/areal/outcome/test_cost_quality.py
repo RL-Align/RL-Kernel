@@ -164,6 +164,27 @@ def test_strict_is_worthwhile_only_with_a_passed_gate_in_every_seed(tmp_path, vi
     assert "no strict consistency gate result for seeds [2]" in result["reasons"]
 
 
+def _edit_record(root: Path, run_id: str, edit) -> None:
+    path = root / run_id / "run_record.json"
+    record = json.loads(path.read_text())
+    edit(record)
+    path.write_text(json.dumps(record))
+
+
+def test_strict_needs_a_measured_mismatch_rate(tmp_path, view):
+    arms = _native() + _strict()
+    _build(tmp_path, view, arms)
+
+    def drop_rate(record):
+        for step in record["steps"]:
+            step.pop("same_version_mismatch_rate")
+
+    _edit_record(tmp_path, "full_async-B1-s2", drop_rate)  # its consistency.json stays PASS
+    result, _ = _verdict(_reload(tmp_path, view), "B1")
+    assert result["verdict"] == "inconclusive" and result["conditions"]["consistent"] is None
+    assert "no same-version mismatch rate recorded for strict seeds [2]" in result["reasons"]
+
+
 def _drop_evals(root: Path, run_id: str, bench: str, first: int) -> None:
     for path in (root / run_id / "eval" / bench).glob("step_*.json"):
         if int(path.stem.partition("_")[2]) >= first:
@@ -316,6 +337,52 @@ def test_generation_settings_must_agree_across_arms_and_seeds(tmp_path, view, wh
     result, _ = _verdict(_build(tmp_path, view, arms), "B2")  # comparison.json says matched
     assert result["verdict"] == "inconclusive" and result["conditions"]["matched"] is False
     assert any("spec.temperature in " + arms[changed[0]].run_id in r for r in result["reasons"])
+
+
+@pytest.mark.parametrize("setting", ["protocol", "grader_sha256", "samples"])
+def test_evaluation_settings_that_no_run_recorded_are_missing(tmp_path, view, setting):
+    arms = _native() + _arm("B2")
+    _build(tmp_path, view, arms)
+
+    def drop(record):
+        for points in record["evals"].values():
+            for point in points:
+                point.pop(setting)
+
+    for run in arms:
+        _edit_record(tmp_path, run.run_id, drop)
+    result, _ = _verdict(_reload(tmp_path, view), "B2")
+    assert result["verdict"] == "inconclusive" and result["conditions"]["matched"] is None
+    (reason,) = [r for r in result["reasons"] if "that no run recorded" in r]
+    assert all(f"{setting} of {bench}" in reason for bench in SC.BENCHES)
+
+
+def _reasons(root, view, arm="B2"):
+    result, _ = _verdict(_reload(root, view), arm)
+    assert result["verdict"] == "inconclusive"
+    return result, "; ".join(result["reasons"])
+
+
+@pytest.mark.parametrize("text", ["{", "[]", "\xff"])
+@pytest.mark.parametrize("name", ["consistency.json", "matching.json", "check.json"])
+def test_unreadable_verdict_files_are_named_not_a_crash(tmp_path, view, name, text):
+    _build(tmp_path, view, _native() + _strict())
+    path = tmp_path / "full_async-B1-s2" / name
+    path.write_bytes(text.encode("latin-1"))
+    result, reasons = _reasons(tmp_path, view, "B1")
+    assert f"cannot be read: full_async-B1-s2/{name}" in reasons
+    conditions = result["conditions"]
+    assert conditions["consistent"] is (None if name == "consistency.json" else True)
+    assert conditions["matched"] is (None if name == "matching.json" else True)
+
+
+@pytest.mark.parametrize("name, text", [("step_last.json", None), ("step_00300.json", "{")])
+def test_malformed_evaluation_files_are_named_not_a_crash(tmp_path, view, name, text):
+    _build(tmp_path, view, _native() + _arm("B2"))
+    path = tmp_path / "full_async-B2-s2" / "eval" / "math500" / name
+    path.write_text(text or (path.parent / "step_00300.json").read_text())
+    _, reasons = _reasons(tmp_path, view)
+    assert f"cannot be read: full_async-B2-s2/eval/math500/{name}" in reasons
 
 
 def test_same_cost_is_neutral(tmp_path, view):
