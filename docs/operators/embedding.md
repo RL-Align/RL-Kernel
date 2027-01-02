@@ -96,9 +96,17 @@ out = F.embedding(token_ids.long(), weight).to(torch.float32)
 The SM90 backend is a simple single-card forward gather for H200/Hopper builds. It is
 not a TP/vocab-parallel integration path; downstream fused kernels carry their own
 benchmarks and are measured against the PyTorch reference for correctness. Its backward
-path is intentionally conservative: token ids are sorted, duplicate ids are reduced in
-a fixed order, and only unique rows are written back. That avoids CUDA atomic-add
-nondeterminism for repeated token ids at the cost of throughput.
+path (`_deterministic_embedding_grad_weight(..., allow_triton=False)`) keeps the
+`family="cuda"` path strictly off Triton: token ids are stably sorted, duplicate ids are
+reduced in strict ascending order in FP32 (or FP64 for FP64 inputs) with a single cast
+on store, and the padded chunk workspace is bounded to 32 MiB via multiplicity chunking
+plus streaming for heavy-hitter tokens (avoiding `O(num_unique * max_count * hidden)` OOM
+and BF16 repeated-rounding drift; total temporary memory still scales with `tokens * hidden`
+for the filtered and sorted row copies). Because each segment initializes from its first occurrence
+without trailing `+0.0` padding adds, IEEE-754 signed zero (`-0.0`) is preserved
+independently of batch composition. Callers that opt into `allow_triton=True` (default
+for `canonical_embedding(..., family="pytorch")` and `canonical_cp`) dispatch to an
+atomic-free sorted-segment Triton kernel with identical finite-input bitwise semantics.
 
 ## Tests
 

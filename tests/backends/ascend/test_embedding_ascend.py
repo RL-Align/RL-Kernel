@@ -11,7 +11,7 @@ dtype -- there is no reduction tolerance to calibrate.
 
 1. **Correctness** - ``forward``/``forward_fp32`` match the PyTorch reference
    bitwise (``torch.equal``), and the deterministic sorted-segment backward
-   reproduces the fixed-order duplicate-id sum bitwise in the gradient dtype.
+   reproduces the fixed-order FP32/FP64 duplicate-id left-fold bitwise.
 2. **Batch-invariance** - a token's gathered row is bitwise identical
    regardless of batch size, batch position, or how many AI-core blocks were
    launched (each row is copied end-to-end by one block).
@@ -144,9 +144,9 @@ class TestAscendEmbeddingCorrectness:
         """vs the native op's backward at the elementwise gradient contract.
 
         Not bitwise by design: the deterministic formula accumulates
-        duplicate-id rows in the grad dtype (one rounding per add) while the
-        native backward accumulates in fp32, and the native reduction order
-        is unspecified. Two duplicates keep the drift within the contract.
+        duplicate-id rows in strict ascending order in FP32 (single cast on
+        store), whereas the native backward's reduction order across duplicate
+        ids is unspecified. Two duplicates keep the drift within the contract.
         """
         op = _get_op()
         token_ids, weight = _make_inputs((3, 5), dtype=dtype)

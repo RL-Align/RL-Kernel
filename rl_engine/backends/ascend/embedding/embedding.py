@@ -32,14 +32,17 @@ def _deterministic_embedding_grad_weight(
     weight_dtype: torch.dtype,
 ) -> torch.Tensor:
     # Bitwise-identical backward by construction: the shared deterministic
-    # sorted-segment dweight formula in ops/autograd is pure PyTorch. Every op
-    # in it (mask, stable argsort, unique_consecutive, fixed-order accumulation)
-    # is deterministic on NPU, matching the CUDA op bit for bit on identical inputs.
+    # sorted-segment dweight formula in ops/autograd uses bounded-memory pure
+    # PyTorch FP32/FP64 ascending left-fold on NPU (and when allow_triton=False
+    # on CUDA). Every op in it (mask, stable argsort, unique_consecutive,
+    # fixed-order widened accumulation) is deterministic on NPU, matching the
+    # CUDA op bit for bit on identical finite inputs.
     return _shared_grad_weight(
         ids,
         grad_rows,
         weight_shape=weight_shape,
         weight_dtype=weight_dtype,
+        allow_triton=False,
     )
 
 
@@ -69,8 +72,7 @@ class _AscendEmbeddingFunction(torch.autograd.Function):
         record_backward(
             "embedding",
             kernel_id=(
-                "rl_engine.backends.ascend.embedding.embedding."
-                "_deterministic_embedding_grad_weight"
+                "rl_engine.backends.ascend.embedding.embedding._deterministic_embedding_grad_weight"
             ),
             impl="ascend_sorted_segment_dweight",
             family="ascend",
