@@ -1178,12 +1178,16 @@ class BaseTrajectory:
         if i == 0:
             for name, tensor in packed.items():
                 yield "shared", name, tensor
-        for name, stream in (("video", self.video), ("audio", self.audio)):
+        # Both velocities depend on both streams' inputs.
+        streams = (("video", self.video), ("audio", self.audio))
+        for name, stream in streams:
             yield name, "timestep", stream.timesteps[i : i + 1]
             yield name, "step_size", stream.step_sizes[i : i + 1]
             yield name, "latent", stream.latents[i]
+        for name, stream in streams:
             yield name, "velocity", stream.velocities[i]
-            if i == len(stream.timesteps) - 1:
+        if i == len(self.video.timesteps) - 1:
+            for name, stream in streams:
                 yield name, "final_latent", stream.latents[-1]
 
     def seal(self) -> EvidenceTrace:

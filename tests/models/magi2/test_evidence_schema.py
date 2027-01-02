@@ -12,13 +12,13 @@ import torch
 
 from rl_engine.models.magi2.evidence import (
     DEFAULT_MODEL_ID,
-    BaseTrajectory,
-    StreamTrajectory,
     SCHEMA_VERSION,
+    BaseTrajectory,
     EvidenceError,
     EvidenceManifest,
     EvidenceTrace,
     StepRecord,
+    StreamTrajectory,
     TensorRecord,
     TensorSummary,
     TraceMismatchError,
@@ -712,3 +712,23 @@ def test_base_record_boundaries(packed_request):
     final[-1, 3, 7] += 1
     report = record.compare(replace(record, audio=replace(record.audio, latents=final)))
     assert (report.step, report.tensor_key, report.global_row) == (9, "audio.final_latent", 3)
+
+
+@pytest.mark.parametrize("field", ["latent", "timestep", "step_size"])
+def test_audio_input_before_both_velocities(packed_request, field):
+    video = packed_request.video
+    audio = packed_request.audio
+    inputs = getattr(audio, field + "s").clone()
+    if field == "latent":
+        inputs[0, 3, 0] += 1
+    else:
+        inputs[0] += 1
+    other = replace(
+        packed_request,
+        video=replace(video, velocities=video.velocities + 1),
+        audio=replace(audio, velocities=audio.velocities + 1, **{field + "s": inputs}),
+    )
+    report = packed_request.compare(other)
+    assert (report.step, report.modality, report.tensor_key) == (0, "audio", f"audio.{field}")
+    if field == "latent":
+        assert report.global_row == 3
