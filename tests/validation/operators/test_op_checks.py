@@ -29,6 +29,14 @@ def test_mlp_down_gemm_validation_candidates_exclude_its_gold():
     assert spec.gold_path not in spec.candidate_paths.values()
 
 
+def test_mlp_up_gemm_gelu_validation_candidates_exclude_its_gold():
+    """The fp32 reference is the gold, not a validation candidate."""
+
+    spec = OP_SPECS["mlp_up_gemm_gelu"]
+    assert spec.gold_path not in spec.candidate_paths.values()
+    assert "pytorch" not in spec.candidate_paths
+
+
 def _logp_case(name: str, dtype: torch.dtype, *, seed: int = 0) -> OperatorCase:
     generator = torch.Generator().manual_seed(seed)
     logits = torch.randn(2, 8, 257, dtype=dtype, generator=generator)

@@ -27,6 +27,7 @@ Every operator page should include:
 - [Batch-Invariant LogP](batch-invariant-logp.md)
 - [Fused Linear LogP TP Test Runbook](linear-logp-tp-test.md)
 - [GRPO Loss](grpo-loss.md)
+- [MLP Up GELU GEMM](mlp-up-gemm-gelu.md)
 - [MLP Down Bias GEMM](mlp-down-gemm.md)
 - [RoPE](rope.md)
 - [Qwen-Image Multi-Axis RoPE](multi-axis-rope.md)

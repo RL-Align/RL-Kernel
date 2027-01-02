@@ -50,6 +50,7 @@ def test_all_ws1_single_ops_are_registered():
         "pack",
         "linear_logp",
         "prefix_shared_attention",
+        "mlp_up_gemm_gelu",
         "mlp_down_gemm",
     } <= names
 
@@ -68,6 +69,8 @@ def test_all_ws1_single_ops_are_registered():
             "cuda",
             marks=pytest.mark.cuda_only,
         ),
+        ("mlp_up_gemm_gelu", "cuda"),
+        ("mlp_up_gemm_gelu", "triton"),
         ("mlp_down_gemm", "cuda"),
         ("mlp_down_gemm", "triton"),
     ],
