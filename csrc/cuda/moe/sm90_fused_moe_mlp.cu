@@ -81,7 +81,7 @@ constexpr float kGateClampMax = 10.0f;
 constexpr float kUpClampMin = -10.0f;
 constexpr float kUpClampMax = 10.0f;
 
-enum class Mode : int { FC1_Z = 0, FC1_HQ = 1, FC3_Y = 2 };
+enum class Mode : int { FC1_Z = 0, FC1_HQ = 1, FC3_Y = 2, FC1_HQ_LORA = 3 };
 
 __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t sel) {
   uint32_t d;
@@ -246,10 +246,13 @@ struct GemmArgs {
   const uint8_t* w_ref;      // [E, N] per-column reference exponent code (see prepare)
   const uint8_t* w_res;      // [E, N, K/32] residual (sw - ref) + 8, in 0..14 (see prepare)
   const int32_t* offsets;    // [E+1]
-  const float* p_s;          // [M] (FC1_HQ only)
+  const float* p_s;          // [M] (FC1_HQ / FC1_HQ_LORA)
+  const float* z_add;        // [T or M, 2F] (FC1_HQ_LORA, optional)
+  const int64_t* z_token;    // [M] (FC1_HQ_LORA, optional; null means row index)
   float* z;                  // [M, 2F] (FC1_Z)
-  uint8_t* h_codes;          // [M, F]   (FC1_HQ)
-  uint8_t* h_scales;         // [M, F/32](FC1_HQ)
+  uint8_t* h_codes;          // [M, F]   (FC1_HQ / FC1_HQ_LORA)
+  uint8_t* h_scales;         // [M, F/32](FC1_HQ / FC1_HQ_LORA)
+  __nv_bfloat16* h_bf16;     // [M, F]   (FC1_HQ_LORA)
   __nv_bfloat16* y;          // [M, N]   (FC3_Y)
   int M, N, K, E;            // N = weight rows per expert (2F for fc1, H for fc3)
   int num_tb, num_nt;        // grid: token-block upper bound x n-tiles (1-D, grouped)
@@ -447,6 +450,12 @@ sm90_moe_gemm_kernel(const __grid_constant__ CUtensorMap a_tmap,
     // block accumulators. 128 x 40 + 256 x 232 <= 64K.
     if (wg == 0) asm volatile("setmaxnreg.dec.sync.aligned.u32 40;\n" ::: "memory");
     else asm volatile("setmaxnreg.inc.sync.aligned.u32 232;\n" ::: "memory");
+  } else if constexpr (MODE == Mode::FC1_HQ_LORA) {
+    // Inline FC1_HQ_LORA epilogue adds LoRA z_add loads and BF16 h stores on top of
+    // m64n64 WGMMA; rebalance regs from the producer so consumers avoid spilling.
+    // 128 x 80 + 256 x 208 = 63,488 <= 64K.
+    if (wg == 0) asm volatile("setmaxnreg.dec.sync.aligned.u32 80;\n" ::: "memory");
+    else asm volatile("setmaxnreg.inc.sync.aligned.u32 208;\n" ::: "memory");
   }
 
   if (wg == 0 && kPreB) {
@@ -745,8 +754,39 @@ sm90_moe_gemm_kernel(const __grid_constant__ CUtensorMap a_tmap,
         if (v1) *reinterpret_cast<__nv_bfloat162*>(args.y + static_cast<int64_t>(m1) * args.N + col) =
             __floats2bfloat162_rn(acc[ao + 4 * i + 2], acc[ao + 4 * i + 3]);
       }
-    } else {  // FC1_HQ: this warpgroup owns h columns [n_tile*64 + vh*32, +32) == one MX block.
+    } else {  // FC1_HQ / FC1_HQ_LORA: this warpgroup owns h columns [n_tile*64 + vh*32, +32) == one MX block.
       const int F = args.N >> 1;
+      const int hcol0 = n_tile * 64 + vh * 32;
+      if constexpr (MODE == Mode::FC1_HQ_LORA) {
+        if (args.z_add != nullptr) {
+          const int64_t r0_add =
+              v0 ? (args.z_token ? __ldg(args.z_token + m0) : static_cast<int64_t>(m0)) : 0;
+          const int64_t r1_add =
+              v1 ? (args.z_token ? __ldg(args.z_token + m1) : static_cast<int64_t>(m1)) : 0;
+          const float* a0 = args.z_add + r0_add * args.N;
+          const float* a1 = args.z_add + r1_add * args.N;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const int col = hcol0 + 8 * i + c0;
+            if (v0) {
+              const float2 g0 = __ldg(reinterpret_cast<const float2*>(a0 + col));
+              const float2 u0 = __ldg(reinterpret_cast<const float2*>(a0 + F + col));
+              acc[ao + 4 * i + 0] = __fadd_rn(acc[ao + 4 * i + 0], g0.x);
+              acc[ao + 4 * i + 1] = __fadd_rn(acc[ao + 4 * i + 1], g0.y);
+              acc[ao + 4 * (i + 4) + 0] = __fadd_rn(acc[ao + 4 * (i + 4) + 0], u0.x);
+              acc[ao + 4 * (i + 4) + 1] = __fadd_rn(acc[ao + 4 * (i + 4) + 1], u0.y);
+            }
+            if (v1) {
+              const float2 g1 = __ldg(reinterpret_cast<const float2*>(a1 + col));
+              const float2 u1 = __ldg(reinterpret_cast<const float2*>(a1 + F + col));
+              acc[ao + 4 * i + 2] = __fadd_rn(acc[ao + 4 * i + 2], g1.x);
+              acc[ao + 4 * i + 3] = __fadd_rn(acc[ao + 4 * i + 3], g1.y);
+              acc[ao + 4 * (i + 4) + 2] = __fadd_rn(acc[ao + 4 * (i + 4) + 2], u1.x);
+              acc[ao + 4 * (i + 4) + 3] = __fadd_rn(acc[ao + 4 * (i + 4) + 3], u1.y);
+            }
+          }
+        }
+      }
       const float p0 = v0 ? __ldg(args.p_s + m0) : 0.0f;
       const float p1 = v1 ? __ldg(args.p_s + m1) : 0.0f;
       // Slice i (gate) pairs with slice i+4 (up) at the same column.
@@ -773,7 +813,6 @@ sm90_moe_gemm_kernel(const __grid_constant__ CUtensorMap a_tmap,
       const int code1 = e8m0_code_from_amax(a1);
       const float inv0 = e8m0_to_f32(254 - code0);   // 1 / 2^(code-127) == 2^(127-code)
       const float inv1 = e8m0_to_f32(254 - code1);
-      const int hcol0 = n_tile * 64 + vh * 32;
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
         const int col = hcol0 + 8 * t + c0;
@@ -782,12 +821,20 @@ sm90_moe_gemm_kernel(const __grid_constant__ CUtensorMap a_tmap,
           const uint8_t q1 = f32_to_e4m3_sat(h0[2 * t + 1] * inv0);
           *reinterpret_cast<uint16_t*>(args.h_codes + static_cast<int64_t>(m0) * F + col) =
               static_cast<uint16_t>(q0 | (q1 << 8));
+          if constexpr (MODE == Mode::FC1_HQ_LORA) {
+            *reinterpret_cast<__nv_bfloat162*>(args.h_bf16 + static_cast<int64_t>(m0) * F + col) =
+                __floats2bfloat162_rn(h0[2 * t], h0[2 * t + 1]);
+          }
         }
         if (v1) {
           const uint8_t q0 = f32_to_e4m3_sat(h1[2 * t] * inv1);
           const uint8_t q1 = f32_to_e4m3_sat(h1[2 * t + 1] * inv1);
           *reinterpret_cast<uint16_t*>(args.h_codes + static_cast<int64_t>(m1) * F + col) =
               static_cast<uint16_t>(q0 | (q1 << 8));
+          if constexpr (MODE == Mode::FC1_HQ_LORA) {
+            *reinterpret_cast<__nv_bfloat162*>(args.h_bf16 + static_cast<int64_t>(m1) * F + col) =
+                __floats2bfloat162_rn(h1[2 * t], h1[2 * t + 1]);
+          }
         }
       }
       if ((lane & 3) == 0) {
@@ -1021,6 +1068,72 @@ std::vector<torch::Tensor> sm90_moe_fc1_swiglu_quant_forward(
   return {h_codes, h_scales};
 #else
   TORCH_CHECK(false, "sm90_moe_fc1_swiglu_quant_forward: not compiled (build with KERNEL_ALIGN_MOE_SM90=1)");
+#endif
+}
+
+// fc1 + optional LoRA delta + clamp-SwiGLU * p_s + MX quant + BF16 h:
+// returns (h_codes [M, F], h_scales [M, F/32], h_bf16 [M, F]).
+std::vector<torch::Tensor> sm90_moe_fc1_swiglu_quant_lora_forward(
+    torch::Tensor a_codes, torch::Tensor a_scales, torch::Tensor w1_codes,
+    torch::Tensor w1_scales, torch::Tensor w_ref, torch::Tensor w_res,
+    torch::Tensor expert_offsets, torch::Tensor p_s,
+    c10::optional<torch::Tensor> z_add, c10::optional<torch::Tensor> z_token,
+    c10::optional<torch::Tensor> w8) {
+#if defined(RL_KERNEL_ENABLE_MOE_SM90)
+  int64_t M, K, E, N;
+  check_grouped_inputs(a_codes, a_scales, w1_codes, w1_scales, w_ref, w_res, expert_offsets, M, K, E, N);
+  TORCH_CHECK(N % 128 == 0, "2F must be a multiple of 128, got ", N);
+  TORCH_CHECK(p_s.is_cuda() && p_s.is_contiguous() && p_s.scalar_type() == torch::kFloat32 &&
+                  p_s.dim() == 1 && p_s.size(0) == M && p_s.device() == a_codes.device(),
+              "p_s must be a contiguous FP32 CUDA vector [M] on the same device");
+  const float* z_add_ptr = nullptr;
+  const int64_t* z_tok_ptr = nullptr;
+  if (z_add.has_value()) {
+    const auto& a = *z_add;
+    TORCH_CHECK(a.is_cuda() && a.is_contiguous() && a.scalar_type() == torch::kFloat32 &&
+                    a.dim() == 2 && a.size(1) == N && a.device() == a_codes.device(),
+                "z_add must be contiguous CUDA FP32 [T or M, 2F] on the same device");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(a.data_ptr<float>()) & 7u) == 0u,
+                "z_add must be 8-byte aligned");
+    if (z_token.has_value()) {
+      const auto& t = *z_token;
+      TORCH_CHECK(t.is_cuda() && t.is_contiguous() && t.scalar_type() == torch::kInt64 &&
+                      t.dim() == 1 && t.numel() == M && t.device() == a_codes.device(),
+                  "z_token must be contiguous CUDA int64 [M] on the same device");
+      z_tok_ptr = t.data_ptr<int64_t>();
+    } else {
+      TORCH_CHECK(a.size(0) == M, "z_add without z_token must have M rows, got ", a.size(0));
+    }
+    z_add_ptr = a.data_ptr<float>();
+  } else {
+    TORCH_CHECK(!z_token.has_value(), "z_token requires z_add");
+  }
+  TORCH_CHECK(sm_major_of(a_codes) == 9, "requires an SM90 (Hopper) device");
+  const c10::cuda::OptionalCUDAGuard guard(device_of(a_codes));
+  const int64_t F = N / 2;
+  auto h_codes = torch::empty({M, F}, a_codes.options());
+  auto h_scales = torch::empty({M, F / kMxBlock}, a_codes.options());
+  auto h_bf16 = torch::empty({M, F}, a_codes.options().dtype(torch::kBFloat16));
+  if (M == 0) return {h_codes, h_scales, h_bf16};
+  GemmArgs args{};
+  args.a_scales = a_scales.data_ptr<uint8_t>();
+  args.w_codes = w1_codes.data_ptr<uint8_t>();
+  args.w_scales = w1_scales.data_ptr<uint8_t>();
+  args.w_ref = w_ref.data_ptr<uint8_t>();
+  args.w_res = w_res.data_ptr<uint8_t>();
+  args.offsets = expert_offsets.data_ptr<int32_t>();
+  args.p_s = p_s.data_ptr<float>();
+  args.z_add = z_add_ptr;
+  args.z_token = z_tok_ptr;
+  args.h_codes = h_codes.data_ptr<uint8_t>();
+  args.h_scales = h_scales.data_ptr<uint8_t>();
+  args.h_bf16 = reinterpret_cast<__nv_bfloat16*>(h_bf16.data_ptr<at::BFloat16>());
+  args.M = static_cast<int>(M); args.N = static_cast<int>(N); args.K = static_cast<int>(K); args.E = static_cast<int>(E);
+  launch_gemm<Mode::FC1_HQ_LORA>(a_codes, w1_codes, w8, args, M, E, K, static_cast<int>(F / 64),
+                                 at::cuda::getCurrentCUDAStream());
+  return {h_codes, h_scales, h_bf16};
+#else
+  TORCH_CHECK(false, "sm90_moe_fc1_swiglu_quant_lora_forward: not compiled (build with KERNEL_ALIGN_MOE_SM90=1)");
 #endif
 }
 
