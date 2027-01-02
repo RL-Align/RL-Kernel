@@ -122,8 +122,9 @@ class NativeRMSNormOp:
         weight: torch.Tensor,
         *,
         eps: float = 1e-6,
+        zero_centered: bool = False,
     ) -> torch.Tensor:
-        return self.forward(x, weight, eps=eps)
+        return self.forward(x, weight, eps=eps, zero_centered=zero_centered)
 
     def forward(
         self,
@@ -131,12 +132,15 @@ class NativeRMSNormOp:
         weight: torch.Tensor,
         *,
         eps: float = 1e-6,
+        zero_centered: bool = False,
     ) -> torch.Tensor:
         """
         Canonical entry: accumulate in fp32, cast the result back to x.dtype.
         This is the dtype-behavior path used as the Axis-B accuracy candidate.
         """
-        return self._rms_norm(x, weight, eps=eps, output_dtype=x.dtype)
+        return self._rms_norm(
+            x, weight, eps=eps, output_dtype=x.dtype, zero_centered=zero_centered
+        )
 
     def forward_fp32(
         self,
@@ -144,9 +148,12 @@ class NativeRMSNormOp:
         weight: torch.Tensor,
         *,
         eps: float = 1e-6,
+        zero_centered: bool = False,
     ) -> torch.Tensor:
         """Ground-truth: accumulate in fp32 and force fp32 output."""
-        return self._rms_norm(x, weight, eps=eps, output_dtype=torch.float32)
+        return self._rms_norm(
+            x, weight, eps=eps, output_dtype=torch.float32, zero_centered=zero_centered
+        )
 
     # ------------------------------------------------------------------ #
     # Helpers
@@ -158,6 +165,7 @@ class NativeRMSNormOp:
         *,
         eps: float,
         output_dtype: torch.dtype,
+        zero_centered: bool = False,
     ) -> torch.Tensor:
         if weight.dim() != 1 or weight.shape[0] != x.shape[-1]:
             raise ValueError(
@@ -167,5 +175,8 @@ class NativeRMSNormOp:
         x_f = x.float()
         rstd = shape_invariant_rstd(x_f, float(eps)).unsqueeze(-1)
         normed = x_f * rstd
-        out = normed * weight.float()
+        # zero_centered pins the (1 + w) add in FP32 before the multiply, the
+        # same cast point as the CUDA/Triton zero-centered kernels.
+        w_eff = (1.0 + weight.float()) if zero_centered else weight.float()
+        out = normed * w_eff
         return out.to(output_dtype)

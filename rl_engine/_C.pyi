@@ -280,6 +280,34 @@ def deterministic_attention_backward(
     scale: float,
     key_padding_mask: torch.Tensor | None,
 ) -> list[torch.Tensor]: ...
+def deterministic_attention_d256_forward(
+    q: torch.Tensor,
+    k_pages: torch.Tensor,
+    v_pages: torch.Tensor,
+    page_table: torch.Tensor,
+    token_req: torch.Tensor,
+    token_pos: torch.Tensor,
+    output_fp32: bool,
+) -> list[torch.Tensor]:
+    """CUDA only. Returns [out, state], state [tokens, Hq, 2] = (m, Z)."""
+    ...
+
+def deterministic_attention_d256_backward(
+    grad_output: torch.Tensor,
+    q: torch.Tensor,
+    k_pages: torch.Tensor,
+    v_pages: torch.Tensor,
+    page_table: torch.Tensor,
+    token_req: torch.Tensor,
+    token_pos: torch.Tensor,
+    query_start: torch.Tensor,
+    seq_lens: torch.Tensor,
+    jobs: torch.Tensor,
+    state: torch.Tensor,
+) -> list[torch.Tensor]:
+    """CUDA only. Returns [dq, dk_pages, dv_pages]."""
+    ...
+
 def deterministic_rope_apply_rocm(
     x: torch.Tensor,
     cos: torch.Tensor,
@@ -378,18 +406,42 @@ def swiglu_backward(
     gate: torch.Tensor,
     up: torch.Tensor,
 ) -> list[torch.Tensor]: ...
+rmsnorm_api_version: int
 def rmsnorm_forward(
     x: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
+    weight_offset: float = 0.0,
 ) -> list[torch.Tensor]: ...
 def rmsnorm_backward_dx(
     dy: torch.Tensor,
     x: torch.Tensor,
     weight: torch.Tensor,
     rstd: torch.Tensor,
+    weight_offset: float = 0.0,
+) -> torch.Tensor: ...
+def rmsnorm_forward_staged(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    weight_offset: float = 0.0,
+) -> list[torch.Tensor]: ...
+def rmsnorm_backward_dx_staged(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    rstd: torch.Tensor,
+    weight_offset: float = 0.0,
 ) -> torch.Tensor: ...
 def rmsnorm_backward_dw(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    rstd: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor: ...
+# CUDA-only (not registered when compiled with USE_ROCM); the Python CUDA
+# backend guards the call with hasattr(_C, ...) and torch.version.hip is None.
+def rmsnorm_backward_dw_fused(
     dy: torch.Tensor,
     x: torch.Tensor,
     rstd: torch.Tensor,

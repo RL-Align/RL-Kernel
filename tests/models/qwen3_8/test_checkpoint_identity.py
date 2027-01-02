@@ -404,12 +404,14 @@ def test_manifest_content_hash_is_order_independent(tmp_path):
 
 
 @pytest.mark.real_checkpoint
-@pytest.mark.skipif(
-    not os.environ.get("RLK_QWEN38_CHECKPOINT_DIR"),
-    reason="set RLK_QWEN38_CHECKPOINT_DIR to verify a local checkpoint",
-)
 def test_real_checkpoint_metadata_if_available():
-    root = Path(os.environ["RLK_QWEN38_CHECKPOINT_DIR"])
+    checkpoint = os.environ.get("RLK_QWEN38_CHECKPOINT_DIR")
+    if not checkpoint:
+        message = "set RLK_QWEN38_CHECKPOINT_DIR to verify a local checkpoint"
+        if os.environ.get("RLK_QWEN38_REQUIRE_REAL"):
+            pytest.fail(message)
+        pytest.skip(message)
+    root = Path(checkpoint)
     manifest = load_checkpoint_manifest()
     missing = [shard.filename for shard in manifest.shards if not (root / shard.filename).is_file()]
     if missing:

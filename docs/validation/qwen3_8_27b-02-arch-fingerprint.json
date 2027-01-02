@@ -69,6 +69,6 @@
     "The fingerprint records vision and MTP keys but both remain Phase B; Phase A does not load or execute them.",
     "The keyset hash binds the exact 1,199 tensor names in the real index from the full downloaded checkpoint; tensor shapes are pinned as templates for the WS1 rows.",
     "keyset_sha256() defines the canonical serialization (sorted names, newline-joined, trailing newline), and verify_index() checks it against the real index.",
-    "The remote host has no pytest module; the local per-file suite passed 41 tests and skipped test_real_index_matches_fingerprint without RLK_QWEN38_CHECKPOINT_DIR. No local real-index pass is claimed: index_keyset_match was produced only by the recorded remote CLI run."
+    "The remote host has no pytest module; the local per-file suite passed (41 passed, 1 skipped; test_real_index_matches_fingerprint skipped without RLK_QWEN38_CHECKPOINT_DIR). No local real-index pass is claimed: index_keyset_match was produced only by the recorded remote CLI run."
   ]
 }
