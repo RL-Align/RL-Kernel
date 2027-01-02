@@ -124,6 +124,7 @@ RL-Kernel currently supports the following hardware targets.
 | :--- | :--- | :--- | :--- |
 | NVIDIA H100, H200, GH200 | SM90 | CUDA | **Supported** |
 | AMD Instinct MI300A, MI300X, MI308X, MI325X | gfx942 | ROCm | **Supported** |
+| AMD Instinct MI355X | gfx950 | ROCm | **Partial** |
 | Huawei Ascend dav_c220 | dav-2201 | CANN 9.1.0 and Ascend C | **Partial** |
 | Moore Threads | In development | MUSA | **In progress** |
 
@@ -140,7 +141,7 @@ Pick a model; each link goes to its commands.
 | :--- | :--- | :--- | :--- | :--- |
 | [Qwen3-8B](#qwen3-8b-with-vime) | vime: Megatron-LM training, vLLM rollout | 8 x H100 (CUDA), 8 x MI300X (ROCm) | 0 mismatched tokens over 200 steps | [Blog](docs/blog/2026-09-18-rl-kernel-amd-vime-qwen3-8b-train-rollout-bitwise-consistency.md) |
 | [DeepSeek-V4-Flash](#deepseek-v4-flash-with-verl) | verl: RL-Kernel engine, vLLM rollout, LoRA | 8 x H200 (CUDA) | 0 mismatched tokens over 100 steps, 43 layers | [Blog](docs/blog/2026-12-02-rl-kernel-verl-dsv4-zero-mismatch.md) |
-| [DeepSeek-V4-Flash (ROCm)](#deepseek-v4-flash-on-rocm-with-verl) | verl: RL-Kernel Megatron engine plugin, vLLM rollout | 2 x 8 MI308X (ROCm) | 0 mismatched tokens in 3 layouts, 43 layers | [Blog](docs/blog/2026-12-18-rl-kernel-verl-amd-dsv4-zero-mismatch.md) |
+| [DeepSeek-V4-Flash (ROCm)](#deepseek-v4-flash-on-rocm-with-verl) | verl: RL-Kernel Megatron engine plugin, vLLM rollout | 2 x 8 MI308X, 8 x MI355X (ROCm) | 0 mismatched tokens in 3 layouts (MI355X: 2), 43 layers | [Blog](docs/blog/2026-12-18-rl-kernel-verl-amd-dsv4-zero-mismatch.md) (MI308X), [MI355X](docs/integrations/orchestrators/verl/dsv4-rocm-plugin.md#one-node-with-eight-mi355x-gpus) |
 | [DeepSeek-V4.1-Flash](#deepseek-v41-flash-with-verl) | verl: RL-Kernel engine, vLLM rollout, LoRA | 8 x H200 (CUDA) | 0 mismatched tokens over 100 steps, 40 layers | [Blog](docs/blog/2026-12-02-rl-kernel-verl-dsv41-zero-mismatch.md) |
 | [MiniMax-H3](#minimax-h3-with-verl-omni) | verl-omni: RL-Kernel engine, vLLM-Omni rollout, LoRA | 2 x 4 H100, 2 x 4 B200 (CUDA) | 0 mismatched velocities and transition means over 100 steps | [Blog](docs/blog/2026-12-23-rl-kernel-verl-omni-h3-zero-mismatch.md) |
 
@@ -229,6 +230,9 @@ vLLM worker; verl and vLLM are unmodified. The
 has the pinned dependencies, the launch command for the M2F-1, M2F-2 and M2F-3 layouts and the
 acceptance checks; the [blog](docs/blog/2026-12-18-rl-kernel-verl-amd-dsv4-zero-mismatch.md#setup)
 has the configuration and results.
+
+One node with eight MI355X (gfx950) GPUs runs from `main`: see the
+[image and commands](docs/integrations/orchestrators/verl/dsv4-rocm-plugin.md#one-node-with-eight-mi355x-gpus).
 
 ### DeepSeek-V4.1-Flash with verl
 

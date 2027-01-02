@@ -22,7 +22,7 @@ RUNTIMES = {
     "gfx950": {
         "torch": "2.12.0+rocm7.14.0a20260608",
         "transformers": "5.18.0",
-        "amd-aiter": "0.1.29",
+        "amd-aiter": "0.1.29+rocm7.14.manylinux.2.28",
         "triton": "3.8.0+git669b31ac.rocm10.0.0",
         "rocm-sdk-core": "7.14.1",
     },
