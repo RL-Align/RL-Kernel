@@ -15,11 +15,11 @@ from rl_engine.models.llada3_live.strict_profile import (
     StrictReadback,
     check_runs,
 )
-from rl_engine.runtime.provenance.environment import platform, versions
+from rl_engine.runtime.provenance.environment import read_platform, versions
 
 PROFILE = StrictProfile(
     profile_id="llada3-live-eager",
-    platform=platform(),
+    platform=read_platform(),
     versions=versions(PACKAGES),
     layouts={"rollout": "tp1", "trainer": "dp4-ep4"},
     kernels=KERNELS,
@@ -28,18 +28,60 @@ ROUTER = "model.layers.5.mlp.gate"
 DRAFT = {"right_conv", "backward_kda_scan"}
 
 
-def _record_all(readback: StrictReadback, operators: set[str]) -> None:
-    for name in operators:
-        dtype, shapes = OPERATORS[name]
-        for shape in shapes:
-            readback.record_call(f"module.{name}", name, KERNELS[name], dtype, shape)
+HIDDEN, VOCABULARY, HEADS, EXPERTS = 1536, 157248, 16, 128
+KDA, MLA = HEADS * 128, HEADS * 192
+AUDIO, CHANNELS = 1280, 480
+SHAPES = {
+    "embedding": {(VOCABULARY, HIDDEN)},
+    "rms_norm": {(HIDDEN,), (256,), (512,)},
+    "linear": {
+        *((HIDDEN, size) for size in (KDA, HEADS, 5 * KDA + HEADS, 256, 576, 4608, 512)),
+        *((size, HIDDEN) for size in (KDA, 4608, 512, AUDIO)),
+        *((256, MLA), (512, HEADS * 256), (HIDDEN, VOCABULARY)),
+        *((CHANNELS * 16, AUDIO), (AUDIO, AUDIO), (AUDIO, 4 * AUDIO), (4 * AUDIO, AUDIO)),
+    },
+    "short_conv": {(KDA, 4), (3 * KDA, 4)},
+    "kda_scan": {(HEADS, 128)},
+    "gated_rms_norm": {(128,)},
+    "right_conv": {(KDA, 3)},
+    "backward_kda_scan": {(HEADS, 128)},
+    "rope": {(64,)},
+    "mla_attention": {(HEADS, 512 + 64, 512)},
+    "head_gate": {(HEADS,)},
+    "grouped_router": {(HIDDEN, EXPERTS, 8, 8)},
+    "routed_experts": {(EXPERTS, HIDDEN, 512)},
+    "swiglu": {(512,), (4608,)},
+    "expert_sum": {(8, HIDDEN)},
+    "log_softmax": {(VOCABULARY,)},
+    "token_draw": {(VOCABULARY,)},
+    "rejection_accept": {(VOCABULARY,)},
+    "whisper_features": {(6400,)},
+    "conv2d": {(1, CHANNELS), (CHANNELS, CHANNELS)},
+    "gelu": {(CHANNELS,), (4 * AUDIO,), (AUDIO,)},
+    "layer_norm": {(AUDIO,)},
+    "audio_attention": {(20, AUDIO // 20)},
+}
 
 
-def test_approved_runs(tmp_path) -> None:
+def test_operators() -> None:
+    """The widths of the released configuration, in the forms that section 3 of the RFC allows."""
+    assert {name: shapes for name, (_, shapes) in OPERATORS.items()} == SHAPES
+    assert {name for name, (dtype, _) in OPERATORS.items() if dtype != torch.bfloat16} == {
+        "token_draw",
+        "rejection_accept",
+        "whisper_features",
+    }
+
+
+def test_approved_runs(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("RANK", "0")
     both = {"rollout": set(OPERATORS), "trainer": OPERATORS.keys() - DRAFT}
     for side, operators in both.items():
         readback = StrictReadback(PROFILE, side, PROFILE.layouts[side], tmp_path)
-        _record_all(readback, operators)
+        for name in operators:
+            dtype, shapes = OPERATORS[name]
+            for shape in shapes:
+                readback.record_call(f"module.{name}", name, KERNELS[name], dtype, shape)
         readback.flush()
     assert check_runs(tmp_path, both)["profile_id"] == PROFILE.profile_id
     with pytest.raises(ValueError, match=r"trainer rank 0 did not run \['right_conv'\]"):
@@ -78,7 +120,7 @@ def test_rejected_call(call: dict[str, Any], message: str) -> None:
 @pytest.mark.parametrize(
     "changes, message",
     [
-        ({"platform": "rocm-gfx942"}, "platform is"),
+        ({"platform": "another"}, "platform is"),
         ({"versions": {**PROFILE.versions, "triton": "0.0"}}, "versions is"),
         ({"layouts": {"rollout": "tp2"}}, "layout is tp1"),
         ({"layouts": {"trainer": "tp1"}}, "layout is tp1"),
@@ -91,11 +133,24 @@ def test_other_environment(changes: dict[str, Any], message: str) -> None:
         StrictReadback(replace(PROFILE, **changes), "rollout", "tp1")
 
 
-def test_different_profiles(tmp_path) -> None:
+def test_profile_mismatch(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("RANK", "0")
     other = replace(PROFILE, kernels={**KERNELS, "rope": "strict-rope"})
     for side, profile in (("rollout", PROFILE), ("trainer", other)):
         readback = StrictReadback(profile, side, profile.layouts[side], tmp_path)
-        readback.record_call("lm_head", "linear", "pytorch-eager", torch.bfloat16, (1536, 157248))
+        readback.record_call("rotary", "rope", profile.kernels["rope"], torch.bfloat16, (64,))
         readback.flush()
+    with pytest.raises(ValueError, match="rotary: rope ran 'pytorch-eager'"):
+        readback.record_call("rotary", "rope", "pytorch-eager", torch.bfloat16, (64,))
     with pytest.raises(ValueError, match="trainer rank 0 ran another profile than rollout"):
-        check_runs(tmp_path, {"rollout": {"linear"}, "trainer": {"linear"}})
+        check_runs(tmp_path, {"rollout": {"rope"}, "trainer": {"rope"}})
+
+
+def test_recorded_fallback(tmp_path, monkeypatch) -> None:
+    """A file that holds another kernel is rejected, however it got there."""
+    monkeypatch.setenv("RANK", "0")
+    readback = StrictReadback(PROFILE, "rollout", "tp1", tmp_path)
+    readback.visit("rope", "fallback", entry="rotary")
+    readback.flush()
+    with pytest.raises(ValueError, match=r"rollout rank 0: rotary ran rope on \['fallback'\]"):
+        check_runs(tmp_path, {"rollout": {"rope"}})
