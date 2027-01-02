@@ -685,6 +685,10 @@ std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts
 // DSv4 MoE combine / backward fan-in (csrc/cuda/moe/moe_slot_sum.cu)
 void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Tensor> shared,
                   std::optional<torch::Tensor> residual, torch::Tensor out);
+// Vidu S3 group-wise W8A8 linear (csrc/cuda/quant/int8_w8a8_linear.cu)
+std::vector<torch::Tensor> int8_w8a8_quantize(torch::Tensor x, int64_t group_size);
+void int8_w8a8_matmul(torch::Tensor q, torch::Tensor scales, torch::Tensor weight,
+                      torch::Tensor weight_scale, torch::Tensor out, int64_t tile_rows);
 // Vidu S3 weighted combine in slot order (csrc/cuda/moe/moe_fma_combine.cu)
 void moe_fma_combine(torch::Tensor values, torch::Tensor inv, torch::Tensor weights,
                      torch::Tensor out);
@@ -806,6 +810,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "MoE combine / dX fan-in (top-6 or top-8): slot-ordered FP32 sum + shared + residual",
           py::arg("rows"), py::arg("inv"), py::arg("shared"), py::arg("residual"),
           py::arg("out"));
+    m.def("int8_w8a8_quantize", &int8_w8a8_quantize,
+          "Vidu S3 INT8 linear: per-row, per-group activation quantization -> (int8 rows, scales)",
+          py::arg("x"), py::arg("group_size"));
+    m.def("int8_w8a8_matmul", &int8_w8a8_matmul,
+          "Vidu S3 INT8 linear: INT32 dot per K group, FP32 fma over groups in order",
+          py::arg("q"), py::arg("scales"), py::arg("weight"), py::arg("weight_scale"),
+          py::arg("out"), py::arg("tile_rows") = 0);
     m.def("moe_fma_combine", &moe_fma_combine,
           "Vidu S3 MoE combine: FP32 fma of values[inv] * weights in slot order, one cast",
           py::arg("values"), py::arg("inv"), py::arg("weights"), py::arg("out"));
