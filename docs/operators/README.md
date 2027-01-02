@@ -23,6 +23,7 @@ Every operator page should include:
 - [Fused LogP](fused-logp.md)
 - [Fused Linear LogP](linear-logp.md)
 - [Batch-Invariant LogP](batch-invariant-logp.md)
+- [Nemotron-3 context parallelism](nemotron3-cp-invariance.md)
 - [Fused Linear LogP TP Test Runbook](linear-logp-tp-test.md)
 - [GRPO Loss](grpo-loss.md)
 - [Nemotron Nano Router and Dispatch](nemotron-router.md)

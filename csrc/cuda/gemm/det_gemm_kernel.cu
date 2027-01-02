@@ -19,6 +19,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
 #include <cstdint>
+#include <limits>
 
 #if defined(RL_KERNEL_ENABLE_SM90)
 #include "det_gemm_tma.cuh"
@@ -71,17 +72,37 @@ __device__ __forceinline__ nv_bf16 bf16_add(nv_bf16 a, nv_bf16 b) {
   return __float2bfloat16(__bfloat162float(a) + __bfloat162float(b));
 }
 
-__device__ nv_bf16 k_tree_naive(const nv_bf16* __restrict__ A, const nv_bf16* __restrict__ B,
-                                int row, int col, int N, int K, int lo, int hi) {
-  if (hi - lo <= K_TREE_LEAF) {
+__device__ __forceinline__ nv_bf16 k_tree_naive(const nv_bf16* __restrict__ A,
+                                                const nv_bf16* __restrict__ B,
+                                                int row, int col, int N, int K) {
+  // A 131072-wide vocabulary projection can exhaust the CUDA call stack in
+  // backward. Walk the same midpoint tree left to right with bounded storage.
+  // Even splitting down to singletons needs at most one level per bit of K.
+  constexpr int max_depth = std::numeric_limits<int>::digits;
+  int ends[max_depth];
+  nv_bf16 left[max_depth];
+  int depth = 0, lo = 0, hi = K;
+  const nv_bf16* a = A + static_cast<int64_t>(row) * K;
+  while (true) {
+    while (hi - lo > K_TREE_LEAF) {
+      ends[depth++] = hi;
+      hi = lo + (hi - lo) / 2;
+    }
     float acc = 0.0f;
     for (int k = lo; k < hi; ++k)
-      acc += __bfloat162float(A[row * K + k]) * __bfloat162float(B[k * N + col]);
-    return __float2bfloat16(acc);
+      acc += __bfloat162float(a[k]) * __bfloat162float(B[static_cast<int64_t>(k) * N + col]);
+    nv_bf16 value = __float2bfloat16(acc);
+    // Reaching the parent's end completes its right child. Round once per
+    // completed node before starting the next unvisited right subtree.
+    while (depth > 0 && hi == ends[depth - 1]) {
+      --depth;
+      value = bf16_add(left[depth], value);
+    }
+    if (depth == 0) return value;
+    left[depth - 1] = value;
+    lo = hi;
+    hi = ends[depth - 1];
   }
-  const int mid = lo + (hi - lo) / 2;
-  return bf16_add(k_tree_naive(A, B, row, col, N, K, lo, mid),
-                  k_tree_naive(A, B, row, col, N, K, mid, hi));
 }
 
 // Naive FP32 scalar kernel (fallback + ground truth). Batch-invariant by
@@ -97,7 +118,7 @@ __global__ void det_gemm_naive(const nv_bf16* __restrict__ A,
   const int col = blockIdx.x * NAIVE_TILE + threadIdx.x;
   if (row >= M || col >= N) return;
   C[output_offset<TRANSPOSE_OUTPUT>(row, col, M, N)] = cast_output<output_t>(
-      __bfloat162float(k_tree_naive(A, B, row, col, N, K, 0, K)));
+      __bfloat162float(k_tree_naive(A, B, row, col, N, K)));
 }
 
 // Weight gradients in the FFN are an outer-product GEMM when the token batch
