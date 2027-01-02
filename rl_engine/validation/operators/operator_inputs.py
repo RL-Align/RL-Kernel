@@ -26,6 +26,11 @@ def make_operator_inputs(
     dtype: torch.dtype,
     device: torch.device,
 ) -> dict[str, Any]:
+    if op_name == "swiglu_two_roundings" and getattr(args, "packed_order", None) is not None:
+        raise ValueError(
+            "swiglu_two_roundings requires separate gate and up inputs. Omit packed_order."
+        )
+
     builders = {
         "rms_norm": _make_rms_norm_inputs,
         "qk_norm": _make_qk_norm_inputs,

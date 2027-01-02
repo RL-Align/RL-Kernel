@@ -121,6 +121,13 @@ def test_swiglu_packed_case_preserves_operands_and_declares_input_gradient(order
     assert packed.name != separate.name
 
 
+@pytest.mark.parametrize("order", tuple(SwiGLUPackedOrder))
+def test_swiglu_two_roundings_rejects_packed_order(order):
+    args = _args(op="swiglu_two_roundings", packed_order=order.value)
+    with pytest.raises(ValueError, match="swiglu_two_roundings.*packed_order"):
+        make_operator_case(args, torch.bfloat16, torch.device("cpu"))
+
+
 @pytest.mark.parametrize("candidate", ("cuda", "ascend"))
 def test_swiglu_packed_rejects_candidates_without_packed_support(candidate):
     """Reject CUDA/Ascend wrappers that expose only the separate-input interface."""
