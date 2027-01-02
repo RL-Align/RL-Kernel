@@ -11,7 +11,7 @@ install, and did every RL-Kernel route it selected actually execute.
 The strict execution checks are the ones ``strict_route_problems`` also applies in
 ``FrameworkOperatorIntegration.assert_strict_ready``: a recorded route must use an
 RL-Kernel backend, must not fall back to Triton, and must report a supported CUDA or
-ROCm runtime platform.
+ROCm runtime platform, or NPU for a module that has an Ascend route.
 
 Usage:
     python -m rl_engine.integrations.orchestrators.miles.readback DIR [--expect-workers N]

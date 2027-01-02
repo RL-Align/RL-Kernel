@@ -25,7 +25,9 @@ import torch
 
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
 
-OPERATOR_EXECUTION_MODES = frozenset({"eager", "compiled_cuda_graph", "compiled_hip_graph"})
+OPERATOR_EXECUTION_MODES = frozenset(
+    {"eager", "compiled_cuda_graph", "compiled_hip_graph", "compiled_npu_op"}
+)
 
 
 @dataclass(frozen=True)
@@ -589,7 +591,11 @@ class FrameworkOperatorIntegration:
 _RL_KERNEL_BACKEND_PREFIXES = ("rlkernel.", "pytorch-vocab-parallel-logp")
 _SUPPORTED_PLATFORMS = {"cuda", "rocm"}
 _CALL_COUNT_CHECKS = frozenset({"call_count", "call_count_type"})
-_STRICT_PROBLEM_LABELS = {"triton": "triton", "platform": "non-cuda/rocm"}
+_STRICT_PROBLEM_LABELS = {
+    "triton": "triton",
+    "platform": "non-cuda/rocm",
+    "platform_npu": "non-cuda/rocm/npu",
+}
 _STRICT_PROBLEM_SENTENCES = {
     "implementation": "executed as {value!r}, not 'rl_kernel'",
     "backend": "backend {value!r} is not an RL-Kernel backend",
@@ -597,6 +603,7 @@ _STRICT_PROBLEM_SENTENCES = {
     "call_count": "execution record has non-positive call_count {value}",
     "triton": "execution used a Triton fallback",
     "platform": "execution platform {value!r} is not cuda/rocm",
+    "platform_npu": "execution platform {value!r} is not cuda/rocm/npu",
     "execution_evidence": "{value}",
 }
 
@@ -624,6 +631,12 @@ class StrictRouteProblem:
         return f"{self.module}: {sentence}"
 
 
+def _has_npu_route(module: str, framework: Any) -> bool:
+    """Whether an Ascend operator serves ``module``; Attention has one in vLLM only."""
+
+    return module in {"ffn", "logp"} or (module == "attention" and framework == "vllm")
+
+
 def strict_route_problems(module: str, record: Any) -> list[StrictRouteProblem]:
     """Return every reason ``record`` is not evidence of one strict RL-Kernel execution."""
 
@@ -640,10 +653,13 @@ def strict_route_problems(module: str, record: Any) -> list[StrictRouteProblem]:
     elif call_count <= 0:
         problems.append(StrictRouteProblem(module, "call_count", call_count))
     platform = _runtime_platform(record.get("provenance"))
+    allow_npu = _has_npu_route(module, record.get("framework"))
     if _contains_triton(_execution_evidence(record)):
         problems.append(StrictRouteProblem(module, "triton", None))
-    elif platform not in _SUPPORTED_PLATFORMS:
-        problems.append(StrictRouteProblem(module, "platform", platform))
+    elif platform not in _SUPPORTED_PLATFORMS and not (allow_npu and platform == "npu"):
+        problems.append(
+            StrictRouteProblem(module, "platform_npu" if allow_npu else "platform", platform)
+        )
     problems.extend(
         StrictRouteProblem(module, "execution_evidence", problem)
         for problem in _strict_execution_evidence_problems(record)
@@ -691,7 +707,11 @@ def _contains_triton(value: Any) -> bool:
     return False
 
 
-_GRAPH_RUNTIME_PLATFORMS = {"compiled_cuda_graph": "cuda", "compiled_hip_graph": "rocm"}
+_GRAPH_RUNTIME_PLATFORMS = {
+    "compiled_cuda_graph": "cuda",
+    "compiled_hip_graph": "rocm",
+    "compiled_npu_op": "npu",
+}
 
 
 def execution_platform_problem(execution_mode: Any, provenance: Any) -> str | None:

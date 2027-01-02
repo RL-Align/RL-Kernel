@@ -118,6 +118,32 @@ def test_variable_group_boundaries():
     assert torch.allclose(got, expected, atol=1e-5)
 
 
+# Rewards sharing a large offset: E[x^2] - E[x]^2 cancels catastrophically in FP32
+# (here it returns +/-1.5e6), while the two-pass form the loss contract requires
+# (VarianceFormula.TWO_PASS) recovers the offset-free advantages.
+_OFFSET_REWARDS = (10000.0, 10001.0, 10002.0, 10003.0, 5.0, 5.0, 7.0, 5.0)
+_OFFSET_BOUNDS = (0, 4, 8)
+
+
+def _offset_free_advantages():
+    rewards = torch.tensor(_OFFSET_REWARDS, dtype=torch.float64)
+    out = []
+    for start, end in zip(_OFFSET_BOUNDS, _OFFSET_BOUNDS[1:], strict=False):
+        group = rewards[start:end]
+        centered = group - group.mean()
+        out.append(centered / centered.pow(2).mean().sqrt())
+    return torch.cat(out).float()
+
+
+def test_group_advantages_two_pass_variance_with_large_offset():
+    op = NativeGRPOLossOp()
+    rewards = torch.tensor(_OFFSET_REWARDS)
+    got = op.group_advantages(rewards, group_boundaries=list(_OFFSET_BOUNDS))
+    assert torch.allclose(got, _offset_free_advantages(), atol=1e-5)
+    shifted = op.group_advantages(rewards[:4] - 10000.0, samples_per_prompt=4)
+    assert torch.allclose(got[:4], shifted, atol=1e-5)
+
+
 def test_requires_exactly_one_group_spec():
     op = NativeGRPOLossOp()
     rewards = _batch(seed=6).rewards
@@ -256,6 +282,39 @@ def test_triton_group_advantages_matches_native():
     got_b = fused.group_advantages(rewards, group_boundaries=[0, 5, 12])
     exp_b = native.group_advantages(rewards, group_boundaries=[0, 5, 12])
     assert torch.allclose(got_b, exp_b, atol=1e-5)
+
+
+@requires_triton_cuda
+def test_triton_group_advantages_do_not_depend_on_the_other_groups():
+    """A group's advantages have the same bytes whatever the largest group of the batch (the
+    kernel's block size follows it) and whatever the other groups hold.
+
+    Rewards span four decades, so a change in the order or the rounding of the sums shows in the
+    bytes. With FP fusion on, about one case in twenty of this sweep differs on B200."""
+    fused = TritonGRPOLossOp()
+    differ = []
+    for seed in range(8):
+        g = torch.Generator().manual_seed(seed)
+        for size in (3, 5, 8, 13, 24, 100):
+            first = torch.randn(size, generator=g) * torch.logspace(-2, 2, size)
+            alone = fused.group_advantages(
+                torch.cat([first, torch.randn(size, generator=g)]).cuda(),
+                samples_per_prompt=size,
+            )[:size]
+            for other in (1, 9, 33, 129, 513, 1000):
+                rewards = torch.cat([first, torch.randn(other, generator=g) * 10]).cuda()
+                mixed = fused.group_advantages(rewards, group_boundaries=[0, size, size + other])
+                if not torch.equal(mixed[:size], alone):
+                    differ.append((seed, size, other))
+    assert not differ, differ
+
+
+@requires_triton_cuda
+def test_triton_group_advantages_two_pass_variance_with_large_offset():
+    fused = TritonGRPOLossOp()
+    rewards = torch.tensor(_OFFSET_REWARDS, device="cuda")
+    got = fused.group_advantages(rewards, group_boundaries=list(_OFFSET_BOUNDS))
+    assert torch.allclose(got.cpu(), _offset_free_advantages(), atol=1e-5)
 
 
 @requires_triton_cuda

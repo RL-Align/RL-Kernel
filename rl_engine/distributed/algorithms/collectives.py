@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import socket
 import sys
@@ -308,6 +309,7 @@ class DeterministicCollective:
         self._lock = threading.Lock()
         self._handle = 0
         self._validated_signatures: set[tuple[Any, ...]] = set()
+        self._reserved_payload: tuple[torch.Size, torch.dtype] | None = None
         self._direct_staging_views: dict[tuple[tuple[int, ...], torch.dtype], torch.Tensor] = {}
         self._staging = torch.zeros(
             _COLLECTIVE_STAGING_FRAMES * (self.max_size_bytes + _COLLECTIVE_FRAME_METADATA_BYTES),
@@ -569,18 +571,96 @@ class DeterministicCollective:
                 self._synchronize_ranks()
         return out
 
+    def supports_reserved_staging(self) -> bool:
+        """Whether ``reserve_staging`` / ``reduce_scatter_reserved`` exist here (CUDA IPC)."""
+
+        return self._backend == "cuda" and hasattr(
+            self._extension, "deterministic_collective_reduce_scatter_reserved"
+        )
+
+    def reserve_staging(
+        self,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        *,
+        validate_signature: bool = True,
+    ) -> torch.Tensor:
+        """This rank's staging payload as a ``shape`` / ``dtype`` tensor for the caller to fill,
+        once every peer has read the previous payload (a stream-ordered wait): ``stage`` without
+        its copy. ``reduce_scatter_reserved`` publishes and reduces it; no other call of this
+        collective may come between the two. Everything about the payload is checked before it is
+        reserved, so a refused call leaves the collective usable.
+
+        CUDA only, for payloads above the single-block size (256 KiB) and within
+        ``max_size_bytes``."""
+
+        self._check_open()
+        if not self.supports_reserved_staging():
+            raise RuntimeError("reserved staging needs the CUDA IPC collective")
+        if dtype not in _REDUCTION_DTYPES:
+            raise TypeError(f"unsupported reserved-staging dtype {dtype}")
+        if not shape or shape[0] % self.world_size != 0:
+            raise ValueError(
+                f"reserve_staging needs dimension 0 divisible by {self.world_size}, got {shape}"
+            )
+        size = math.prod(shape) * _REDUCTION_DTYPE_BYTES[dtype]
+        payload = self._staging.narrow(0, _COLLECTIVE_FRAME_METADATA_BYTES, size)
+        payload = payload.view(dtype).view(shape)
+        with self._lock:
+            if validate_signature:
+                self._validate_matching_signature("reserve_staging", payload)
+            self._extension.deterministic_collective_reserve(self._handle, size, self._staging)
+            self._reserved_payload = (payload.shape, payload.dtype)
+        return payload
+
+    def reduce_scatter_reserved(
+        self,
+        staged: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """``reduce_scatter`` of the payload ``staged`` (from ``reserve_staging``, filled since):
+        the same fixed tree per element and the same rank-ordered dimension-0 scatter."""
+
+        self._check_open()
+        # The native call sees only ``out``: another dtype or shape over the same bytes would be
+        # reduced as such.
+        if (
+            (staged.shape, staged.dtype) != self._reserved_payload
+            or not staged.is_contiguous()
+            or staged.data_ptr() != self._staging.data_ptr() + _COLLECTIVE_FRAME_METADATA_BYTES
+        ):
+            raise ValueError(
+                "staged must be the pending tensor that reserve_staging returned, with its dtype "
+                f"and shape; got {staged.dtype} {tuple(staged.shape)}"
+            )
+        output_shape = (staged.size(0) // self.world_size, *staged.shape[1:])
+        if out is None:
+            out = torch.empty(output_shape, dtype=staged.dtype, device=self.device)
+        self._validate_sharded_output(out, staged, output_shape)
+        if out.untyped_storage().data_ptr() == self._staging.untyped_storage().data_ptr():
+            raise ValueError("out must not share the staging buffer, which the peers still read")
+        with self._lock:
+            self._extension.deterministic_collective_reduce_scatter_reserved(self._handle, out)
+            self._reserved_payload = None
+        return out
+
     def reduce_scatter_many(
         self,
         inputs: tuple[torch.Tensor, ...],
         *,
+        outs: tuple[torch.Tensor, ...] | None = None,
         validate_signature: bool = True,
     ) -> tuple[torch.Tensor, ...]:
         """Reduce-scatter several tensors through the single-tensor ABI."""
 
         if not inputs:
             raise ValueError("reduce_scatter_many requires at least one input")
+        if outs is not None and len(outs) != len(inputs):
+            raise ValueError("reduce_scatter_many outs must match the number of inputs")
         return tuple(
-            self.reduce_scatter(input, validate_signature=validate_signature) for input in inputs
+            self.reduce_scatter(input, out=out, validate_signature=validate_signature)
+            for input, out in zip(inputs, outs or (None,) * len(inputs), strict=True)
         )
 
     # ------------------------------------------------------------------ #

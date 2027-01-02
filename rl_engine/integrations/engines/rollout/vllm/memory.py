@@ -1,9 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compatibility for vLLM releases that accidentally skip the weight pool."""
+
 import ast
 import inspect
 import textwrap
 from functools import wraps
+
+
+def _uses_dsv4_tp_exact(config) -> bool:
+    """Only DeepSeek-V4(.1) rollouts run the exact TP gathers in ``tp_exact``.
+
+    Matches either the checkpoint architecture (``DeepseekV4ForCausalLM``,
+    ``DeepseekV41ForCausalLM``) or the model type (``deepseek_v4*``), so a DSV4
+    checkpoint keeps the arena that dsv4-rocm validated even if one field is absent.
+    """
+    hf_config = getattr(getattr(config, "model_config", None), "hf_config", None)
+    architectures = getattr(hf_config, "architectures", None) or ()
+    model_type = str(getattr(hf_config, "model_type", "") or "")
+    return model_type.startswith("deepseek_v4") or any(
+        "DeepseekV4" in str(arch) for arch in architectures
+    )
 
 
 def prepare_worker_ipc(worker):
@@ -17,7 +33,14 @@ def prepare_worker_ipc(worker):
 
     config = worker.vllm_config
     tp = get_tp_group()
-    if tp.world_size > 1:
+    if tp.world_size > 1 and _uses_dsv4_tp_exact(config):
+        # Capacity for the largest exact TP all-gather (see tp_exact.gather_last_dim).
+        from .tp_exact import capacity_bytes
+
+        tokens = config.scheduler_config.max_num_batched_tokens
+        collective_for_group(tp.device_group, min_size_bytes=capacity_bytes(tokens, tp.world_size))
+    elif tp.world_size > 1:
+        # Other models keep the default arena; they do not use the DSV4 exact gathers.
         collective_for_group(tp.device_group)
     cp = int(getattr(config.parallel_config, "prefill_context_parallel_size", 1))
     if cp > 1:
@@ -87,5 +110,24 @@ def patch_weight_pool(worker_class=None, prepare=None):
             return original(self, *args, **kwargs)
 
     load_model._rlk_weight_pool_fix = True
+    load_model._rlk_weight_pool_original = original
     worker_class.load_model = load_model
+    return True
+
+
+def unpatch_weight_pool(worker_class=None, *, expected=None) -> bool:
+    """Restore the original ``load_model`` if it is still our wrapper."""
+    if worker_class is None:
+        from vllm.v1.worker.gpu_worker import Worker
+
+        worker_class = Worker
+    current = getattr(worker_class, "load_model", None)
+    if not getattr(current, "_rlk_weight_pool_fix", False):
+        return False
+    if expected is not None and current is not expected:
+        return False
+    original = getattr(current, "_rlk_weight_pool_original", None)
+    if original is None:
+        return False
+    worker_class.load_model = original
     return True

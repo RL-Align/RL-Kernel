@@ -481,6 +481,45 @@ def test_execution_provenance_must_be_strict_cuda_or_rocm(tmp_path, provenance, 
     assert any(message in problem for problem in report.workers[0].problems)
 
 
+@pytest.mark.parametrize("execution_mode", ["eager", "compiled_npu_op"])
+@pytest.mark.parametrize(
+    ("module", "platform", "problem"),
+    [
+        ("ffn", "npu", None),
+        ("logp", "npu", None),
+        ("logp", "cpu", "'cpu' is not cuda/rocm/npu"),
+        # Megatron Attention has no Ascend route.
+        ("attention", "npu", "'npu' is not cuda/rocm"),
+    ],
+)
+def test_npu_counts_only_for_modules_with_an_ascend_route(
+    tmp_path, module, platform, problem, execution_mode
+):
+    record = OperatorReadback(
+        framework="megatron",
+        target="training",
+        module=module,
+        case_id="R/R",
+        implementation="rl_kernel",
+        backend_id=f"rlkernel.ascend.{module}",
+        call_count=1,
+        execution_mode=execution_mode,
+        provenance={"runtime_platform": platform, "triton_used": False},
+    )
+    payload = _readback(
+        cases={module: "R/R"},
+        hooks={module: "M.forward"},
+        operators={module: record.to_dict()},
+    )
+    _write(tmp_path, 101, payload)
+
+    report = audit_readbacks(tmp_path, require_execution=True)
+
+    assert report.healthy is (problem is None)
+    if problem is not None:
+        assert any(problem in reported for reported in report.workers[0].problems)
+
+
 def test_rejected_triton_candidate_is_not_execution_evidence(tmp_path):
     payload = _healthy_logp_r()
     rejection = {
