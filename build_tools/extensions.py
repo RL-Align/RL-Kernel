@@ -256,6 +256,7 @@ def _cuda_gencode_flags(
     *,
     native_majors: set[int] | None = None,
     also_plain: bool = False,
+    suppress_pre_hopper_ptx: bool = False,
 ) -> list[str]:
     """-gencode flags for TORCH_CUDA_ARCH_LIST (incl. +PTX), else ``[]``.
 
@@ -277,7 +278,17 @@ def _cuda_gencode_flags(
         elif major in native_majors:
             _add_gencode(flags, f"{major}{minor}a", want_ptx)
         elif also_plain:
-            _add_gencode(flags, f"{major}{minor}", want_ptx)
+            # Pre-Hopper plain targets keep their SASS image so the other sources
+            # still run there, but suppress their +PTX: an arch-guarded kernel
+            # (e.g. det_gemm TC, body only for __CUDA_ARCH__ >= 900) has an empty
+            # body in a compute_<90 PTX image, and JIT-ing that PTX on an SM90+
+            # device would launch an empty kernel. suppress_pre_hopper_ptx avoids
+            # that route.
+            _add_gencode(
+                flags,
+                f"{major}{minor}",
+                want_ptx and (major >= 9 or not suppress_pre_hopper_ptx),
+            )
     return flags
 
 
@@ -288,6 +299,7 @@ def _native_gencode_flags(
     label: str,
     *,
     also_plain: bool = False,
+    suppress_pre_hopper_ptx: bool = False,
 ) -> list[str]:
     """Arch-native gencode, honoring TORCH_CUDA_ARCH_LIST or the validated host.
 
@@ -309,7 +321,8 @@ def _native_gencode_flags(
             f"TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST')!r} selects none"
         )
     return _cuda_gencode_flags(
-        cc_major, cc_minor, native_majors=native_majors, also_plain=also_plain
+        cc_major, cc_minor, native_majors=native_majors, also_plain=also_plain,
+        suppress_pre_hopper_ptx=suppress_pre_hopper_ptx,
     )
 
 
@@ -598,16 +611,19 @@ def get_extensions():
             # currently fails ptxas on CUDA 12.4 due to shared::cta in
             # tma_utils.cuh); det_gemm has its own gemm/det_gemm_tma.cuh.
             if enable_det_gemm_tc:
-                # The TC kernel uses unconditional TMA/mbarrier PTX (no
-                # __CUDA_ARCH__ guard) compiled with the global TC macro, so the
-                # whole extension must be SM90+. Drop any pre-SM90 targets from
-                # the list (they cannot be co-compiled here) and emit the
-                # arch-native 'a' image only. When the wgmma SM90 bundle is also
-                # enabled, restrict to Hopper so its sources are not forced onto a
-                # wider arch.
-                tc_native = {9} if (enable_sm90 or enable_moe_sm90) else {9, 10, 12}
+                # The TC kernel's device body is guarded with
+                # __CUDA_ARCH__ >= 900, so a pre-Hopper pass compiles an empty
+                # body. Keep a plain SASS fallback image for the *other* requested
+                # majors (also_plain) so their sources still run there, but
+                # suppress their +PTX (an empty-body compute_<90 PTX JIT-ed on an
+                # SM90+ device would launch an empty kernel). When the wgmma SM90
+                # bundle (force_sm90/moe) is enabled, restrict to Hopper.
+                wgmma_hopper_only = enable_sm90 or enable_moe_sm90
+                tc_native = {9} if wgmma_hopper_only else {9, 10, 12}
                 for flag in _native_gencode_flags(
-                    cc_major, cc_minor, tc_native, "KERNEL_ALIGN_DET_GEMM_TC"
+                    cc_major, cc_minor, tc_native, "KERNEL_ALIGN_DET_GEMM_TC",
+                    also_plain=not wgmma_hopper_only,
+                    suppress_pre_hopper_ptx=True,
                 ):
                     if flag not in nvcc_flags:
                         nvcc_flags.append(flag)

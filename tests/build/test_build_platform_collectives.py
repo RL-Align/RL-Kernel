@@ -186,10 +186,10 @@ def test_cuda_build_preserves_arch_native_suffix(monkeypatch) -> None:
     assert "-gencode=arch=compute_90,code=sm_90" not in nvcc
 
 
-def test_det_gemm_tc_drops_pre_sm90_targets(monkeypatch) -> None:
-    # The det_gemm tensor-core kernel uses unconditional TMA/mbarrier PTX and
-    # builds for SM90+ only, so a multi-arch list must drop pre-SM90 targets
-    # (they cannot be co-compiled) while still emitting the arch-native sm_90a.
+def test_det_gemm_tc_keeps_plain_images_for_other_arches(monkeypatch) -> None:
+    # The TC kernel body is arch-guarded (`__CUDA_ARCH__ >= 900`), so pre-Hopper
+    # targets keep a plain SASS fallback image for the other sources, while the
+    # TC kernel itself is emitted as arch-native sm_90a.
     (extension,) = _load_extension_config(
         monkeypatch,
         hip=None,
@@ -198,8 +198,24 @@ def test_det_gemm_tc_drops_pre_sm90_targets(monkeypatch) -> None:
     )
     nvcc = extension["extra_compile_args"]["nvcc"]
     assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc
-    assert "-gencode=arch=compute_86,code=sm_86" not in nvcc
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
     assert "-gencode=arch=compute_90,code=sm_90" not in nvcc
+
+
+def test_det_gemm_tc_suppresses_pre_sm90_ptx(monkeypatch) -> None:
+    # A +PTX pre-Hopper target keeps its plain sm_86 SASS but must NOT emit
+    # compute_86 PTX: that PTX carries the empty arch-guarded TC body and JIT-ing
+    # it on an SM90+ device would launch an empty kernel on aligned inputs.
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_DET_GEMM_SM90": "1", "TORCH_CUDA_ARCH_LIST": "8.6+PTX;9.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
+    assert "-gencode=arch=compute_86,code=compute_86" not in nvcc
+    assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc
 
 
 SM90_MOE_SOURCE = "csrc/cuda/moe/sm90_fused_moe_mlp.cu"
@@ -307,10 +323,11 @@ def test_cuda_build_preserves_plus_ptx(monkeypatch) -> None:
     assert "-gencode=arch=compute_120,code=compute_120" in nvcc
 
 
-def test_det_gemm_tc_drops_pre_sm90_arch(monkeypatch) -> None:
-    # The TC kernel's TMA/mbarrier PTX has no __CUDA_ARCH__ guard and is compiled
-    # with the global TC macro, so it cannot be co-compiled for pre-SM90 targets.
-    # "8.6;12.0" with TC on must emit sm_120a only (no sm_86, no plain sm_120).
+def test_det_gemm_tc_keeps_pre_sm90_fallback_arch(monkeypatch) -> None:
+    # The TC kernel body is arch-guarded (`__CUDA_ARCH__ >= 900`), so pre-Hopper
+    # targets keep a plain SASS fallback image for the other sources alongside
+    # the arch-native sm_120a; plain sm_120 is still not emitted (major 12 is a
+    # native target).
     (extension,) = _load_extension_config(
         monkeypatch,
         hip=None,
@@ -319,7 +336,7 @@ def test_det_gemm_tc_drops_pre_sm90_arch(monkeypatch) -> None:
     )
     nvcc = extension["extra_compile_args"]["nvcc"]
     assert "-gencode=arch=compute_120a,code=sm_120a" in nvcc
-    assert "-gencode=arch=compute_86,code=sm_86" not in nvcc
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
     assert "-gencode=arch=compute_120,code=sm_120" not in nvcc
 
 

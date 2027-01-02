@@ -492,11 +492,23 @@ bool launch_sm90(const nv_bf16* A, const nv_bf16* Bt, output_t* C,
   cudaGetDevice(&tc_cur_dev);
   if (tc_cur_dev != tc_cached_dev) {
     cudaFuncAttributes func_attrs;
-    tc_cached_ok =
-        cudaFuncGetAttributes(&func_attrs,
-                              det_gemm_sm90_kernel<output_t, TRANSPOSE_OUTPUT>) == cudaSuccess;
-    if (!tc_cached_ok) {
-      (void)cudaGetLastError();  // clear the probe's error
+    cudaError_t probe = cudaFuncGetAttributes(
+        &func_attrs, det_gemm_sm90_kernel<output_t, TRANSPOSE_OUTPUT>);
+    if (probe == cudaSuccess) {
+      tc_cached_ok = true;
+    } else if (probe == cudaErrorInvalidDeviceFunction ||
+               probe == cudaErrorNoKernelImageForDevice ||
+               probe == cudaErrorInvalidDevice) {
+      // Benign: no compatible image / device function on this arch. Fall back to
+      // the scalar kernel and clear the sticky probe error.
+      tc_cached_ok = false;
+      (void)cudaGetLastError();
+    } else {
+      // Unexpected CUDA error: surface it instead of silently degrading to the
+      // scalar kernel.
+      (void)cudaGetLastError();
+      TORCH_CHECK(false, "det_gemm tensor-core availability probe failed: ",
+                  cudaGetErrorString(probe));
     }
     tc_cached_dev = tc_cur_dev;
   }
