@@ -101,6 +101,23 @@ def test_ple_full_prefix_and_every_shard_edge(length):
     assert result["boundary_ids_checked"] == 256
 
 
+def test_ple_rejects_shared_geometry_drift(monkeypatch):
+    # A wrong split count used to change both the writer and reader together.
+    monkeypatch.setitem(lc.SPEC, "split_ngram_parts", 64)
+    with pytest.raises(AssertionError, match="PLE geometry"):
+        lc._check_ple(2048, "cpu")
+
+
+@pytest.mark.parametrize("rounding", [0, 1])
+def test_ple_rejects_rounding_drift(monkeypatch, rounding):
+    # Perturb only the checkpoint rounding or only the runtime padding.
+    calls = iter([0, 1])
+    ceil = lc.ceil
+    monkeypatch.setattr(lc, "ceil", lambda x: ceil(x) + (next(calls) == rounding))
+    with pytest.raises(AssertionError, match="PLE (lookup|placement)"):
+        lc._check_ple(2048, "cpu")
+
+
 def test_ple_bad_padded_stride_as_logical_divisor(monkeypatch):
     monkeypatch.setattr(lc, "_ple_addresses", lambda ids, span, stride: ids)
     with pytest.raises(AssertionError, match="PLE (lookup|placement)"):
@@ -298,3 +315,23 @@ def test_allocated_projection_reuses_cached_blocks(simulated_cuda, monkeypatch):
     assert calls == [4096, 32768, 131072]
     assert rows[-1]["estimated_bytes"] == (4 << 30) + 74899 * (131072 - 32768)
     assert rows[-1]["end_limit_bytes"] == 15 << 30
+
+
+@pytest.mark.parametrize("peak,valid", [(8, True), (7, False)])
+def test_cache_release_preserves_reset_peak(simulated_cuda, monkeypatch, peak, valid):
+    calls, validate = simulated_cuda
+    # Releasing six cached GiB returns them to free memory, preserving the budget.
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda gpu: (2 if calls else 8) << 30)
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda gpu: ((14 if calls else 8) << 30, 16 << 30)
+    )
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda gpu: peak << 30)
+    stages = lc.measure_text_stages(validate, through=4096, headroom_bytes=1 << 30)
+    if valid:
+        row = next(stages)
+        assert row["peak_reserved_bytes"] == 8 << 30
+        assert row["limit_bytes"] == row["end_limit_bytes"] == 15 << 30
+    else:
+        with pytest.raises(MemoryError, match="invalid or excessive"):
+            next(stages)
+    assert calls == [4096]

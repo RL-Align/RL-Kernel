@@ -172,16 +172,22 @@ def _check_ple(length: int, device: str) -> dict:
     # Each stored tag is the logical row ID. Retain just touched rows, including both
     # sides of every shard boundary, instead of allocating the 38 GiB embedding table.
     valid = int(host.primes.sum())
+    # Independent oracle for the pinned Qwen4 release. Its 128 checkpoint tensors
+    # have 1,250,028 rows each. VeOmni pads each local shard to 1,250,304 rows.
+    checkpoint_span, physical_stride = 1_250_028, 1_250_304
+    if (valid, SPEC["split_ngram_parts"]) != (160_003_086, 128):
+        raise AssertionError("PLE geometry differs from the pinned checkpoint")
     span = ceil(valid / 512) * 512 // SPEC["split_ngram_parts"]
     stride = ceil(span / 512) * 512
-    splits = torch.arange(span, valid, span)
+    splits = torch.arange(checkpoint_span, valid, checkpoint_span)
     probes = torch.cat((splits - 1, splits, torch.tensor([0, valid - 1])))
     requested = torch.cat((full.flatten(), probes))
     tags = torch.unique(requested, sorted=True)
     if tags[0] < 0 or tags[-1] >= valid:
         raise AssertionError("PLE row outside the logical table")
     # Host construction uses explicit shard boundaries rather than the runtime quotient.
-    locations = (tags + torch.bucketize(tags, splits, right=True) * (stride - span)).to(device)
+    shard = torch.bucketize(tags, splits, right=True)
+    locations = (tags + shard * (physical_stride - checkpoint_span)).to(device)
     addresses = _ple_addresses(torch.cat((chunked.flatten(), probes.to(device))), span, stride)
     indices = torch.searchsorted(locations, addresses)
     if (indices == len(tags)).any() or not torch.equal(locations[indices], addresses):
@@ -347,6 +353,8 @@ def measure_text_stages(
         )
         if estimate > limit:
             raise MemoryError(f"{length} tokens need an estimated {estimate} bytes, limit {limit}")
+        # Native reset starts the peak at the current reservation. Releasing cached
+        # blocks during validation lowers the current counter but preserves that peak.
         torch.cuda.reset_peak_memory_stats(gpu)
         checked = validate_prefix(length)
         final_reserved, final_limit = snapshot()
