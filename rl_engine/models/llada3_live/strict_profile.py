@@ -65,11 +65,9 @@ OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
 }
 
 # The form of the released model where an operator has no strict kernel yet.
-KERNELS: dict[str, str] = {
-    **dict.fromkeys(OPERATORS, "pytorch-eager"),
-    # One FP32 sum per logit, ties to the lowest group and expert, epsilon as the smallest divisor.
-    "grouped_router": "grouped-router-fp32:floor",
-}
+KERNELS: dict[str, str] = dict.fromkeys(OPERATORS, "pytorch-eager")
+# One FP32 sum per logit, ties to the lowest group and expert, epsilon as the smallest divisor.
+KERNELS["grouped_router"] = "grouped-router-fp32:floor"
 
 # PyTorch for ROCm may bring Triton under its own name.
 PACKAGES = ("torch", "triton", "pytorch-triton-rocm", "transformers")

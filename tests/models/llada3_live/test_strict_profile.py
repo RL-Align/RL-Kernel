@@ -102,7 +102,10 @@ def test_approved_runs(tmp_path, monkeypatch) -> None:
     "call, message",
     [
         ({"operator": "softmax"}, "'softmax' is not an approved operator"),
-        ({"kernel": "sglang-grouped-topk"}, "grouped_router ran 'sglang-grouped-topk'"),
+        (
+            {"kernel": "sglang-grouped-topk"},
+            "ran 'sglang-grouped-topk', approved 'grouped-router-fp32:floor'",
+        ),
         ({"dtype": torch.float32}, "got torch.float32"),
         ({"shape": (1536, 512, 8, 8)}, r"got shape \(1536, 512, 8, 8\)"),
     ],

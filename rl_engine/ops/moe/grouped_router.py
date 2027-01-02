@@ -17,16 +17,17 @@ from rl_engine.kernels.ops.pytorch.router.dsv4_router import _sum_slots
 class _GateLogits(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden: Tensor, weight: Tensor) -> Tensor:
-        ctx.save_for_backward(hidden, weight)
+        needs_hidden, needs_weight = ctx.needs_input_grad
+        ctx.save_for_backward(hidden if needs_weight else None, weight if needs_hidden else None)
         return _triton_gemm_fp32(hidden, weight.t())
 
     @staticmethod
     def backward(ctx, grad: Tensor) -> tuple[Tensor | None, Tensor | None]:
         hidden, weight = ctx.saved_tensors
-        needs_hidden, needs_weight = ctx.needs_input_grad
+        # PyTorch rounds each gradient to the dtype of its input.
         return (
-            _triton_gemm_fp32(grad, weight).to(hidden.dtype) if needs_hidden else None,
-            _triton_gemm_fp32(grad.t(), hidden).to(weight.dtype) if needs_weight else None,
+            None if weight is None else _triton_gemm_fp32(grad, weight),
+            None if hidden is None else _triton_gemm_fp32(grad.t(), hidden),
         )
 
 
