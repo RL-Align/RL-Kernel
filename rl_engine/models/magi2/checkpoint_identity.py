@@ -41,6 +41,13 @@ SANDAI_WEIGHTS_REPO = "sand-ai/MAGI-2-preview"
 SANDAI_WEIGHTS_REVISION = "2dea51b64db47ee5b4402d36fd90829a0c58913b"
 EXPECTED_LICENSE_SPDX = "Apache-2.0"
 
+# MAGI-2 482B (RFC #1654 §2) identity constants. The Preview ``MODEL_ID`` above
+# stays unchanged; row 01 owns the full 482B checkpoint identity table.
+MAGI2_482B_MODEL_ID = "magi2-482b"
+MAGI2_482B_WEIGHTS_REVISION = "43a3c128df8df62625dde2742306ce401c3cef34"
+# RFC #1654 pins SandAI-org/MAGI-2 at this 12-char prefix; row 01 pins the full SHA.
+MAGI2_482B_CODE_REVISION = "bb7cae9e853e"
+
 ALL_COMPONENTS: tuple[str, ...] = (
     "code",
     "preview",
@@ -2293,6 +2300,9 @@ __all__ = [
     "EXPECTED_LICENSE_SPDX",
     "HashEntry",
     "LicenseCheckRecord",
+    "MAGI2_482B_CODE_REVISION",
+    "MAGI2_482B_MODEL_ID",
+    "MAGI2_482B_WEIGHTS_REVISION",
     "MODEL_ID",
     "PREVIEW_ATTN_GATING_ENABLE",
     "PREVIEW_ATTN_SINK_TOKEN_NUM",
