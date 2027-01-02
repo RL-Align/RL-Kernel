@@ -29,6 +29,7 @@ nav:
       - operators/router-sqrt-softplus.md
       - operators/dsv4-clamp-swiglu.md
       - operators/dsv4-rmsnorm-residual.md
+      - operators/glm54-mla-rope.md
       - operators/attention.md
       - operators/fused-logp.md
       - operators/linear-logp.md
