@@ -9,11 +9,12 @@ import torch
 
 from rl_engine.kernels.ops.pytorch.indexer import qsa_indexer as ref
 from rl_engine.ops.attention.qsa_block_select import qsa_select_blocks
-from rl_engine.validation.models.qwen4_cache_session import QSA, operator_factory
+from rl_engine.validation.models.qwen4_cache_session import PAGE, QSA, operator_factory
 from rl_engine.validation.models.qwen4_ws1_prefill_decode import (
     PackedStep,
     _check_cache,
     _compare,
+    _execute,
     _singleton,
     assert_qwen4_prefill_decode,
 )
@@ -233,3 +234,93 @@ def test_qsa_budget_across_shuffled_pages(device):
         )
         assert torch.equal(got.cpu(), ids)
     assert int((vis > 512).sum()) == 12
+
+
+def _reuse_prefix(session, n):
+    """Fork row 0 into row 1. Share sealed pages and copy the writable tail."""
+    assert session.lengths == [n, 0]
+    full, rem = divmod(n, PAGE)
+    src, dst = session.table
+    dst[:full].copy_(src[:full])
+    if rem:
+        session.pool[:, dst[full], :rem] = session.pool[:, src[full], :rem]
+        session.keys[dst[full], : rem // 4] = session.keys[src[full], : rem // 4]
+    for bank in (
+        session.state,
+        session.conv,
+        session.tokens,
+        session.history,
+        session.tail.tail_keys,
+        session.tail.tail_len,
+        session.tail.tail_first_pos,
+    ):
+        bank[1].copy_(bank[0])
+    session.lengths[1] = n
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("n", [PAGE - 1, PAGE, PAGE + 1])
+@torch.inference_mode()
+def test_prefix_reuse(device, factory, n):
+    _check_fork(device, factory, n, _reuse_prefix)
+
+
+def _check_fork(device, factory, n, fork):
+    """A child appends while its parent is idle, then both decode in reverse order."""
+    make = factory if device == "cpu" else operator_factory(device)
+    ids = torch.arange(n + 2, device=device) * 13 + 5
+    requests = torch.stack([ids, ids.clone()])
+    requests[1, n:] += 17
+    session = make(2, n + 2, ids.device)
+    ends = [0, 0]
+    full = [_singleton(make, ids)[0] for ids in requests]
+
+    def check_rows():
+        for row, end in enumerate(ends):
+            _, cache = _singleton(make, requests[row, :end])
+            live = session.read_cache(row)
+            label = f"reuse row={row} end={end}"
+            _check_cache(cache, live, end, label)
+            if end >= 2:
+                _compare(requests[row, end - 2 : end], live.ple_tokens, label + " raw tokens")
+
+    def append(rows, width):
+        offsets = torch.arange(len(rows) + 1, device="cpu") * width
+        pos = torch.cat([torch.arange(ends[r], ends[r] + width, device=device) for r in rows])
+        tokens = torch.cat([requests[r, ends[r] : ends[r] + width] for r in rows])
+        step = PackedStep(rows, tokens, pos, offsets)
+        call = session.decode if width == 1 else session.prefill
+        result = _execute(call, step, "reuse")
+        for i, row in enumerate(rows):
+            start = ends[row]
+            ends[row] += width
+            expected = full[row]
+            span = slice(i * width, (i + 1) * width)
+            for name in ("output", "selected_blocks"):
+                _compare(
+                    getattr(expected, name)[start : ends[row]],
+                    getattr(result, name)[span],
+                    f"reuse row={row} end={ends[row]} {name}",
+                    token_start=start,
+                )
+        check_rows()
+
+    append((0,), n)
+    fork(session, n)
+    ends[1] = n
+    check_rows()
+    append((1,), 1)
+    append((1, 0), 1)
+    append((0,), 1)
+
+
+@torch.inference_mode()
+def test_reused_prefix_rejects_shared_writable_page(factory):
+    # Both rows append at offset 15. An aliased tail must be observable
+    # when the parent overwrites the child's final KV entry.
+    def alias(session, n):
+        _reuse_prefix(session, n)
+        session.table[1, 0] = session.table[0, 0]
+
+    with pytest.raises(AssertionError, match="reuse row=1 end=17 output token=16"):
+        _check_fork("cpu", factory, PAGE - 1, alias)

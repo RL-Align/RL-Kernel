@@ -26,7 +26,7 @@ compressed keys together after prefill. Negative controls corrupt an open
 block, its metadata, a paused row’s scales and the fresh prompt’s PLE state.
 
 On NVIDIA hardware with the CUDA extension and Triton installed, run the
-following commands twice. Require all six operator tests and both sparse
+following commands twice. Require all nine operator tests and both sparse
 attention fixtures to pass on each run. A skip leaves coverage outstanding.
 
 ```sh
@@ -141,6 +141,24 @@ checks retain original dtypes. A boundary observer can record QW4-29 events
 for the last active token of each segment. These observations cover operator
 handoffs with synthetic projections, a fixed page table and no checkpoint.
 They do not qualify a complete model, a scheduler or QW4-25 page allocation.
+
+## Prefix reuse at a page boundary
+
+The SP1 fixture prefills one parent and forks its state into a second row
+at 15, 16 or 17 tokens. Each full 16-token QSA page stays shared. A partial
+page, the open indexer block, GDN banks and PLE histories are private.
+The child decodes alone, both decode in reverse order with different
+suffixes, then the parent catches up. Compare every output and ordered
+selection against the corresponding uninterrupted singleton. Compare
+all seven logical fields for both rows after every call and after the fork.
+Check raw PLE token history directly against the input.
+
+A CPU negative control deliberately shares the writable page at length 15.
+The parent overwrites offset 15 while the child reads it for position 16.
+The child's output must fail the byte check. This fixture tests a controlled
+page table. Live prefix lookup, eviction and reference counting remain
+separate runtime checks. The three CUDA fork cases postdate the H100 runs
+below and remain unverified on device.
 
 ## H100 operator evidence
 
