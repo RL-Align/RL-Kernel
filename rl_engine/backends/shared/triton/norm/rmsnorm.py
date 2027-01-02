@@ -1,5 +1,7 @@
 import torch
 
+from rl_engine.backends.shared.triton.autotuning import TunableKernel, pin_autotune
+
 try:
     import triton
     import triton.language as tl
@@ -12,6 +14,7 @@ from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.ops.autograd.vjp_fp32 import reduce_rows_fp32
 
 if _TRITON_AVAILABLE:
+    from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum
 
     @triton.jit
     def _rmsnorm_fwd_kernel(
@@ -19,19 +22,20 @@ if _TRITON_AVAILABLE:
         W,
         Y,
         RSTD,
-        T: tl.constexpr,
+        T,  # runtime value: a constexpr row count would recompile for every batch size
         H: tl.constexpr,
         EPS: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)  # int64: row * H passes 2**31
         offs = tl.arange(0, BLOCK_H)
         mask = offs < H
 
         x = tl.load(X + row * H + offs, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(W + offs, mask=mask, other=0.0).to(tl.float32)
 
-        ss = tl.sum(x * x, axis=0)
+        # adjacent-pair order (pair_tree); masked lanes are +0.0, so BLOCK_H does not matter
+        ss = pair_tree_sum(x * x)
         rstd = tl.rsqrt(ss / H + EPS)
         y = x * rstd * w
 
@@ -46,11 +50,11 @@ if _TRITON_AVAILABLE:
         RSTD,
         DX,
         PARTIAL_DW,
-        T: tl.constexpr,
+        T,  # runtime value: a constexpr row count would recompile for every batch size
         H: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)  # int64: row * H passes 2**31
         offs = tl.arange(0, BLOCK_H)
         mask = offs < H
 
@@ -60,7 +64,7 @@ if _TRITON_AVAILABLE:
         rstd = tl.load(RSTD + row).to(tl.float32)
 
         gw = dy * w
-        dot = tl.sum(gw * x, axis=0)
+        dot = pair_tree_sum(gw * x)
         dx = rstd * gw - x * rstd * rstd * rstd * dot / H
 
         pdw = dy * x * rstd
@@ -110,6 +114,7 @@ def rmsnorm_triton_backward_rows(grad_out, x, weight, rstd):
     return dx, partial_dw
 
 
+@pin_autotune
 class RMSNormTriton(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, eps: float = 1e-6):
@@ -167,3 +172,8 @@ class RMSNormTritonOp:
         rstd = torch.rsqrt(x32.square().mean(dim=-1) + float(eps))
         rows = grad_output.float() * x32 * rstd.unsqueeze(-1)
         return {"weight": rows}
+
+
+if _TRITON_AVAILABLE:
+    _rmsnorm_fwd_kernel = TunableKernel(_rmsnorm_fwd_kernel, outputs=(2, 3))
+    _rmsnorm_bwd_dx_kernel = TunableKernel(_rmsnorm_bwd_dx_kernel, outputs=(4, 5))

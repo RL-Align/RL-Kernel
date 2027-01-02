@@ -23,6 +23,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from rl_engine.backends.shared.triton.autotuning import TunableKernel, pin_autotune
 from rl_engine.contracts.operators.activation import SwiGLUPackedOrder
 
 _SUPPORTED_DEVICES = ("cuda", "hip", "xpu", "musa")
@@ -419,6 +420,7 @@ def _launch_swiglu_packed_bwd(
     return grad_packed_input
 
 
+@pin_autotune
 class _SiLUTritonFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: Tensor) -> Tensor:
@@ -436,6 +438,7 @@ class _SiLUTritonFunction(torch.autograd.Function):
         return dx
 
 
+@pin_autotune
 class _SwiGLUTritonFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, gate: Tensor, up: Tensor) -> Tensor:
@@ -458,6 +461,7 @@ class _SwiGLUTritonFunction(torch.autograd.Function):
         return d_gate, d_up
 
 
+@pin_autotune
 class _PackedSwiGLUTritonFunction(torch.autograd.Function):
     """Save the packed projection, avoiding independent gate/up copies."""
 
@@ -616,3 +620,19 @@ class TritonSwiGLUOp:
         if fp32_output:
             return _SwiGLUTritonFunction.apply(gate.float(), up.float())
         return _SwiGLUTritonFunction.apply(gate, up)
+
+
+_silu_fwd_kernel = TunableKernel(_silu_fwd_kernel, outputs=(1,), flat_block=2)
+_silu_bwd_kernel = TunableKernel(_silu_bwd_kernel, outputs=(2,), flat_block=3)
+_swiglu_fwd_kernel = TunableKernel(_swiglu_fwd_kernel, outputs=(2,), flat_block=3)
+_swiglu_bwd_kernel = TunableKernel(_swiglu_bwd_kernel, outputs=(2, 3), flat_block=4)
+_swiglu_dgate_kernel = TunableKernel(_swiglu_dgate_kernel, outputs=(3,), flat_block=4)
+# The packed kernels keep BLOCK and their two-dimensional grid (rows x tiles): only warps and
+# stages are candidates, which do not change an elementwise kernel's arithmetic.
+_swiglu_packed_fwd_kernel = TunableKernel(_swiglu_packed_fwd_kernel, outputs=(1,), tune_warps=True)
+_swiglu_packed_bwd_up_kernel = TunableKernel(
+    _swiglu_packed_bwd_up_kernel, outputs=(2, 3), tune_warps=True
+)
+_swiglu_packed_bwd_gate_kernel = TunableKernel(
+    _swiglu_packed_bwd_gate_kernel, outputs=(3,), tune_warps=True
+)

@@ -14,6 +14,9 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.shared.triton.autotuning import TunableKernel, pin_autotune
+from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum
+
 # Tile width
 _MAX_BLOCK_V = 2048
 
@@ -51,12 +54,12 @@ def _ratio_kl_fwd_kernel(
 
             tmax_p = tl.max(p, axis=0)
             nmax_p = tl.maximum(max_p, tmax_p)
-            sum_p = sum_p * tl.exp(max_p - nmax_p) + tl.sum(tl.exp(p - nmax_p), axis=0)
+            sum_p = sum_p * tl.exp(max_p - nmax_p) + pair_tree_sum(tl.exp(p - nmax_p))
             max_p = nmax_p
 
             tmax_r = tl.max(r, axis=0)
             nmax_r = tl.maximum(max_r, tmax_r)
-            sum_r = sum_r * tl.exp(max_r - nmax_r) + tl.sum(tl.exp(r - nmax_r), axis=0)
+            sum_r = sum_r * tl.exp(max_r - nmax_r) + pair_tree_sum(tl.exp(r - nmax_r))
             max_r = nmax_r
 
         logz_p = max_p + tl.log(sum_p)
@@ -127,6 +130,7 @@ def _ratio_kl_bwd_kernel(
             tl.store(grad_policy_ptr + row_off + cols, 0.0, mask=cols < V)
 
 
+@pin_autotune
 class _RatioKLFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, policy_logits, ref_logits, action_ids, attention_mask, old_logps):
@@ -217,3 +221,7 @@ class TritonRatioKLOp:
         return _RatioKLFunction.apply(
             policy_logits, ref_logits, action_ids, attention_mask, old_logps
         )
+
+
+_ratio_kl_fwd_kernel = TunableKernel(_ratio_kl_fwd_kernel, outputs=(5, 6, 7, 8))
+_ratio_kl_bwd_kernel = TunableKernel(_ratio_kl_bwd_kernel, outputs=(8,))

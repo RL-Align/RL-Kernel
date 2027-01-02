@@ -7,6 +7,9 @@ import torch
 import triton
 import triton.language as tl
 
+from rl_engine.backends.shared.triton.autotuning import TunableKernel, pin_autotune
+from rl_engine.backends.shared.triton.pair_tree import pair_tree_sum
+
 _BLOCK_V: int = 1024
 
 
@@ -81,11 +84,14 @@ def _batch_invariant_logp_kernel(
         ).to(tl.float32)
 
         is_target = (cols == safe_target) & mask
+        # one nonzero lane at most: exact in any order
         z_target += tl.sum(tl.where(is_target, tile, 0.0))
 
         tile_max = tl.max(tile)
         new_m = tl.maximum(m, tile_max)
-        s = s * tl.exp(m - new_m) + tl.sum(tl.exp(tile - new_m))
+        # the tile's sum of exponentials in the adjacent-pair order (pair_tree), not left to
+        # Triton's lowering of tl.sum
+        s = s * tl.exp(m - new_m) + pair_tree_sum(tl.exp(tile - new_m))
         m = new_m
 
     lse = m + tl.log(s)
@@ -136,6 +142,7 @@ def _batch_invariant_logp_bwd_kernel(
     tl.store(grad_logits_ptr + row_base + cols, grad, mask=mask)
 
 
+@pin_autotune
 class _BatchInvariantLogpFunction(torch.autograd.Function):
     """Autograd wrapper for the Triton batch-invariant logp kernel."""
 
@@ -293,3 +300,11 @@ class TritonBatchInvariantLogpOp:
                 raise ValueError(
                     f"target_ids contains values outside [0, {vocab_size}): {bad.tolist()}"
                 )
+
+
+_batch_invariant_logp_kernel = TunableKernel(
+    _batch_invariant_logp_kernel, outputs=(2, 3), core=True
+)
+_batch_invariant_logp_bwd_kernel = TunableKernel(
+    _batch_invariant_logp_bwd_kernel, outputs=(4,), core=True
+)
