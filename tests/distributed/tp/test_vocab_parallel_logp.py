@@ -25,7 +25,11 @@ from rl_engine.contracts.operators.logprob import (
     ShardingSpec,
 )
 from rl_engine.reference.logprob.batch_invariant_logp import NativeBatchInvariantLogpOp
-from rl_engine.reference.logprob.vocab_parallel_logp import BACKEND_ID, VocabParallelLogprobOp
+from rl_engine.reference.logprob.vocab_parallel_logp import (
+    BACKEND_ID,
+    VocabParallelLogprobOp,
+    _host_values_on,
+)
 from rl_engine.runtime.registry import KernelRegistry, OpBackend
 
 REAL_VOCAB = 27
@@ -130,6 +134,18 @@ def _case_all_inf_active_row():
     poisoned = logits.clone()
     poisoned[0, :] = float("-inf")
     return poisoned, targets, _contract(), NUM_TILES, "non-finite"
+
+
+@pytest.mark.parametrize("default", ["cpu", "meta", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_host_values_ignore_the_default_device(default, device):
+    """The staging tensor stays on the host, where it can be pinned."""
+    if "cuda" in (default, device) and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    with torch.device(default):
+        got = _host_values_on(torch.device(device), [0, 7, 11], torch.long)
+    assert got.device.type == device and got.dtype == torch.long
+    assert got.tolist() == [0, 7, 11]
 
 
 @pytest.mark.parametrize(

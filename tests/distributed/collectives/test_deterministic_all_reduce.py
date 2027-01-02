@@ -51,6 +51,22 @@ def _all_gather_tensors(
     return gathered
 
 
+def _check_bf16_1024_thread_launch(
+    collective, group_rank: int, leaves_per_rank: int, device: torch.device
+) -> None:
+    """BF16 payloads of 8 KiB to 256 KiB run in one block of 1024 threads, which leaves
+    64 registers per thread; on eight B200s the launch failed before the kernel was bounded."""
+    start = group_rank * leaves_per_rank
+    for elements in (4096, 32768, 131072):
+        generator = torch.Generator().manual_seed(elements)
+        leaves = torch.randn(_MAX_WORLD_SIZE, elements, generator=generator)
+        leaves = list(leaves.to(device=device, dtype=torch.bfloat16).unbind())
+        output = collective.all_reduce(
+            _fixed_tree_reference(leaves[start : start + leaves_per_rank])
+        )
+        assert torch.equal(output, _fixed_tree_reference(leaves)), elements
+
+
 def _worker(rank: int, port: int) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
@@ -119,6 +135,7 @@ def _worker(rank: int, port: int) -> None:
                             )
                             assert returned is misaligned_output
                             assert torch.equal(misaligned_output, packed_expected)
+                    _check_bf16_1024_thread_launch(collective, group_rank, leaves_per_rank, device)
             dist.barrier()
     finally:
         dist.destroy_process_group()

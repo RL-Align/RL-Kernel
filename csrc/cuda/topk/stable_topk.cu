@@ -27,7 +27,9 @@
 //   3. Radix-select the r-th largest E among the candidates (shared memory
 //      only) and add the candidates >= it. E is unique, so exactly r are added
 //      and score ties resolve by index without a separate pass.
-//   If B holds more keys than the candidate list can take (huge tie groups),
+//   If B holds more keys than the candidate list can take (long rows), one more
+//   pass splits B on the next 11 score bits (a 22-bit bucket). Only if that
+//   bucket overflows too (huge tie groups),
 //   steps 2-3 instead finish the radix select over the remaining score bits
 //   with more global passes, find the tie cutoff index by counting ties down
 //   from the row's end, and gather from global memory.
@@ -117,14 +119,11 @@ __device__ __forceinline__ void for_each_key(const float* base, int64_t stride, 
   }
 }
 
-// Warp-aggregated histogram increment: one shared atomic per distinct bucket
-// per warp, so large tie groups do not serialize on one address.
+// Histogram increment. A plain shared atomic is fastest on sm_90 even for large
+// tie groups (same-address shared atomics are cheap), and about 3x faster than
+// a warp-aggregated __match_any_sync version on long rows.
 __device__ __forceinline__ void histogram_add(uint32_t* histogram, bool hit, uint32_t bucket) {
-  const uint32_t label = hit ? bucket : kBuckets + (threadIdx.x & 31);
-  const uint32_t peers = __match_any_sync(0xFFFFFFFFU, label);
-  if (hit && (threadIdx.x & 31) == __ffs(peers) - 1) {
-    atomicAdd(&histogram[bucket], static_cast<uint32_t>(__popc(peers)));
-  }
+  if (hit) atomicAdd(&histogram[bucket], 1U);
 }
 
 // Warp-aggregated slot claim on a shared counter.
@@ -213,14 +212,33 @@ __global__ void __launch_bounds__(kThreads, Config<kThreads>::kMinBlocks) stable
     });
     __syncthreads();
     select_bucket(s, static_cast<uint32_t>(taken));
-    const uint32_t top_bucket = s.bucket;
-    const uint32_t need = s.rank;            // keys of the bucket to keep
-    const uint32_t in_bucket = s.bucket_count;
+    uint32_t top_bucket = s.bucket;          // score-bit prefix of `prefix_bits` bits
+    uint32_t need = s.rank;                  // keys of the bucket to keep
+    uint32_t in_bucket = s.bucket_count;
+    int prefix_bits = kDigitBits;
+    if (in_bucket > kCandidates) {
+      // 1b. The bucket is too big for the candidate list (long rows): split it
+      //     on the next 11 score bits with one more pass over the row.
+      zero_histogram(s);
+      __syncthreads();
+      const uint32_t first = top_bucket;
+      for_each_key<kThreads>(base, stride1, length, [&](uint32_t key, int, bool valid) {
+        histogram_add(s.u.select.histogram, valid && (key >> (32 - kDigitBits)) == first,
+                      (key >> (32 - 2 * kDigitBits)) & (kBuckets - 1));
+      });
+      __syncthreads();
+      select_bucket(s, need);
+      top_bucket = (first << kDigitBits) | s.bucket;
+      need = s.rank;
+      in_bucket = s.bucket_count;
+      prefix_bits = 2 * kDigitBits;
+    }
     const bool fits = in_bucket <= kCandidates;
+    const int idx_bits = length > 1 ? 32 - __clz(length - 1) : 1;
 
     // 2. Above the bucket: keep. In the bucket: candidates (when they fit).
     for_each_key<kThreads>(base, stride1, length, [&](uint32_t key, int i, bool valid) {
-      const uint32_t digit = key >> (32 - kDigitBits);
+      const uint32_t digit = key >> (32 - prefix_bits);
       const bool above = valid && digit > top_bucket;
       const uint32_t slot = claim_slot(&s.selected_count, above);
       if (above) s.u.select.selected[slot] = compose(key, i);
@@ -233,15 +251,17 @@ __global__ void __launch_bounds__(kThreads, Config<kThreads>::kMinBlocks) stable
     __syncthreads();
 
     if (fits) {
-      // 3. r-th largest 64-bit key among the candidates. Bits 63..53 are
-      //    shared; resolve bits 52..0 in digits of 11 (the last pass reads 11
-      //    bits but only bits 8..0 are still free, which keeps the order).
-      uint64_t prefix = static_cast<uint64_t>(top_bucket) << (64 - kDigitBits);
+      // 3. r-th largest 64-bit key among the candidates. The top `prefix_bits`
+      //    bits are shared; resolve the rest in digits of 11 (the last pass
+      //    reads 11 bits but only the free ones matter, which keeps the order).
+      //    Index bits >= idx_bits are zero in every candidate, so the digits
+      //    skip from bit 31 straight down to bit idx_bits.
+      uint64_t prefix = static_cast<uint64_t>(top_bucket) << (64 - prefix_bits);
       uint32_t rank = need;
-      int done_shift = 64 - kDigitBits;  // bits >= done_shift are fixed in prefix
+      int done_shift = 64 - prefix_bits;  // bits >= done_shift are fixed in prefix
       const uint32_t count = s.candidate_count;
-      for (int shift = 64 - 2 * kDigitBits; done_shift > 0; shift -= kDigitBits) {
-        shift = max(shift, 0);
+      while (done_shift > 0) {
+        const int shift = max(done_shift - kDigitBits, 0);
         const uint64_t fixed = ~uint64_t{0} << done_shift;
         zero_histogram(s);
         __syncthreads();
@@ -259,6 +279,7 @@ __global__ void __launch_bounds__(kThreads, Config<kThreads>::kMinBlocks) stable
         // Every remaining key in the bucket is kept: the bucket's floor is
         // the threshold.
         if (rank == s.bucket_count) break;
+        if (done_shift <= 32 && done_shift > idx_bits) done_shift = idx_bits;
         __syncthreads();  // the histogram is reset next pass
       }
       __syncthreads();
@@ -270,14 +291,14 @@ __global__ void __launch_bounds__(kThreads, Config<kThreads>::kMinBlocks) stable
         if (keep) s.u.select.selected[slot] = e;
       }
     } else {
-      // Fallback for a huge bucket: finish on the remaining 21 score bits with
-      // global passes (11 then 10 bits).
-      uint32_t prefix = top_bucket << (32 - kDigitBits);
+      // Fallback for a huge tie group (even the 22-bit bucket overflows):
+      // finish on the remaining 10 score bits with a global pass.
+      uint32_t prefix = top_bucket << (32 - prefix_bits);
       uint32_t rank = need;
       uint32_t ties = in_bucket;
-      int done_shift = 32 - kDigitBits;
-      for (int shift = 32 - 2 * kDigitBits; done_shift > 0; shift -= kDigitBits) {
-        shift = max(shift, 0);
+      int done_shift = 32 - prefix_bits;
+      while (done_shift > 0) {
+        const int shift = max(done_shift - kDigitBits, 0);
         const uint32_t fixed = ~0U << done_shift;
         zero_histogram(s);
         __syncthreads();

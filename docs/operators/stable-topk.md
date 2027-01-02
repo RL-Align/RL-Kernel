@@ -43,8 +43,10 @@ bits and locates the bucket holding the k-th key. Pass 2 keeps everything
 above that bucket and copies the bucket's keys (as full 64-bit keys) into
 shared memory. A radix select on those candidates finishes the job without
 touching global memory again, and ties resolve by index for free because the
-key is unique. A bucket too large for the candidate list (huge tie groups) falls
-back to more global radix passes and a tie-cutoff scan from the row's end. The
+key is unique. A bucket too large for the candidate list (long rows) is split
+once more on the next 11 score bits. If that bucket is still too large (huge tie
+groups), the kernel falls back to a global radix pass over the remaining bits
+and a tie-cutoff scan from the row's end. The
 selected keys are sorted with a CUB block radix sort over `32 + log2(length)`
 bits. Shared-memory atomics only count or claim slots, and every claimed set is
 sorted before it is written. The block size (256, or 1024 for fewer rows than
