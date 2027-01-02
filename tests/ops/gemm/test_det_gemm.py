@@ -152,7 +152,8 @@ def _special_bf16(shape: tuple[int, ...], *, offset: int = 0) -> torch.Tensor:
     for size in shape:
         elements *= size
     indices = (torch.arange(elements, dtype=torch.int64) + offset) % bits.numel()
-    return bits[indices].view(torch.bfloat16).reshape(shape).to(DEV)
+    # Some PyTorch versions lack CPU uint16 indexing. An int16 view preserves every bit.
+    return bits.view(torch.int16)[indices].view(torch.bfloat16).reshape(shape).to(DEV)
 
 
 _K_TREE_LEAF = 32
