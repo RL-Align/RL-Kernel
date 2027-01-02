@@ -317,6 +317,10 @@ def test_text() -> None:
     for other, mismatch in (
         (_make_text(590), DuplexMismatch("input_tokens", 0, 590)),
         (_make_text(600, sampled=True), DuplexMismatch("sampled", 0, 600)),
+        (
+            replace(text, routed_experts=_make_variant(text.routed_experts, 520, 0, 0)),
+            DuplexMismatch("routed_experts", 0, 520, 1),
+        ),
         # The engine prefills 512 tokens through all layers before the rest.
         (
             replace(
@@ -345,6 +349,9 @@ def test_extra_token() -> None:
     mismatch = DuplexMismatch("output_tokens", 0, PROMPT + INPUT + 2)
     assert compare_sessions(short, _make_session(longer, chunk)) == mismatch
     assert compare_sessions(_make_session(longer, chunk), short) == mismatch
+    wider = replace(chunk, input_tokens=torch.arange(INPUT + 1))
+    mismatch = DuplexMismatch("input_tokens", 0, PROMPT + INPUT)
+    assert compare_sessions(short, _make_session(wider, chunk)) == mismatch
 
 
 @pytest.mark.parametrize(
