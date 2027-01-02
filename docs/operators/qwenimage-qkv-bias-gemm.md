@@ -44,3 +44,28 @@ uses three separate FP32 linears and blocked pairwise dX. Promote leaves
 to FP32 before backward for the accuracy oracle. Compare with the repository
 reduction tolerances. Strict replay and TP1 compatibility require byte
 equality for Y, dX, dW and db within a pinned CUDA profile.
+
+## Validation
+
+On a strict CUDA build with the native extension installed, run from the repository root.
+
+```bash
+python -m pytest -q -rs tests/models/qwenimage/test_qkv_bias_gemm.py
+for dtype in bfloat16 float32; do
+  python -m benchmarks.models.qwenimage.benchmark_qkv_bias_gemm --dtype "$dtype" --rows 128 4096 6032 6889
+done
+```
+
+Use an NVIDIA device and check that no native tests skip. The dispatch test checks the
+registry and the executed CUDA kernel names. For review, save the device, runtime,
+compiler flags, commit, raw benchmark samples and the test log. The reference shapes
+correspond to 1024×1024, 1664×928 and 1328×1328 with 16-pixel spacing.
+
+## SM90 gradient tiles
+
+For the full 9216×3072 matrix, each complete 128-row input-gradient call uses
+32×128 output tiles on SM90. The weight gradient uses 32×64 output tiles from
+128 active rows upward, loading 32 reduction rows at a time and guarding the tail.
+Four consecutive terms are unrolled in their original order. This also affects
+TP1 when it uses the same geometry. Head shards, smaller row counts and other
+architectures retain the general kernels. The final dX fold consumes the same ordered partials.

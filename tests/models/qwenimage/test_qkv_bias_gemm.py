@@ -295,3 +295,49 @@ def test_cpu_cancellation(cpu_op, dtype):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_native_cancellation(dtype):
     cancellation_case(cuda.QwenImageQKVBiasGemmCudaOp(), "cuda", dtype)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA required"
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_native_dispatch_and_neighbors(dtype):
+    from rl_engine.ops.autograd.backward_runtime import snapshot_backward_runtime
+
+    op = KernelRegistry().get_op("qwenimage_qkv_bias_gemm", device="cuda")
+    assert isinstance(op, cuda.QwenImageQKVBiasGemmCudaOp)
+    x, w, b, g = [v.cuda() for v in inputs(129, dtype)]
+    info = op.implementation_info(x, w, b)
+    assert info["actual_backend"] == "cuda" and not info["fallback"]
+    assert info["kernel_id"] == "rl_engine._C.qwenimage_det_linear_forward"
+    lone = x[:1].detach().requires_grad_()
+    y0 = op(lone, w, b)
+    dx0 = torch.autograd.grad(y0, lone, g[:1])[0]
+    x[-1].copy_(x[0])
+    g[-1].copy_(g[0])
+    y, dx, _, _ = run(op, (x, w, b, g), torch.arange(129, device=x.device), 129)
+    for idx in (0, 128):
+        assert tensor_bytes_equal(y[idx], y0[0])
+        assert tensor_bytes_equal(dx[idx], dx0[0])
+    trace = snapshot_backward_runtime()["qwenimage_qkv_bias_gemm"]
+    assert trace["family"] == "cuda"
+    assert trace["kernel_ids"] == [
+        "rl_engine._C.qwenimage_det_linear_backward_" + name for name in ("input", "weight", "bias")
+    ]
+
+
+def test_failed_forward_preserves_session(cpu_op, monkeypatch):
+    def fail(*args):
+        raise RuntimeError("forward failed")
+
+    monkeypatch.setattr(cuda._C, "qwenimage_det_linear_forward", fail)
+    with canonical_backward_session() as session:
+        with pytest.raises(RuntimeError, match="forward failed"):
+            cpu_op(
+                torch.zeros(1, D),
+                torch.empty(N, D, requires_grad=True),
+                torch.zeros(N),
+                logical_keys=torch.tensor([[0, 0]]),
+                parameter_id="image",
+            )
+        session.validate_complete()

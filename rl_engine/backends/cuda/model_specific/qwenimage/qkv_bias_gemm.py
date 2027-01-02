@@ -30,13 +30,16 @@ class _QKV(torch.autograd.Function):
                 raise ValueError("trainable QKV parameters require logical_keys and parameter_id")
             # A caller may reuse the metadata buffer for the next microbatch.
             keys = keys.clone()
+        # Failed launches must not leave orphaned rows in the session.
+        output = _C.qwenimage_det_linear_forward(x, weight, bias, 0, False)[0]
+        if any(ctx.needs_input_grad[1:3]):
             if ctx.needs_input_grad[1]:
                 ctx.wid = parameter_id + ".weight"
                 ctx.ws = ctx.session.register(ctx.wid, keys)
             if ctx.needs_input_grad[2]:
                 ctx.bid = parameter_id + ".bias"
                 ctx.bs = ctx.session.register(ctx.bid, keys)
-        return _C.qwenimage_det_linear_forward(x, weight, bias, 0, False)[0]
+        return output
 
     @staticmethod
     @once_differentiable

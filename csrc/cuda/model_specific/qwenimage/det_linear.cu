@@ -365,11 +365,18 @@ __global__ void det_linear_dinput_partial_kernel(const g_t* __restrict__ grad,
 }
 
 // Share weights and upstream gradients; each 64-channel Neumaier sum is unchanged.
-template <typename w_t, int kRows, int kCols>
+template <typename w_t, int kRows, int kCols, bool kFullQKV = false>
 __global__ void det_linear_dinput_tiled_kernel(const float* __restrict__ grad,
                                       const w_t* __restrict__ weight,
                                       float* __restrict__ partial,
                                       int64_t rows, int64_t n_out, int64_t k_in) {
+  // Full 128-row packs on SM90 have no edge tiles. Keep the original
+  // 64-channel order and the same partial layout for the subsequent fold.
+  static_assert(!kFullQKV || (128 % kRows == 0 && 3072 % kCols == 0));
+  if constexpr (kFullQKV) {
+    n_out = 9216;
+    k_in = 3072;
+  }
   __shared__ float sg[kRows][64];
   __shared__ float sw[64][kCols];
   const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
@@ -378,18 +385,20 @@ __global__ void det_linear_dinput_tiled_kernel(const float* __restrict__ grad,
   const int64_t n0 = static_cast<int64_t>(blockIdx.y) * 64;
   for (int i = tid; i < kRows * 64; i += 256) {
     const int r = i / 64, n = i % 64;
-    sg[r][n] = r0 + r < rows && n0 + n < n_out
+    sg[r][n] = kFullQKV || (r0 + r < rows && n0 + n < n_out)
         ? grad[(r0 + r) * n_out + n0 + n] : 0.0f;
   }
   for (int i = tid; i < 64 * kCols; i += 256) {
     const int n = i / kCols, k = i % kCols;
-    sw[n][k] = n0 + n < n_out && k0 + k < k_in
+    sw[n][k] = kFullQKV || (n0 + n < n_out && k0 + k < k_in)
         ? to_float(weight[(n0 + n) * k_in + k0 + k]) : 0.0f;
   }
   __syncthreads();
   float acc[kRows / 8][kCols / 32] = {};
   float correction[kRows / 8][kCols / 32] = {};
-  for (int n = 0; n < 64 && n0 + n < n_out; ++n) {
+  constexpr int kUnroll = kFullQKV ? 4 : 1;
+#pragma unroll kUnroll
+  for (int n = 0; n < 64 && (kFullQKV || n0 + n < n_out); ++n) {
 #pragma unroll
     for (int ri = 0; ri < kRows / 8; ++ri) {
       const float gv = sg[warp + ri * 8][n];
@@ -412,7 +421,7 @@ __global__ void det_linear_dinput_tiled_kernel(const float* __restrict__ grad,
 #pragma unroll
     for (int ki = 0; ki < kCols / 32; ++ki) {
       const int64_t r = r0 + warp + ri * 8, k = k0 + lane + ki * 32;
-      if (r < rows && k < k_in)
+      if (kFullQKV || (r < rows && k < k_in))
         partial[(blockIdx.y * rows + r) * k_in + k] = __fadd_rn(acc[ri][ki], correction[ri][ki]);
     }
   }
@@ -463,11 +472,19 @@ __global__ void det_linear_dweight_kernel(const g_t* __restrict__ grad, const x_
 }
 
 // Reuse input tiles without splitting or reordering the ascending-row Neumaier sum.
-template <typename x_t, typename out_t, int kOutRows, int kCols, int kLoadRows>
+template <typename x_t, typename out_t, int kOutRows, int kCols, int kLoadRows,
+          bool kFullQKV = false>
 __global__ void det_linear_dweight_tiled_kernel(const float* __restrict__ grad,
                                         const x_t* __restrict__ x,
                                         out_t* __restrict__ dw,
                                         int64_t rows, int64_t n_out, int64_t k_in) {
+  // Only the output axes are guaranteed full. The final reduction tile
+  // must stop at the last logical row (no zero terms in the sum).
+  static_assert(!kFullQKV || (9216 % kOutRows == 0 && 3072 % kCols == 0));
+  if constexpr (kFullQKV) {
+    n_out = 9216;
+    k_in = 3072;
+  }
   constexpr int kThreads = 256;
   constexpr int kNPerThread = kOutRows / 8;
   constexpr int kKPerThread = kCols / 32;
@@ -483,15 +500,17 @@ __global__ void det_linear_dweight_tiled_kernel(const float* __restrict__ grad,
   for (int64_t t0 = 0; t0 < rows; t0 += kLoadRows) {
     for (int i = tid; i < kLoadRows * kCols; i += kThreads) {
       const int t = i / kCols, k = i % kCols;
-      sx[t][k] = t0 + t < rows && k0 + k < k_in
+      sx[t][k] = t0 + t < rows && (kFullQKV || k0 + k < k_in)
           ? to_float(x[(t0 + t) * k_in + k0 + k]) : 0.0f;
     }
     for (int i = tid; i < kLoadRows * kOutRows; i += kThreads) {
       const int t = i / kOutRows, n = i % kOutRows;
-      sg[t][n] = t0 + t < rows && n0 + n < n_out
+      sg[t][n] = t0 + t < rows && (kFullQKV || n0 + n < n_out)
           ? grad[(t0 + t) * n_out + n0 + n] : 0.0f;
     }
     __syncthreads();
+    constexpr int kUnroll = kFullQKV ? 4 : 1;
+#pragma unroll kUnroll
     for (int t = 0; t < kLoadRows && t0 + t < rows; ++t) {
 #pragma unroll
       for (int ni = 0; ni < kNPerThread; ++ni) {
@@ -519,7 +538,7 @@ __global__ void det_linear_dweight_tiled_kernel(const float* __restrict__ grad,
     for (int ki = 0; ki < kKPerThread; ++ki) {
       const int64_t n = n0 + warp + ni * 8;
       const int64_t k = k0 + lane + ki * 32;
-      if (n < n_out && k < k_in)
+      if (kFullQKV || (n < n_out && k < k_in))
         dw[n * k_in + k] = from_float<out_t>(__fadd_rn(acc[ni][ki], correction[ni][ki]));
     }
   }
@@ -590,6 +609,14 @@ bool use_qkv_row_tiles(int64_t rows, int64_t n_out, int64_t k_in) {
       (n_out == 9216 || n_out == 4608 || n_out == 2304 || n_out == 1152);
 }
 
+// The caller holds the input device guard. Only full-width QKV on SM90
+// uses the measured tiles. Shards and other linear shapes retain their path.
+bool full_qkv_sm90(int64_t n_out, int64_t k_in) {
+  if (n_out != 9216 || k_in != 3072) return false;
+  const auto* prop = at::cuda::getCurrentDeviceProperties();
+  return prop->major == 9 && prop->minor == 0;
+}
+
 template <typename x_t, typename w_t>
 void launch_dweight(const float* grad, const x_t* x, w_t* dw, int64_t rows,
                     int64_t n_out, int64_t k_in, cudaStream_t stream) {
@@ -597,6 +624,13 @@ void launch_dweight(const float* grad, const x_t* x, w_t* dw, int64_t rows,
   constexpr int kKTile = 64;
   constexpr int kLoadRows = 64;
   constexpr int kThreads = 256;
+  if (rows >= 128 && full_qkv_sm90(n_out, k_in)) {
+    constexpr int kN = 32, kK = 64, kRows = 32;
+    const dim3 grid(k_in / kK, n_out / kN);
+    det_linear_dweight_tiled_kernel<x_t, w_t, kN, kK, kRows, true>
+        <<<grid, kThreads, 0, stream>>>(grad, x, dw, rows, n_out, k_in);
+    return;
+  }
   // Preserve the original empty-K and large-N behavior outside the tiled grid.
   if ((rows >= kParallelRowThreshold || use_qkv_row_tiles(rows, n_out, k_in)) &&
       k_in > 0 && n_out <= 65535LL * kNTile) {
@@ -750,6 +784,21 @@ torch::Tensor qwenimage_det_linear_input_partials(torch::Tensor grad, torch::Ten
   const int threads = 256;
   dim3 grid(static_cast<unsigned>((k_in + threads - 1) / threads),
             static_cast<unsigned>(chunks), row_grid_for(rows, kRowTile));
+  if (rows == 128 && full_qkv_sm90(n_out, k_in)) {
+    constexpr int kRows = 32, kCols = 128;
+    const dim3 packed_grid(k_in / kCols, chunks, rows / kRows);
+    if (weight.scalar_type() == at::kFloat) {
+      det_linear_dinput_tiled_kernel<float, kRows, kCols, true>
+          <<<packed_grid, threads, 0, stream>>>(grad.data_ptr<float>(), cptr<float>(weight),
+                                              partial.data_ptr<float>(), rows, n_out, k_in);
+    } else {
+      det_linear_dinput_tiled_kernel<__nv_bfloat16, kRows, kCols, true>
+          <<<packed_grid, threads, 0, stream>>>(grad.data_ptr<float>(), cptr<at::BFloat16>(weight),
+                                              partial.data_ptr<float>(), rows, n_out, k_in);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return partial;
+  }
   const bool tiled = use_qkv_row_tiles(rows, n_out, k_in);
   const dim3 tiled_grid((k_in + 63) / 64, chunks, (rows + 15) / 16);
   if (weight.scalar_type() == at::kFloat) {
