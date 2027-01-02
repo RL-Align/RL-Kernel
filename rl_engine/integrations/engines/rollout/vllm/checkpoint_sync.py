@@ -8,7 +8,7 @@ import torch
 
 def digest(tensor):
     raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
-    return hashlib.sha256(raw.numpy().tobytes()).hexdigest()
+    return hashlib.sha256(raw.numpy()).hexdigest()
 
 
 def pipeline_stage_payload(wrapper, payload):
@@ -42,10 +42,12 @@ def readback_original_tensor(wrapper, logical_name, value):
             actual_name = actual_name.replace(stem, ".compressor.fused_wkv_wgate.")
             shard = index
             break
-    params = dict(wrapper.named_parameters())
-    if actual_name not in params:
-        raise ValueError(f"missing actual rollout parameter for {logical_name}: {actual_name}")
-    actual = params[actual_name]
+    try:
+        actual = wrapper.get_parameter(actual_name)
+    except AttributeError as error:
+        raise ValueError(
+            f"missing actual rollout parameter for {logical_name}: {actual_name}"
+        ) from error
     if shard is not None:
         if actual.shape[0] != 2 * value.shape[0]:
             raise ValueError(f"unsupported compressor merge shape: {actual_name}")
@@ -117,7 +119,7 @@ def verify_loaded_update(wrapper, payload, loaded):
             raise ValueError(f"actor update payload differs from its manifest: {logical_name}")
         actual_name, shard, actual = readback_original_tensor(wrapper, logical_name, value)
         expected, partition = local_original_value(wrapper, logical_name, value, actual)
-        expected_digest = digest(expected)
+        expected_digest = declared["sha256"] if expected is value else digest(expected)
         if actual.dtype != expected.dtype or digest(actual) != expected_digest:
             raise RuntimeError(
                 f"rollout parameter readback differs from actor bytes: {logical_name}"

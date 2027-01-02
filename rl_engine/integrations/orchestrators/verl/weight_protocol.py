@@ -136,11 +136,12 @@ class WeightTransaction:
 
     def consume(self, weights, is_last):
         from rl_engine.integrations.engines.rollout.vllm.checkpoint_sync import (
-            pipeline_stage_payload,
             readback_original_tensor,
             verify_loaded_update,
         )
 
+        local, manifest, before = {}, {}, {}
+        parameters = set()
         for name, tensor in weights:
             if self.ended:
                 raise ValueError("tensor after transaction trailer")
@@ -185,19 +186,20 @@ class WeightTransaction:
             )
             if not stage.owns(name):
                 continue
-            payload = pipeline_stage_payload(
-                self.wrapper,
-                dict(
-                    weights={name: tensor}, manifest={name: declared}, weight_version=self.version
-                ),
-            )
-            before = digest(readback_original_tensor(self.wrapper, name, tensor)[2])
+            local[name], manifest[name] = tensor, declared
+            parameter, _, current = readback_original_tensor(self.wrapper, name, tensor)
+            parameters.add(parameter)
+            before[name] = digest(current)
+        if local:
             if self.initial:
-                loaded = {readback_original_tensor(self.wrapper, name, tensor)[0]}
+                loaded = parameters
             else:
-                loaded = self.wrapper.load_weights([(name, tensor)])
+                # vLLM's loader walks the whole model in each call, so it gets the whole bucket.
+                loaded = self.wrapper.load_weights(local.items())
+            payload = dict(weights=local, manifest=manifest)
             checked = verify_loaded_update(self.wrapper, payload, loaded)
-            checked[name].update(prior_sha256=before, changed=before != checked[name]["sha256"])
+            for name, record in checked.items():
+                record.update(prior_sha256=before[name], changed=before[name] != record["sha256"])
             self.checked.update(checked)
         if is_last and (not self.ended or not self.checked):
             raise ValueError("incomplete or empty local weight transaction")

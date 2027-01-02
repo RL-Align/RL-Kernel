@@ -360,7 +360,7 @@ def test_the_hook_selects_the_schedule_only_inside_the_dsv4_actor_scope(monkeypa
         "forward_backward_one_microbatch_in_flight",
         lambda *args, **kwargs: "one microbatch",
     )
-    pp2 = SimpleNamespace(pipeline_model_parallel_size=2, virtual_pipeline_model_parallel_size=None)
+    pp2 = SimpleNamespace(pipeline_model_parallel_size=2, rlk_one_microbatch_in_flight=True)
     assert schedule_hook.install_one_microbatch_in_flight(pp2)
     # Another Megatron engine in the same process keeps Megatron's own schedule.
     assert impl.get_forward_backward_func() is megatron_schedule
@@ -379,6 +379,25 @@ def test_the_hook_selects_the_schedule_only_inside_the_dsv4_actor_scope(monkeypa
         schedule_hook.install_one_microbatch_in_flight(pp2)
         and impl.get_forward_backward_func is wrapped
     )
+
+
+@pytest.mark.parametrize(
+    "arch, option, used",
+    [
+        ("gfx950", None, False),
+        ("gfx950", True, True),
+        ("gfx942", None, True),
+        ("gfx942", False, False),
+    ],
+)
+def test_the_option_overrides_the_default_of_the_gpu(monkeypatch, arch, option, used):
+    from rl_engine.integrations.orchestrators.verl import schedule_hook
+
+    _fake_verl_megatron_engine(monkeypatch, lambda: None)
+    gpu = SimpleNamespace(gcnArchName=f"{arch}:sramecc+:xnack-")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: gpu)
+    pp2 = SimpleNamespace(pipeline_model_parallel_size=2, rlk_one_microbatch_in_flight=option)
+    assert schedule_hook.install_one_microbatch_in_flight(pp2) is used
 
 
 @pytest.mark.parametrize("pipeline, virtual", [(1, None), (2, 2), (4, 3)])

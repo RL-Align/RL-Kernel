@@ -364,6 +364,7 @@ def test_real_hydra_composition():
     ):
         config = compose(config_name="dsv4_rocm_grpo")
     assert config.actor_rollout_ref.actor.megatron.strategy == "rlk_dsv4_rocm"
+    assert config.actor_rollout_ref.actor.megatron.rlk_one_microbatch_in_flight is None
     assert config.actor_rollout_ref.hybrid_engine and config.trainer.v1.trainer_mode == "sync"
     assert config.actor_rollout_ref.rollout.mode == "async"  # async serving API, sync trainer
     assert config.actor_rollout_ref.ref.megatron.forward_only and not config.critic.enable

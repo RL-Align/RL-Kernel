@@ -17,14 +17,24 @@ forward_backward_batch opens; every other Megatron engine in the process gets Me
 import contextlib
 import contextvars
 
+import torch
+
 _SELECTED = contextvars.ContextVar("rlk_one_microbatch_in_flight", default=False)
 
 
 def install_one_microbatch_in_flight(engine_config):
-    """Prepare verl's getter for a PP>=2 non-interleaved layout and return whether this layout uses the schedule."""  # noqa: E501
+    """Prepare verl's getter if this engine uses the schedule, and return whether it does.
+
+    Only a layout with PP>=2 and without interleaving can.
+    """
     pipeline = getattr(engine_config, "pipeline_model_parallel_size", 1)
     virtual = getattr(engine_config, "virtual_pipeline_model_parallel_size", None)
     if pipeline < 2 or virtual not in (None, 1):
+        return False
+    selected = engine_config.rlk_one_microbatch_in_flight
+    if selected is None:  # Megatron's schedule is faster but needs the memory of gfx950
+        selected = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx950"
+    if not selected:
         return False
     from verl.workers.engine.megatron import transformer_impl
 

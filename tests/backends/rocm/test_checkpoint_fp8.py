@@ -57,6 +57,11 @@ def test_original_projection_forward_input_gradient_and_bytes():
         rtol=0.01,
     )
     assert torch.isfinite(x.grad).all() and bool(x.grad.count_nonzero())
+    # The same gradient per row in a batch of 130: two tiles of 64 rows and a part of a third.
+    rows = torch.randint(2, (130,), device="cuda")
+    many = x.detach()[rows].requires_grad_()
+    projection(many)[0].backward(grad[rows])
+    assert torch.equal(many.grad, x.grad[rows])
 
 
 def test_preserved_long_q_projection_matches_actor_across_batch_rows():

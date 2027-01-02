@@ -62,7 +62,7 @@ def test_every_owned_parameter_is_read_back_and_any_corruption_is_rejected():
     w = wrapper(False)
     state = pipeline_stage_payload(w, payload())
     actual = {name: torch.nn.Parameter(value.clone()) for name, value in state["weights"].items()}
-    w.named_parameters = lambda: actual.items()
+    w.get_parameter = actual.__getitem__
     w.hf_to_vllm_mapper = NS(map_name=lambda name: name)
     checked = verify_loaded_update(w, state, set(actual))
     for name, record in checked.items():
@@ -79,7 +79,7 @@ def test_unexpected_loader_names_and_unknown_ownership_are_rejected():
     w = wrapper(True)
     state = pipeline_stage_payload(w, payload())
     actual = {name: value.clone() for name, value in state["weights"].items()}
-    w.named_parameters = lambda: actual.items()
+    w.get_parameter = actual.__getitem__
     w.hf_to_vllm_mapper = NS(map_name=lambda name: name)
     with pytest.raises(RuntimeError, match="loader names disagree"):
         verify_loaded_update(w, state, set(actual) | {"unused_head"})
@@ -153,7 +153,7 @@ def test_tp8_padded_vocabulary_reads_only_actual_original_rows_and_detects_corru
         w = NS(
             model=NS(),
             lm_head=NS(shard_indices=indices),
-            named_parameters=lambda local=local: [("head.weight", local)],
+            get_parameter={"head.weight": local}.__getitem__,
             hf_to_vllm_mapper=NS(map_name=lambda name: name),
         )
         record = verify_loaded_update(w, state, {"head.weight"})["head.weight"]
