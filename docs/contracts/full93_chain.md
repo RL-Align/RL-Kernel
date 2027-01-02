@@ -8,7 +8,7 @@ top-16, 2 shared experts), the full 163840-row embedding, the output AttnRes, th
 LM head. Nothing is reduced: no expert subset or mask, no embedding window, no synthetic tensors.
 
 Code: `rl_engine/validation/k31_full93/` (`checkpoint`, `weights`, `ops`, `pipeline`, `cells`),
-runner `benchmarks/kimi_k31_full93_chain.py`, charts `benchmarks/plot_kimi_k31_full93_chain.py`,
+runner `benchmarks/kimi_k31_full93_chain.py`,
 token fixture `tools/validation/kimi_k31_text_fixture.py`, tests
 `tests/validation/test_k31_full93_chain.py`, results `docs/assets/validation/kimi-k31-full93-chain/`.
 
@@ -101,8 +101,6 @@ python -m rl_engine.models.kimi_k31.checkpoint_identity --checkpoint-dir CKPT --
 python tools/validation/kimi_k31_text_fixture.py --ckpt CKPT --out tokens.json
 torchrun --nnodes 2 --nproc-per-node 8 ... benchmarks/kimi_k31_full93_chain.py \
     --ckpt CKPT --verify-report REPORT.json --tokens tokens.json --out OUT
-python benchmarks/plot_kimi_k31_full93_chain.py --summary OUT/summary.json \
-    --out docs/assets/validation/kimi-k31-full93-chain
 ```
 
 `--save-logp` also writes the S0 FP32 selected-token logp to `OUT/s0_train_logp.pt` (rank 0), for
