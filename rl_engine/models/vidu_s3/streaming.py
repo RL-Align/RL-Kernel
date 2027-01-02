@@ -56,6 +56,7 @@ import torch
 from torch import Tensor
 
 from rl_engine.models.vidu_s3.config import ViduS3Config
+from rl_engine.models.vidu_s3.cuda_graph import GraphCache
 from rl_engine.models.vidu_s3.kv_cache import BlockCausalKVCache, ConditionCache, layout_for
 from rl_engine.models.vidu_s3.references import check_references
 from rl_engine.reference.vidu_s3 import ops
@@ -475,7 +476,150 @@ def _on_device(device: torch.device) -> contextlib.AbstractContextManager[Any]:
     return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
 
 
-class _Session:
+class _Layers:
+    """The layers of a fixture and where they run: no stream state, so a CUDA Graph can keep one.
+
+    One device per block here; the TP session keeps token slices and local heads instead.
+    """
+
+    def __init__(self, fx: AvatarFixture, kernels: Kernels):
+        self.fx, self.kernels = fx, kernels
+
+    def _shard(self, t: Tensor) -> Tensor:
+        """The tokens of a full stream that this process holds."""
+        return t
+
+    def _whole(self, t: Tensor, total: int) -> Tensor:
+        """The full ``[total, ...]`` stream of a :meth:`_shard` slice."""
+        return t
+
+    def _layer_device(self, i: int) -> torch.device:
+        fx = self.fx
+        return fx.device if fx.layer_devices is None else fx.layer_devices[i]
+
+    def _avatar_block(self, i: int, *streams: Any, totals: Sequence[int], **kv: Any) -> Any:
+        del totals
+        fx = self.fx
+        return pro_avatar_block(
+            fx.cfg,
+            fx.blocks[i],
+            fx.layer_ids[i],
+            fx.tables[i],
+            *streams,
+            **kv,
+            kernels=self.kernels,
+        )
+
+    def _editing_prefill(self, i: int, refs: Tensor, caption: Tensor, pos: Any) -> Any:
+        fx = self.fx
+        return pro_editing_prefill(
+            fx.cfg,
+            fx.blocks[i],
+            fx.layer_ids[i],
+            fx.tables[i],
+            refs,
+            caption,
+            pos,
+            kernels=self.kernels,
+        )
+
+    def _editing_source(self, i: int, source: Tensor, pos: Any) -> Any:
+        fx = self.fx
+        return pro_editing_source(
+            fx.cfg, fx.blocks[i], fx.layer_ids[i], fx.tables[i], source, pos, kernels=self.kernels
+        )
+
+    def _editing_target(self, i: int, *args: Any, cache_sink: bool) -> Any:
+        fx = self.fx
+        return pro_editing_block(
+            fx.cfg,
+            fx.blocks[i],
+            fx.layer_ids[i],
+            fx.tables[i],
+            *args,
+            cache_sink=cache_sink,
+            kernels=self.kernels,
+        )
+
+    def _run_pro(self, args: Any, step: int, pos: Mapping[torch.device, Any], seen: Any) -> Any:
+        """All Pro Avatar layers of one evaluation, a pure function of ``args``.
+
+        ``pos`` holds the phase tables per device; ``seen(layer, stream, tokens)`` gets every
+        hidden state. Returns the fp32 velocity and the current, new caption and new reference KV.
+        """
+        fx, cfg = self.fx, self.fx.cfg
+        video, audio, ref_tokens, caption, history, caption_kv, reference_kv = args
+        x = patch_embed(cfg, fx.globals, video.to(BF), kernels=self.kernels)
+        refs = ref_tokens if ref_tokens is not None else x[:0]
+        currents: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
+        new_caption: list[tuple[Tensor, Tensor]] = []
+        new_refs: list[tuple[Tensor, Tensor]] = []
+        totals = (len(x), len(audio), 0 if caption is None else len(caption), len(refs))
+        x, audio, refs = self._shard(x), self._shard(audio), self._shard(refs)
+        caption = None if caption is None else self._shard(caption)
+        for i in range(len(fx.blocks)):
+            dev = self._layer_device(i)
+            if dev != x.device:
+                x, audio, refs = x.to(dev), audio.to(dev), refs.to(dev)
+                caption = None if caption is None else caption.to(dev)
+            with _on_device(dev):
+                out = self._avatar_block(
+                    i,
+                    x,
+                    audio,
+                    refs,
+                    caption,
+                    step,
+                    pos[dev],
+                    history[i],
+                    totals=totals,
+                    caption_kv=None if caption_kv is None else caption_kv[i],
+                    reference_kv=None if reference_kv is None else reference_kv[i],
+                )
+            x, audio, caption = out.video, out.audio, out.caption
+            refs = refs if out.refs is None else out.refs  # None: cached reference K/V
+            currents.append(out.current)
+            if out.caption_kv is not None:
+                new_caption.append(out.caption_kv)
+            if out.reference_kv is not None:
+                new_refs.append(out.reference_kv)
+            if seen is not None:
+                seen(i, "video", self._whole(x, totals[0]))
+                seen(i, "audio", self._whole(audio, totals[1]))
+                if totals[3]:
+                    seen(i, "refs", self._whole(refs, totals[3]))
+        x = self._whole(x, totals[0]).to(fx.device)
+        velocity = final_layer(
+            cfg, fx.globals, fx.final_scale, x, step, kernels=self.kernels
+        ).float()
+        return velocity, currents, new_caption, new_refs
+
+    def _run_mini(self, args: Any, step: int, pos: Any, seen: Any) -> Any:
+        """All Mini Avatar layers of one evaluation, a pure function of ``args``."""
+        fx, cfg = self.fx, self.fx.cfg
+        video, history, conditions, raw_audio = args
+        x = patch_embed(cfg, fx.globals, video, kernels=self.kernels)
+        currents = []
+        for i, (w, tables) in enumerate(zip(fx.blocks, fx.tables)):
+            x, kv = mini_avatar_block(
+                cfg,
+                w,
+                tables,
+                x,
+                step,
+                conditions[i],
+                history[i],
+                pos,
+                kernels=self.kernels,
+            )
+            currents.append((*kv, *raw_audio[i]))
+            if seen is not None:
+                seen(i, "video", x)
+        velocity = final_layer(cfg, fx.globals, fx.final_scale, x, step, kernels=self.kernels)
+        return velocity, currents
+
+
+class _Session(_Layers):
     """Cache + conditions state shared by rollout and replay; one per path."""
 
     def __init__(
@@ -489,9 +633,15 @@ class _Session:
         detach_commits: bool = False,
         sink_clean: bool = True,
         cache_history: bool = True,
+        graphs: GraphCache | None = None,
     ):
-        self.fx, self.kernels, self.ledger = fx, kernels, ledger
+        super().__init__(fx, kernels)
+        self.ledger = ledger
         self.inputs: Any = inputs  # AvatarInputs for Avatar fixtures, EditingInputs for Editing
+        if graphs is not None and any(d != fx.device for d in fx.layer_devices or ()):
+            raise ValueError("a CUDA Graph is captured on one device, but layer_devices has more")
+        self.graphs = graphs  # None: eager; else every evaluation replays a CUDA Graph (row 39)
+        self._positions: dict[Any, AvatarPositions] = {}
         self.cache = BlockCausalKVCache(
             fx.cfg.numerics, len(fx.blocks), layout_for(fx.cfg.variant), sink_clean=sink_clean
         )
@@ -565,70 +715,56 @@ class _Session:
         tokens = audio.to(self.fx.device, BF)
         return patch_embed(self.fx.cfg, self.fx.globals, tokens, "a_embed", kernels=self.kernels)
 
-    # .................................................................. layout hooks
-    # One device per block here; the TP session keeps token slices and local heads instead.
-    def _shard(self, t: Tensor) -> Tensor:
-        """The tokens of a full stream that this process holds."""
-        return t
+    # .................................................................. graph hook
+    def _evaluate(self, run: str, args: Any, chunk: int, step: int, pos: Any, key: Any) -> Any:
+        """``_run_pro`` / ``_run_mini``, eager or as the CUDA Graph of ``key`` (row 39).
 
-    def _whole(self, t: Tensor, total: int) -> Tensor:
-        """The full ``[total, ...]`` stream of a :meth:`_shard` slice."""
-        return t
+        A graph bakes in what it closes over. The weights and kernels are keyed by identity (the
+        cache keeps both alive); ``key`` and the shapes of ``args`` must name everything else.
+        """
 
-    def _layer_device(self, i: int) -> torch.device:
-        fx = self.fx
-        return fx.device if fx.layer_devices is None else fx.layer_devices[i]
+        def record(layer: int, stream: str, t: Tensor) -> None:
+            self._record(t, chunk=chunk, step=step, layer=layer, stream=stream, name="hidden")
 
-    def _avatar_block(self, i: int, *streams: Any, totals: Sequence[int], **kv: Any) -> Any:
-        del totals
-        fx = self.fx
-        return pro_avatar_block(
-            fx.cfg,
-            fx.blocks[i],
-            fx.layer_ids[i],
-            fx.tables[i],
-            *streams,
-            **kv,
-            kernels=self.kernels,
-        )
+        if self.graphs is None:
+            return getattr(self, run)(args, step, pos, record if self.record_layers else None)
+        layers = _Layers(self.fx, self.kernels)  # the graph must not own the whole session
+        keep = self.record_layers
 
-    def _editing_prefill(self, i: int, refs: Tensor, caption: Tensor, pos: Any) -> Any:
-        fx = self.fx
-        return pro_editing_prefill(
-            fx.cfg,
-            fx.blocks[i],
-            fx.layer_ids[i],
-            fx.tables[i],
-            refs,
-            caption,
-            pos,
-            kernels=self.kernels,
-        )
+        def core(a: Any) -> Any:
+            hidden: list[tuple[int, str, Tensor]] = []
+            seen = (lambda *h: hidden.append(h)) if keep else None
+            return getattr(layers, run)(a, step, pos, seen), hidden
 
-    def _editing_source(self, i: int, source: Tensor, pos: Any) -> Any:
-        fx = self.fx
-        return pro_editing_source(
-            fx.cfg, fx.blocks[i], fx.layer_ids[i], fx.tables[i], source, pos, kernels=self.kernels
-        )
+        sig = (id(self.fx), id(self.kernels), run, step, keep, key, self._shapes(args))
+        out, hidden = self.graphs.run(sig, core, args)
+        for h in hidden:
+            record(*h)
+        return out
 
-    def _editing_target(self, i: int, *args: Any, cache_sink: bool) -> Any:
-        fx = self.fx
-        return pro_editing_block(
-            fx.cfg,
-            fx.blocks[i],
-            fx.layer_ids[i],
-            fx.tables[i],
-            *args,
-            cache_sink=cache_sink,
-            kernels=self.kernels,
+    def _positions_for(self, **kw: Any) -> AvatarPositions:
+        """The phase tables of one evaluation; memoised under graphs (host work, built outside)."""
+        build = self.kernels.positions or avatar_positions
+        if self.graphs is None:
+            return build(self.fx.cfg, device=self.fx.device, **kw)
+        sig = tuple(tuple(v) if isinstance(v, (list, tuple)) else v for _, v in sorted(kw.items()))
+        if sig not in self._positions:
+            self._positions[sig] = build(self.fx.cfg, device=self.fx.device, **kw)
+        return self._positions[sig]
+
+    @staticmethod
+    def _shapes(tree: Any) -> tuple:
+        """Shape signature of every tensor leaf; the part of a graph key the data decides."""
+        from torch.utils import _pytree as pytree
+
+        return tuple(
+            tuple(x.shape) if isinstance(x, Tensor) else x for x in pytree.tree_flatten(tree)[0]
         )
 
     # .................................................................. Pro
     def pro_forward(self, video: Tensor, chunk: int, step: int) -> tuple[Tensor, list]:
         """One Pro evaluation; returns (fp32 velocity, per-layer current KV)."""
         fx, cfg, inputs = self.fx, self.fx.cfg, self.inputs
-        frames = self.cache.frames_of(chunk)
-        x = patch_embed(cfg, fx.globals, video.to(BF), kernels=self.kernels)
         prompt_key, prompt = inputs.prompt_at(chunk)
         caption_kv = self.cond.caption_kv(prompt_key)
         refs_obj = inputs.references[chunk]
@@ -640,87 +776,42 @@ class _Session:
         if refs_obj is None:
             self.cond.reference_kv(None, False)
         computed_refs = refs_obj if reference_kv is None else None
-        compute_refs = computed_refs is not None
-        refs = self._ref_tokens(computed_refs) if computed_refs is not None else x[:0]
+        ref_tokens = self._ref_tokens(computed_refs) if computed_refs is not None else None
         caption: Tensor | None = prompt if caption_kv is None else None
         audio = self._audio(chunk)
+        where: dict[str, Any] = {
+            "frames": self.cache.frames_of(chunk),
+            "grid": inputs.grid,
+            "past_frames": self.cache.past_frames,
+            "past_audio": self.cache.past_audio,
+            "audio_tokens": len(audio),
+            "reference_grids": computed_refs.grids if computed_refs is not None else (),
+        }
         # References are computed in the first evaluation of a chunk or in every one, so its
-        # tables serve the later evaluations too.
-        pos = self._pos
-        if pos is None or not self.cache_history:
-            pos = self._pos = (self.kernels.positions or avatar_positions)(
-                cfg,
-                frames=frames,
-                grid=inputs.grid,
-                past_frames=self.cache.past_frames,
-                past_audio=self.cache.past_audio,
-                audio_tokens=len(audio),
-                reference_grids=computed_refs.grids if computed_refs is not None else (),
-                device=fx.device,
-            )
-        currents: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
-        new_caption: list[tuple[Tensor, Tensor]] = []
-        new_refs: list[tuple[Tensor, Tensor]] = []
-        pos_by_device = {fx.device: pos}
-        totals = (len(x), len(audio), 0 if caption is None else len(caption), len(refs))
-        x, audio, refs = self._shard(x), self._shard(audio), self._shard(refs)
-        caption = None if caption is None else self._shard(caption)
-        for i in range(len(fx.blocks)):
+        # tables serve the later evaluations too. A graph names its own tables by ``where``.
+        first = self._pos
+        if first is None or not self.cache_history or self.graphs is not None:
+            first = self._pos = self._positions_for(**where)
+        pos = {fx.device: first}
+        history = []
+        for i, w in enumerate(fx.blocks):
             dev = self._layer_device(i)
-            if dev != x.device:
-                x, audio, refs = x.to(dev), audio.to(dev), refs.to(dev)
-                caption = None if caption is None else caption.to(dev)
-            if dev not in pos_by_device:
-                pos_by_device[dev] = avatar_positions(
-                    cfg,
-                    frames=frames,
-                    grid=inputs.grid,
-                    past_frames=self.cache.past_frames,
-                    past_audio=self.cache.past_audio,
-                    audio_tokens=len(inputs.audio[chunk]),
-                    reference_grids=computed_refs.grids if computed_refs is not None else (),
-                    device=dev,
-                )
+            if dev not in pos:
+                pos[dev] = avatar_positions(cfg, device=dev, **where)
             with _on_device(dev):
-                out = self._avatar_block(
-                    i,
-                    x,
-                    audio,
-                    refs,
-                    caption,
-                    step,
-                    pos_by_device[dev],
-                    self._history(i, fx.blocks[i], pos_by_device[dev]),
-                    totals=totals,
-                    caption_kv=None if caption_kv is None else caption_kv[i],
-                    reference_kv=None if reference_kv is None else reference_kv[i],
-                )
-            x, audio, caption = out.video, out.audio, out.caption
-            refs = refs if out.refs is None else out.refs  # None: cached reference K/V
-            currents.append(out.current)
-            if out.caption_kv is not None:
-                new_caption.append(out.caption_kv)
-            if out.reference_kv is not None:
-                new_refs.append(out.reference_kv)
-            if self.record_layers:
-                hidden = [("video", x, totals[0]), ("audio", audio, totals[1])]
-                if compute_refs and totals[3]:
-                    hidden.append(("refs", refs, totals[3]))
-                for stream, t, total in hidden:
-                    whole = self._whole(t, total)
-                    self._record(
-                        whole, chunk=chunk, step=step, layer=i, stream=stream, name="hidden"
-                    )
+                history.append(self._history(i, w, pos[dev]))
+        args = (video, audio, ref_tokens, caption, history, caption_kv, reference_kv)
+        # equal-size references of another grid have other positions, which the graph bakes in
+        key = (*(tuple(v) if isinstance(v, list) else v for v in where.values()),)
+        velocity, currents, new_caption, new_refs = self._evaluate(
+            "_run_pro", args, chunk, step, pos, (key, self.cache_history)
+        )
         if caption_kv is None:
             self.cond.store_caption(prompt_key, [(k.detach(), v.detach()) for k, v in new_caption])
-        if compute_refs and inputs.cache_references:
+        if computed_refs is not None and inputs.cache_references:
             self.cond.store_references(
                 computed_refs, [(k.detach(), v.detach()) for k, v in new_refs]
             )
-        x = self._whole(x, totals[0]).to(fx.device)
-        velocity = final_layer(
-            cfg, fx.globals, fx.final_scale, x, step, kernels=self.kernels
-        ).float()
         return velocity, currents
 
     # .................................................................. Mini
@@ -731,15 +822,13 @@ class _Session:
         audio = self._audio(chunk)
         refs_obj = inputs.references[chunk]
         refs = self._ref_tokens(refs_obj) if refs_obj is not None else None
-        pos = (self.kernels.positions or avatar_positions)(
-            cfg,
+        pos = self._positions_for(
             frames=self.cache.frames_of(chunk),
             grid=inputs.grid,
             past_frames=self.cache.past_frames,
             past_audio=self.cache.past_audio,
             audio_tokens=len(audio),
             reference_grids=refs_obj.grids if refs_obj is not None else (),
-            device=fx.device,
         )
         self.mini_conditions, self.mini_audio, self.mini_pos = [], [], pos
         for i, (layer, w, tables) in enumerate(zip(fx.layer_ids, fx.blocks, fx.tables)):
@@ -767,26 +856,16 @@ class _Session:
                     self._record(refs, chunk=chunk, step=-1, layer=i, stream="refs", name="hidden")
 
     def mini_forward(self, video_bf16: Tensor, chunk: int, step: int) -> tuple[Tensor, list]:
-        fx, cfg = self.fx, self.fx.cfg
-        x = patch_embed(cfg, fx.globals, video_bf16, kernels=self.kernels)
-        currents = []
-        for i, (w, tables) in enumerate(zip(fx.blocks, fx.tables)):
-            x, kv = mini_avatar_block(
-                cfg,
-                w,
-                tables,
-                x,
-                step,
-                self.mini_conditions[i],
-                self._history(i, w, self.mini_pos),
-                self.mini_pos,
-                kernels=self.kernels,
-            )
-            currents.append((*kv, *self.mini_audio[i]))
-            if self.record_layers:
-                self._record(x, chunk=chunk, step=step, layer=i, stream="video", name="hidden")
-        velocity = final_layer(cfg, fx.globals, fx.final_scale, x, step, kernels=self.kernels)
-        return velocity, currents
+        pos = self.mini_pos
+        history = [self._history(i, w, pos) for i, w in enumerate(self.fx.blocks)]
+        args = (video_bf16, history, self.mini_conditions, self.mini_audio)
+        key = (
+            self.cache.frames_of(chunk),
+            self.inputs.grid,
+            self.cache.past_frames,
+            self.cache_history,
+        )
+        return self._evaluate("_run_mini", args, chunk, step, pos, key)
 
     def condition_stats(self) -> dict[str, int]:
         """Reference-KV cache traffic of this session (Pro caches; Mini recomputes per chunk)."""
@@ -1044,16 +1123,25 @@ def rollout(
     ledger: Ledger | None = None,
     before_chunk: Callable[[int], None] | None = None,
     cache_history: bool = True,
+    graphs: GraphCache | None = None,
 ) -> RolloutResult:
     """No-grad streaming generation of the head plus ``inputs.num_chunks - 1`` body chunks.
 
     ``ledger`` replaces the default one (a long stream keeps its copies on the host);
-    ``before_chunk(chunk)`` runs before every chunk, the head included.
+    ``before_chunk(chunk)`` runs before every chunk, the head included. With ``graphs`` every
+    Avatar evaluation (one block stack plus final layer) replays a CUDA Graph keyed by the
+    stored sequence lengths (row 39); bytes equal the eager rollout.
     """
     ledger = Ledger(label, keep=keep) if ledger is None else ledger
     with torch.no_grad():
         s = fx.session_type(
-            fx, inputs, kernels, ledger, record_layers=record_layers, cache_history=cache_history
+            fx,
+            inputs,
+            kernels,
+            ledger,
+            record_layers=record_layers,
+            cache_history=cache_history,
+            graphs=graphs,
         )
         latents: list[Tensor] = []
         trace: list[ChunkTrace] = []

@@ -115,6 +115,8 @@ class TPSession(_Session):
     def __init__(self, fx: TPFixture, inputs: Any, kernels: Any, ledger: Any, **kwargs: Any):
         if kernels is not GOLDEN:
             raise ValueError("the TP session brings its own strict kernels")
+        if kwargs.get("graphs") is not None:
+            raise ValueError("a CUDA Graph is captured on one device; the TP session spans ranks")
         # the TP block reads the raw per-chunk history of its own heads
         super().__init__(fx, inputs, kernels, ledger, **{**kwargs, "cache_history": False})
 
