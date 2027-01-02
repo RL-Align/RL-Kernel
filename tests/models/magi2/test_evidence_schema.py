@@ -13,10 +13,12 @@ import torch
 from rl_engine.models.magi2.evidence import (
     DEFAULT_MODEL_ID,
     SCHEMA_VERSION,
+    BaseTrajectory,
     EvidenceError,
     EvidenceManifest,
     EvidenceTrace,
     StepRecord,
+    StreamTrajectory,
     TensorRecord,
     TensorSummary,
     TraceMismatchError,
@@ -510,3 +512,223 @@ def test_tensor_digest_is_device_invariant_between_cpu_and_cuda() -> None:
     rec = TensorRecord.from_tensor(t_bf16.cuda(), key="video_latent", modality="video")
     parsed = json.loads(json.dumps(rec.to_dict(), allow_nan=False))
     assert parsed["sha256"] == rec.sha256
+
+
+def _generated_request():
+    rng = torch.Generator().manual_seed(165402)
+
+    def stream(shape, shift):
+        grid = torch.linspace(1.0, 0.0, 11)
+        grid = shift * grid / (1 + (shift - 1) * grid)
+        return StreamTrajectory(
+            torch.randn(11, *shape, generator=rng),
+            torch.randn(10, *shape, generator=rng),
+            grid[:-1] * 1000,
+            grid[:-1] - grid[1:],
+            seed=165402 + shift,
+        )
+
+    return BaseTrajectory(
+        {},
+        stream((48, 2, 3, 4), 7),
+        stream((7, 64), 3),
+        EvidenceManifest.create(
+            model_id="magi2-482b",
+            profile="synthetic",
+            code_revision="9fb295044974",
+            weights_revision="generated",
+            adapter_version="v0",
+            runtime={"quality": "exact", "sp_size": 8, "ep_size": 1},
+            scheduler_config={"steps": 10, "video_shift": 7, "audio_shift": 3},
+            expected_steps=10,
+        ),
+    )
+
+
+def test_base_requires_both_streams_and_engine_record():
+    sample = _generated_request()
+    with pytest.raises(EvidenceError, match="magi2_packed_sequence"):
+        sample.seal()
+    bad = replace(sample.audio, step_sizes=sample.audio.step_sizes.bfloat16())
+    with pytest.raises(EvidenceError, match="FP32"):
+        replace(sample, audio=bad).seal()
+    short = replace(sample.video, latents=sample.video.latents[:-1])
+    with pytest.raises(EvidenceError, match="video latents"):
+        replace(sample, video=short).seal()
+
+
+@pytest.fixture
+def engine_request(monkeypatch):
+    """Stop pinned SGLang (9fb295044974) at the capture hook, before the DiT."""
+    import os
+    from types import SimpleNamespace
+
+    sample = _generated_request()
+    path = os.environ.get("MAGI2_SYNTHETIC_PACK")
+    if path:
+        packed = torch.load(path, map_location="cpu", weights_only=True)["magi2_packed_sequence"]
+    else:
+        prefix = "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2."
+        from importlib import import_module
+
+        pytest.importorskip(
+            "sglang", reason="packing integration needs SGLang or MAGI2_SYNTHETIC_PACK"
+        )
+        stage = import_module(prefix + "base_denoising")
+        rollout = import_module(prefix + "base_rollout")
+
+        class Captured(Exception):
+            pass
+
+        def receive(**kwargs):
+            raise Captured(kwargs["pos_cond_kwargs"]["magi2_packed_sequence"])
+
+        monkeypatch.setattr(rollout, "init_rollout_env_if_enabled", receive)
+        monkeypatch.setattr(stage, "prepare_magi2_rollout", lambda *a, **kw: None)
+        rng = torch.Generator().manual_seed(165402)
+        batch = SimpleNamespace(
+            latents=sample.video.latents[0],
+            audio_latents=sample.audio.latents[0],
+            prompt_embeds=[torch.randn(5, 5120, generator=rng)],
+            fps=24,
+            rollout=True,
+            rollout_return_denoising_env=True,
+            extra={"magi2_conditions": {"ref_images": [torch.randn(48, 1, 2, 3, generator=rng)]}},
+        )
+        with pytest.raises(Captured) as captured:
+            stage.Magi2BaseDenoisingStage._denoise_once(
+                SimpleNamespace(transformer=SimpleNamespace(size=8)),
+                batch,
+                SimpleNamespace(pipeline_config=None),
+                transformer=None,
+            )
+        packed = captured.value.args[0]
+    return _split_request(sample, packed)
+
+
+def _split_request(sample, packed):
+    # The response builder removes one batch dimension from a single request.
+    ranks = {"coords": 3, "static_rows": 3, "text": 3, "modality": 2, "time_ids": 2}
+    for key, rank in ranks.items():
+        assert packed[key].ndim == rank and packed[key].shape[0] == 1, key
+    env = {k: t[0] if isinstance(t, torch.Tensor) else t for k, t in packed.items()}
+    return replace(sample, pos_cond_kwargs={"magi2_packed_sequence": env})
+
+
+@pytest.fixture
+def packed_request():
+    # Unit data only. Replay the shapes and tags observed at the pinned hook
+    # with zero payloads so schema coverage never requires an engine install.
+    return _split_request(
+        _generated_request(),
+        {
+            "coords": torch.zeros(1, 48, 10),
+            "static_rows": torch.zeros(1, 17, 64),
+            "text": torch.zeros(1, 11, 5120),
+            "modality": torch.tensor([[0] * 24 + [1] * 7 + [2] * 5 + [0] * 6 + [2] * 6]),
+            "time_ids": torch.tensor([[0] * 24 + [1] * 7 + [2] * 17]),
+            "valid": 42,
+        },
+    )
+
+
+@pytest.mark.parametrize("shape", [(48, 10), (2, 48, 10)])
+def test_bad_capture_batch(packed_request, shape):
+    packed = packed_request.pos_cond_kwargs["magi2_packed_sequence"]
+    with pytest.raises(AssertionError, match="coords"):
+        _split_request(packed_request, {**packed, "coords": torch.zeros(shape)})
+
+
+def test_sglang_packing_integration(engine_request, packed_request):
+    captured = engine_request.pos_cond_kwargs["magi2_packed_sequence"]
+    expected = packed_request.pos_cond_kwargs["magi2_packed_sequence"]
+    for key in ("modality", "time_ids"):
+        assert torch.equal(captured[key], expected[key])
+    _check_trace(engine_request)
+
+
+def test_base_trace(packed_request):
+    _check_trace(packed_request)
+
+
+def _check_trace(packed_request):
+    record = packed_request
+    trace = record.seal()
+    restored = EvidenceTrace.from_dict(json.loads(json.dumps(trace.to_dict())))
+    assert_traces_equal(trace, restored)
+    assert record.compare(record).matched
+    assert trace.steps[0].scheduler_state["valid"] == 42
+    assert trace.steps[0].tensors["shared.static_rows"].shape == (17, 64)
+    assert trace.steps[0].tensors["video.timestep"].dtype == "float32"
+    assert "audio.final_latent" in trace.steps[-1].tensors
+    assert not record.compare(replace(record, audio=replace(record.audio, seed=1))).matched
+
+
+@pytest.mark.parametrize("stream,step,token", [("video", 2, 13), ("audio", 4, 5)])
+def test_base_first_error(packed_request, stream, step, token):
+    current = getattr(packed_request, stream)
+    changed = current.velocities.clone()
+    row = changed[step]
+    if stream == "video":
+        row = row.flatten(1).T
+    row[token, 1] += 1
+    changed[-1].add_(1)
+    other = replace(packed_request, **{stream: replace(current, velocities=changed)})
+    report = packed_request.compare(other)
+    assert (report.step, report.modality, report.global_row) == (step, stream, token)
+    assert report.tensor_key == f"{stream}.velocity"
+
+
+def test_base_record_boundaries(packed_request):
+    record = packed_request
+    packed = record.pos_cond_kwargs["magi2_packed_sequence"]
+
+    def change(**fields):
+        return replace(record, pos_cond_kwargs={"magi2_packed_sequence": {**packed, **fields}})
+
+    with pytest.raises(EvidenceError, match="packed length"):
+        change(valid=49).seal()
+    with pytest.raises(EvidenceError, match="static rows"):
+        change(static_rows=packed["static_rows"][:-1]).seal()
+    # Reference images keep video modality with clean (2) time ids.
+    assert (packed["modality"][36:42] == 0).all()
+    assert (packed["time_ids"][36:42] == 2).all()
+    tags = packed["modality"].clone()
+    tags[36] = 2
+    with pytest.raises(EvidenceError, match="packed text"):
+        change(modality=tags).seal()
+    tags[36] = 0
+    tags[42] = 0
+    with pytest.raises(EvidenceError, match="padding"):
+        change(modality=tags).seal()
+    times = packed["time_ids"].clone()
+    times[36] = 0
+    with pytest.raises(EvidenceError, match="time ids"):
+        change(time_ids=times).seal()
+    coords = packed["coords"].clone()
+    coords[7, 1] += 1
+    assert record.compare(change(coords=coords)).global_row == 7
+    final = record.audio.latents.clone()
+    final[-1, 3, 7] += 1
+    report = record.compare(replace(record, audio=replace(record.audio, latents=final)))
+    assert (report.step, report.tensor_key, report.global_row) == (9, "audio.final_latent", 3)
+
+
+@pytest.mark.parametrize("field", ["latent", "timestep", "step_size"])
+def test_audio_input_before_both_velocities(packed_request, field):
+    video = packed_request.video
+    audio = packed_request.audio
+    inputs = getattr(audio, field + "s").clone()
+    if field == "latent":
+        inputs[0, 3, 0] += 1
+    else:
+        inputs[0] += 1
+    other = replace(
+        packed_request,
+        video=replace(video, velocities=video.velocities + 1),
+        audio=replace(audio, velocities=audio.velocities + 1, **{field + "s": inputs}),
+    )
+    report = packed_request.compare(other)
+    assert (report.step, report.modality, report.tensor_key) == (0, "audio", f"audio.{field}")
+    if field == "latent":
+        assert report.global_row == 3

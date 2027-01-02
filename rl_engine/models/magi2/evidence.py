@@ -21,7 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
@@ -529,7 +529,7 @@ class StepRecord:
     step: int
     timestep: int
     tensors: Mapping[str, TensorRecord] | Sequence[TensorRecord]
-    scheduler_state: Mapping[str, Any] = MappingProxyType({})
+    scheduler_state: Mapping[str, Any] = field(default_factory=dict)
     step_digest: str = _ZERO_DIGEST
 
     def __post_init__(self) -> None:
@@ -1072,7 +1072,187 @@ def assert_traces_equal(
         raise TraceMismatchError(report)
 
 
+@dataclass(frozen=True)
+class StreamTrajectory:
+    """One unbatched engine stream, including the final latent after the last step."""
+
+    latents: torch.Tensor
+    velocities: torch.Tensor
+    timesteps: torch.Tensor
+    step_sizes: torch.Tensor
+    seed: int
+
+    def validate(self, stream: str) -> None:
+        _require_int(self.seed, f"{stream}.seed")
+        for t in (self.latents, self.velocities, self.timesteps, self.step_sizes):
+            _require(
+                isinstance(t, torch.Tensor) and t.dtype == torch.float32,
+                f"{stream} requires FP32 tensors",
+            )
+        n = self.timesteps.numel()
+        _require(
+            n > 0 and self.timesteps.shape == self.step_sizes.shape == (n,),
+            f"{stream} needs one timestep and step size per step",
+        )
+        shape = self.latents.shape
+        valid = (
+            len(shape) == 5 and shape[1] == 48
+            if stream == "video"
+            else len(shape) == 3 and shape[2] == 64
+        )
+        _require(
+            valid
+            and min(shape) > 0
+            and shape[0] == n + 1
+            and self.velocities.shape == (n, *shape[1:]),
+            f"Invalid {stream} latents or velocities",
+        )
+
+
+@dataclass(frozen=True)
+class BaseTrajectory:
+    """Raw 482B response tensors kept outside the JSON evidence.
+
+    Use the per-request SGLang pos_cond_kwargs, after the response builder
+    removes the batch axis. Seal before publishing. Retain the tensors to
+    localize a replay mismatch without storing per-token hashes.
+    """
+
+    pos_cond_kwargs: Mapping[str, Any]
+    video: StreamTrajectory
+    audio: StreamTrajectory
+    manifest: EvidenceManifest
+
+    def _packed(self):
+        self.video.validate("video")
+        self.audio.validate("audio")
+        _require(len(self.video.timesteps) == len(self.audio.timesteps), "Different stream lengths")
+        _require(isinstance(self.pos_cond_kwargs, Mapping), "Missing MAGI-2 conditioning")
+        packed = self.pos_cond_kwargs.get("magi2_packed_sequence")
+        _require(isinstance(packed, Mapping), "Missing magi2_packed_sequence")
+        keys = ("coords", "modality", "time_ids", "static_rows", "text")
+        _require(
+            all(isinstance(packed.get(k), torch.Tensor) for k in keys),
+            "Incomplete magi2_packed_sequence",
+        )
+        v = self.video.latents[0, 0].numel()
+        a = self.audio.latents.shape[1]
+        _require(
+            packed["coords"].dtype == packed["static_rows"].dtype == torch.float32
+            and packed["text"].is_floating_point(),
+            "Invalid packed tensor dtype",
+        )
+        m = packed["modality"]
+        n = m.numel()
+        valid = _require_int(packed.get("valid"), "valid")
+        _require(
+            v + a <= valid <= n and m.shape == packed["time_ids"].shape == (n,),
+            "Invalid packed length",
+        )
+        _require(
+            packed["coords"].shape == (n, 10) and packed["static_rows"].shape == (n - v - a, 64),
+            "Invalid coordinates or static rows",
+        )
+        _require(
+            m.dtype == packed["time_ids"].dtype == torch.int64
+            and ((m >= 0) & (m <= 2)).all().item(),
+            "Invalid modality ids",
+        )
+        _require(
+            (m[:v] == 0).all().item()
+            and (m[v : v + a] == 1).all().item()
+            and (m[valid:] == 2).all().item(),
+            "Invalid packed targets or padding",
+        )
+        # SGLang assigns clean time before it tags reference audio/video
+        # (base_denoising.py at 9fb295044974). Only padding must be text.
+        _require(
+            torch.equal(m[: v + a], packed["time_ids"][: v + a])
+            and (packed["time_ids"][v + a :] == 2).all().item(),
+            "Invalid target or static time ids",
+        )
+        _require(packed["text"].shape == ((m == 2).sum().item(), 5120), "Invalid packed text")
+        return {k: packed[k] for k in keys}, valid
+
+    def _rows(self, i, packed):
+        if i == 0:
+            for name, tensor in packed.items():
+                yield "shared", name, tensor
+        # Both velocities depend on both streams' inputs.
+        streams = (("video", self.video), ("audio", self.audio))
+        for name, stream in streams:
+            yield name, "timestep", stream.timesteps[i : i + 1]
+            yield name, "step_size", stream.step_sizes[i : i + 1]
+            yield name, "latent", stream.latents[i]
+        for name, stream in streams:
+            yield name, "velocity", stream.velocities[i]
+        if i == len(self.video.timesteps) - 1:
+            for name, stream in streams:
+                yield name, "final_latent", stream.latents[-1]
+
+    def seal(self) -> EvidenceTrace:
+        packed, valid = self._packed()
+        self.manifest.validate()
+        _require(self.manifest.model_id == "magi2-482b", "Expected a 482B manifest")
+        _require_nonempty_str(self.manifest.runtime.get("quality"), "quality")
+        for key in ("sp_size", "ep_size"):
+            _require_int(self.manifest.runtime.get(key), key, minimum=1)
+        steps = []
+        for i in range(len(self.video.timesteps)):
+            records = [
+                TensorRecord.from_tensor(t, key=f"{stream}.{field}", modality=stream)
+                for stream, field, t in self._rows(i, packed)
+            ]
+            # The Preview schema has one integer timestep slot. Use the ordinal
+            # here and retain both FP32 times above, without quantizing either.
+            steps.append(
+                StepRecord(
+                    step=i,
+                    timestep=i,
+                    tensors=records,
+                    scheduler_state={
+                        "valid": valid,
+                        "video_seed": self.video.seed,
+                        "audio_seed": self.audio.seed,
+                    },
+                )
+            )
+        return EvidenceTrace.create(manifest=self.manifest, steps=steps)
+
+    def compare(self, other: BaseTrajectory) -> MismatchReport:
+        """Locate the first changed token within its stream, or the packed field."""
+        result = compare_traces(self.seal(), other.seal(), require_same_runtime=True)
+        if (
+            result.kind != "tensor_digest_mismatch"
+            or result.step is None
+            or result.tensor_key is None
+        ):
+            return result
+        stream, field = result.tensor_key.split(".", 1)
+        if field in ("step_size", "timestep"):
+            return result
+
+        def tokens(traj):
+            for name, key, t in traj._rows(
+                result.step, traj.pos_cond_kwargs["magi2_packed_sequence"]
+            ):
+                if (name, key) == (stream, field):
+                    if name == "video":
+                        t = t.flatten(1).T
+                    t = t.detach().cpu().contiguous()
+                    return t.reshape(len(t), 1 if t.ndim == 1 else t.shape[1]).view(torch.uint8)
+            raise EvidenceError("Missing tensor for mismatch localization")
+
+        a, b = tokens(self), tokens(other)
+        if a.shape != b.shape:
+            return result
+        indices = (a != b).any(dim=1).nonzero()
+        return replace(result, global_row=int(indices[0, 0])) if len(indices) else result
+
+
 __all__ = [
+    "BaseTrajectory",
+    "StreamTrajectory",
     "DEFAULT_MODEL_ID",
     "EvidenceError",
     "EvidenceManifest",
