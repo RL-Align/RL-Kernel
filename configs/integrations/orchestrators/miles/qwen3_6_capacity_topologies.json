@@ -1,0 +1,1504 @@
+{
+  "schema_version": 1,
+  "rfc": "https://github.com/RL-Align/RL-Kernel/issues/642",
+  "task": "Task 7 \u2014 Single-node and multi-node capacity/topology plan (CUDA/Hopper)",
+  "references": {
+    "task1_model_manifest": {
+      "path": "configs/models/qwen3_6_35b_a3b.json",
+      "manifest_id": "qwen3_6_35b_a3b_text_v1",
+      "status": "merged"
+    },
+    "task3_hardware_manifest": {
+      "path": "configs/hardware/qwen3_6_miles_h100.json",
+      "manifest_id": "qwen3_6_miles_h100",
+      "status": "merged"
+    },
+    "task5_ordinary_profile": {
+      "path": "configs/integrations/orchestrators/miles/qwen3_6_hopper_bf16_ordinary.json",
+      "profile_id": "miles_qwen3_6_hopper_bf16_ordinary",
+      "status": "pending_pr_1269_merge"
+    },
+    "task5_mtp_profile": {
+      "path": "configs/integrations/orchestrators/miles/qwen3_6_hopper_mtp_upstream.json",
+      "profile_id": "miles_qwen3_6_hopper_mtp_upstream",
+      "status": "pending_pr_1269_merge",
+      "ordinary_baseline_eligible": false
+    }
+  },
+  "model_sizing_summary": {
+    "num_linear_attention_layers": 30,
+    "num_full_attention_layers": 10,
+    "text_params": 34660610688,
+    "text_bf16_bytes": 69321221376,
+    "expert_params": 32212254720,
+    "expert_bf16_bytes": 64424509440,
+    "non_expert_params": 2448355968,
+    "non_expert_bf16_bytes": 4896711936,
+    "mtp_extra_params": 844640768,
+    "mtp_extra_bf16_bytes": 1689281536,
+    "active_params_approx": 3454988928,
+    "snapshot_tensor_total_size_bytes": 71903645408
+  },
+  "scenarios": [
+    {
+      "scenario_id": "h100_4gpu_tp1_ep4_cpu_offload",
+      "description": "Single-node 4xH100 (80GB) TP1/PP1/CP1/DP4/EP4 with CPU master+optimizer offload",
+      "notes": "Bring-up starting point (RFC #642 maintainer agreed to begin measurements on 4xH100; live fit remains 'unknown' until activations, allocator, and host RAM are measured).",
+      "purpose": "planning",
+      "ordinary_baseline_eligible": true,
+      "hardware_reference_status": "task3_single_h100_reference",
+      "mtp": {
+        "enabled": false,
+        "excluded_extra_params": 844640768,
+        "excluded_extra_bf16_bytes": 1689281536,
+        "note": "MTP layer is excluded from ordinary BF16 decode and tracked separately."
+      },
+      "device_model": "NVIDIA H100 80GB HBM3",
+      "device_memory_capacity": 80,
+      "device_memory_unit": "GB",
+      "host_memory_capacity_bytes": null,
+      "node_count": 1,
+      "devices_per_node": 4,
+      "headroom": {
+        "device_bytes": 4000000000,
+        "host_bytes": 16000000000
+      },
+      "phase_overlap": {
+        "train_rollout_overlap": false,
+        "windows": [
+          {
+            "window": "train_phase",
+            "roles": [
+              "training"
+            ]
+          },
+          {
+            "window": "rollout_phase",
+            "roles": [
+              "rollout"
+            ]
+          }
+        ],
+        "note": "Colocated time-multiplexed lifecycle: training and rollout execute in mutually exclusive windows. No GPU buffer sharing is assumed."
+      },
+      "placement": {
+        "mode": "colocated_time_multiplexed",
+        "train_gpu_count": 4,
+        "rollout_gpu_count": 4,
+        "time_multiplexed": true,
+        "explicit_concurrent_colocation": false,
+        "rollout_engine_gpus": 4,
+        "num_rollout_engines": 1,
+        "rollout_engine_stage_gpus": 4,
+        "rollout_mapping_note": "Custom logical planning layout; verify SGLang attention-DP vs engine-TP mapping (--rollout-num-gpus-per-engine) before live launch."
+      },
+      "parallelism": {
+        "training": {
+          "world_size": 4,
+          "tp": 1,
+          "pp": 1,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1,
+          "sp": 1,
+          "dp": 4,
+          "sp_enabled": false
+        },
+        "rollout": {
+          "world_size": 4,
+          "tp": 1,
+          "pp": 1,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1,
+          "sp": 1,
+          "dp": 4,
+          "sp_enabled": false
+        }
+      },
+      "kv_replication": {
+        "total_kv_heads": 2,
+        "tp_size": 1,
+        "replication_factor": 1,
+        "shard_source": "attention_tp",
+        "per_rank_kv_heads": [
+          2
+        ]
+      },
+      "gdn_sharding": {
+        "num_gdn_layers": 30,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "conv_state_width": 3,
+        "state_dtype": "float32",
+        "conv_dtype": "bfloat16"
+      },
+      "workload": {
+        "precision": "bfloat16",
+        "grad_dtype": "bfloat16",
+        "master_dtype": "float32",
+        "optimizer_dtype": "float32",
+        "optimizer_states_per_param": 2,
+        "recompute": "full",
+        "micro_batch_size": 1,
+        "sequence_length": 2048,
+        "concurrent_sequences": 8,
+        "upstream_alignment_note": "Uses BF16 gradients for conservative lower-bound planning; switching to upstream --accumulate-allreduce-grads-in-fp32 adds +21.003 GB/rank on GPU.",
+        "offload": {
+          "cpu_optimizer_offload": true,
+          "cpu_master_offload": true,
+          "dp_optimizer_sharding_assumed": false,
+          "note": "Conservative unsharded-DP optimizer/master upper bound derived from Task 1 shapes (Megatron distributed-optimizer DP sharding can lower host RAM)."
+        }
+      },
+      "phase_overhead_defaults": {
+        "training": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": 0,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        },
+        "rollout": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": null,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        }
+      },
+      "network": {
+        "scope": "single_node",
+        "intra_node_fabric": "NVLink (exact board SKU verified at measurement time)",
+        "inter_node_fabric": null,
+        "nic": null,
+        "fabric": null,
+        "transport": null,
+        "software_version": null,
+        "driver_version": null,
+        "cross_node_ep_expected": false,
+        "cross_node_tp_cp_expected": false,
+        "cross_node_pp_expected": false
+      },
+      "measurement": {
+        "status": "pending",
+        "rank_peaks": null,
+        "host_peaks": null,
+        "command": null,
+        "collection_method": null,
+        "evidence_refs": [],
+        "run_identity": null
+      }
+    },
+    {
+      "scenario_id": "h100_4gpu_tp2_ep4_cpu_offload",
+      "description": "Single-node 4xH100 (80GB) TP2/PP1/CP1/DP2/EP4/SP2 with CPU master+opt offload",
+      "notes": "Structurally valid second 4xH100 layout: enables SP=2 (required by Megatron MoE with TP>1) and replicates router gate/norm weights accurately across TP ranks.",
+      "purpose": "planning",
+      "ordinary_baseline_eligible": true,
+      "hardware_reference_status": "task3_single_h100_reference",
+      "mtp": {
+        "enabled": false,
+        "excluded_extra_params": 844640768,
+        "excluded_extra_bf16_bytes": 1689281536,
+        "note": "MTP layer is excluded from ordinary BF16 decode and tracked separately."
+      },
+      "device_model": "NVIDIA H100 80GB HBM3",
+      "device_memory_capacity": 80,
+      "device_memory_unit": "GB",
+      "host_memory_capacity_bytes": null,
+      "node_count": 1,
+      "devices_per_node": 4,
+      "headroom": {
+        "device_bytes": 4000000000,
+        "host_bytes": 16000000000
+      },
+      "phase_overlap": {
+        "train_rollout_overlap": false,
+        "windows": [
+          {
+            "window": "train_phase",
+            "roles": [
+              "training"
+            ]
+          },
+          {
+            "window": "rollout_phase",
+            "roles": [
+              "rollout"
+            ]
+          }
+        ],
+        "note": "Colocated time-multiplexed lifecycle: training and rollout execute in mutually exclusive windows. No GPU buffer sharing is assumed."
+      },
+      "placement": {
+        "mode": "colocated_time_multiplexed",
+        "train_gpu_count": 4,
+        "rollout_gpu_count": 4,
+        "time_multiplexed": true,
+        "explicit_concurrent_colocation": false,
+        "rollout_engine_gpus": 4,
+        "num_rollout_engines": 1,
+        "rollout_engine_stage_gpus": 4,
+        "rollout_mapping_note": "Custom logical planning layout; verify SGLang attention-DP vs engine-TP mapping (--rollout-num-gpus-per-engine) before live launch."
+      },
+      "parallelism": {
+        "training": {
+          "world_size": 4,
+          "tp": 2,
+          "pp": 1,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1,
+          "sp": 2,
+          "dp": 2,
+          "sp_enabled": true
+        },
+        "rollout": {
+          "world_size": 4,
+          "tp": 2,
+          "pp": 1,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1,
+          "sp": 1,
+          "dp": 2,
+          "sp_enabled": false
+        }
+      },
+      "kv_replication": {
+        "total_kv_heads": 2,
+        "tp_size": 2,
+        "replication_factor": 1,
+        "shard_source": "attention_tp",
+        "per_rank_kv_heads": [
+          1,
+          1
+        ]
+      },
+      "gdn_sharding": {
+        "num_gdn_layers": 30,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "conv_state_width": 3,
+        "state_dtype": "float32",
+        "conv_dtype": "bfloat16"
+      },
+      "workload": {
+        "precision": "bfloat16",
+        "grad_dtype": "bfloat16",
+        "master_dtype": "float32",
+        "optimizer_dtype": "float32",
+        "optimizer_states_per_param": 2,
+        "recompute": "full",
+        "micro_batch_size": 1,
+        "sequence_length": 2048,
+        "concurrent_sequences": 8,
+        "upstream_alignment_note": "",
+        "offload": {
+          "cpu_optimizer_offload": true,
+          "cpu_master_offload": true,
+          "dp_optimizer_sharding_assumed": false,
+          "note": "Conservative unsharded-DP optimizer/master upper bound derived from Task 1 shapes (Megatron distributed-optimizer DP sharding can lower host RAM)."
+        }
+      },
+      "phase_overhead_defaults": {
+        "training": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": 0,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        },
+        "rollout": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": null,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        }
+      },
+      "network": {
+        "scope": "single_node",
+        "intra_node_fabric": "NVLink (exact board SKU verified at measurement time)",
+        "inter_node_fabric": null,
+        "nic": null,
+        "fabric": null,
+        "transport": null,
+        "software_version": null,
+        "driver_version": null,
+        "cross_node_ep_expected": false,
+        "cross_node_tp_cp_expected": false,
+        "cross_node_pp_expected": false
+      },
+      "measurement": {
+        "status": "pending",
+        "rank_peaks": null,
+        "host_peaks": null,
+        "command": null,
+        "collection_method": null,
+        "evidence_refs": [],
+        "run_identity": null
+      }
+    },
+    {
+      "scenario_id": "h100_4gpu_tp1_ep4_gpu_master_overflow",
+      "description": "Lower-bound overflow proof: 4xH100 (80GB) TP1/EP4 with GPU-resident FP32 master exceeds 80GB before activations/comm/allocator",
+      "notes": "Conservative lower-bound proof only: unmodeled overheads stay null so fit remains 'unknown', while known_subtotal_exceeds_capacity=True proves BF16 weights + grads + GPU FP32 master (84,011,357,184 B) already exceed 80 GB.",
+      "purpose": "lower_bound_overflow_proof",
+      "ordinary_baseline_eligible": true,
+      "hardware_reference_status": "task3_single_h100_reference",
+      "mtp": {
+        "enabled": false,
+        "excluded_extra_params": 844640768,
+        "excluded_extra_bf16_bytes": 1689281536,
+        "note": "MTP layer is excluded from ordinary BF16 decode and tracked separately."
+      },
+      "device_model": "NVIDIA H100 80GB HBM3",
+      "device_memory_capacity": 80,
+      "device_memory_unit": "GB",
+      "host_memory_capacity_bytes": 512000000000,
+      "node_count": 1,
+      "devices_per_node": 4,
+      "headroom": {
+        "device_bytes": 4000000000,
+        "host_bytes": 16000000000
+      },
+      "phase_overlap": {
+        "train_rollout_overlap": false,
+        "windows": [
+          {
+            "window": "train_phase",
+            "roles": [
+              "training"
+            ]
+          },
+          {
+            "window": "rollout_phase",
+            "roles": [
+              "rollout"
+            ]
+          }
+        ],
+        "note": "Colocated time-multiplexed lifecycle: training and rollout execute in mutually exclusive windows. No GPU buffer sharing is assumed."
+      },
+      "placement": {
+        "mode": "colocated_time_multiplexed",
+        "train_gpu_count": 4,
+        "rollout_gpu_count": 4,
+        "time_multiplexed": true,
+        "explicit_concurrent_colocation": false,
+        "rollout_engine_gpus": 4,
+        "num_rollout_engines": 1,
+        "rollout_engine_stage_gpus": 4,
+        "rollout_mapping_note": "Custom logical planning layout; verify SGLang attention-DP vs engine-TP mapping (--rollout-num-gpus-per-engine) before live launch."
+      },
+      "parallelism": {
+        "training": {
+          "world_size": 4,
+          "tp": 1,
+          "pp": 1,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1,
+          "sp": 1,
+          "dp": 4,
+          "sp_enabled": false
+        },
+        "rollout": {
+          "world_size": 4,
+          "tp": 1,
+          "pp": 1,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1,
+          "sp": 1,
+          "dp": 4,
+          "sp_enabled": false
+        }
+      },
+      "kv_replication": {
+        "total_kv_heads": 2,
+        "tp_size": 1,
+        "replication_factor": 1,
+        "shard_source": "attention_tp",
+        "per_rank_kv_heads": [
+          2
+        ]
+      },
+      "gdn_sharding": {
+        "num_gdn_layers": 30,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "conv_state_width": 3,
+        "state_dtype": "float32",
+        "conv_dtype": "bfloat16"
+      },
+      "workload": {
+        "precision": "bfloat16",
+        "grad_dtype": "bfloat16",
+        "master_dtype": "float32",
+        "optimizer_dtype": "float32",
+        "optimizer_states_per_param": 2,
+        "recompute": "full",
+        "micro_batch_size": 1,
+        "sequence_length": 2048,
+        "concurrent_sequences": 8,
+        "upstream_alignment_note": "",
+        "offload": {
+          "cpu_optimizer_offload": true,
+          "cpu_master_offload": false,
+          "dp_optimizer_sharding_assumed": false,
+          "note": "Conservative unsharded-DP optimizer/master upper bound derived from Task 1 shapes (Megatron distributed-optimizer DP sharding can lower host RAM)."
+        }
+      },
+      "phase_overhead_defaults": {
+        "training": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": 0,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        },
+        "rollout": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": null,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        }
+      },
+      "network": {
+        "scope": "single_node",
+        "intra_node_fabric": "NVLink (exact board SKU verified at measurement time)",
+        "inter_node_fabric": null,
+        "nic": null,
+        "fabric": null,
+        "transport": null,
+        "software_version": null,
+        "driver_version": null,
+        "cross_node_ep_expected": false,
+        "cross_node_tp_cp_expected": false,
+        "cross_node_pp_expected": false
+      },
+      "measurement": {
+        "status": "pending",
+        "rank_peaks": null,
+        "host_peaks": null,
+        "command": null,
+        "collection_method": null,
+        "evidence_refs": [],
+        "run_identity": null
+      }
+    },
+    {
+      "scenario_id": "h200_8gpu_tp1_ep8_cpu_offload",
+      "description": "Single-node 8xH200 (141GB) TP1/PP1/CP1/DP8/EP8 with FP32 grads and CPU optimizer offload (independent planning target)",
+      "notes": "Aligns training grad_dtype=float32 with upstream Miles --accumulate-allreduce-grads-in-fp32; H200 is an independent planning target (not covered by the single-card H100 Task 3 manifest).",
+      "purpose": "planning",
+      "ordinary_baseline_eligible": true,
+      "hardware_reference_status": "independent_planning_target",
+      "mtp": {
+        "enabled": false,
+        "excluded_extra_params": 844640768,
+        "excluded_extra_bf16_bytes": 1689281536,
+        "note": "MTP layer is excluded from ordinary BF16 decode and tracked separately."
+      },
+      "device_model": "NVIDIA H200 141GB HBM3e",
+      "device_memory_capacity": 141,
+      "device_memory_unit": "GB",
+      "host_memory_capacity_bytes": null,
+      "node_count": 1,
+      "devices_per_node": 8,
+      "headroom": {
+        "device_bytes": 4000000000,
+        "host_bytes": 16000000000
+      },
+      "phase_overlap": {
+        "train_rollout_overlap": false,
+        "windows": [
+          {
+            "window": "train_phase",
+            "roles": [
+              "training"
+            ]
+          },
+          {
+            "window": "rollout_phase",
+            "roles": [
+              "rollout"
+            ]
+          }
+        ],
+        "note": "Colocated time-multiplexed lifecycle: training and rollout execute in mutually exclusive windows. No GPU buffer sharing is assumed."
+      },
+      "placement": {
+        "mode": "colocated_time_multiplexed",
+        "train_gpu_count": 8,
+        "rollout_gpu_count": 8,
+        "time_multiplexed": true,
+        "explicit_concurrent_colocation": false,
+        "rollout_engine_gpus": 8,
+        "num_rollout_engines": 1,
+        "rollout_engine_stage_gpus": 8,
+        "rollout_mapping_note": "Custom logical planning layout; verify SGLang attention-DP vs engine-TP mapping (--rollout-num-gpus-per-engine) before live launch."
+      },
+      "parallelism": {
+        "training": {
+          "world_size": 8,
+          "tp": 1,
+          "pp": 1,
+          "cp": 1,
+          "ep": 8,
+          "etp": 1,
+          "sp": 1,
+          "dp": 8,
+          "sp_enabled": false
+        },
+        "rollout": {
+          "world_size": 8,
+          "tp": 1,
+          "pp": 1,
+          "cp": 1,
+          "ep": 8,
+          "etp": 1,
+          "sp": 1,
+          "dp": 8,
+          "sp_enabled": false
+        }
+      },
+      "kv_replication": {
+        "total_kv_heads": 2,
+        "tp_size": 1,
+        "replication_factor": 1,
+        "shard_source": "attention_tp",
+        "per_rank_kv_heads": [
+          2
+        ]
+      },
+      "gdn_sharding": {
+        "num_gdn_layers": 30,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "conv_state_width": 3,
+        "state_dtype": "float32",
+        "conv_dtype": "bfloat16"
+      },
+      "workload": {
+        "precision": "bfloat16",
+        "grad_dtype": "float32",
+        "master_dtype": "float32",
+        "optimizer_dtype": "float32",
+        "optimizer_states_per_param": 2,
+        "recompute": "full",
+        "micro_batch_size": 1,
+        "sequence_length": 2048,
+        "concurrent_sequences": 8,
+        "upstream_alignment_note": "Training uses FP32 grad buffer matching run_qwen3_6_35b_a3b_mtp.py; rollout logical TP1/DP8 differs from upstream default --rollout-num-gpus-per-engine=8 (engine TP8).",
+        "offload": {
+          "cpu_optimizer_offload": true,
+          "cpu_master_offload": false,
+          "dp_optimizer_sharding_assumed": false,
+          "note": "Conservative unsharded-DP optimizer/master upper bound derived from Task 1 shapes (Megatron distributed-optimizer DP sharding can lower host RAM)."
+        }
+      },
+      "phase_overhead_defaults": {
+        "training": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": 0,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        },
+        "rollout": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": null,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        }
+      },
+      "network": {
+        "scope": "single_node",
+        "intra_node_fabric": "NVLink (exact board SKU verified at measurement time)",
+        "inter_node_fabric": null,
+        "nic": null,
+        "fabric": null,
+        "transport": null,
+        "software_version": null,
+        "driver_version": null,
+        "cross_node_ep_expected": false,
+        "cross_node_tp_cp_expected": false,
+        "cross_node_pp_expected": false
+      },
+      "measurement": {
+        "status": "pending",
+        "rank_peaks": null,
+        "host_peaks": null,
+        "command": null,
+        "collection_method": null,
+        "evidence_refs": [],
+        "run_identity": null
+      }
+    },
+    {
+      "scenario_id": "h200_8gpu_tp2_ep8_gpu_optimizer",
+      "description": "Single-node 8xH200 (141GB) TP2/PP1/CP1/DP4/EP8/SP2 with GPU-resident FP32 optimizer",
+      "notes": "Second structurally valid 8xH200 layout keeping FP32 master and Adam m/v on GPU (no CPU offload); SP=2 enabled per Megatron MoE requirement.",
+      "purpose": "planning",
+      "ordinary_baseline_eligible": true,
+      "hardware_reference_status": "independent_planning_target",
+      "mtp": {
+        "enabled": false,
+        "excluded_extra_params": 844640768,
+        "excluded_extra_bf16_bytes": 1689281536,
+        "note": "MTP layer is excluded from ordinary BF16 decode and tracked separately."
+      },
+      "device_model": "NVIDIA H200 141GB HBM3e",
+      "device_memory_capacity": 141,
+      "device_memory_unit": "GB",
+      "host_memory_capacity_bytes": null,
+      "node_count": 1,
+      "devices_per_node": 8,
+      "headroom": {
+        "device_bytes": 4000000000,
+        "host_bytes": 16000000000
+      },
+      "phase_overlap": {
+        "train_rollout_overlap": false,
+        "windows": [
+          {
+            "window": "train_phase",
+            "roles": [
+              "training"
+            ]
+          },
+          {
+            "window": "rollout_phase",
+            "roles": [
+              "rollout"
+            ]
+          }
+        ],
+        "note": "Colocated time-multiplexed lifecycle: training and rollout execute in mutually exclusive windows. No GPU buffer sharing is assumed."
+      },
+      "placement": {
+        "mode": "colocated_time_multiplexed",
+        "train_gpu_count": 8,
+        "rollout_gpu_count": 8,
+        "time_multiplexed": true,
+        "explicit_concurrent_colocation": false,
+        "rollout_engine_gpus": 8,
+        "num_rollout_engines": 1,
+        "rollout_engine_stage_gpus": 8,
+        "rollout_mapping_note": "Custom logical planning layout; verify SGLang attention-DP vs engine-TP mapping (--rollout-num-gpus-per-engine) before live launch."
+      },
+      "parallelism": {
+        "training": {
+          "world_size": 8,
+          "tp": 2,
+          "pp": 1,
+          "cp": 1,
+          "ep": 8,
+          "etp": 1,
+          "sp": 2,
+          "dp": 4,
+          "sp_enabled": true
+        },
+        "rollout": {
+          "world_size": 8,
+          "tp": 2,
+          "pp": 1,
+          "cp": 1,
+          "ep": 8,
+          "etp": 1,
+          "sp": 1,
+          "dp": 4,
+          "sp_enabled": false
+        }
+      },
+      "kv_replication": {
+        "total_kv_heads": 2,
+        "tp_size": 2,
+        "replication_factor": 1,
+        "shard_source": "attention_tp",
+        "per_rank_kv_heads": [
+          1,
+          1
+        ]
+      },
+      "gdn_sharding": {
+        "num_gdn_layers": 30,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "conv_state_width": 3,
+        "state_dtype": "float32",
+        "conv_dtype": "bfloat16"
+      },
+      "workload": {
+        "precision": "bfloat16",
+        "grad_dtype": "float32",
+        "master_dtype": "float32",
+        "optimizer_dtype": "float32",
+        "optimizer_states_per_param": 2,
+        "recompute": "full",
+        "micro_batch_size": 1,
+        "sequence_length": 2048,
+        "concurrent_sequences": 8,
+        "upstream_alignment_note": "",
+        "offload": {
+          "cpu_optimizer_offload": false,
+          "cpu_master_offload": false,
+          "dp_optimizer_sharding_assumed": false,
+          "note": "Conservative unsharded-DP optimizer/master upper bound derived from Task 1 shapes (Megatron distributed-optimizer DP sharding can lower host RAM)."
+        }
+      },
+      "phase_overhead_defaults": {
+        "training": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": 0,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        },
+        "rollout": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": null,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        }
+      },
+      "network": {
+        "scope": "single_node",
+        "intra_node_fabric": "NVLink (exact board SKU verified at measurement time)",
+        "inter_node_fabric": null,
+        "nic": null,
+        "fabric": null,
+        "transport": null,
+        "software_version": null,
+        "driver_version": null,
+        "cross_node_ep_expected": false,
+        "cross_node_tp_cp_expected": false,
+        "cross_node_pp_expected": false
+      },
+      "measurement": {
+        "status": "pending",
+        "rank_peaks": null,
+        "host_peaks": null,
+        "command": null,
+        "collection_method": null,
+        "evidence_refs": [],
+        "run_identity": null
+      }
+    },
+    {
+      "scenario_id": "h100_8gpu_tp1_ep8_cpu_offload",
+      "description": "Single-node 8xH100 (80GB) TP1/PP1/CP1/DP8/EP8 with CPU optimizer offload (time-multiplexed; rejects 8-train + 16-rollout)",
+      "notes": "Independent H100 8x80GB planning target (H200 fit does not establish H100 fit). Time-multiplexes 8 training + 8 rollout ranks.",
+      "purpose": "planning",
+      "ordinary_baseline_eligible": true,
+      "hardware_reference_status": "task3_single_h100_reference",
+      "mtp": {
+        "enabled": false,
+        "excluded_extra_params": 844640768,
+        "excluded_extra_bf16_bytes": 1689281536,
+        "note": "MTP layer is excluded from ordinary BF16 decode and tracked separately."
+      },
+      "device_model": "NVIDIA H100 80GB HBM3",
+      "device_memory_capacity": 80,
+      "device_memory_unit": "GB",
+      "host_memory_capacity_bytes": null,
+      "node_count": 1,
+      "devices_per_node": 8,
+      "headroom": {
+        "device_bytes": 4000000000,
+        "host_bytes": 16000000000
+      },
+      "phase_overlap": {
+        "train_rollout_overlap": false,
+        "windows": [
+          {
+            "window": "train_phase",
+            "roles": [
+              "training"
+            ]
+          },
+          {
+            "window": "rollout_phase",
+            "roles": [
+              "rollout"
+            ]
+          }
+        ],
+        "note": "Colocated time-multiplexed lifecycle: training and rollout execute in mutually exclusive windows. No GPU buffer sharing is assumed."
+      },
+      "placement": {
+        "mode": "colocated_time_multiplexed",
+        "train_gpu_count": 8,
+        "rollout_gpu_count": 8,
+        "time_multiplexed": true,
+        "explicit_concurrent_colocation": false,
+        "rollout_engine_gpus": 8,
+        "num_rollout_engines": 1,
+        "rollout_engine_stage_gpus": 8,
+        "rollout_mapping_note": "Custom logical planning layout; verify SGLang attention-DP vs engine-TP mapping (--rollout-num-gpus-per-engine) before live launch."
+      },
+      "parallelism": {
+        "training": {
+          "world_size": 8,
+          "tp": 1,
+          "pp": 1,
+          "cp": 1,
+          "ep": 8,
+          "etp": 1,
+          "sp": 1,
+          "dp": 8,
+          "sp_enabled": false
+        },
+        "rollout": {
+          "world_size": 8,
+          "tp": 1,
+          "pp": 1,
+          "cp": 1,
+          "ep": 8,
+          "etp": 1,
+          "sp": 1,
+          "dp": 8,
+          "sp_enabled": false
+        }
+      },
+      "kv_replication": {
+        "total_kv_heads": 2,
+        "tp_size": 1,
+        "replication_factor": 1,
+        "shard_source": "attention_tp",
+        "per_rank_kv_heads": [
+          2
+        ]
+      },
+      "gdn_sharding": {
+        "num_gdn_layers": 30,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "conv_state_width": 3,
+        "state_dtype": "float32",
+        "conv_dtype": "bfloat16"
+      },
+      "workload": {
+        "precision": "bfloat16",
+        "grad_dtype": "float32",
+        "master_dtype": "float32",
+        "optimizer_dtype": "float32",
+        "optimizer_states_per_param": 2,
+        "recompute": "full",
+        "micro_batch_size": 1,
+        "sequence_length": 2048,
+        "concurrent_sequences": 8,
+        "upstream_alignment_note": "",
+        "offload": {
+          "cpu_optimizer_offload": true,
+          "cpu_master_offload": false,
+          "dp_optimizer_sharding_assumed": false,
+          "note": "Conservative unsharded-DP optimizer/master upper bound derived from Task 1 shapes (Megatron distributed-optimizer DP sharding can lower host RAM)."
+        }
+      },
+      "phase_overhead_defaults": {
+        "training": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": 0,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        },
+        "rollout": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": null,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        }
+      },
+      "network": {
+        "scope": "single_node",
+        "intra_node_fabric": "NVLink (exact board SKU verified at measurement time)",
+        "inter_node_fabric": null,
+        "nic": null,
+        "fabric": null,
+        "transport": null,
+        "software_version": null,
+        "driver_version": null,
+        "cross_node_ep_expected": false,
+        "cross_node_tp_cp_expected": false,
+        "cross_node_pp_expected": false
+      },
+      "measurement": {
+        "status": "pending",
+        "rank_peaks": null,
+        "host_peaks": null,
+        "command": null,
+        "collection_method": null,
+        "evidence_refs": [],
+        "run_identity": null
+      }
+    },
+    {
+      "scenario_id": "h100_8gpu_tp2_ep8_cpu_offload",
+      "description": "Single-node 8xH100 (80GB) TP2/PP1/CP1/DP4/EP8/SP2 with CPU optimizer offload (time-multiplexed)",
+      "notes": "Second structurally valid 8xH100 layout with SP=2 and exact TP replication.",
+      "purpose": "planning",
+      "ordinary_baseline_eligible": true,
+      "hardware_reference_status": "task3_single_h100_reference",
+      "mtp": {
+        "enabled": false,
+        "excluded_extra_params": 844640768,
+        "excluded_extra_bf16_bytes": 1689281536,
+        "note": "MTP layer is excluded from ordinary BF16 decode and tracked separately."
+      },
+      "device_model": "NVIDIA H100 80GB HBM3",
+      "device_memory_capacity": 80,
+      "device_memory_unit": "GB",
+      "host_memory_capacity_bytes": null,
+      "node_count": 1,
+      "devices_per_node": 8,
+      "headroom": {
+        "device_bytes": 4000000000,
+        "host_bytes": 16000000000
+      },
+      "phase_overlap": {
+        "train_rollout_overlap": false,
+        "windows": [
+          {
+            "window": "train_phase",
+            "roles": [
+              "training"
+            ]
+          },
+          {
+            "window": "rollout_phase",
+            "roles": [
+              "rollout"
+            ]
+          }
+        ],
+        "note": "Colocated time-multiplexed lifecycle: training and rollout execute in mutually exclusive windows. No GPU buffer sharing is assumed."
+      },
+      "placement": {
+        "mode": "colocated_time_multiplexed",
+        "train_gpu_count": 8,
+        "rollout_gpu_count": 8,
+        "time_multiplexed": true,
+        "explicit_concurrent_colocation": false,
+        "rollout_engine_gpus": 8,
+        "num_rollout_engines": 1,
+        "rollout_engine_stage_gpus": 8,
+        "rollout_mapping_note": "Custom logical planning layout; verify SGLang attention-DP vs engine-TP mapping (--rollout-num-gpus-per-engine) before live launch."
+      },
+      "parallelism": {
+        "training": {
+          "world_size": 8,
+          "tp": 2,
+          "pp": 1,
+          "cp": 1,
+          "ep": 8,
+          "etp": 1,
+          "sp": 2,
+          "dp": 4,
+          "sp_enabled": true
+        },
+        "rollout": {
+          "world_size": 8,
+          "tp": 2,
+          "pp": 1,
+          "cp": 1,
+          "ep": 8,
+          "etp": 1,
+          "sp": 1,
+          "dp": 4,
+          "sp_enabled": false
+        }
+      },
+      "kv_replication": {
+        "total_kv_heads": 2,
+        "tp_size": 2,
+        "replication_factor": 1,
+        "shard_source": "attention_tp",
+        "per_rank_kv_heads": [
+          1,
+          1
+        ]
+      },
+      "gdn_sharding": {
+        "num_gdn_layers": 30,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "conv_state_width": 3,
+        "state_dtype": "float32",
+        "conv_dtype": "bfloat16"
+      },
+      "workload": {
+        "precision": "bfloat16",
+        "grad_dtype": "float32",
+        "master_dtype": "float32",
+        "optimizer_dtype": "float32",
+        "optimizer_states_per_param": 2,
+        "recompute": "full",
+        "micro_batch_size": 1,
+        "sequence_length": 2048,
+        "concurrent_sequences": 8,
+        "upstream_alignment_note": "",
+        "offload": {
+          "cpu_optimizer_offload": true,
+          "cpu_master_offload": false,
+          "dp_optimizer_sharding_assumed": false,
+          "note": "Conservative unsharded-DP optimizer/master upper bound derived from Task 1 shapes (Megatron distributed-optimizer DP sharding can lower host RAM)."
+        }
+      },
+      "phase_overhead_defaults": {
+        "training": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": 0,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        },
+        "rollout": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": null,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        }
+      },
+      "network": {
+        "scope": "single_node",
+        "intra_node_fabric": "NVLink (exact board SKU verified at measurement time)",
+        "inter_node_fabric": null,
+        "nic": null,
+        "fabric": null,
+        "transport": null,
+        "software_version": null,
+        "driver_version": null,
+        "cross_node_ep_expected": false,
+        "cross_node_tp_cp_expected": false,
+        "cross_node_pp_expected": false
+      },
+      "measurement": {
+        "status": "pending",
+        "rank_peaks": null,
+        "host_peaks": null,
+        "command": null,
+        "collection_method": null,
+        "evidence_refs": [],
+        "run_identity": null
+      }
+    },
+    {
+      "scenario_id": "h100_2x4gpu_tp1_cp8_ep8_cross_node",
+      "description": "Multi-node 2x4xH100 (80GB) covering planned cross-node training EP=8/CP=8 and two 4-GPU rollout engines (intra-engine EP=4)",
+      "notes": "Planned multi-node topology (provisioning pending; no live traffic evidence yet). Training crosses nodes with EP=8 and CP=8. Rollout uses 2 independent 4-GPU SGLang engines (rollout_engine_gpus=4, attn_dp=4, intra-engine EP=4 -> 21,002,839,296 B/rank weights) satisfying SGLang runtime_context.py:294-310.",
+      "purpose": "planning",
+      "ordinary_baseline_eligible": true,
+      "hardware_reference_status": "task3_single_h100_reference",
+      "mtp": {
+        "enabled": false,
+        "excluded_extra_params": 844640768,
+        "excluded_extra_bf16_bytes": 1689281536,
+        "note": "MTP layer is excluded from ordinary BF16 decode and tracked separately."
+      },
+      "device_model": "NVIDIA H100 80GB HBM3",
+      "device_memory_capacity": 80,
+      "device_memory_unit": "GB",
+      "host_memory_capacity_bytes": null,
+      "node_count": 2,
+      "devices_per_node": 4,
+      "headroom": {
+        "device_bytes": 4000000000,
+        "host_bytes": 16000000000
+      },
+      "phase_overlap": {
+        "train_rollout_overlap": false,
+        "windows": [
+          {
+            "window": "train_phase",
+            "roles": [
+              "training"
+            ]
+          },
+          {
+            "window": "rollout_phase",
+            "roles": [
+              "rollout"
+            ]
+          }
+        ],
+        "note": "Colocated time-multiplexed lifecycle: training and rollout execute in mutually exclusive windows. No GPU buffer sharing is assumed."
+      },
+      "placement": {
+        "mode": "colocated_time_multiplexed",
+        "train_gpu_count": 8,
+        "rollout_gpu_count": 8,
+        "time_multiplexed": true,
+        "explicit_concurrent_colocation": false,
+        "rollout_engine_gpus": 4,
+        "num_rollout_engines": 2,
+        "rollout_engine_stage_gpus": 4,
+        "rollout_mapping_note": "Custom logical planning layout; verify SGLang attention-DP vs engine-TP mapping (--rollout-num-gpus-per-engine) before live launch."
+      },
+      "parallelism": {
+        "training": {
+          "world_size": 8,
+          "tp": 1,
+          "pp": 1,
+          "cp": 8,
+          "ep": 8,
+          "etp": 1,
+          "sp": 1,
+          "dp": 1,
+          "sp_enabled": false
+        },
+        "rollout": {
+          "world_size": 8,
+          "tp": 1,
+          "pp": 1,
+          "cp": 1,
+          "ep": 4,
+          "etp": 1,
+          "sp": 1,
+          "dp": 8,
+          "sp_enabled": false
+        }
+      },
+      "kv_replication": {
+        "total_kv_heads": 2,
+        "tp_size": 1,
+        "replication_factor": 1,
+        "shard_source": "attention_tp",
+        "per_rank_kv_heads": [
+          2
+        ]
+      },
+      "gdn_sharding": {
+        "num_gdn_layers": 30,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "conv_state_width": 3,
+        "state_dtype": "float32",
+        "conv_dtype": "bfloat16"
+      },
+      "workload": {
+        "precision": "bfloat16",
+        "grad_dtype": "float32",
+        "master_dtype": "float32",
+        "optimizer_dtype": "float32",
+        "optimizer_states_per_param": 2,
+        "recompute": "full",
+        "micro_batch_size": 1,
+        "sequence_length": 2048,
+        "concurrent_sequences": 8,
+        "upstream_alignment_note": "",
+        "offload": {
+          "cpu_optimizer_offload": true,
+          "cpu_master_offload": false,
+          "dp_optimizer_sharding_assumed": false,
+          "note": "Conservative unsharded-DP optimizer/master upper bound derived from Task 1 shapes (Megatron distributed-optimizer DP sharding can lower host RAM)."
+        }
+      },
+      "phase_overhead_defaults": {
+        "training": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": 0,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        },
+        "rollout": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": null,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        }
+      },
+      "network": {
+        "scope": "multi_node",
+        "provisioning_status": "pending",
+        "intra_node_fabric": "NVLink",
+        "inter_node_fabric": "InfiniBand HDR/NDR (planned; exact SKU TBD at provisioning)",
+        "nic": "InfiniBand HCA per node (planned; exact SKU TBD at provisioning)",
+        "fabric": "InfiniBand Fat-Tree (planned; TBD at provisioning)",
+        "transport": "NCCL over RDMA/IB Verbs (planned; TBD at provisioning)",
+        "software_version": "NCCL matching torch 2.14.1+cu130 (TBD at provisioning)",
+        "driver_version": "NVIDIA driver >=550 (TBD at provisioning)",
+        "cross_node_ep_expected": true,
+        "cross_node_ep_note": "EP=8 all-to-all token dispatch/combine crosses node boundary.",
+        "cross_node_tp_cp_expected": true,
+        "cross_node_tp_cp_note": "Training CP=8 ring/state exchange crosses node boundary.",
+        "cross_node_pp_expected": false,
+        "cross_node_pp_note": "PP=1 (no cross-node pipeline stage traffic)."
+      },
+      "measurement": {
+        "status": "pending",
+        "rank_peaks": null,
+        "host_peaks": null,
+        "command": null,
+        "collection_method": null,
+        "evidence_refs": [],
+        "run_identity": null
+      }
+    },
+    {
+      "scenario_id": "h100_2x8gpu_tp1_pp2_ep8_cross_node",
+      "description": "Multi-node 2x8xH100 (80GB) TP1/PP2/CP1/DP8/EP8 covering planned cross-node PP=2",
+      "notes": "Planned PP-only cross-node topology (provisioning pending): EP=8 stays intra-node per stage; 1 logical rollout engine spans 16 GPUs across PP=2 (rollout_engine_stage_gpus=8, EP=8, ETP=1 per stage; requires explicit per-stage TP/PP override instead of forwarding raw 16 to SGLang tp_size). Stage 0 holds embed_tokens (6,474,885,760 B) and stage 1 holds lm_head + final_layernorm (6,474,889,856 B).",
+      "purpose": "planning",
+      "ordinary_baseline_eligible": true,
+      "hardware_reference_status": "task3_single_h100_reference",
+      "mtp": {
+        "enabled": false,
+        "excluded_extra_params": 844640768,
+        "excluded_extra_bf16_bytes": 1689281536,
+        "note": "MTP layer is excluded from ordinary BF16 decode and tracked separately."
+      },
+      "device_model": "NVIDIA H100 80GB HBM3",
+      "device_memory_capacity": 80,
+      "device_memory_unit": "GB",
+      "host_memory_capacity_bytes": null,
+      "node_count": 2,
+      "devices_per_node": 8,
+      "headroom": {
+        "device_bytes": 4000000000,
+        "host_bytes": 16000000000
+      },
+      "phase_overlap": {
+        "train_rollout_overlap": false,
+        "windows": [
+          {
+            "window": "train_phase",
+            "roles": [
+              "training"
+            ]
+          },
+          {
+            "window": "rollout_phase",
+            "roles": [
+              "rollout"
+            ]
+          }
+        ],
+        "note": "Colocated time-multiplexed lifecycle: training and rollout execute in mutually exclusive windows. No GPU buffer sharing is assumed."
+      },
+      "placement": {
+        "mode": "colocated_time_multiplexed",
+        "train_gpu_count": 16,
+        "rollout_gpu_count": 16,
+        "time_multiplexed": true,
+        "explicit_concurrent_colocation": false,
+        "rollout_engine_gpus": 16,
+        "num_rollout_engines": 1,
+        "rollout_engine_stage_gpus": 8,
+        "rollout_mapping_note": "Custom logical planning layout; verify SGLang attention-DP vs engine-TP mapping (--rollout-num-gpus-per-engine) before live launch."
+      },
+      "parallelism": {
+        "training": {
+          "world_size": 16,
+          "tp": 1,
+          "pp": 2,
+          "cp": 1,
+          "ep": 8,
+          "etp": 1,
+          "sp": 1,
+          "dp": 8,
+          "sp_enabled": false
+        },
+        "rollout": {
+          "world_size": 16,
+          "tp": 1,
+          "pp": 2,
+          "cp": 1,
+          "ep": 8,
+          "etp": 1,
+          "sp": 1,
+          "dp": 8,
+          "sp_enabled": false
+        }
+      },
+      "kv_replication": {
+        "total_kv_heads": 2,
+        "tp_size": 1,
+        "replication_factor": 1,
+        "shard_source": "attention_tp",
+        "per_rank_kv_heads": [
+          2
+        ]
+      },
+      "gdn_sharding": {
+        "num_gdn_layers": 30,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "conv_state_width": 3,
+        "state_dtype": "float32",
+        "conv_dtype": "bfloat16"
+      },
+      "workload": {
+        "precision": "bfloat16",
+        "grad_dtype": "float32",
+        "master_dtype": "float32",
+        "optimizer_dtype": "float32",
+        "optimizer_states_per_param": 2,
+        "recompute": "full",
+        "micro_batch_size": 1,
+        "sequence_length": 2048,
+        "concurrent_sequences": 8,
+        "upstream_alignment_note": "",
+        "offload": {
+          "cpu_optimizer_offload": true,
+          "cpu_master_offload": false,
+          "dp_optimizer_sharding_assumed": false,
+          "note": "Conservative unsharded-DP optimizer/master upper bound derived from Task 1 shapes (Megatron distributed-optimizer DP sharding can lower host RAM)."
+        }
+      },
+      "phase_overhead_defaults": {
+        "training": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": 0,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        },
+        "rollout": {
+          "activations_bytes": null,
+          "comm_buffers_bytes": null,
+          "graph_capture_buffers_bytes": null,
+          "phase_temp_buffers_bytes": null,
+          "allocator_overhead_bytes": null,
+          "host_resident_weights_bytes": null,
+          "transfer_staging_buffers_bytes": null,
+          "process_overhead_bytes": null,
+          "host_overhead_bytes": null
+        }
+      },
+      "network": {
+        "scope": "multi_node",
+        "provisioning_status": "pending",
+        "intra_node_fabric": "NVLink",
+        "inter_node_fabric": "InfiniBand HDR/NDR (planned; exact SKU TBD at provisioning)",
+        "nic": "InfiniBand HCA per node (planned; exact SKU TBD at provisioning)",
+        "fabric": "InfiniBand Fat-Tree (planned; TBD at provisioning)",
+        "transport": "NCCL over RDMA/IB Verbs (planned; TBD at provisioning)",
+        "software_version": "NCCL matching torch 2.14.1+cu130 (TBD at provisioning)",
+        "driver_version": "NVIDIA driver >=550 (TBD at provisioning)",
+        "cross_node_ep_expected": false,
+        "cross_node_ep_note": "EP=8 groups stay intra-node within each PP stage (0..7 and 8..15).",
+        "cross_node_tp_cp_expected": false,
+        "cross_node_tp_cp_note": "TP=1, CP=1 (intra-node only).",
+        "cross_node_pp_expected": true,
+        "cross_node_pp_note": "PP=2 crosses node boundary: stage 0 holds layers 0..19 (15 GDN + 5 full-attn + embed), stage 1 holds layers 20..39 (15 GDN + 5 full-attn + lm_head + final_layernorm)."
+      },
+      "measurement": {
+        "status": "pending",
+        "rank_peaks": null,
+        "host_peaks": null,
+        "command": null,
+        "collection_method": null,
+        "evidence_refs": [],
+        "run_identity": null
+      }
+    }
+  ]
+}
