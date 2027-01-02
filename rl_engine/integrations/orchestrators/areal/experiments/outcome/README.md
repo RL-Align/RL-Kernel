@@ -21,6 +21,8 @@ functions (`experiments/protocol.py`: `arm_overrides`, `target_from_b0`,
 | `eval_heldout.py` | offline evaluation of the HF checkpoints with one native vLLM engine, outside the training clock |
 | `capture.py` | `run_record.json`: per-update stats, clocks, generated tokens, realized staleness, evaluations, status (failed, short and cancelled runs too) |
 | `report.py`, `figures.py` | targets, sustained time-to-target, margins, pilot decision, stability events, per-eval / per-step CSV, summary-table rows, curves |
+| `cost_quality.py`, `cost_quality_stats.py`, `cost_quality_render.py`, `cost_quality_figures.py` | task 21: the full comparison over seeds, paired against B0 (t intervals, censored runs as bounds, failed/cancelled attempts listed), the protocol's success criterion as a verdict, a recommendation per mode, the #872 summary table ([method](../../../../../../docs/integrations/orchestrators/areal/cost_quality_report.md)) |
+| `publication_manifest.py` | task 21: configs, seeds, revisions and logs per run with sha256, revision mismatches within a group, redaction scan |
 | `matching.py` | two runs differ only in their arm: run spec, AReaL config, revisions, data manifest and code fingerprints compared key by key, grouped by the protocol's `controls.matched` |
 | `consistency_gate.py` | same-version consistency of a run; the strict arm's zero-mismatch gate |
 | `pilot_a.py` | one pilot-a arm (task 18): matched-controls preflight against B0, `run_arm`, then the gate and the matched check of the launched run |
@@ -51,6 +53,13 @@ python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.eval_he
     --run-dir "$RUNS/pilot_a-B0-s1" --data "$DATA" --base-model "$QWEN3_8B_BASE" --shard 0/8
 python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.capture "$RUNS/pilot_a-B0-s1"
 python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.report --runs "$RUNS"/* --out "$REPORT"
+```
+
+Full comparison (task 20 runs under one root, optional `comparison.json`):
+
+```bash
+python -m rl_engine.integrations.orchestrators.areal.experiments.outcome.cost_quality \
+    --runs "$ROOT" --out "$REPORT" [--pilot-runs "$RUNS/pilot_a-B0-s1"] [--redact-pattern REGEX]
 ```
 
 ## Definitions
