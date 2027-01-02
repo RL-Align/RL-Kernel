@@ -38,7 +38,7 @@ from typing import Any, Callable, Mapping, Sequence
 import torch
 from torch import Tensor
 
-from .checkpoint_identity import CheckpointIdentitySpec, ValidationIssue
+from .checkpoint_identity import CheckpointIdentitySpec, ValidationIssue, read_safetensors_header
 from .evidence import tensor_digest
 
 INDEX_NAME = "model.safetensors.index.json"
@@ -1083,6 +1083,106 @@ def load_preview_weights(
     )
 
 
+_MAGI2_482B_MOE_NUM_HEADS = 16
+
+
+def ep_rank_slice_bounds(
+    dim_size: int,
+    *,
+    ep_rank: int,
+    ep_size: int,
+    num_heads: int | None = None,
+) -> tuple[int, int]:
+    """Return contiguous ``[start, stop)`` bounds for an expert-parallel rank share."""
+    if isinstance(dim_size, bool) or not isinstance(dim_size, int) or dim_size <= 0:
+        raise ValueError(f"dim_size must be a positive int, got {dim_size!r}")
+    if isinstance(ep_size, bool) or not isinstance(ep_size, int) or ep_size <= 0:
+        raise ValueError(f"ep_size must be a positive int, got {ep_size!r}")
+    if isinstance(ep_rank, bool) or not isinstance(ep_rank, int) or not (0 <= ep_rank < ep_size):
+        raise ValueError(f"ep_rank must be in [0, {ep_size}), got {ep_rank!r}")
+    if num_heads is not None and num_heads % ep_size != 0:
+        raise ValueError(
+            f"ep_size {ep_size} would split MoE heads (num_heads={num_heads} is not divisible)"
+        )
+    if dim_size % ep_size != 0:
+        raise ValueError(f"dimension size {dim_size} is not evenly divisible by ep_size {ep_size}")
+    chunk = dim_size // ep_size
+    start = ep_rank * chunk
+    return start, start + chunk
+
+
+_MAGI2_482B_EP_SHARDED_SUFFIXES: tuple[str, ...] = (
+    ".moe_mlp.W_gate_up",
+    ".moe_mlp.W_down",
+    ".moe_mlp.router.weight",
+    ".moe_mlp.router.expert_bias",
+)
+
+
+def read_ep_rank_slice(
+    reader: ShardedSafetensorsReader,
+    key: str,
+    *,
+    ep_rank: int,
+    ep_size: int,
+    num_heads: int = _MAGI2_482B_MOE_NUM_HEADS,
+    device: str | torch.device = "cpu",
+) -> Tensor:
+    """Read one evenly-divisible dim-0 EP rank slice for a 482B EP-sharded MoE tensor.
+
+    Rejects replicated (non-EP-sharded) keys with :class:`WeightLoadError`, rejects
+    ``ep_size`` values that split the MoE heads (default ``num_heads=16`` for 482B),
+    and rejects the 12-head Preview ``dim 0 == 3072`` layout when ``num_heads=16``.
+    For padded Preview head topologies (e.g., 12 heads over EP8), use
+    ``ep_head_plan.build_ep_head_plan``.
+    """
+    if not key.endswith(_MAGI2_482B_EP_SHARDED_SUFFIXES):
+        raise WeightLoadError(
+            [
+                ValidationIssue(
+                    "unsupported_ep_slice_key",
+                    key,
+                    f"key {key!r} is not an EP-sharded MoE tensor; cannot slice by EP rank",
+                )
+            ]
+        )
+    if key not in reader.weight_map:
+        raise WeightLoadError(
+            [ValidationIssue("missing_weight_key", key, f"tensor {key!r} is absent from index")]
+        )
+    shard_name = reader.weight_map[key]
+    try:
+        header = read_safetensors_header(reader.root / shard_name)
+        shape = tuple(header[key]["shape"])
+    except (OSError, ValueError, KeyError) as exc:
+        raise WeightLoadError(
+            [
+                ValidationIssue(
+                    "invalid_shard_header",
+                    f"{shard_name}[{key!r}]",
+                    f"failed to read tensor header for EP slicing: {exc}",
+                )
+            ]
+        ) from exc
+    if not shape:
+        raise ValueError(f"cannot EP-slice scalar tensor {key!r}")
+    if num_heads == _MAGI2_482B_MOE_NUM_HEADS and shape[0] == 12 * 256:
+        raise WeightLoadError(
+            [
+                ValidationIssue(
+                    "unsupported_ep_slice_key",
+                    key,
+                    f"{key!r} has dim 0 = 3072 (Preview 12-head layout); "
+                    "use ep_head_plan.build_ep_head_plan instead",
+                )
+            ]
+        )
+    start, stop = ep_rank_slice_bounds(
+        shape[0], ep_rank=ep_rank, ep_size=ep_size, num_heads=num_heads
+    )
+    return reader.read(key, rows=(start, stop), device=device)
+
+
 __all__ = [
     "INDEX_NAME",
     "ROUTER_BIAS_EMA_DERIVATION",
@@ -1095,6 +1195,8 @@ __all__ = [
     "ShardedSafetensorsReader",
     "WeightLoadError",
     "WeightSource",
+    "ep_rank_slice_bounds",
     "load_preview_weights",
+    "read_ep_rank_slice",
     "validate_preview_checkpoint",
 ]
