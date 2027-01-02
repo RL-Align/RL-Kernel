@@ -36,15 +36,11 @@ def _fold_columns(rows, combine_fn: tl.constexpr):
 @triton.jit
 def _column_fold_256(input, axis: tl.constexpr, combine_fn: tl.constexpr):
     """Apply the column fold along the selected axis of a tile."""
-    if len(input.shape) == 0:
-        tl.static_assert(axis is None or axis == 0 or axis == -1, "axis out of range")
-        return input
-    elif axis is None:
+    if axis is None:
         rows = tl.reshape(input, (1, input.numel))
         return tl.reshape(_fold_columns(rows, combine_fn), ())
     else:
         RANK: tl.constexpr = len(input.shape)
-        tl.static_assert(-RANK <= axis and axis < RANK, "axis out of range")
         DIM: tl.constexpr = (axis + RANK) % RANK
         WIDTH: tl.constexpr = input.shape[DIM]
         ROWS: tl.constexpr = input.numel // WIDTH

@@ -252,6 +252,27 @@ def test_unknown_order():
         ordered.sum(torch.tensor(0.0), reduction_ordering="UNKNOWN")
 
 
+@pytest.mark.parametrize(
+    ("shape", "axis", "message"),
+    [
+        ((2, 0), 1, "nonempty reduction axis"),
+        ((0, 8), None, "nonempty reduction axis"),
+        ((3, 4), 0, "power-of-two tile width"),
+        ((2, 768), -1, "power-of-two tile width"),
+        ((2, 3), None, "power-of-two tile width"),
+    ],
+)
+def test_invalid_reduction_width(order, shape, axis, message):
+    """Reject unprepared widths before any strategy calls the combiner."""
+    x = torch.empty(shape)
+    with pytest.raises(ValueError, match=message):
+        ordered.sum(x, axis, order)
+    combine = Mock()
+    with pytest.raises(ValueError, match=message):
+        ordered.reduce(x, axis, combine, order)
+    combine.assert_not_called()
+
+
 def test_caller_handles_logical_empty_rows(order):
     """A caller can distinguish a fully masked row from a row of real zeros."""
     x = torch.tensor([[9.0, 9.0], [0.0, 0.0]])

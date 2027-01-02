@@ -14,9 +14,12 @@ reduce(input, axis, combine_fn, reduction_ordering=ReductionOrdering.INNER_TREE)
 The API reduces the selected axis in the input dtype. For a tensor of rank
 `r > 0`, an explicit axis must satisfy `-r <= axis < r`. Negative axes count
 from the end, and `axis=None` selects all elements in logical row-major order.
-A scalar accepts `None`, `0`, or `-1` and returns its input. An invalid axis
-raises `IndexError("axis out of range")` in PyTorch and triggers a Triton
-compile-time assertion with the same message.
+A scalar accepts `None`, `0`, or `-1` and returns its input. In PyTorch,
+reducing a scalar or a width-one axis may return the input or a view of it.
+Call `.clone()` before writing to the result if the input must stay unchanged.
+An invalid axis raises `IndexError("axis out of range")` in PyTorch and
+triggers a Triton compile-time assertion with the same message.
+
 `sum` passes its arguments to `reduce` with `ordered.add`. On either backend,
 `ordered.add(left, right)` and `ordered.mul(left, right)` use elementwise
 addition and multiplication. Use `ordered.reduce(x, -1, ordered.mul)` for a product.
@@ -63,21 +66,57 @@ def reference_row_products(x, member):
     return torch_ordered.reduce(x, -1, torch_ordered.mul, reduction_ordering=member)
 ```
 
-Both backends take a prepared tile with a positive, power-of-two reduction
-width. The caller pads the final terms to that width and handles logical empty
-rows. For example, a fused kernel can compute a sum of squares on a fixed-width tile.
+## Preparing and launching a reduction
+
+Both backends require a positive power-of-two reduction width. For a given
+logical row, keep the prepared width and padding identical in training and
+inference. Neither the batch size nor an autotuned `BLOCK` should change them.
+For example, always reduce 257 terms in the same 512 lanes. Pad the final
+terms after any computation that could change the padding value.
+
+Each row must fit in one tile in one Triton program. Splitting a row across
+programs makes the caller responsible for preserving the original tree.
+Combining independent partial sums can change the rounding order.
+
+### Floating-point settings
+
+Set `enable_fp_fusion=False` on the **outer kernel launch** when matching
+a PyTorch reference that rounds multiplication and addition separately.
+For example, a fused multiply-add in `x * x + x` rounds once and can change
+the values entering the reduction. Fixing the tree cannot recover those bits.
+
+For a contiguous FP32 row on the current device, the caller can compute a
+sum of squares with one program. Zero padding stays zero after squaring.
 
 ```python
-offsets = tl.arange(0, BLOCK)  # BLOCK is at least 1
-x = tl.load(row_ptr + offsets, mask=offsets < n_cols, other=0)
-total = triton_ordered.sum(x * x)
+import triton
+import triton.language as tl
+
+from rl_engine.backends.shared.triton.reduction import ordered as triton_ordered
+
+
+@triton.jit
+def sum_squares(row_ptr, out_ptr, n_cols, BLOCK: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    x = tl.load(row_ptr + offsets, mask=offsets < n_cols, other=0.0)
+    total = triton_ordered.sum(x * x)
+    tl.store(out_ptr, total)
+
+
+out = row.new_empty(())
+width = triton.next_power_of_2(max(1, row.numel()))
+sum_squares[(1,)](row, out, row.numel(), BLOCK=width, enable_fp_fusion=False)
 ```
+
+### Empty rows
 
 When `n_cols == 0`, every lane holds zero and this sum returns zero. A caller
 that assigns 7 to a logical empty row can select `tl.where(n_cols == 0, 7.0, total)`
 in the same kernel. A row of real zeros still sums to zero.
 
 Handle a physically zero-width reduction axis before invoking either reducer.
+The PyTorch reference raises `ValueError` for a zero or non-power-of-two
+reduction width, including the flattened width when `axis=None`.
 For shape `(2, 0)` along axis 1, the caller chooses a value for each of the two
 empty rows or raises an error. With a positive width and zero output positions,
 the caller can return the empty output immediately. For example, `(2, 3, 0)`
@@ -94,6 +133,12 @@ in order. For 513 source values padded to 1,024 lanes, column zero combines
 Merge the first and second halves of the column totals until one value remains.
 With 256 columns, the pairing distances are 128, 64, 32, 16, 8, 4, 2 and 1.
 A single input retains its exact bits.
+
+Triton gathers columns from the full tile. Check the shared memory required
+for the chosen shape, strides, warp count and compiler version. Even one
+contiguous FP32 row of 32,768 terms exceeded the A40 limit with Triton 3.4.0
+and four warps. Packing several long rows into one program can also exceed
+the device limit. Changing the ordering to fit a device can change the result.
 
 ## Sequential fold (`LEFT_FOLD`)
 
@@ -117,6 +162,11 @@ the two results. This order differs from column fold even for short tiles.
 The caller supplies the same power-of-two tile and dtype to both backends.
 For a sum of five `-0.0` terms, append three `+0.0` terms to form an
 eight-lane tile. The expected sum is `+0.0` on both backends.
+
+The existing Triton [`pair_tree_sum` and `pair_tree_sum_rows`](https://github.com/RL-Align/RL-Kernel/blob/06d5a59f0701d58243846c5f3ab7acccf5faf239/rl_engine/backends/shared/triton/pair_tree.py)
+and PyTorch [`adjacent_pair_sum`](https://github.com/RL-Align/RL-Kernel/blob/06d5a59f0701d58243846c5f3ab7acccf5faf239/rl_engine/reference/loss/group_advantages.py#L42-L47)
+also pair adjacent terms. When migrating a caller, check its padding, dtype
+and floating-point settings against the original implementation.
 
 ### Why this is the default
 

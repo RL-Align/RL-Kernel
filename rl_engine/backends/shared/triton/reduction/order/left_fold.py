@@ -33,14 +33,7 @@ def _fold_chunk(values, DIM: tl.constexpr, combine_fn: tl.constexpr, acc=None):
 @triton.jit
 def _left_fold(input, axis: tl.constexpr, combine_fn: tl.constexpr):
     """Start with the first element and fold the rest of the axis from left to right."""
-    RANK: tl.constexpr = len(input.shape)
-    if RANK == 0 or axis is None:
-        tl.static_assert(axis is None or axis == 0 or axis == -1, "axis out of range")
-        # Triton 3.4 needs a block before it can gather from a scalar.
-        values = tl.expand_dims(input, 0) if RANK == 0 else tl.reshape(input, (input.numel,))
-    else:
-        tl.static_assert(-RANK <= axis and axis < RANK, "axis out of range")
-        values = input
+    values = tl.reshape(input, (input.numel,)) if axis is None else input
 
     # Save the output shape before flattening a single row for the gather.
     AXIS: tl.constexpr = 0 if axis is None else axis % len(values.shape)

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
-"""GPU benchmark callers for the prepared, power-of-two row workloads."""
+"""Row reductions shared by the GPU conformance tests and benchmarks."""
 
 import torch
 import triton
@@ -41,25 +41,23 @@ def _row_kernel(
         result = tl.sum(tile, axis=0)
     elif OP == "sum":
         result = ordered.sum(tile, reduction_ordering=ORDER)
+    elif OP == "add":
+        result = ordered.reduce(tile, 0, ordered.add, ORDER)
+    elif OP == "mul":
+        result = ordered.reduce(tile, 0, ordered.mul, ORDER)
     else:
-        if OP == "add":
-            combine: tl.constexpr = ordered.add
-        elif OP == "mul":
-            combine: tl.constexpr = ordered.mul
-        else:
-            tl.static_assert(OP == "sub", "unknown operation")
-            combine: tl.constexpr = _subtract
-        result = ordered.reduce(tile, 0, combine, ORDER)
+        tl.static_assert(OP == "sub", "unknown operation")
+        result = ordered.reduce(tile, 0, _subtract, ORDER)
     tl.store(out + row, result)
 
 
-def triton_rows(x, operation="sum", reduction_ordering=None, *, split_load=False):
-    """Launch the native or ordered Triton provider on prepared power-of-two rows."""
+def triton_rows(x, operation="sum", reduction_ordering=None, *, split_load=False, num_warps=4):
+    """Reduce one prepared row per program with the requested load pattern and warp count."""
     rows, width = x.shape
     if rows == 0 and width > 0:
         return x.reshape(0)
     if width == 0 or width & (width - 1):
-        raise ValueError("benchmark rows require a positive power-of-two width")
+        raise ValueError("prepared rows require a positive power-of-two width")
     with torch.cuda.device_of(x):
         out = x.new_empty(rows)
         _row_kernel[(rows,)](
@@ -70,6 +68,7 @@ def triton_rows(x, operation="sum", reduction_ordering=None, *, split_load=False
             operation,
             reduction_ordering,
             split_load,
+            num_warps=num_warps,
             enable_fp_fusion=False,
         )
     return out

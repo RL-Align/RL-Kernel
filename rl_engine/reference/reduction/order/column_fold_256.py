@@ -35,17 +35,11 @@ def _fold_columns(rows: Tensor, combine_fn: Combine) -> Tensor:
 
 def _column_fold_256(input: Tensor, axis: int | None, combine_fn: Combine) -> Tensor:
     """Apply the column fold along the selected axis of a prepared tile."""
-    if input.ndim == 0:
-        if axis not in (None, 0, -1):
-            raise IndexError("axis out of range")
-        return input
-    elif axis is None:
+    if axis is None:
         rows = input.reshape(1, input.numel())
         return _fold_columns(rows, combine_fn).reshape(())
     else:
         rank = input.ndim
-        if not -rank <= axis < rank:
-            raise IndexError("axis out of range")
         dim = (axis + rank) % rank
         width = input.shape[dim]
         n_rows = input.numel() // width

@@ -157,7 +157,7 @@ def run_benchmark(
 
 def measure(operation: str, device: str, warmup: int, repeats: int):
     """Verify each ordered provider pair, then yield per-workload timings in microseconds."""
-    from benchmarks.operators.reduction.workload import torch_rows, triton_rows
+    from rl_engine.validation.common.ordered_reduction import torch_rows, triton_rows
 
     for length, x in benchmark_inputs(operation, device=device):
         providers = {
