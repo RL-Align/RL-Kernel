@@ -53,16 +53,30 @@ the per-token rows and a keyed reduction, which this operator does not expose ye
 
 `rl_engine/backends/shared/triton/linear_attn/backward.py` (`gdn_conv_backward_triton`, `gdn_gates_l2norm_backward_triton`,
 `gdn_recurrence_backward_triton`) and `gdn_recurrence_with_checkpoints_triton` in `recurrence.py` follow the same
-contracts and formulas (RFC #954 §4 item 13). The replay inside the recurrence backward repeats the arithmetic of the row 20
-Triton forward, so it reproduces the states of the forward bit for bit at any `interval`. The other sums still use `tl.sum`,
-whose order the compiler chooses (it changes with the warp count), so they deviate from the declared order and the bits are
-not equal to the CUDA path: the ports are held to the FP64 autograd golden with the CUDA bounds, to run-to-run
-reproducibility and to the same per-sequence invariances, and the CUDA-vs-Triton distance is measured
-(`[triton-vs-cuda ...]`, about 1e-7 in FP32). The recurrence port splits the 128 value rows into 8 blocks of 16;
-the block partials of `dq`, `dk`, `dg` and `dbeta` are written to separate slots and summed in ascending block order
-(no atomics). Its replay scratch is `slots * HV * 8 * interval * 16 * 128` FP32 values (about 6 MiB per sequence
-and value head at `interval=64`, i.e. `4 * interval * HV * 128 * 128` bytes per sequence), so lower `interval`
-for large batches. It needs a power-of-two head dim of at least 16.
+contracts and formulas (RFC #954 §4 item 13).
+
+The L2 norm and recurrence backward reduce in the order of the CUDA kernels, with explicit round-to-nearest operations
+and no FMA contraction:
+
+| Sum | Order |
+|---|---|
+| L2 norm: `sum(x^2)`, `sum(dy * x)` | 32-lane left fold, then the 16 / 8 / 4 / 2 / 1 butterfly |
+| replay: `R(D * k)` | the same, as in the row 20 forward |
+| `ddelta`, `fold_k(dD * S)` | one left fold over the key columns k = 0, 1, ... per value row |
+| `dq`, `dk`, `dg`, `dbeta` | one left fold over the value rows r = 0, 1, ... |
+
+No reduction uses `tl.sum` over more than two elements except to select one index, so the bits do not depend on the
+warp count. The L2 norm backward equals the CUDA bits. The recurrence backward equals them when `tl.exp(g)` equals
+`expf(g)` (tested at `g = 0` and at random `g` with that property); at other `g` the decay differs in the last bits and
+the gradients follow it. Triton flushes FP32 subnormals to zero and the CUDA kernels do not. The conv and gates backward
+fold in ascending token order, but their FMA contraction is not pinned, so they are held to the FP64 autograd golden with
+the CUDA bounds and the CUDA-vs-Triton distance is measured (`[triton-vs-cuda ...]`).
+
+The recurrence port runs one program per sequence and value head, as the CUDA kernel does, because the row folds are one
+chain over all value rows. The terms of a row fold go through a scratch buffer of `slots * HV * (2 * 128 * 128 + 2 * 128)` FP32
+values (no atomics). Its replay scratch is `slots * HV * interval * 128 * 128` FP32 values (3 MiB per
+sequence and interval step at 48 value heads, i.e. 192 MiB per sequence at `interval=64`), so lower `interval` for
+large batches. It needs a power-of-two head dim of at least 16.
 
 ## State lifecycle (RFC #954 row 23)
 
@@ -80,5 +94,6 @@ until the bank is reset.
 ```bash
 python -m pytest tests/ops/linear_attn/test_gdn_backward_conv_gates.py \
   tests/ops/linear_attn/test_gdn_backward_recurrence.py \
-  tests/ops/linear_attn/test_gdn_backward_triton.py -q -s
+  tests/ops/linear_attn/test_gdn_backward_triton.py \
+  tests/ops/linear_attn/test_gdn_backward_triton_declared_order.py -q -s
 ```

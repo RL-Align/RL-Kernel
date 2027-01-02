@@ -4,9 +4,9 @@
 """RFC #954 row 21: Triton ports of the GDN backward (conv, gates / L2 norm, recurrence).
 
 The ports are held to the FP64 autograd golden of the CUDA tests (same inputs, same bounds), to run
-to run reproducibility and to the same invariances. Triton and CUDA bits differ (``tl.sum`` has its
-own order); the CUDA-vs-Triton distance is reported (``[triton-vs-cuda]``) and bounded, not required
-to be zero. Run with ``-s`` to see the report lines.
+to run reproducibility and to the same invariances. The CUDA-vs-Triton distance is reported
+(``[triton-vs-cuda]``) and bounded here; ``test_gdn_backward_triton_declared_order.py`` holds the L2
+and recurrence bits to the declared order. Run with ``-s`` to see the report lines.
 """
 
 import pytest
