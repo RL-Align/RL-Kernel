@@ -9,7 +9,12 @@ from threading import Lock
 import torch
 from torch import Tensor
 
-from rl_engine.backends.cuda.rope.rope import _build_cos_sin, _restore_rope, _rope_table
+from rl_engine.backends.cuda.rope.rope import (
+    _build_cos_sin,
+    _restore_rope,
+    _rope_table,
+    _validate_rope_inputs,
+)
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 
 
@@ -78,6 +83,8 @@ def _forward_rope_pair(
 
     if positions.dim() != 1:
         raise ValueError("paired ROCm RoPE requires a flat position tensor")
+    _validate_rope_inputs(query, positions)
+    _validate_rope_inputs(key, positions)
     if inv_freq is None:
         query_2d, cos, sin = _rope_table(query, positions, theta)
     else:
@@ -86,7 +93,12 @@ def _forward_rope_pair(
             raise ValueError(f"RoPE head_dim must be even, got {head_dim}")
         table_len = int(positions.shape[0])
         query_2d = query.contiguous().reshape(-1, head_dim)
-        if query_2d.shape[0] % table_len != 0:
+        if table_len == 0:
+            if query_2d.shape[0] != 0:
+                raise ValueError(
+                    f"row count {query_2d.shape[0]} is incompatible with empty seq length 0"
+                )
+        elif query_2d.shape[0] % table_len != 0:
             raise ValueError(
                 f"row count {query_2d.shape[0]} not divisible by seq length {table_len}; "
                 "expected a [..., S, D] contiguous layout."
@@ -102,12 +114,23 @@ def _forward_rope_pair(
         cos = frequencies.cos().contiguous()
         sin = frequencies.sin().contiguous()
     key_2d = key.contiguous().reshape(-1, key.shape[-1])
-    if key_2d.size(0) % cos.size(0):
+    if cos.size(0) == 0:
+        if key_2d.size(0) != 0:
+            raise ValueError("key row count must be zero when the position table is empty")
+    elif key_2d.size(0) % cos.size(0):
         raise ValueError(
-            f"key row count {key_2d.size(0)} is not divisible by " f"position count {cos.size(0)}"
+            f"key row count {key_2d.size(0)} is not divisible by position count {cos.size(0)}"
         )
-    query_out = _C.deterministic_rope_apply_rocm(query_2d, cos, sin, 1.0)
-    key_out = _C.deterministic_rope_apply_rocm(key_2d, cos, sin, 1.0)
+    query_out = (
+        torch.empty_like(query_2d)
+        if query_2d.size(0) == 0
+        else _C.deterministic_rope_apply_rocm(query_2d, cos, sin, 1.0)
+    )
+    key_out = (
+        torch.empty_like(key_2d)
+        if key_2d.size(0) == 0
+        else _C.deterministic_rope_apply_rocm(key_2d, cos, sin, 1.0)
+    )
     return query_out.reshape(query.shape), key_out.reshape(key.shape), cos, sin
 
 
@@ -170,6 +193,8 @@ class _RocmRoPEPairFunction(torch.autograd.Function):
             if grad is None:
                 return None
             grad_2d = grad.contiguous().reshape(-1, shape[-1])
+            if grad_2d.size(0) == 0:
+                return grad.reshape(shape)
             return _C.deterministic_rope_apply_rocm(grad_2d, cos, sin, -1.0).reshape(shape)
 
         query_grad = (
@@ -207,6 +232,9 @@ class RocmDeterministicRoPEOp:
 
     def forward(self, x: Tensor, positions: Tensor, *, theta: float = 1_000_000.0) -> Tensor:
         self._validate_input(x)
+        _validate_rope_inputs(x, positions)
+        if x.numel() == 0:
+            return x.clone()
         return _RocmRoPEFunction.apply(x, positions, theta)
 
     def forward_pair(
