@@ -265,13 +265,13 @@ class NativeGRPOLossOp:
         boundaries = torch.as_tensor(group_boundaries, device=device, dtype=torch.long)
         if boundaries.ndim != 1 or boundaries.numel() < 2:
             raise ValueError("group_boundaries must be a 1D tensor of length num_groups + 1.")
+        # Read both CSR endpoints in one device-to-host transfer.
+        start, end = torch.stack((boundaries[0], boundaries[-1])).tolist()
+        if start != 0:
+            raise ValueError("group_boundaries must start at 0 and end at num_sequences.")
+        if end != num_sequences:
+            raise ValueError(f"group sizes sum to {end} but there are {num_sequences} sequences.")
         sizes = boundaries[1:] - boundaries[:-1]
-
-        if int(sizes.sum().item()) != num_sequences:
-            raise ValueError(
-                f"group sizes sum to {int(sizes.sum().item())} but there are "
-                f"{num_sequences} sequences."
-            )
         if bool((sizes < 1).any().item()):
             raise ValueError("each group must contain at least one sequence.")
 
