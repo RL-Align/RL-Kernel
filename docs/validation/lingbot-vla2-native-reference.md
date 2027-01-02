@@ -28,7 +28,7 @@ not called. The tool replaces only the random draws, by recorded noise, and the 
 robot commands.
 
 The 16 samples are the four of row 01, and their prompts again with images and noise from the next
-seeds. A sample keeps its noise in every chunk size.
+seeds. Except in the timed predictions, a sample keeps its noise in every chunk size.
 
 - **Gap.** Each rollout is scored with each chunk size. The report has both metrics of RLinf, the
   mean absolute difference of a log-probability and the largest difference of the sum over one
