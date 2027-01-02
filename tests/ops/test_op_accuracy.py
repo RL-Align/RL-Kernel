@@ -134,11 +134,12 @@ def test_native_fused_logp_indexed_out_updates_noncontiguous_output(
         ),
     ],
 )
+@pytest.mark.parametrize("requires_grad", (False, True))
 def test_native_fused_logp_indexed_out_empty_indices_preserves_noncontiguous_output(
-    method_name: str, layout: str, device: str
+    method_name: str, layout: str, device: str, requires_grad: bool
 ):
-    """Verify empty selections preserve the output view and its entire backing storage."""
-    logits = torch.randn(2, 3, 5, device=device)
+    """Empty selections preserve the backing storage and give zero logits gradients."""
+    logits = torch.randn(2, 3, 5, device=device, requires_grad=requires_grad)
     token_ids = torch.randint(0, 5, (2, 3), device=device)
     backing = torch.full((3, 2) if layout == "transpose" else (2, 6), 77.0, device=device)
     output = backing.t() if layout == "transpose" else backing[:, ::2]
@@ -150,6 +151,9 @@ def test_native_fused_logp_indexed_out_empty_indices_preserves_noncontiguous_out
     assert result is output
     assert torch.equal(result, torch.full_like(result, 77.0))
     assert torch.equal(backing, torch.full_like(backing, 77.0))
+    if requires_grad:
+        result.sum().backward()
+        assert torch.equal(logits.grad, torch.zeros_like(logits))
 
 
 def test_native_fused_logp_online_out_matches_reference_cpu():

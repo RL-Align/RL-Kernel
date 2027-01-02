@@ -23,6 +23,7 @@ class NativeLogpOp:
         token_ids: torch.Tensor,
         *,
         output_dtype: torch.dtype,
+        row_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if logits.shape[:-1] != token_ids.shape:
             raise ValueError(
@@ -31,9 +32,15 @@ class NativeLogpOp:
             )
         logits_2d = logits.reshape(-1, logits.size(-1))
         token_ids_1d = token_ids.reshape(-1).to(device=logits.device, dtype=torch.long)
+        output_shape = logits.shape[:-1]
+        if row_indices is not None:
+            # A zero upstream gradient cannot suppress NaNs from log_softmax backward.
+            logits_2d = logits_2d.index_select(0, row_indices)
+            token_ids_1d = token_ids_1d.index_select(0, row_indices)
+            output_shape = row_indices.shape
         log_probs = torch.nn.functional.log_softmax(logits_2d.float(), dim=-1)
         selected_log_probs = torch.gather(log_probs, dim=-1, index=token_ids_1d.unsqueeze(1))
-        return selected_log_probs.squeeze(-1).to(output_dtype).reshape(logits.shape[:-1])
+        return selected_log_probs.squeeze(-1).to(output_dtype).reshape(output_shape)
 
     def _flat_row_indices(self, row_indices: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
         total_rows = int(logits.numel() // logits.size(-1))
@@ -78,20 +85,28 @@ class NativeLogpOp:
         ``logits``. ``output`` must have that leading shape; writes use its
         dtype and update its storage in place, including transposed and sliced
         views. Return the supplied output tensor, preserving unselected rows.
+        Each selected row is scored once. Only selected token IDs are gathered.
+        Unselected rows receive zero logits gradients even for nonfinite padding.
         Empty indices leave the output unchanged.
         """
         self._validate_output_shape(output, logits)
-        indices = self._flat_row_indices(row_indices, logits)
-        values = self._selected_logps(logits, token_ids, output_dtype=output.dtype)
-        flat_values = values.reshape(-1)
+        indices = self._flat_row_indices(row_indices, logits).unique()
+        # After validation and deduplication, full coverage needs no [rows, vocab] copy.
+        if indices.numel() == output.numel():
+            return self.out(logits, token_ids, output)
+
+        values = self._selected_logps(
+            logits, token_ids, output_dtype=output.dtype, row_indices=indices
+        )
         if output.is_contiguous():
-            output.reshape(-1)[indices] = flat_values[indices]
-        elif indices.numel():
+            output.reshape(-1)[indices] = values
+        elif indices.numel() or values.requires_grad:
+            # An empty write still connects logits to the output for a zero gradient.
             # ``reshape`` may allocate for a strided output view. Convert the
             # logical flat rows back to coordinates so the caller's storage is
             # updated in place.
             coordinates = torch.unravel_index(indices, output.shape)
-            output[coordinates] = flat_values[indices]
+            output[coordinates] = values
         return output
 
     def indexed_fp32(

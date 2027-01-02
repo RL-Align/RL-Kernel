@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -95,6 +97,69 @@ class TestNativeLogpOpCorrectness:
 
     def test_op_class_is_logprob(self):
         assert NativeLogpOp.op_class == "logprob"
+
+    @pytest.mark.parametrize("method", ["indexed_fp32", "online_indexed_fp32"])
+    @pytest.mark.parametrize("rows", [[2, 0], [2, 0, 2], []])
+    def test_indexed_gradients_ignore_nonfinite_padding(self, method, rows):
+        logits = torch.tensor(
+            [[[0.0, 0.0], [-torch.inf, -torch.inf]], [[1.0, 1.0], [torch.nan, 0.0]]],
+            requires_grad=True,
+        )
+        token_ids = torch.tensor([[0, 1], [1, 0]])
+        indices = torch.tensor(rows, dtype=torch.long)
+        result = getattr(NativeLogpOp(), method)(logits, token_ids, indices)
+
+        expected = torch.zeros_like(result)
+        expected_grad = torch.zeros_like(logits)
+        if rows:
+            # Writing the same output row twice still contributes just one gradient.
+            expected[:, 0] = -math.log(2)
+            expected_grad[:, 0] = torch.tensor([[0.5, -0.5], [-0.5, 0.5]])
+        torch.testing.assert_close(result, expected)
+        result.sum().backward()
+        torch.testing.assert_close(logits.grad, expected_grad)
+
+    @pytest.mark.parametrize("method", ["indexed_out", "online_indexed_out"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_all_rows_permuted_with_duplicates(self, method, dtype):
+        logits, ids = _make_inputs(2, 3, 17)
+        logits = logits.transpose(0, 1).requires_grad_()
+        ids = ids.t()
+        rows = torch.tensor([5, 0, 2, 3, 2, 1, 4])
+        backing = torch.full((2, 6), 99.0, dtype=dtype)
+        output = backing[:, ::2].t()
+        result = getattr(NativeLogpOp(), method)(logits, ids, rows, output)
+        expected = _reference_selected_logp(logits, ids).to(dtype)
+
+        assert result is output
+        assert (backing[:, 1::2] == 99).all()
+        torch.testing.assert_close(result, expected)
+        weights = torch.arange(6, dtype=dtype).reshape_as(output)
+        torch.testing.assert_close(
+            torch.autograd.grad(result, logits, weights)[0],
+            torch.autograd.grad(expected, logits, weights)[0],
+        )
+
+    def test_row_count_alone_does_not_imply_full_coverage(self):
+        logits = torch.tensor([[0.0, 0.0], [-torch.inf, -torch.inf]], requires_grad=True)
+        ids = torch.tensor([0, -100])
+        result = NativeLogpOp().indexed_fp32(logits, ids, torch.tensor([0, 0]))
+        torch.testing.assert_close(result, torch.tensor([-math.log(2), 0.0]))
+        result.sum().backward()
+        torch.testing.assert_close(logits.grad, torch.tensor([[0.5, -0.5], [0.0, 0.0]]))
+
+    def test_indexed_checks_token_shape_before_selecting_rows(self):
+        logits = torch.randn(2, 3, 5)
+        with pytest.raises(ValueError, match="must match"):
+            NativeLogpOp().indexed_fp32(logits, torch.zeros(6, dtype=torch.long), torch.tensor([0]))
+
+    def test_indexed_gathers_only_selected_token_ids(self):
+        logits = torch.zeros(2, 3)
+        token_ids = torch.tensor([0, -100])
+        result = NativeLogpOp().indexed_fp32(logits, token_ids, torch.tensor([0]))
+        torch.testing.assert_close(result, torch.tensor([-math.log(3), 0.0]))
+        with pytest.raises(RuntimeError, match="out of bounds"):
+            NativeLogpOp().indexed_fp32(logits, token_ids, torch.tensor([1]))
 
     def test_rejects_mismatched_shapes(self):
         op = NativeLogpOp()
