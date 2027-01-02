@@ -19,6 +19,15 @@ _RMSNORM_BACKENDS = (
     _ROOT / "rl_engine/backends/cuda/norm/rmsnorm.py",
     _ROOT / "rl_engine/backends/shared/triton/norm/rmsnorm.py",
 )
+requires_cuda_left_fold = pytest.mark.skipif(
+    not (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and vjp_fp32._EXT_AVAILABLE
+        and hasattr(vjp_fp32._C, "reduce_rows_fp32_left_fold")
+    ),
+    reason="CUDA left-fold extension is unavailable",
+)
 
 
 def _left_fold_reference(rows: torch.Tensor) -> torch.Tensor:
@@ -58,12 +67,14 @@ def test_reduce_rows_fp32_matches_ascending_left_fold_on_cpu(shape, dtype):
     assert torch.equal(reduced, _left_fold_reference(rows))
 
 
-def test_reduce_rows_fp32_pins_non_associative_order():
-    rows = torch.tensor([[1.0e20], [1.0], [-1.0e20], [1.0]], dtype=torch.float32)
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_cuda_left_fold)])
+def test_reduce_rows_fp32_pins_non_associative_order(device):
+    # Two independent 16-row sums would cancel to zero and lose the last increment.
+    tiny = 2**-26
+    rows = torch.zeros(32, dtype=torch.float32, device=device)
+    rows[14:18] = rows.new_tensor([1.0, tiny, -1.0, tiny])
 
-    reduced = reduce_rows_fp32(rows)
-
-    assert torch.equal(reduced, torch.tensor([1.0], dtype=torch.float32))
+    assert reduce_rows_fp32(rows).item() == tiny
 
 
 def test_reduce_rows_fp32_accepts_noncontiguous_rows():
@@ -101,21 +112,9 @@ def test_reduce_rows_fp32_keeps_cpu_fallback_when_extension_is_present(monkeypat
     assert torch.equal(reduce_rows_fp32(rows), _left_fold_reference(rows))
 
 
-def test_cuda_left_fold_is_one_ordered_kernel_launch():
+def test_cuda_left_fold_is_one_kernel_launch():
     source = _CUDA_SOURCE.read_text(encoding="utf-8")
-    kernel_start = source.index("__global__ void reduce_rows_fp32_left_fold_kernel")
-    launcher_start = source.index("void reduce_rows_fp32_left_fold_cuda")
-    kernel = source[kernel_start:launcher_start]
-    launcher = source[launcher_start:]
-
-    assert "for (int64_t row = 0; row < row_count; ++row)" in kernel
-    assert "#pragma unroll 1" in kernel
-    assert "__fadd_rn(acc, rows[row * columns + column])" in kernel
-    assert "float acc = 0.0f;" in kernel
-    assert "output[column] = acc;" in kernel
-    assert "tl.sum" not in kernel
-    assert "cub::" not in kernel.lower()
-    assert launcher.count("reduce_rows_fp32_left_fold_kernel<<<") == 1
+    assert source.count("reduce_rows_fp32_left_fold_kernel<<<") == 1
 
 
 def test_cuda_left_fold_binding_has_no_multilaunch_reduction():
@@ -152,16 +151,8 @@ def test_cuda_and_triton_rmsnorm_share_the_left_fold_entrypoint():
         assert len(calls) == 1, path
 
 
-_HAS_CUDA_LEFT_FOLD = (
-    torch.cuda.is_available()
-    and torch.version.hip is None
-    and vjp_fp32._EXT_AVAILABLE
-    and hasattr(vjp_fp32._C, "reduce_rows_fp32_left_fold")
-)
-
-
-@pytest.mark.skipif(not _HAS_CUDA_LEFT_FOLD, reason="CUDA left-fold extension is unavailable")
-@pytest.mark.parametrize("shape", [(32, 128), (1024, 128), (37, 127), (0, 128), (4, 0)])
+@requires_cuda_left_fold
+@pytest.mark.parametrize("shape", [(15, 33), (32, 128), (1024, 128), (37, 127), (0, 128), (4, 0)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_cuda_reduce_rows_fp32_is_bitwise_equal_to_original_row_loop(shape, dtype):
     generator = torch.Generator().manual_seed(17)
@@ -172,4 +163,4 @@ def test_cuda_reduce_rows_fp32_is_bitwise_equal_to_original_row_loop(shape, dtyp
     expected = _left_fold_reference(rows)
     reduced = reduce_rows_fp32(rows)
 
-    assert torch.equal(reduced, expected)
+    assert torch.equal(reduced.view(torch.int32), expected.view(torch.int32))
