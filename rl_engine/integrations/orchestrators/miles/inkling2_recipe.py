@@ -13,6 +13,9 @@ from rl_engine.integrations.common import inkling2_strict_env as strict_env
 
 MILES_REVISION = "1e1d3fe833fcd79c072c35149a56937536492559"
 RECIPE_SCRIPT = "scripts/run_inkling2_mini.py"
+# The recipe turns the prefix cache off, so Miles' default cache-aware policy finds no
+# cache hits and can overload one engine, up to the memory limit of its GPU.
+ROUTER_POLICY = "round_robin"
 # Do not invoke the upstream prepare() path: it downloads an unpinned revision.
 # CUDA native and strict both run this entry with the same arguments; strict
 # differs only in the RL_KERNEL_INKLING2_* environment (inkling2_strict_env).
@@ -20,7 +23,7 @@ NATIVE_ENTRY = (
     "import sys; from scripts.run_inkling2_mini import ScriptArgs, execute; "
     "execute(ScriptArgs(num_nodes=1, num_gpus_per_node=int(sys.argv[1]), "
     "num_rollout=int(sys.argv[2]), model_dir=sys.argv[3], data_dir=sys.argv[4], "
-    "output_dir=sys.argv[5]))"
+    "output_dir=sys.argv[5], extra_args=' '.join(sys.argv[6:])))"
 )
 
 
@@ -34,22 +37,32 @@ def plan(
     mode,
     steps,
     gpus=8,
+    ep=None,
     qualified_entry=None,
     readback_dir=None,
     arith=None,
 ):
     """Return cwd, argv, the added environment and the manifest of one arm.
 
-    CUDA: both modes run the pinned upstream recipe unchanged (same argv,
-    same ``recipe_sha256``); strict only adds the strict worker environment,
-    which ``launch`` records in ``run.json``. ROCm still needs a separately
-    qualified worker launcher because the upstream recipe hardcodes FA4; it
-    consumes this same explicit manifest.
+    ``ep`` is the expert parallel degree; the default is the recipe's own, one
+    expert group over all GPUs. A smaller degree is passed to the CUDA recipe as
+    one extra argument and leaves ``gpus // ep`` replicas of every expert.
+
+    CUDA: both modes run the pinned upstream recipe script with ``ROUTER_POLICY``
+    as an extra argument (same argv, same ``recipe_sha256``); strict only adds
+    the strict worker environment, which ``launch`` records in ``run.json``. ROCm
+    still needs a separately qualified worker launcher because the upstream recipe
+    hardcodes FA4; it consumes this same explicit manifest.
     """
     if platform not in ("cuda", "rocm") or mode not in ("native", "strict"):
         raise ValueError("unknown platform or execution mode")
     if steps not in (1, 10, 100, 200) or gpus not in (2, 4, 8):
         raise ValueError("unsupported rollout count or GPU count")
+    ep = gpus if ep is None else ep
+    if ep not in (2, 4, 8) or gpus % ep:
+        raise ValueError("the expert parallel degree must divide the GPU count")
+    if platform == "rocm" and ep != gpus:
+        raise ValueError("the ROCm worker is qualified with one expert group over all GPUs")
     root = Path(miles_root).resolve()
     model_dir, data_dir, output_dir = map(
         lambda p: Path(p).resolve(), (model_dir, data_dir, output_dir)
@@ -77,8 +90,9 @@ def plan(
         miles_revision=MILES_REVISION,
         precision="bf16-dequant",
         algorithm="grpo",
-        ep=gpus,
+        ep=ep,
         rollout_tp=1,
+        router_policy=ROUTER_POLICY,
         prompts=32,
         samples=8,
         response_length=4096,
@@ -109,7 +123,11 @@ def plan(
             str(model_dir),
             str(data_dir),
             str(output_dir),
+            "--sglang-router-policy",
+            ROUTER_POLICY,
         ]
+        if ep != gpus:
+            argv += ["--expert-model-parallel-size", str(ep)]
     else:
         entry = Path(qualified_entry).resolve()
         argv = [sys.executable, str(entry), "--manifest", str(output_dir / "run.json")]
@@ -183,6 +201,7 @@ def main():
     parser.add_argument("--mode", choices=("native", "strict"), required=True)
     parser.add_argument("--steps", type=int, required=True)
     parser.add_argument("--gpus", type=int, default=8)
+    parser.add_argument("--ep", type=int, help="expert parallel degree (default: --gpus)")
     parser.add_argument("--qualified-entry", help="ROCm only")
     parser.add_argument("--readback-dir", help="CUDA strict: provenance directory")
     parser.add_argument("--arith", choices=tuple(strict_env.ARITH_BACKENDS), help="CUDA strict")

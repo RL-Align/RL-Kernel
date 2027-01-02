@@ -95,6 +95,78 @@ module tree, parameter names and FSDP2/EP layout and routes the forwards through
 strict operators. `inkling2_recipe.py --mode strict` sets these variables and records
 them, with the recipe's SHA-256, in `run.json`.
 
+## Expert parallel 4 and 2, 8×B200
+
+The recipe trains with one expert group over all GPUs (EP8). `inkling2_recipe.py --ep 4` or
+`--ep 2` passes `--expert-model-parallel-size` to the same recipe; the routed rows of every
+expert are then split over 2 or 4 GPUs. All runs here: strict trainer, `v3`, same Miles, SGLang
+and torch as arm A.
+
+The recipe itself, `inkling2_recipe.py --platform cuda --mode strict --ep 4|2 --steps 10 --arith v3
+--execute` (plus `--dump-details` for the bit count). The recipe does not set
+`RL_KERNEL_INKLING2_DETERMINISTIC`, so this is its default gradient path. The first two columns are
+the recipe as it is now, with `--sglang-router-policy round_robin`; the other two were run before
+that argument was added, with Miles' default router:
+
+| Measure | EP4, `round_robin` | EP2, `round_robin` | EP4, default router | EP2, default router |
+| --- | --- | --- | --- | --- |
+| Selected tokens, 10 steps | 7,537,919 | 7,536,403 | 7,526,274 | 7,488,741 |
+| Bit mismatches, trainer vs rollout, each step | 0 | 0 | 0 | 0 |
+| EP degree in the trainer mesh, 8 processes | 4 | 2 | 4 | 2 |
+| `ep` in `run.json` | 4 | 2 | 4 | 2 |
+| Forwards, trainer / SGLang | 5,120 / 327,768 | 5,120 / 327,768 | 5,120 / 334,391 | 5,120 / 330,573 |
+| Forwards with a missing visit or a fallback | 0 | 0 | 0 | 0 |
+| Rollout tokens on the busiest engine (even: 12.5%) | 12.8% | 12.9% | 34.4% | 32.9% |
+| Peak GPU memory, busiest GPU | 115.6 GiB | 114.8 GiB | 177.3 GiB | 177.6 GiB |
+| Peak GPU memory, highest of the other seven | 114.9 GiB | 114.1 GiB | 115.9 GiB | 114.7 GiB |
+| Rollout time, steps 1 to 9, median (range) | 379.3 s (378 to 380) | 376.7 s (376 to 379) | 449.0 s (374 to 552) | 396.9 s (377 to 529) |
+
+The two runs of each degree have the same command except for the router. With the default router the
+overloaded engine's GPU came within 2 GiB of the card's 179 GiB; with `round_robin` the load is even
+and the peak is gone at both degrees. The recipe now passes `round_robin` in both arms and records it
+as `router_policy` in `run.json`. The two runs of each degree used different nodes, so their times
+are not a performance comparison. The recipe also leaves decode CUDA graphs off, so its rollout times
+do not compare with the runs below.
+
+With `RL_KERNEL_INKLING2_DETERMINISTIC=1`, `round_robin` and decode CUDA graphs, launched without
+the recipe script, 3 steps per arm:
+
+| Measure | EP4 | EP2 |
+| --- | --- | --- |
+| Selected tokens, 3 steps | 2,287,555 | 2,287,862 |
+| Bit mismatches, trainer vs rollout | 0 | 0 |
+| Forwards, trainer / SGLang | 1,536 / 99,168 | 1,536 / 99,168 |
+| Forwards with a missing visit or a fallback | 0 | 0 |
+| Step time, steps 1 and 2 | 212.1 s, 171.8 s | 186.0 s, 173.0 s |
+| Peak GPU memory | 119.4 GiB | 125.9 GiB |
+
+Same data at every EP degree (trainer only, two saved rollouts), compared with EP8:
+
+| Measure | EP8 | EP4 | EP2 |
+| --- | --- | --- | --- |
+| Trainer logprobs before the first update, 713,439 tokens | reference | 0 differ | 0 differ |
+| Dense gradient shards, first update (4,976) | reference | all equal | all equal |
+| Dense parameter shards after it (4,976) | reference | all equal | all equal |
+| Expert gradient shards, first update (384) | reference | all differ, relative L2 1.9e-3 | all differ, relative L2 2.0e-3 |
+| Expert parameter shards after it (384) | reference | all differ, relative L2 1.1e-7 | all differ, relative L2 1.1e-7 |
+| Trainer logprobs after the first update, 775,280 tokens | reference | 589,223 differ, mean 0.0158 | 589,198 differ, mean 0.0158 |
+| Training time, second step | 53.7 s | 62.9 s | 56.1 s |
+| Peak GPU memory, trainer alone | 88.2 GiB | 99.5 GiB | 124.3 GiB |
+
+Shards are compared by digest over all their bytes; the relative L2 is over the first 4,096
+elements of each shard. Times are single steps, not a performance comparison.
+
+Trainer and rollout stay bitwise equal at each EP degree, but two EP degrees do not give the
+same training run. Below EP8 each GPU rounds its part of an expert's weight gradient to BF16
+before the FP32 reduce-scatter, where EP8 rounds the whole sum once. The size of the
+difference matches BF16 rounding and there is no scale error (fitted slope 1.0000). This cause is
+an inference from the code and the size; no run isolates it. After one update the logprobs of two EP
+degrees differ by as much as those of two EP8 runs, one with and one without the deterministic
+gradient reduction (mean 0.0160). Keep the EP degree fixed when comparing runs.
+
+Not run: the gradient comparison between EP degrees on the recipe's default gradient path, a repeat
+of the same arm, more than 10 steps, H100.
+
 ## Known gaps
 
 - `inkling2_recipe.MILES_REVISION` (and `fingerprint.MILES_REVISION`) pin the Miles

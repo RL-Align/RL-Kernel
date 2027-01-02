@@ -5,9 +5,20 @@ import math
 import re
 
 DIGEST = re.compile(r"[0-9a-f]{64}")
-IDENTITY = ("platform", "hardware", "gpu_count", "checkpoint_sha256", "dataset_sha256",
-            "recipe_sha256", "miles_revision", "sglang_revision", "precision",
-            "steps", "ep", "rollout_tp")
+IDENTITY = (
+    "platform",
+    "hardware",
+    "gpu_count",
+    "checkpoint_sha256",
+    "dataset_sha256",
+    "recipe_sha256",
+    "miles_revision",
+    "sglang_revision",
+    "precision",
+    "steps",
+    "ep",
+    "rollout_tp",
+)
 
 
 def validate_pair(native: dict, strict: dict, *, platform: str, steps: int) -> dict:
@@ -19,8 +30,14 @@ def validate_pair(native: dict, strict: dict, *, platform: str, steps: int) -> d
         raise ValueError("wrong requested stage")
     if native["precision"] != "bf16-dequant" or native["rollout_tp"] != 1:
         raise ValueError("expected BF16-dequant TP1 rollout")
-    if native["gpu_count"] not in (2, 4, 8) or native["ep"] != native["gpu_count"]:
+    if (
+        native["gpu_count"] not in (2, 4, 8)
+        or native["ep"] not in (2, 4, 8)
+        or native["gpu_count"] % native["ep"]
+    ):
         raise ValueError("unexpected initial EP topology")
+    if platform == "rocm" and native["ep"] != native["gpu_count"]:
+        raise ValueError("the ROCm worker is qualified with one expert group over all GPUs")
     if platform == "cuda" and (native["hardware"] != "B200" or native["gpu_count"] != 8):
         raise ValueError("CUDA reference requires eight B200 GPUs")
     if platform == "rocm" and native["hardware"] not in ("MI350X", "MI355X"):
@@ -51,6 +68,11 @@ def validate_pair(native: dict, strict: dict, *, platform: str, steps: int) -> d
             count += n
             mismatches += m
         counts[mode] = {"selected_tokens": count, "bit_mismatches": mismatches}
-    return {"platform": platform, "steps": steps, "counts": counts,
-            "strict_zero_mismatch": counts["strict"]["bit_mismatches"] == 0,
-            "acceptance_from_reports_only": True, "independently_certified": False}
+    return {
+        "platform": platform,
+        "steps": steps,
+        "counts": counts,
+        "strict_zero_mismatch": counts["strict"]["bit_mismatches"] == 0,
+        "acceptance_from_reports_only": True,
+        "independently_certified": False,
+    }

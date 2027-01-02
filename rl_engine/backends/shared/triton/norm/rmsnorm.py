@@ -24,7 +24,7 @@ if _TRITON_AVAILABLE:
         EPS: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)  # int64: row * H passes 2**31
         offs = tl.arange(0, BLOCK_H)
         mask = offs < H
 
@@ -50,7 +50,7 @@ if _TRITON_AVAILABLE:
         H: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
-        row = tl.program_id(0)
+        row = tl.program_id(0).to(tl.int64)  # int64: row * H passes 2**31
         offs = tl.arange(0, BLOCK_H)
         mask = offs < H
 

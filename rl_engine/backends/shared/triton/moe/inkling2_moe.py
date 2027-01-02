@@ -346,7 +346,7 @@ if _TRITON_AVAILABLE:
         BLOCK: tl.constexpr,
     ):
         offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < R * F
+        mask = offs < tl.to_tensor(R).to(tl.int64) * F  # int64: passes 2**31 at 233017 tokens
         row = offs // F
         col = offs % F
         gate_col = col * gate_col_step
@@ -373,7 +373,7 @@ if _TRITON_AVAILABLE:
         BLOCK: tl.constexpr,
     ):
         offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < R * F
+        mask = offs < tl.to_tensor(R).to(tl.int64) * F  # int64: passes 2**31 at 233017 tokens
         row = offs // F
         col = offs % F
         gate_col = col * gate_col_step
