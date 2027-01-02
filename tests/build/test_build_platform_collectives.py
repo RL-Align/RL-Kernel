@@ -320,3 +320,48 @@ def test_det_gemm_with_moe_sm90_restricts_to_hopper(monkeypatch) -> None:
     assert "-gencode=arch=compute_90a,code=sm_90a" in joined
     assert "sm_120a" not in joined and "sm_100a" not in joined
     assert "-gencode=arch=compute_120,code=sm_120" not in nvcc
+
+
+EMBEDDING_LM_HEAD_SOURCE = "csrc/cuda/embedding/embedding_lm_head_sm90.cu"
+
+
+def test_torch_cuda_arch_list_drives_gencode_targets(monkeypatch) -> None:
+    # Targeting 12.0 on an SM80 host must emit sm_120 (not the host's sm_80/86),
+    # and the arch-list gate must still pull in the embedding/lm-head source.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "12.0"}, capability=(8, 0)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+
+    assert "-gencode=arch=compute_120,code=sm_120" in nvcc
+    assert "-gencode=arch=compute_80,code=sm_80" not in nvcc
+    assert "-gencode=arch=compute_86,code=sm_86" not in nvcc
+    assert EMBEDDING_LM_HEAD_SOURCE in extension["sources"]
+
+
+def test_torch_cuda_arch_list_named_alias_drives_gencode_and_inclusion(monkeypatch) -> None:
+    # A named alias mixed with a numeric target must expand for both -gencode and
+    # the embedding source-inclusion gate, overriding the SM86 build host.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"TORCH_CUDA_ARCH_LIST": "8.6;Hopper"}, capability=(8, 6)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
+    assert "-gencode=arch=compute_90,code=sm_90" in nvcc
+    assert EMBEDDING_LM_HEAD_SOURCE in extension["sources"]
+
+
+def test_det_gemm_sm90_suppresses_pre_sm90_ptx(monkeypatch) -> None:
+    # A +PTX pre-Hopper det_gemm target keeps its plain sm_86 SASS but must not
+    # emit compute_86 PTX (empty arch-guarded TC body -> empty kernel on JIT).
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_DET_GEMM_SM90": "1", "TORCH_CUDA_ARCH_LIST": "8.6+PTX;9.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
+    assert "-gencode=arch=compute_86,code=compute_86" not in nvcc
+    assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc

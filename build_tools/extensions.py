@@ -256,6 +256,7 @@ def _cuda_gencode_flags(
     *,
     native_majors: set[int] | None = None,
     also_plain: bool = False,
+    suppress_pre_hopper_ptx: bool = False,
 ) -> list[str]:
     """-gencode flags for TORCH_CUDA_ARCH_LIST (incl. +PTX), else ``[]``.
 
@@ -277,7 +278,17 @@ def _cuda_gencode_flags(
         elif major in native_majors:
             _add_gencode(flags, f"{major}{minor}a", want_ptx)
         elif also_plain:
-            _add_gencode(flags, f"{major}{minor}", want_ptx)
+            # Pre-Hopper plain targets keep their SASS image so the other sources
+            # still run there, but suppress their +PTX: an arch-guarded kernel
+            # (e.g. det_gemm TC, body only for __CUDA_ARCH__ >= 900) has an empty
+            # body in a compute_<90 PTX image, and JIT-ing that PTX on an SM90+
+            # device would launch an empty kernel. suppress_pre_hopper_ptx avoids
+            # that route.
+            _add_gencode(
+                flags,
+                f"{major}{minor}",
+                want_ptx and (major >= 9 or not suppress_pre_hopper_ptx),
+            )
     return flags
 
 
@@ -288,6 +299,7 @@ def _native_gencode_flags(
     label: str,
     *,
     also_plain: bool = False,
+    suppress_pre_hopper_ptx: bool = False,
 ) -> list[str]:
     """Arch-native gencode, honoring TORCH_CUDA_ARCH_LIST or the validated host.
 
@@ -309,7 +321,11 @@ def _native_gencode_flags(
             f"TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST')!r} selects none"
         )
     return _cuda_gencode_flags(
-        cc_major, cc_minor, native_majors=native_majors, also_plain=also_plain
+        cc_major,
+        cc_minor,
+        native_majors=native_majors,
+        also_plain=also_plain,
+        suppress_pre_hopper_ptx=suppress_pre_hopper_ptx,
     )
 
 
@@ -596,10 +612,9 @@ def get_extensions():
             enable_det_gemm_sm90 = os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") == "1"
             if enable_det_gemm_sm90:
                 # det_gemm (mma.sync+TMA) supports SM90/100/120. When the wgmma
-                # SM90 bundle is also enabled, restrict to Hopper so its sources
-                # are not compiled for a wider arch; otherwise keep the *other*
-                # requested arches as plain images (also_plain) so e.g. sm_86 is
-                # not dropped from the extension.
+                # SM90 bundle is also enabled, restrict to Hopper; otherwise keep
+                # the *other* requested arches as plain images (also_plain) so e.g.
+                # sm_86 is not dropped from the extension.
                 wgmma_hopper_only = enable_sm90 or enable_moe_sm90
                 det_native = {9} if wgmma_hopper_only else {9, 10, 12}
                 for flag in _native_gencode_flags(
@@ -608,6 +623,7 @@ def get_extensions():
                     det_native,
                     "KERNEL_ALIGN_DET_GEMM_SM90",
                     also_plain=not wgmma_hopper_only,
+                    suppress_pre_hopper_ptx=True,
                 ):
                     if flag not in nvcc_flags:
                         nvcc_flags.append(flag)
@@ -634,6 +650,19 @@ def get_extensions():
                 if "-DRL_KERNEL_ENABLE_SM90" not in cxx_flags:
                     cxx_flags.append("-DRL_KERNEL_ENABLE_SM90")
 
+            # embedding/lm_head reference kernels are plain CUDA (gather + a fixed
+            # row-wise reduction, no WGMMA/TMA), so they build for any arch. The
+            # SM90 build above already adds the source via sm90_srcs; compile it
+            # for SM90/SM120 too so the CUDA embedding/lm_head backends are
+            # selectable on Blackwell instead of falling back to the generic op.
+            # Its pybind is registered under KERNEL_ALIGN_WITH_EMBEDDING in
+            # csrc/bindings/ops.cpp only when the source is actually compiled.
+            emb_src = "csrc/cuda/embedding/embedding_lm_head_sm90.cu"
+            target_majors = _target_cuda_arch_majors(cc_major)
+            if os.path.exists(emb_src) and target_majors & {9, 12} and emb_src not in cuda_sources:
+                cuda_sources.append(emb_src)
+            if emb_src in cuda_sources and "-DKERNEL_ALIGN_WITH_EMBEDDING" not in cxx_flags:
+                cxx_flags.append("-DKERNEL_ALIGN_WITH_EMBEDDING")
             # RoPE rotate-half is a plain elementwise kernel (no WGMMA/TMA). The
             # SM90 build above already adds it via sm90_srcs. On Blackwell (SM120)
             # builds compile it too so the CUDA RoPE backend is selectable instead

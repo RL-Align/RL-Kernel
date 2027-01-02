@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import math
 import os
@@ -217,6 +218,17 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_NATIVE_EMBEDDING = "rl_engine.kernels.ops.pytorch.linear.embedding.NativeEmbeddingOp"
     CUDA_SM90_LM_HEAD = "rl_engine.kernels.ops.cuda.linear.lm_head.SM90LMHeadOp"
     CUDA_SM90_EMBEDDING = "rl_engine.kernels.ops.cuda.linear.embedding.SM90EmbeddingOp"
+
+
+# Backends whose compiled kernel exists only for specific CUDA architecture
+# majors. ``get_op`` resolves the *requested* device's capability (not the
+# process's current device) for these, so a mixed SM120+SM86 process never hands
+# an SM86 tensor to an SM120-only kernel (which would raise in the op's forward
+# instead of falling through to the native backend).
+_ARCH_GATED_CUDA_BACKENDS: dict[OpBackend, frozenset[int]] = {
+    OpBackend.CUDA_SM90_EMBEDDING: frozenset({9, 12}),
+    OpBackend.CUDA_SM90_LM_HEAD: frozenset({9, 12}),
+}
 
 
 # The topology of the batch-invariant linear and the mHC descriptors: they are tested
@@ -1397,13 +1409,19 @@ class KernelRegistry:
                     "using generic linear-logp backend."
                 )
             sm90_embedding_compiled = _EXT_AVAILABLE and hasattr(_C, "embedding_sm90_forward")
-            if sm90_embedding_compiled and cc_major == 9:
+            if (
+                sm90_embedding_compiled
+                and cc_major in _ARCH_GATED_CUDA_BACKENDS[OpBackend.CUDA_SM90_EMBEDDING]
+            ):
                 embedding_list = self._priority_map["cuda"]["embedding"]
                 if OpBackend.CUDA_SM90_EMBEDDING not in embedding_list:
                     embedding_list.insert(0, OpBackend.CUDA_SM90_EMBEDDING)
 
             sm90_lm_head_compiled = _EXT_AVAILABLE and hasattr(_C, "lm_head_sm90_forward")
-            if sm90_lm_head_compiled and cc_major == 9:
+            if (
+                sm90_lm_head_compiled
+                and cc_major in _ARCH_GATED_CUDA_BACKENDS[OpBackend.CUDA_SM90_LM_HEAD]
+            ):
                 lm_head_list = self._priority_map["cuda"]["lm_head"]
                 if OpBackend.CUDA_SM90_LM_HEAD not in lm_head_list:
                     lm_head_list.insert(0, OpBackend.CUDA_SM90_LM_HEAD)
@@ -1428,11 +1446,71 @@ class KernelRegistry:
         candidates = self._priority_map.get(platform, {}).get(op_type, [OpBackend.PYTORCH_NATIVE])
 
         for backend in candidates:
-            op_instance = self._get_or_create_backend(backend)
+            if not self._backend_runs_on_device(backend, device):
+                continue
+            # Construct the backend on the *requested* device. Backends such as
+            # the SM90/SM120 embedding/lm-head ops run a one-time launch probe in
+            # their constructor; that probe must target the device the op will
+            # run on, not the process current device. Otherwise a lower-capability
+            # current device (e.g. SM86) fails the probe and poisons the
+            # process-wide `_failed_backends` cache, silently disabling a usable
+            # SM120 device. (Full per-device instance/failure caching for mixed
+            # processes is tracked separately in #1715.)
+            with self._op_construction_context(device):
+                op_instance = self._get_or_create_backend(backend)
             if op_instance is not None:
                 return op_instance
 
         raise RuntimeError(f"No functional backend found for {op_type} on {platform}")
+
+    @staticmethod
+    def _op_construction_context(device: torch.device | str | None):
+        """CUDA device context for ``device``, else a no-op context.
+
+        Lets a backend constructor's launch probe run on the device the op is
+        being created for rather than the current device.
+        """
+        if device is None or not torch.cuda.is_available():
+            return contextlib.nullcontext()
+        try:
+            resolved = torch.device(device)
+        except (TypeError, RuntimeError):
+            return contextlib.nullcontext()
+        if resolved.type != "cuda":
+            return contextlib.nullcontext()
+        return torch.cuda.device(resolved)
+
+    @staticmethod
+    def _backend_runs_on_device(backend: OpBackend, device: torch.device | str | None) -> bool:
+        """Whether an arch-gated backend can run on ``device``'s capability.
+
+        Only the CUDA SM90/SM120 embedding/lm-head backends are gated; every
+        other backend (and any non-CUDA / undeterminable device) is eligible, so
+        this never changes existing dispatch.
+        """
+        required_majors = _ARCH_GATED_CUDA_BACKENDS.get(backend)
+        if required_majors is None:
+            return True
+        if device is None:
+            # Default dispatch uses the current platform/device; resolve its
+            # capability so an arch-gated kernel is never handed to an
+            # incompatible current device in a mixed-capability process.
+            if not torch.cuda.is_available():
+                return True
+            device = torch.device("cuda", torch.cuda.current_device())
+        try:
+            resolved = torch.device(device)
+        except (TypeError, RuntimeError):
+            return True
+        if resolved.type != "cuda":
+            return True
+        try:
+            major = torch.cuda.get_device_capability(resolved)[0]
+        except Exception:
+            # Treat an undeterminable capability as ineligible so the caller
+            # falls back to a safe backend rather than a kernel that may not run.
+            return False
+        return major in required_majors
 
     def _platform_for_device(self, device: torch.device | str | None) -> str:
         if device is None:
