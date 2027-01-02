@@ -370,10 +370,14 @@ def _canonical_tp_down_projection(
 
 def _linear_da(grad_output: Tensor, weight: Tensor, *, disable_split_k: bool) -> Tensor:
     if disable_split_k:
+        # Route the input gradient through the naive (non-TMA) det_gemm, matching
+        # _DetLinearFn.backward. Using _C.det_gemm_fwd here would take the
+        # tensor-core path for aligned shapes and bypass the deterministic naive
+        # dX route that the det_gemm backward contract relies on.
         return det_gemm_linear_input_gradient(
             grad_output,
             weight,
-            native_op=_C.det_gemm_fwd,
+            native_op=_C.det_gemm_fwd_naive,
         )
     with torch.no_grad():
         return torch.matmul(grad_output, weight)

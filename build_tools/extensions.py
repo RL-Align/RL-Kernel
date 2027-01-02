@@ -256,6 +256,7 @@ def _cuda_gencode_flags(
     *,
     native_majors: set[int] | None = None,
     also_plain: bool = False,
+    suppress_pre_hopper_ptx: bool = False,
 ) -> list[str]:
     """-gencode flags for TORCH_CUDA_ARCH_LIST (incl. +PTX), else ``[]``.
 
@@ -277,7 +278,17 @@ def _cuda_gencode_flags(
         elif major in native_majors:
             _add_gencode(flags, f"{major}{minor}a", want_ptx)
         elif also_plain:
-            _add_gencode(flags, f"{major}{minor}", want_ptx)
+            # Pre-Hopper plain targets keep their SASS image so the other sources
+            # still run there, but suppress their +PTX: an arch-guarded kernel
+            # (e.g. det_gemm TC, body only for __CUDA_ARCH__ >= 900) has an empty
+            # body in a compute_<90 PTX image, and JIT-ing that PTX on an SM90+
+            # device would launch an empty kernel. suppress_pre_hopper_ptx avoids
+            # that route.
+            _add_gencode(
+                flags,
+                f"{major}{minor}",
+                want_ptx and (major >= 9 or not suppress_pre_hopper_ptx),
+            )
     return flags
 
 
@@ -288,6 +299,7 @@ def _native_gencode_flags(
     label: str,
     *,
     also_plain: bool = False,
+    suppress_pre_hopper_ptx: bool = False,
 ) -> list[str]:
     """Arch-native gencode, honoring TORCH_CUDA_ARCH_LIST or the validated host.
 
@@ -309,7 +321,11 @@ def _native_gencode_flags(
             f"TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST')!r} selects none"
         )
     return _cuda_gencode_flags(
-        cc_major, cc_minor, native_majors=native_majors, also_plain=also_plain
+        cc_major,
+        cc_minor,
+        native_majors=native_majors,
+        also_plain=also_plain,
+        suppress_pre_hopper_ptx=suppress_pre_hopper_ptx,
     )
 
 
@@ -464,6 +480,10 @@ def get_extensions():
             cc_major, cc_minor = torch.cuda.get_device_capability()
             enable_sm90 = os.environ.get("KERNEL_ALIGN_FORCE_SM90") == "1"
             enable_moe_sm90 = os.environ.get("KERNEL_ALIGN_MOE_SM90") == "1"
+            enable_det_gemm_tc = (
+                os.environ.get("KERNEL_ALIGN_DET_GEMM_TC") == "1"
+                or os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") == "1"
+            )
             if enable_moe_sm90 and 9 not in {
                 major for major, _ in _cuda_arch_targets(cc_major, cc_minor)
             }:
@@ -472,15 +492,10 @@ def get_extensions():
                     f"(TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST')!r} / "
                     f"host {cc_major}.{cc_minor} selects none)"
                 )
-            if (
-                not enable_sm90
-                and not enable_moe_sm90
-                and os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") != "1"
-            ):
-                # The SM90/det_gemm/MoE paths emit their arch-native ``a`` image
-                # below; mixing a plain compute_90 pass breaks TMA ptxas. Prefer
-                # TORCH_CUDA_ARCH_LIST (cross-compile targets 12.0 on an SM80 host);
-                # fall back to the build host only when it is unset.
+            if not enable_sm90 and not enable_moe_sm90 and not enable_det_gemm_tc:
+                # SM90 build emits 90a below; mixing plain compute_90 breaks TMA ptxas.
+                # Prefer TORCH_CUDA_ARCH_LIST (cross-compile targets 12.0 on an SM80
+                # host); fall back to the build host only when it is unset.
                 arch_gencodes = _cuda_gencode_flags(cc_major, cc_minor)
                 if arch_gencodes:
                     nvcc_flags.extend(arch_gencodes)
@@ -590,31 +605,38 @@ def get_extensions():
                 if "-lcuda" not in extra_link_args:
                     extra_link_args.append("-lcuda")
 
-            # det_gemm SM90 (mma.sync + TMA) path: independent of the fused_logp
-            # SM90 sources, which currently fail ptxas on CUDA 12.4 (shared::cta in
-            # the shared tma_utils.cuh). det_gemm uses its own gemm/det_gemm_tma.cuh.
-            enable_det_gemm_sm90 = os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") == "1"
-            if enable_det_gemm_sm90:
-                # det_gemm (mma.sync+TMA) supports SM90/100/120. When the wgmma
-                # SM90 bundle is also enabled, restrict to Hopper so its sources
-                # are not compiled for a wider arch; otherwise keep the *other*
-                # requested arches as plain images (also_plain) so e.g. sm_86 is
-                # not dropped from the extension.
+            # det_gemm tensor-core (TMA + warp-level mma.sync) path. Builds for
+            # SM90, SM100 and SM120 (TMA + mma.sync are available on all three).
+            # Opt-in via KERNEL_ALIGN_DET_GEMM_TC (KERNEL_ALIGN_DET_GEMM_SM90 is
+            # kept as a backward-compatible alias). It uses a det_gemm-specific
+            # macro so enabling it does not also compile the SM90 code paths in
+            # the MoE sources. Independent of the fused_logp SM90 bundle (which
+            # currently fails ptxas on CUDA 12.4 due to shared::cta in
+            # tma_utils.cuh); det_gemm has its own gemm/det_gemm_tma.cuh.
+            if enable_det_gemm_tc:
+                # The TC kernel's device body is guarded with
+                # __CUDA_ARCH__ >= 900, so a pre-Hopper pass compiles an empty
+                # body. Keep a plain SASS fallback image for the *other* requested
+                # majors (also_plain) so their sources still run there, but
+                # suppress their +PTX (an empty-body compute_<90 PTX JIT-ed on an
+                # SM90+ device would launch an empty kernel). When the wgmma SM90
+                # bundle (force_sm90/moe) is enabled, restrict to Hopper.
                 wgmma_hopper_only = enable_sm90 or enable_moe_sm90
-                det_native = {9} if wgmma_hopper_only else {9, 10, 12}
+                tc_native = {9} if wgmma_hopper_only else {9, 10, 12}
                 for flag in _native_gencode_flags(
                     cc_major,
                     cc_minor,
-                    det_native,
-                    "KERNEL_ALIGN_DET_GEMM_SM90",
+                    tc_native,
+                    "KERNEL_ALIGN_DET_GEMM_TC",
                     also_plain=not wgmma_hopper_only,
+                    suppress_pre_hopper_ptx=True,
                 ):
                     if flag not in nvcc_flags:
                         nvcc_flags.append(flag)
                 if "-lcuda" not in extra_link_args:
                     extra_link_args.append("-lcuda")
-                nvcc_flags.append("-DRL_KERNEL_ENABLE_SM90")
-                cxx_flags.append("-DRL_KERNEL_ENABLE_SM90")
+                nvcc_flags.append("-DRL_KERNEL_ENABLE_DET_GEMM_TC")
+                cxx_flags.append("-DRL_KERNEL_ENABLE_DET_GEMM_TC")
             # SM90 fused MoE MLP (MXFP8 x MXFP4 grouped GEMM, FP8 WGMMA + TMA):
             # csrc/cuda/moe/sm90_fused_moe_mlp.cu is compiled, and its sm90_moe_*
             # bindings registered, only under RL_KERNEL_ENABLE_MOE_SM90. That macro
@@ -633,6 +655,13 @@ def get_extensions():
                     nvcc_flags.append("-DRL_KERNEL_ENABLE_SM90")
                 if "-DRL_KERNEL_ENABLE_SM90" not in cxx_flags:
                     cxx_flags.append("-DRL_KERNEL_ENABLE_SM90")
+                # A MoE build still compiles the det_gemm kernel; define its TC
+                # macro too so det_gemm_sm90_compiled() stays true and the strict
+                # det_gemm SM90 backend keeps working on MoE builds.
+                if "-DRL_KERNEL_ENABLE_DET_GEMM_TC" not in nvcc_flags:
+                    nvcc_flags.append("-DRL_KERNEL_ENABLE_DET_GEMM_TC")
+                if "-DRL_KERNEL_ENABLE_DET_GEMM_TC" not in cxx_flags:
+                    cxx_flags.append("-DRL_KERNEL_ENABLE_DET_GEMM_TC")
 
             # RoPE rotate-half is a plain elementwise kernel (no WGMMA/TMA). The
             # SM90 build above already adds it via sm90_srcs. On Blackwell (SM120)

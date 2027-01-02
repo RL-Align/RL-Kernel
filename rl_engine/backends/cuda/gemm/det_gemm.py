@@ -172,7 +172,7 @@ def det_gemm_linear_input_gradient(
     _report_strict_route_once()
     if native_op is not None:
         return native_op(grad_output, weight)
-    return _C.det_gemm_fwd(grad_output, weight)
+    return _C.det_gemm_fwd_naive(grad_output, weight)
 
 
 def det_gemm_linear_weight_gradient(
@@ -252,7 +252,7 @@ class _DetLinearFn(torch.autograd.Function):
             det_gemm_linear_input_gradient(
                 grad_out,
                 weight,
-                native_op=_C.det_gemm_fwd,
+                native_op=_C.det_gemm_fwd_naive,
             )
             if ctx.needs_input_grad[0]
             else None

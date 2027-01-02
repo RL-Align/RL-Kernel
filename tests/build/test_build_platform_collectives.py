@@ -210,18 +210,6 @@ def test_default_cuda_build_excludes_sm90_moe(monkeypatch) -> None:
     assert "-DRL_KERNEL_ENABLE_MOE_SM90" not in extension["extra_compile_args"]["cxx"]
 
 
-def test_det_gemm_sm90_does_not_bind_sm90_moe(monkeypatch) -> None:
-    # det_gemm also defines RL_KERNEL_ENABLE_SM90; the sm90_moe_* bindings must
-    # not follow it, or ops.cpp would reference symbols that are not compiled.
-    (extension,) = _load_extension_config(
-        monkeypatch, hip=None, env={"KERNEL_ALIGN_DET_GEMM_SM90": "1"}, capability=(9, 0)
-    )
-
-    assert "-DRL_KERNEL_ENABLE_SM90" in extension["extra_compile_args"]["cxx"]
-    assert SM90_MOE_SOURCE not in extension["sources"]
-    assert "-DRL_KERNEL_ENABLE_MOE_SM90" not in extension["extra_compile_args"]["cxx"]
-
-
 def test_moe_sm90_build_compiles_only_sm90a(monkeypatch) -> None:
     (extension,) = _load_extension_config(
         monkeypatch, hip=None, env={"KERNEL_ALIGN_MOE_SM90": "1"}, capability=(9, 0)
@@ -320,3 +308,148 @@ def test_det_gemm_with_moe_sm90_restricts_to_hopper(monkeypatch) -> None:
     assert "-gencode=arch=compute_90a,code=sm_90a" in joined
     assert "sm_120a" not in joined and "sm_100a" not in joined
     assert "-gencode=arch=compute_120,code=sm_120" not in nvcc
+
+
+def test_det_gemm_tc_keeps_pre_sm90_fallback_arch(monkeypatch) -> None:
+    # The TC kernel body is arch-guarded (`__CUDA_ARCH__ >= 900`), so pre-Hopper
+    # targets keep a plain SASS fallback image for the other sources alongside
+    # the arch-native sm_120a; plain sm_120 is still not emitted (major 12 is a
+    # native target).
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_DET_GEMM_TC": "1", "TORCH_CUDA_ARCH_LIST": "8.6;12.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_120a,code=sm_120a" in nvcc
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
+    assert "-gencode=arch=compute_120,code=sm_120" not in nvcc
+
+
+def test_det_gemm_tc_suppresses_pre_sm90_ptx(monkeypatch) -> None:
+    # A +PTX pre-Hopper target keeps its plain sm_86 SASS but must NOT emit
+    # compute_86 PTX: that PTX carries the empty arch-guarded TC body and JIT-ing
+    # it on an SM90+ device would launch an empty kernel on aligned inputs.
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_DET_GEMM_SM90": "1", "TORCH_CUDA_ARCH_LIST": "8.6+PTX;9.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_86,code=sm_86" in nvcc
+    assert "-gencode=arch=compute_86,code=compute_86" not in nvcc
+    assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc
+
+
+SM90_MOE_SOURCE = "csrc/cuda/moe/sm90_fused_moe_mlp.cu"
+
+
+def test_det_gemm_tc_with_force_sm90_restricts_to_hopper(monkeypatch) -> None:
+    # FORCE_SM90 (wgmma sources) + DET_GEMM_TC on a 9.0;12.0 list must not add
+    # sm_120a (which would force the Hopper-only wgmma sources onto sm_120a).
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={
+            "KERNEL_ALIGN_FORCE_SM90": "1",
+            "KERNEL_ALIGN_DET_GEMM_TC": "1",
+            "TORCH_CUDA_ARCH_LIST": "9.0;12.0",
+        },
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_90a,code=sm_90a" in nvcc
+    assert "-gencode=arch=compute_120a,code=sm_120a" not in nvcc
+
+
+def test_det_gemm_tc_with_moe_sm90_restricts_to_hopper(monkeypatch) -> None:
+    # KERNEL_ALIGN_DET_GEMM_TC + KERNEL_ALIGN_MOE_SM90 on a multi-arch list must
+    # restrict the tensor-core gencode to Hopper: the MoE wgmma PTX is
+    # unconditional and fails ptxas for sm_100a/sm_120a.
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={
+            "KERNEL_ALIGN_DET_GEMM_TC": "1",
+            "KERNEL_ALIGN_MOE_SM90": "1",
+            "TORCH_CUDA_ARCH_LIST": "9.0;12.0",
+        },
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    joined = " ".join(nvcc)
+    assert "-gencode=arch=compute_90a,code=sm_90a" in joined
+    assert "sm_120a" not in joined and "sm_100a" not in joined
+    assert "-gencode=arch=compute_120,code=sm_120" not in nvcc
+
+
+def test_det_gemm_tc_requires_sm90_plus(monkeypatch) -> None:
+    # The option name no longer implies SM90, so guard pre-SM90 targets instead
+    # of letting nvcc fail on an invalid compute_80a/compute_89a gencode.
+    with pytest.raises(RuntimeError, match="KERNEL_ALIGN_DET_GEMM_TC requires a build target"):
+        _load_extension_config(
+            monkeypatch, hip=None, env={"KERNEL_ALIGN_DET_GEMM_TC": "1"}, capability=(8, 9)
+        )
+
+
+def test_det_gemm_tc_arch_list_requires_sm90_plus(monkeypatch) -> None:
+    # The arch list drives the target check, so an SM90 host cross-building 8.0
+    # must still be rejected instead of emitting an invalid compute_80a gencode.
+    with pytest.raises(RuntimeError, match="KERNEL_ALIGN_DET_GEMM_TC requires a build target"):
+        _load_extension_config(
+            monkeypatch,
+            hip=None,
+            env={"KERNEL_ALIGN_DET_GEMM_TC": "1", "TORCH_CUDA_ARCH_LIST": "8.0"},
+            capability=(9, 0),
+        )
+
+
+def test_det_gemm_tc_uses_arch_list_for_cross_build(monkeypatch) -> None:
+    # Cross-building 12.0 on an SM90 host must emit sm_120a, not sm_90a.
+    (extension,) = _load_extension_config(
+        monkeypatch,
+        hip=None,
+        env={"KERNEL_ALIGN_DET_GEMM_TC": "1", "TORCH_CUDA_ARCH_LIST": "12.0"},
+        capability=(9, 0),
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    assert "-gencode=arch=compute_120a,code=sm_120a" in nvcc
+    assert "-gencode=arch=compute_90a,code=sm_90a" not in nvcc
+    assert "-DRL_KERNEL_ENABLE_DET_GEMM_TC" in nvcc
+
+
+def test_det_gemm_tc_does_not_bind_sm90_moe(monkeypatch) -> None:
+    # det_gemm uses its own RL_KERNEL_ENABLE_DET_GEMM_TC macro (both the env and
+    # the legacy alias); the sm90_moe_* bindings must not follow it, or ops.cpp
+    # would reference symbols that are not compiled.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"KERNEL_ALIGN_DET_GEMM_SM90": "1"}, capability=(9, 0)
+    )
+
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    cxx = extension["extra_compile_args"]["cxx"]
+    assert "-DRL_KERNEL_ENABLE_DET_GEMM_TC" in nvcc
+    assert "-DRL_KERNEL_ENABLE_DET_GEMM_TC" in cxx
+    assert "-gencode=arch=compute_90,code=sm_90" not in nvcc
+    # The SM90-wide macro must stay off, or the SM90 MoE code paths would compile.
+    assert "-DRL_KERNEL_ENABLE_SM90" not in nvcc
+    assert "-DRL_KERNEL_ENABLE_SM90" not in cxx
+    assert SM90_MOE_SOURCE not in extension["sources"]
+    assert "-DRL_KERNEL_ENABLE_MOE_SM90" not in cxx
+
+
+def test_moe_sm90_build_defines_det_gemm_tc(monkeypatch) -> None:
+    # A MoE build still compiles the det_gemm kernel, so it must define the
+    # det_gemm TC macro or det_gemm_sm90_compiled() returns False and breaks the
+    # strict det_gemm SM90 backend.
+    (extension,) = _load_extension_config(
+        monkeypatch, hip=None, env={"KERNEL_ALIGN_MOE_SM90": "1"}, capability=(9, 0)
+    )
+    nvcc = extension["extra_compile_args"]["nvcc"]
+    cxx = extension["extra_compile_args"]["cxx"]
+    assert "-DRL_KERNEL_ENABLE_DET_GEMM_TC" in nvcc
+    assert "-DRL_KERNEL_ENABLE_DET_GEMM_TC" in cxx
+    assert "-DRL_KERNEL_ENABLE_MOE_SM90" in cxx
+    assert SM90_MOE_SOURCE in extension["sources"]
