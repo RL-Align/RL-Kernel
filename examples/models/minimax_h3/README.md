@@ -69,7 +69,8 @@ the regenerated reference (six provider runs compared with it) is identical in e
 field. `reference-manifest.json`, which pins the thresholds file, and `full-model-ensemble-rule.json`
 are re-pinned to the regenerated run; the first run's SHA-256 were: manifest `1640d5c7fccb`,
 thresholds `3064c7eb8924`, rule `2e2a4ac58471` and `fp32-reference/report.json` `4fd74feb00ad`
-(first 12 hex digits).
+(first 12 hex digits). The rule file now has one line per tensor and no longer stores the bounds, which
+`check` computes from it; its SHA-256 changed from `f5b1961d839d` to `012a8805a6b9`, its values did not.
 
 `candidate.sbatch` builds its own H3 CUDA extension, records its identity, verifies
 all reference/checkpoint hashes, and runs block-0 golden tests without skips before

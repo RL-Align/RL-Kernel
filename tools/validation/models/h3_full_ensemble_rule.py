@@ -31,6 +31,8 @@ import json
 import math
 from pathlib import Path
 
+from rl_engine.models.minimax_h3.fingerprint import compact_json
+
 # ``h3_full_compare`` writes the first status without ``--thresholds`` (an independent provider
 # against the FP32 reference) and one of the others with the frozen thresholds (a candidate).
 PROVIDER_STATUS = "frozen_reference_bounds"
@@ -88,7 +90,6 @@ def calibrate(args) -> None:
                 worst = max(worst, (distinct[held][t]["relative_l2"] - _floor(t)) / top)
         loo[held] = worst
     factor = math.ceil(max(loo.values()) * 10) / 10
-    ensemble = {t: max(d[t]["relative_l2"] for d in distinct.values()) for t in names}
     rule = {
         "status": "frozen_ensemble_rule",
         "rule": "relative_l2 <= k * max over provider configurations + floor; max_abs reported",
@@ -98,11 +99,14 @@ def calibrate(args) -> None:
         "duplicates_dropped": sorted(set(providers) - set(distinct)),
         "sources": sources,
         "reference_report_sha256": next(iter(sources.values()))["reference"],
-        "ensemble_relative_l2": ensemble,
-        "ensemble_max_abs": {t: max(d[t]["max_abs"] for d in distinct.values()) for t in names},
-        "bounds_relative_l2": {t: factor * ensemble[t] + _floor(t) for t in names},
+        "ensemble": {
+            t: {
+                key: max(d[t][key] for d in distinct.values()) for key in ("relative_l2", "max_abs")
+            }
+            for t in names
+        },
     }
-    args.output.write_text(json.dumps(rule, indent=2) + "\n")
+    args.output.write_text(compact_json(rule) + "\n")
     print(
         f"k = {factor} from leave-one-out {loo}; "
         f"{len(distinct)} configurations, {len(names)} tensors"
@@ -124,7 +128,8 @@ def check(args) -> None:
             "has no thresholds to be judged by"
         )
     errors = report["errors"]
-    if errors.keys() != rule["bounds_relative_l2"].keys():
+    ensemble = rule["ensemble"]
+    if errors.keys() != ensemble.keys():
         raise ValueError("tensor inventory differs from the rule")
     # Gradient bounds are above 1 (the BF16 providers' own gradients differ from FP32 by more than
     # their norm), so a gradient that is all zero, whose relative error is exactly 1, would pass
@@ -140,15 +145,11 @@ def check(args) -> None:
         for t in errors
         if _is_gradient(t) and norms[t]["other"] == 0 and norms[t]["reference"] > 0
     )
-    failures = sorted(
-        {t for t in errors if errors[t]["relative_l2"] > rule["bounds_relative_l2"][t]}
-        | set(zeroed)
-    )
-    ratios = {t: errors[t]["relative_l2"] / rule["bounds_relative_l2"][t] for t in errors}
+    bounds = {t: rule["factor_k"] * ensemble[t]["relative_l2"] + _floor(t) for t in errors}
+    failures = sorted({t for t in errors if errors[t]["relative_l2"] > bounds[t]} | set(zeroed))
+    ratios = {t: errors[t]["relative_l2"] / bounds[t] for t in errors}
     max_abs_ratio = {
-        t: errors[t]["max_abs"] / rule["ensemble_max_abs"][t]
-        for t in errors
-        if rule["ensemble_max_abs"][t]
+        t: errors[t]["max_abs"] / ensemble[t]["max_abs"] for t in errors if ensemble[t]["max_abs"]
     }
     out = {
         "status": "failed" if failures else "passed",
