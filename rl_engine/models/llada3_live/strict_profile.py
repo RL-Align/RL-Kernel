@@ -49,13 +49,15 @@ OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
     "head_gate": (torch.bfloat16, {(16,)}),
     # Width, experts, groups and chosen experts.
     "grouped_router": (torch.bfloat16, {(1536, 128, 8, 8)}),
-    "routed_experts": (torch.bfloat16, {(128, 1536, 512)}),
+    # All experts, or those of one process when four share them.
+    "routed_experts": (torch.bfloat16, {(128, 1536, 512), (32, 1536, 512)}),
     "swiglu": (torch.bfloat16, {(512,), (4608,)}),
     "expert_sum": (torch.bfloat16, {(8, 1536)}),
-    "log_softmax": (torch.bfloat16, {(157248,)}),
+    # The BF16 logits of the head, widened.
+    "log_softmax": (torch.float32, {(157248,)}),
     "token_draw": (torch.float32, {(157248,)}),
     "rejection_accept": (torch.float32, {(157248,)}),
-    "greedy_accept": (torch.bfloat16, {(157248,)}),
+    "greedy_accept": (torch.float32, {(157248,)}),
     "whisper_features": (torch.int16, {(6400,)}),
     "conv2d": (torch.bfloat16, {(1, 480), (480, 480)}),
     # Exact form, after the convolutions, in the encoder MLP and in the projector.

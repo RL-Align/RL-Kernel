@@ -65,7 +65,6 @@ def test_kept_snapshot() -> None:
     """Without a directory nothing is written, and later calls leave a snapshot as it is."""
     readback = Readback("trainer", requested={"norm": "a"}, header={})
     readback.visit("norm", "a", entry="layers.0")
-    readback.flush()
     first = readback.snapshot()
     readback.visit("norm", "a", entry="layers.0")
     assert first["ops"]["norm"]["entries"] == {"layers.0": {"a": 1}}
@@ -81,10 +80,10 @@ def test_parallel_flush(tmp_path, monkeypatch) -> None:
         readback.flush()
 
     thread = threading.Thread(target=interrupt)
-    take = readback.snapshot
+    snapshot = readback.snapshot
 
     def take_slowly() -> dict[str, Any]:
-        record = take()
+        record = snapshot()
         if thread.ident is None:
             thread.start()
             thread.join(0.2)
@@ -99,26 +98,24 @@ def test_parallel_flush(tmp_path, monkeypatch) -> None:
 LAUNCHERS = ("RANK", "OMPI_COMM_WORLD_RANK", "SLURM_PROCID")
 
 
-@pytest.mark.parametrize("launcher", LAUNCHERS)
-def test_launcher_rank(monkeypatch, launcher: str) -> None:
+@pytest.mark.parametrize("var", LAUNCHERS)
+def test_launcher_rank(monkeypatch, var: str) -> None:
     for name in LAUNCHERS:
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv(launcher, "5")
+    monkeypatch.setenv(var, "5")
     assert Readback("trainer", requested={}, header={}).rank == 5
 
 
-@pytest.mark.parametrize("initialized, rank", [(True, 3), (False, 0)])
-def test_distributed_rank(monkeypatch, initialized: bool, rank: int) -> None:
-    """The rank stays after the process group is destroyed."""
+def test_distributed_rank(monkeypatch) -> None:
+    """Rank 0 until the process group exists, then its rank, also after it is destroyed."""
     for name in LAUNCHERS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: initialized)
-    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 3)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 3, raising=False)
     readback = Readback("trainer", requested={}, header={})
-    assert readback.snapshot()["rank"] == rank
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-    assert readback.snapshot()["rank"] == rank
+    for initialized, rank in ((False, 0), (True, 3), (False, 3)):
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: initialized, raising=False)
+        assert readback.snapshot()["rank"] == rank
 
 
 def test_versions(monkeypatch) -> None:
@@ -134,8 +131,9 @@ def test_versions(monkeypatch) -> None:
 
 
 def test_extension(tmp_path, monkeypatch) -> None:
+    (tmp_path / "kernels.so").write_bytes(b"kernels")
     library = tmp_path / "_C.so"
-    library.write_bytes(b"kernels")
+    library.symlink_to("kernels.so")
     for loaded, expected in (
         (
             SimpleNamespace(__file__=str(library)),
@@ -167,8 +165,8 @@ def test_extension(tmp_path, monkeypatch) -> None:
 def test_platform(monkeypatch, hip, properties, platform) -> None:
     monkeypatch.setattr(torch.version, "hip", hip)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: properties is not None)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     monkeypatch.setattr(
-        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(**properties)
+        torch.cuda, "get_device_properties", {1: SimpleNamespace(**(properties or {}))}.get
     )
     assert read_platform() == platform

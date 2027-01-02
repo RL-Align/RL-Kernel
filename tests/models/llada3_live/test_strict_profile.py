@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+import os
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -15,7 +16,7 @@ from rl_engine.models.llada3_live.strict_profile import (
     StrictReadback,
     check_runs,
 )
-from rl_engine.runtime.provenance.environment import read_platform, versions
+from rl_engine.runtime.provenance.environment import extension, read_platform, versions
 
 PROFILE = StrictProfile(
     profile_id="llada3-live-eager",
@@ -51,7 +52,7 @@ SHAPES = {
     "mla_attention": {(HEADS, 512 + 64, 512)},
     "head_gate": {(HEADS,)},
     "grouped_router": {(HIDDEN, EXPERTS, 8, 8)},
-    "routed_experts": {(EXPERTS, HIDDEN, 512)},
+    "routed_experts": {(EXPERTS, HIDDEN, 512), (EXPERTS // 4, HIDDEN, 512)},
     "swiglu": {(512,), (4608,)},
     "expert_sum": {(8, HIDDEN)},
     "log_softmax": {(VOCABULARY,)},
@@ -73,8 +74,8 @@ def test_packages() -> None:
 def test_operators() -> None:
     """The widths of the released configuration, in the forms that section 3 of the RFC allows."""
     assert {name: shapes for name, (_, shapes) in OPERATORS.items()} == SHAPES
-    other = {"token_draw": torch.float32, "rejection_accept": torch.float32}
-    other["whisper_features"] = torch.int16
+    sampling = ("log_softmax", "token_draw", "rejection_accept", "greedy_accept")
+    other = {**dict.fromkeys(sampling, torch.float32), "whisper_features": torch.int16}
     for name, (dtype, _) in OPERATORS.items():
         assert dtype == other.get(name, torch.bfloat16), name
 
@@ -96,6 +97,11 @@ def test_approved_runs(tmp_path, monkeypatch) -> None:
         check_runs(tmp_path, {"rollout": OPERATORS})
     with pytest.raises(ValueError, match="an unexpected one, of .'draft'"):
         check_runs(tmp_path, {**both, "draft": DRAFT})
+    # A second engine with the same rank.
+    monkeypatch.setattr(os, "getpid", lambda: 0)
+    StrictReadback(PROFILE, "rollout", "tp1", tmp_path).flush()
+    with pytest.raises(ValueError, match="rollout rank 0 did not run"):
+        check_runs(tmp_path, both)
 
 
 @pytest.mark.parametrize(
@@ -119,8 +125,9 @@ def test_rejected_call(call: dict[str, Any], message: str) -> None:
     readback.record_call(ROUTER, **approved)
     with pytest.raises(ValueError, match=f"^{ROUTER}: .*{message}"):
         readback.record_call(ROUTER, **{**approved, **call})
-    entries = readback.snapshot()["ops"]["grouped_router"]["entries"]
-    assert entries == {ROUTER: {KERNELS["grouped_router"]: 1}}
+    record = readback.snapshot()
+    assert record["extension"] == extension()
+    assert record["ops"]["grouped_router"]["entries"] == {ROUTER: {KERNELS["grouped_router"]: 1}}
 
 
 @pytest.mark.parametrize(
@@ -139,25 +146,26 @@ def test_other_environment(changes: dict[str, Any], message: str) -> None:
         StrictReadback(replace(PROFILE, **changes), "rollout", "tp1")
 
 
-def test_profile_mismatch(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "changes", [{"kernels": {**KERNELS, "rope": "strict-rope"}}, {"profile_id": "another"}]
+)
+def test_profile_mismatch(tmp_path, monkeypatch, changes: dict[str, Any]) -> None:
     monkeypatch.setenv("RANK", "0")
-    other = replace(PROFILE, kernels={**KERNELS, "rope": "strict-rope"})
+    other = replace(PROFILE, **changes)
     for side, profile in (("rollout", PROFILE), ("trainer", other)):
         readback = StrictReadback(profile, side, profile.layouts[side], tmp_path)
         readback.record_call("rotary", "rope", profile.kernels["rope"], torch.bfloat16, (64,))
-        readback.flush()
-    with pytest.raises(ValueError, match="rotary: rope ran"):
-        readback.record_call("rotary", "rope", KERNELS["rope"], torch.bfloat16, (64,))
     with pytest.raises(ValueError, match="trainer rank 0 ran another profile than rollout"):
         check_runs(tmp_path, {"rollout": {"rope"}, "trainer": {"rope"}})
 
 
-def test_recorded_fallback(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("kernels", [("fallback",), (KERNELS["rope"], "fallback")])
+def test_recorded_fallback(tmp_path, monkeypatch, kernels: tuple[str, ...]) -> None:
     """A file that holds another kernel is rejected, also beside the approved one."""
     monkeypatch.setenv("RANK", "0")
     readback = StrictReadback(PROFILE, "rollout", "tp1", tmp_path)
-    readback.visit("rope", KERNELS["rope"], entry="rotary")
-    readback.visit("rope", "fallback", entry="rotary")
+    for kernel in kernels:
+        readback.visit("rope", kernel, entry="rotary")
     readback.flush()
     with pytest.raises(ValueError, match="rollout rank 0: rotary ran rope on .*'fallback'"):
         check_runs(tmp_path, {"rollout": {"rope"}})

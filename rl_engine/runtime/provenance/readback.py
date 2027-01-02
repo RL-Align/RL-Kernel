@@ -15,7 +15,6 @@ import os
 import threading
 import time
 from collections.abc import Mapping
-from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -23,16 +22,6 @@ import torch.distributed as dist
 
 SCHEMA = "rlkernel.readback.v1"
 _FLUSH_SECONDS = 30.0
-
-
-def _rank() -> int:
-    for var in ("RANK", "OMPI_COMM_WORLD_RANK", "SLURM_PROCID"):
-        value = os.environ.get(var)
-        if value is not None and value.isdigit():
-            return int(value)
-    if dist.is_available() and dist.is_initialized():
-        return dist.get_rank()
-    return 0
 
 
 class Readback:
@@ -56,15 +45,22 @@ class Readback:
         self._entries: dict[str, dict[str, dict[str, int]]] = {
             operator: {} for operator in self.requested
         }
+        self._group_rank = 0
         self._lock = threading.RLock()
         self._last_flush = float("-inf")
         if self.out_dir is not None:
             atexit.register(self.flush)
 
-    @cached_property
+    @property
     def rank(self) -> int:
-        """Read once, because the process group may be gone when the exit flushes."""
-        return _rank()
+        """The rank in the process group is kept, as the group may be gone when the exit flushes."""
+        for var in ("RANK", "OMPI_COMM_WORLD_RANK", "SLURM_PROCID"):
+            value = os.environ.get(var)
+            if value is not None and value.isdigit():
+                return int(value)
+        if dist.is_available() and dist.is_initialized():
+            self._group_rank = dist.get_rank()
+        return self._group_rank
 
     def visit(self, operator: str, actual: str, *, entry: str) -> None:
         """Count one call of ``operator`` on ``actual``. ``entry`` names the calling module."""
