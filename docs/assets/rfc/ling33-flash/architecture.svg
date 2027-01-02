@@ -1,0 +1,677 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="2422" viewBox="0 0 1600 2422" role="img" aria-labelledby="title desc" font-family="Arial, Liberation Sans, DejaVu Sans, sans-serif">
+<title id="title">Ling-3.3-flash: one forward pass, and where rollout and training must agree</title>
+<desc id="desc">Architecture, layer stack, and the quantities required to match between rollout and training.</desc>
+<marker id="arrow" markerWidth="7" markerHeight="7" refX="8" refY="4" viewBox="0 0 8 8" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0L8 4L0 8Z" fill="#465461"/></marker>
+<rect width="1600" height="2422" fill="#ffffff"/>
+<text x="25" y="47" font-size="29" fill="#152840" font-weight="700" text-anchor="start">Ling-3.3-flash: one forward pass, and where rollout and training must agree</text>
+<text x="25" y="78" font-size="15" fill="#46576a" font-weight="400" text-anchor="start">Phase A trains LoRA (rank 32, alpha 32) on a frozen BF16 base; yellow = trained</text>
+<text x="25" y="118" font-size="15" fill="#46576a" font-weight="700" text-anchor="start">INPUTS</text>
+<text x="1240" y="118" font-size="15" fill="#46576a" font-weight="700" text-anchor="start">OUTPUTS</text>
+<text x="389" y="144" font-size="18" fill="#152840" font-weight="700" text-anchor="start">× 72 layers</text>
+<text x="389" y="168" font-size="12" fill="#263446" font-weight="400" text-anchor="start">layers 7, 15, 23, 31, 39, 47, 55,</text>
+<text x="389" y="184" font-size="12" fill="#263446" font-weight="400" text-anchor="start">63, 71 = CSA; the other 63 =</text>
+<text x="389" y="200" font-size="12" fill="#263446" font-weight="400" text-anchor="start">KDA</text>
+<rect x="376" y="213" width="202" height="220" rx="5" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.8"/>
+<text x="367" y="226" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">71</text>
+<rect x="389" y="216" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="225" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<text x="561" y="225" font-size="9" fill="#19583a" font-weight="700" text-anchor="end">clamp 10</text>
+<rect x="389" y="229" width="176" height="13" rx="2" fill="#fff0df" stroke="#d69660" stroke-width="0.7"/>
+<text x="395" y="239" font-size="10" fill="#783f15" font-weight="700" text-anchor="start">CSA</text>
+<text x="367" y="253" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">70</text>
+<rect x="389" y="243" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="252" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<text x="561" y="252" font-size="9" fill="#19583a" font-weight="700" text-anchor="end">clamp 10</text>
+<rect x="389" y="256" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="266" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="280" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">69</text>
+<rect x="389" y="270" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="279" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<text x="561" y="279" font-size="9" fill="#19583a" font-weight="700" text-anchor="end">clamp 10</text>
+<rect x="389" y="283" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="293" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="307" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">68</text>
+<rect x="389" y="297" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="306" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<text x="561" y="306" font-size="9" fill="#19583a" font-weight="700" text-anchor="end">clamp 10</text>
+<rect x="389" y="310" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="320" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="334" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">67</text>
+<rect x="389" y="324" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="333" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<text x="561" y="333" font-size="9" fill="#19583a" font-weight="700" text-anchor="end">clamp 10</text>
+<rect x="389" y="337" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="347" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="361" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">66</text>
+<rect x="389" y="351" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="360" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<text x="561" y="360" font-size="9" fill="#19583a" font-weight="700" text-anchor="end">clamp 10</text>
+<rect x="389" y="364" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="374" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="388" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">65</text>
+<rect x="389" y="378" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="387" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<text x="561" y="387" font-size="9" fill="#19583a" font-weight="700" text-anchor="end">clamp 10</text>
+<rect x="389" y="391" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="401" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="415" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">64</text>
+<rect x="389" y="405" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="414" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<text x="561" y="414" font-size="9" fill="#19583a" font-weight="700" text-anchor="end">clamp 10</text>
+<rect x="389" y="418" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="428" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<rect x="376" y="437" width="202" height="220" rx="5" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.8"/>
+<text x="367" y="450" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">63</text>
+<rect x="389" y="440" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="449" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="453" width="176" height="13" rx="2" fill="#fff0df" stroke="#d69660" stroke-width="0.7"/>
+<text x="395" y="463" font-size="10" fill="#783f15" font-weight="700" text-anchor="start">CSA</text>
+<text x="367" y="477" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">62</text>
+<rect x="389" y="467" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="476" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="480" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="490" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="504" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">61</text>
+<rect x="389" y="494" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="503" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="507" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="517" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="531" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">60</text>
+<rect x="389" y="521" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="530" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="534" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="544" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="558" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">59</text>
+<rect x="389" y="548" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="557" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="561" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="571" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="585" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">58</text>
+<rect x="389" y="575" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="584" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="588" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="598" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="612" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">57</text>
+<rect x="389" y="602" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="611" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="615" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="625" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="639" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">56</text>
+<rect x="389" y="629" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="638" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="642" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="652" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<rect x="376" y="661" width="202" height="220" rx="5" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.8"/>
+<text x="367" y="674" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">55</text>
+<rect x="389" y="664" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="673" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="677" width="176" height="13" rx="2" fill="#fff0df" stroke="#d69660" stroke-width="0.7"/>
+<text x="395" y="687" font-size="10" fill="#783f15" font-weight="700" text-anchor="start">CSA</text>
+<text x="367" y="701" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">54</text>
+<rect x="389" y="691" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="700" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="704" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="714" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="728" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">53</text>
+<rect x="389" y="718" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="727" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="731" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="741" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="755" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">52</text>
+<rect x="389" y="745" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="754" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="758" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="768" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="782" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">51</text>
+<rect x="389" y="772" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="781" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="785" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="795" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="809" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">50</text>
+<rect x="389" y="799" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="808" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="812" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="822" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="836" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">49</text>
+<rect x="389" y="826" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="835" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="839" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="849" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="863" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">48</text>
+<rect x="389" y="853" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="862" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="866" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="876" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<rect x="376" y="885" width="202" height="220" rx="5" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.8"/>
+<text x="367" y="898" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">47</text>
+<rect x="389" y="888" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="897" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="901" width="176" height="13" rx="2" fill="#fff0df" stroke="#d69660" stroke-width="0.7"/>
+<text x="395" y="911" font-size="10" fill="#783f15" font-weight="700" text-anchor="start">CSA</text>
+<text x="367" y="925" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">46</text>
+<rect x="389" y="915" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="924" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="928" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="938" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="952" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">45</text>
+<rect x="389" y="942" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="951" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="955" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="965" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="979" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">44</text>
+<rect x="389" y="969" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="978" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="982" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="992" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1006" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">43</text>
+<rect x="389" y="996" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1005" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1009" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1019" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1033" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">42</text>
+<rect x="389" y="1023" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1032" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1036" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1046" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1060" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">41</text>
+<rect x="389" y="1050" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1059" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1063" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1073" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1087" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">40</text>
+<rect x="389" y="1077" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1086" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1090" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1100" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<rect x="376" y="1109" width="202" height="220" rx="5" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.8"/>
+<text x="367" y="1122" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">39</text>
+<rect x="389" y="1112" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1121" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1125" width="176" height="13" rx="2" fill="#fff0df" stroke="#d69660" stroke-width="0.7"/>
+<text x="395" y="1135" font-size="10" fill="#783f15" font-weight="700" text-anchor="start">CSA</text>
+<text x="367" y="1149" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">38</text>
+<rect x="389" y="1139" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1148" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1152" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1162" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1176" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">37</text>
+<rect x="389" y="1166" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1175" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1179" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1189" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1203" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">36</text>
+<rect x="389" y="1193" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1202" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1206" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1216" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1230" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">35</text>
+<rect x="389" y="1220" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1229" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1233" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1243" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1257" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">34</text>
+<rect x="389" y="1247" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1256" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1260" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1270" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1284" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">33</text>
+<rect x="389" y="1274" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1283" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1287" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1297" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1311" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">32</text>
+<rect x="389" y="1301" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1310" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1314" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1324" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<rect x="376" y="1333" width="202" height="220" rx="5" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.8"/>
+<text x="367" y="1346" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">31</text>
+<rect x="389" y="1336" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1345" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1349" width="176" height="13" rx="2" fill="#fff0df" stroke="#d69660" stroke-width="0.7"/>
+<text x="395" y="1359" font-size="10" fill="#783f15" font-weight="700" text-anchor="start">CSA</text>
+<text x="367" y="1373" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">30</text>
+<rect x="389" y="1363" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1372" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1376" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1386" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1400" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">29</text>
+<rect x="389" y="1390" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1399" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1403" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1413" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1427" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">28</text>
+<rect x="389" y="1417" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1426" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1430" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1440" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1454" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">27</text>
+<rect x="389" y="1444" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1453" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1457" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1467" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1481" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">26</text>
+<rect x="389" y="1471" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1480" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1484" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1494" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1508" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">25</text>
+<rect x="389" y="1498" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1507" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1511" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1521" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1535" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">24</text>
+<rect x="389" y="1525" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1534" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1538" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1548" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<rect x="376" y="1557" width="202" height="220" rx="5" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.8"/>
+<text x="367" y="1570" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">23</text>
+<rect x="389" y="1560" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1569" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1573" width="176" height="13" rx="2" fill="#fff0df" stroke="#d69660" stroke-width="0.7"/>
+<text x="395" y="1583" font-size="10" fill="#783f15" font-weight="700" text-anchor="start">CSA</text>
+<text x="367" y="1597" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">22</text>
+<rect x="389" y="1587" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1596" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1600" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1610" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1624" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">21</text>
+<rect x="389" y="1614" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1623" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1627" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1637" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1651" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">20</text>
+<rect x="389" y="1641" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1650" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1654" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1664" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1678" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">19</text>
+<rect x="389" y="1668" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1677" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1681" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1691" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1705" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">18</text>
+<rect x="389" y="1695" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1704" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1708" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1718" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1732" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">17</text>
+<rect x="389" y="1722" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1731" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1735" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1745" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1759" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">16</text>
+<rect x="389" y="1749" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1758" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1762" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1772" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<rect x="376" y="1781" width="202" height="220" rx="5" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.8"/>
+<text x="367" y="1794" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">15</text>
+<rect x="389" y="1784" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1793" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1797" width="176" height="13" rx="2" fill="#fff0df" stroke="#d69660" stroke-width="0.7"/>
+<text x="395" y="1807" font-size="10" fill="#783f15" font-weight="700" text-anchor="start">CSA</text>
+<text x="367" y="1821" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">14</text>
+<rect x="389" y="1811" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1820" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1824" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1834" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1848" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">13</text>
+<rect x="389" y="1838" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1847" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1851" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1861" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1875" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">12</text>
+<rect x="389" y="1865" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1874" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1878" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1888" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1902" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">11</text>
+<rect x="389" y="1892" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1901" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1905" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1915" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1929" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">10</text>
+<rect x="389" y="1919" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1928" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1932" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1942" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1956" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">09</text>
+<rect x="389" y="1946" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1955" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1959" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1969" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="1983" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">08</text>
+<rect x="389" y="1973" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="1982" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="1986" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="1996" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<rect x="376" y="2005" width="202" height="220" rx="5" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.8"/>
+<text x="367" y="2018" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">07</text>
+<rect x="389" y="2008" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="2017" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="2021" width="176" height="13" rx="2" fill="#fff0df" stroke="#d69660" stroke-width="0.7"/>
+<text x="395" y="2031" font-size="10" fill="#783f15" font-weight="700" text-anchor="start">CSA</text>
+<text x="367" y="2045" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">06</text>
+<rect x="389" y="2035" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="2044" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="2048" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="2058" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="2072" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">05</text>
+<rect x="389" y="2062" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="2071" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="2075" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="2085" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="2099" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">04</text>
+<rect x="389" y="2089" width="176" height="12" rx="2" fill="#e9f6ec" stroke="#80b396" stroke-width="0.7"/>
+<text x="395" y="2098" font-size="10" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<rect x="389" y="2102" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="2112" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="2126" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">03</text>
+<rect x="389" y="2116" width="176" height="12" rx="2" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.7"/>
+<text x="395" y="2125" font-size="10" fill="#46576a" font-weight="700" text-anchor="start">Dense MLP 10,240</text>
+<rect x="505" y="2116" width="60" height="12" rx="2" fill="#fff1bd" stroke="#c9a13f" stroke-width="0.7"/>
+<text x="512" y="2125" font-size="9" fill="#644600" font-weight="700" text-anchor="start">+ LoRA</text>
+<rect x="389" y="2129" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="2139" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="2153" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">02</text>
+<rect x="389" y="2143" width="176" height="12" rx="2" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.7"/>
+<text x="395" y="2152" font-size="10" fill="#46576a" font-weight="700" text-anchor="start">Dense MLP 10,240</text>
+<rect x="505" y="2143" width="60" height="12" rx="2" fill="#fff1bd" stroke="#c9a13f" stroke-width="0.7"/>
+<text x="512" y="2152" font-size="9" fill="#644600" font-weight="700" text-anchor="start">+ LoRA</text>
+<rect x="389" y="2156" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="2166" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="2180" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">01</text>
+<rect x="389" y="2170" width="176" height="12" rx="2" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.7"/>
+<text x="395" y="2179" font-size="10" fill="#46576a" font-weight="700" text-anchor="start">Dense MLP 10,240</text>
+<rect x="505" y="2170" width="60" height="12" rx="2" fill="#fff1bd" stroke="#c9a13f" stroke-width="0.7"/>
+<text x="512" y="2179" font-size="9" fill="#644600" font-weight="700" text-anchor="start">+ LoRA</text>
+<rect x="389" y="2183" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="2193" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="367" y="2207" font-size="10" fill="#46576a" font-weight="400" text-anchor="end">00</text>
+<rect x="389" y="2197" width="176" height="12" rx="2" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="0.7"/>
+<text x="395" y="2206" font-size="10" fill="#46576a" font-weight="700" text-anchor="start">Dense MLP 10,240</text>
+<rect x="505" y="2197" width="60" height="12" rx="2" fill="#fff1bd" stroke="#c9a13f" stroke-width="0.7"/>
+<text x="512" y="2206" font-size="9" fill="#644600" font-weight="700" text-anchor="start">+ LoRA</text>
+<rect x="389" y="2210" width="176" height="13" rx="2" fill="#e9f3ff" stroke="#81a9d8" stroke-width="0.7"/>
+<text x="395" y="2220" font-size="10" fill="#204a79" font-weight="700" text-anchor="start">KDA</text>
+<text x="383" y="2262" font-size="12" fill="#644600" font-weight="700" text-anchor="start">Dense layers 0–3 also have LoRA on their MLP.</text>
+<text x="28" y="163" font-size="14" fill="#263446" font-weight="700" text-anchor="start">TEXT</text>
+<g data-card="true" aria-label="Text tokens">
+<rect x="28" y="175" width="286" height="48" rx="7" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="1"/>
+<text x="39" y="204" font-size="14" fill="#263446" font-weight="400" text-anchor="start">Text tokens</text>
+</g>
+<g data-card="true" aria-label="Embedding 157,184 × 4,096">
+<rect x="28" y="238" width="286" height="56" rx="7" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="1"/>
+<text x="39" y="271" font-size="14" fill="#263446" font-weight="400" text-anchor="start">Embedding 157,184 × 4,096</text>
+</g>
+<path d="M171 223 L171 230 L171 238" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<text x="28" y="332" font-size="14" fill="#263446" font-weight="700" text-anchor="start">VISION</text>
+<g data-card="true" aria-label="Image / video frames">
+<rect x="28" y="344" width="286" height="48" rx="7" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="1"/>
+<text x="39" y="373" font-size="14" fill="#263446" font-weight="400" text-anchor="start">Image / video frames</text>
+</g>
+<g data-card="true" aria-label="ViT: 27 layers, 1,152 wide, patch 16, temporal patch 2 (frozen)">
+<rect x="28" y="407" width="286" height="76" rx="7" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="1"/>
+<text x="39" y="441" font-size="14" fill="#263446" font-weight="400" text-anchor="start">ViT: 27 layers, 1,152 wide, patch 16,</text>
+<text x="39" y="459" font-size="14" fill="#263446" font-weight="400" text-anchor="start">temporal patch 2 (frozen)</text>
+</g>
+<path d="M171 392 L171 399 L171 407" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="Merger: LayerNorm, 2 × 2 merge → 4,608">
+<rect x="28" y="498" width="286" height="62" rx="7" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="1"/>
+<text x="39" y="525" font-size="14" fill="#263446" font-weight="400" text-anchor="start">Merger: LayerNorm, 2 × 2 merge →</text>
+<text x="39" y="543" font-size="14" fill="#263446" font-weight="400" text-anchor="start">4,608</text>
+</g>
+<path d="M171 483 L171 490 L171 498" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="linear_proj: 4,608 → 4,096 → 4,096 (exact GELU)">
+<rect x="28" y="575" width="286" height="70" rx="7" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="1"/>
+<text x="39" y="606" font-size="14" fill="#263446" font-weight="400" text-anchor="start">linear_proj: 4,608 → 4,096 → 4,096</text>
+<text x="39" y="624" font-size="14" fill="#263446" font-weight="400" text-anchor="start">(exact GELU)</text>
+</g>
+<path d="M171 560 L171 567 L171 575" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="Token sequence with mRoPE positions [8, 12, 12], θ 2 × 10⁷">
+<rect x="28" y="654" width="286" height="81" rx="7" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="1"/>
+<text x="39" y="690" font-size="14" fill="#263446" font-weight="700" text-anchor="start">Token sequence with mRoPE</text>
+<text x="39" y="708" font-size="14" fill="#263446" font-weight="700" text-anchor="start">positions [8, 12, 12], θ 2 × 10⁷</text>
+</g>
+<path d="M171 645 L171 649 L171 654" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M314 266 L327 266 L327 694 L314 694" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="Final RMSNorm">
+<rect x="1240" y="158" width="330" height="50" rx="7" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="1"/>
+<text x="1251" y="188" font-size="14" fill="#263446" font-weight="400" text-anchor="start">Final RMSNorm</text>
+</g>
+<g data-card="true" aria-label="LM head 4,096 → 157,184">
+<rect x="1240" y="223" width="330" height="54" rx="7" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="1"/>
+<text x="1251" y="255" font-size="14" fill="#263446" font-weight="400" text-anchor="start">LM head 4,096 → 157,184</text>
+</g>
+<path d="M1405 208 L1405 215 L1405 223" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="log-probability per sampled token">
+<rect x="1240" y="292" width="330" height="54" rx="7" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="1"/>
+<text x="1251" y="324" font-size="14" fill="#263446" font-weight="400" text-anchor="start">log-probability per sampled token</text>
+</g>
+<path d="M1405 277 L1405 284 L1405 292" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="615" y="276" width="580" height="467" rx="10" fill="#e9f3ff" stroke="#81a9d8" stroke-width="1"/>
+<text x="629" y="302" font-size="16" fill="#204a79" font-weight="700" text-anchor="start">KDA layer</text>
+<rect x="630" y="313" width="550" height="33" rx="7" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="1"/>
+<text x="641" y="334" font-size="12" fill="#263446" font-weight="400" text-anchor="start">q, k, v, decay, output-gate and o_proj: FP8 in the checkpoint, BF16 in Phase A</text>
+<text x="907" y="367" font-size="12" fill="#46576a" font-weight="700" text-anchor="middle">Layer input</text>
+<path d="M655 377 L1157 377" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M695 377 L695 388" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="q, k, v projections">
+<rect x="630" y="388" width="130" height="55" rx="7" fill="#e9f3ff" stroke="#81a9d8" stroke-width="1"/>
+<text x="641" y="411" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">q, k, v</text>
+<text x="641" y="428" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">projections</text>
+</g>
+<path d="M695 443 L695 459" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="short convolution, 4 taps, SiLU">
+<rect x="630" y="459" width="130" height="58" rx="7" fill="#e9f3ff" stroke="#81a9d8" stroke-width="1"/>
+<text x="641" y="475" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">short</text>
+<text x="641" y="492" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">convolution, 4</text>
+<text x="641" y="509" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">taps, SiLU</text>
+</g>
+<path d="M695 517 L695 534" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M834 377 L834 388" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="decay projection">
+<rect x="769" y="388" width="130" height="55" rx="7" fill="#e9f3ff" stroke="#81a9d8" stroke-width="1"/>
+<text x="780" y="411" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">decay</text>
+<text x="780" y="428" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">projection</text>
+</g>
+<path d="M834 443 L834 459" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="decay gate (lower bound −5)">
+<rect x="769" y="459" width="130" height="58" rx="7" fill="#e9f3ff" stroke="#81a9d8" stroke-width="1"/>
+<text x="780" y="475" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">decay gate</text>
+<text x="780" y="492" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">(lower bound</text>
+<text x="780" y="509" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">−5)</text>
+</g>
+<path d="M834 517 L834 534" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M973 377 L973 388" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="beta projection">
+<rect x="908" y="388" width="130" height="55" rx="7" fill="#e9f3ff" stroke="#81a9d8" stroke-width="1"/>
+<text x="919" y="420" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">beta projection</text>
+</g>
+<path d="M973 443 L973 459" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="sigmoid (FP32)">
+<rect x="908" y="459" width="130" height="58" rx="7" fill="#e9f3ff" stroke="#81a9d8" stroke-width="1"/>
+<text x="919" y="492" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">sigmoid (FP32)</text>
+</g>
+<path d="M973 517 L973 534" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M1112 377 L1112 388" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="output-gate projection">
+<rect x="1047" y="388" width="130" height="55" rx="7" fill="#e9f3ff" stroke="#81a9d8" stroke-width="1"/>
+<text x="1058" y="411" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">output-gate</text>
+<text x="1058" y="428" font-size="13" fill="#204a79" font-weight="400" text-anchor="start">projection</text>
+</g>
+<g data-card="true" aria-label="KDA scan: 64 heads × 128, FP32 state">
+<rect x="630" y="534" width="410" height="44" rx="7" fill="#e9f3ff" stroke="#81a9d8" stroke-width="1"/>
+<text x="641" y="552" font-size="14" fill="#204a79" font-weight="400" text-anchor="start">KDA scan: 64 heads × 128, FP32 state</text>
+<text x="641" y="569" font-size="14" fill="#204a79" font-weight="400" text-anchor="start">q and k l2-normalized in the kernel</text>
+</g>
+<rect x="630" y="589" width="550" height="49" rx="7" fill="#fff0f0" stroke="#d49996" stroke-width="1"/>
+<text x="641" y="609" font-size="12" fill="#8b302f" font-weight="400" text-anchor="start">prefill = chunk kernel · decode = recurrent kernel · training = chunk kernel with</text>
+<text x="641" y="625" font-size="12" fill="#8b302f" font-weight="400" text-anchor="start">backward</text>
+<g data-card="true" aria-label="sigmoid-gated RMSNorm">
+<rect x="630" y="650" width="550" height="40" rx="7" fill="#e9f3ff" stroke="#81a9d8" stroke-width="1"/>
+<text x="641" y="675" font-size="14" fill="#204a79" font-weight="400" text-anchor="start">sigmoid-gated RMSNorm</text>
+</g>
+<g data-card="true" aria-label="o_proj">
+<rect x="630" y="700" width="550" height="34" rx="7" fill="#e9f3ff" stroke="#81a9d8" stroke-width="1"/>
+<text x="641" y="722" font-size="14" fill="#204a79" font-weight="400" text-anchor="start">o_proj</text>
+</g>
+<path d="M835 578 L835 583 L622 583 L622 644 L835 644 L835 650" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M1112 443 L1112 583 L1188 583 L1188 670 L1180 670" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M905 690 L905 700" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M565 370 L592 370 L592 306 L615 306" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" stroke-dasharray="5 4"/>
+<rect x="615" y="779" width="580" height="724" rx="10" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="629" y="805" font-size="16" fill="#783f15" font-weight="700" text-anchor="start">CSA layer</text>
+<text x="630" y="829" font-size="14" fill="#783f15" font-weight="700" text-anchor="start">Indexer (frozen)</text>
+<path d="M774 835 L1061 835" fill="none" stroke="#465461" stroke-width="1.5"/>
+<path d="M774 835 L774 841" fill="none" stroke="#465461" stroke-width="1.5" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="wk + wk_gate → softmax pooling over 4 tokens">
+<rect x="630" y="841" width="289" height="48" rx="7" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="641" y="861" font-size="14" fill="#783f15" font-weight="400" text-anchor="start">wk + wk_gate → softmax pooling</text>
+<text x="641" y="878" font-size="14" fill="#783f15">over 4 tokens</text>
+</g>
+<g data-card="true" aria-label="LayerNorm, RoPE on 64 dims">
+<rect x="630" y="904" width="289" height="48" rx="7" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="641" y="933" font-size="14" fill="#783f15" font-weight="400" text-anchor="start">LayerNorm, RoPE on 64 dims</text>
+</g>
+<path d="M774 889 L774 896 L774 904" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="engine: Hadamard rotation + FP8 (UE8M0 scales)">
+<rect x="630" y="967" width="289" height="48" rx="7" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="641" y="987" font-size="14" fill="#783f15" font-weight="400" text-anchor="start">engine: Hadamard rotation + FP8</text>
+<text x="641" y="1004" font-size="14" fill="#783f15">(UE8M0 scales)</text>
+</g>
+<path d="M774 952 L774 959 L774 967" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<text x="953" y="827" font-size="12" fill="#46576a" font-weight="700" text-anchor="middle">Layer input</text>
+<g data-card="true" aria-label="head weights: weights_proj in FP32, × query FP8 scale">
+<rect x="946" y="866" width="234" height="58" rx="7" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="957" y="890" font-size="13" fill="#783f15" font-weight="400" text-anchor="start">head weights: weights_proj in</text>
+<text x="957" y="907" font-size="13" fill="#783f15" font-weight="400" text-anchor="start">FP32, × query FP8 scale</text>
+</g>
+<path d="M1061 835 L1061 866" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="indexer queries: wq_b, RoPE, Hadamard + FP8">
+<rect x="946" y="967" width="234" height="48" rx="7" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="957" y="987" font-size="13" fill="#783f15" font-weight="400" text-anchor="start">indexer queries: wq_b, RoPE,</text>
+<text x="957" y="1004" font-size="13" fill="#783f15" font-weight="400" text-anchor="start">Hadamard + FP8</text>
+</g>
+<path d="M1061 924 L1061 944 L936 944 L936 1030" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M1061 1015 L1061 1030" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M763 1227 L763 1212 L1188 1212 L1188 991 L1180 991" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="FP32 block scores, 32 heads">
+<rect x="630" y="1030" width="550" height="48" rx="7" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="641" y="1059" font-size="14" fill="#783f15" font-weight="400" text-anchor="start">FP32 block scores, 32 heads</text>
+</g>
+<path d="M774 1015 L774 1022 L774 1030" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="top 512 blocks + open tail block">
+<rect x="630" y="1093" width="550" height="48" rx="7" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="641" y="1122" font-size="14" fill="#783f15" font-weight="400" text-anchor="start">top 512 blocks + open tail block</text>
+</g>
+<path d="M905 1078 L905 1085 L905 1093" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="630" y="1150" width="550" height="34" rx="7" fill="#fff0f0" stroke="#d49996" stroke-width="1"/>
+<text x="641" y="1172" font-size="13" fill="#8b302f" font-weight="400" text-anchor="start">a different block changes the output</text>
+<text x="630" y="1215" font-size="14" fill="#783f15" font-weight="700" text-anchor="start">MLA</text>
+<g data-card="true" aria-label="q: 4,096 → 1,536 → 64 × 192">
+<rect x="630" y="1227" width="267" height="48" rx="7" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="641" y="1256" font-size="14" fill="#783f15" font-weight="400" text-anchor="start">q: 4,096 → 1,536 → 64 × 192</text>
+</g>
+<g data-card="true" aria-label="latent: 4,096 → 512 + 64">
+<rect x="913" y="1227" width="267" height="48" rx="7" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="924" y="1256" font-size="14" fill="#783f15" font-weight="400" text-anchor="start">latent: 4,096 → 512 + 64</text>
+</g>
+<g data-card="true" aria-label="sparse attention over chosen blocks (dense below 2,052 tokens)">
+<rect x="630" y="1291" width="550" height="50" rx="7" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="641" y="1313" font-size="14" fill="#783f15" font-weight="400" text-anchor="start">sparse attention over chosen blocks (dense below 2,052 tokens)</text>
+<text x="641" y="1330" font-size="14" fill="#783f15" font-weight="400" text-anchor="start">absorbed w_kc (q side), w_vc (output side)</text>
+</g>
+<g data-card="true" aria-label="× sigmoid gate per head">
+<rect x="630" y="1356" width="550" height="48" rx="7" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="641" y="1385" font-size="14" fill="#783f15" font-weight="400" text-anchor="start">× sigmoid gate per head</text>
+</g>
+<path d="M905 1341 L905 1348 L905 1356" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="dense (output projection)">
+<rect x="630" y="1419" width="550" height="66" rx="7" fill="#fff0df" stroke="#d69660" stroke-width="1"/>
+<text x="641" y="1446" font-size="14" fill="#783f15" font-weight="400" text-anchor="start">dense (output projection)</text>
+<rect x="641" y="1462" width="65" height="17" rx="4" fill="#fff1bd" stroke="#c9a13f" stroke-width="1"/>
+<text x="648" y="1474" font-size="11" fill="#644600" font-weight="700" text-anchor="start">+ LoRA</text>
+</g>
+<path d="M905 1404 L905 1411 L905 1419" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M763 1275 L763 1283 L905 1283 L905 1291" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M1046 1275 L1046 1283 L905 1283 L905 1291" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M904 1141 L904 1146 L622 1146 L622 1314 L630 1314" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M565 907 L592 907 L592 809 L615 809" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" stroke-dasharray="5 4"/>
+<rect x="615" y="1594" width="580" height="443" rx="10" fill="#e9f6ec" stroke="#80b396" stroke-width="1"/>
+<text x="629" y="1620" font-size="16" fill="#19583a" font-weight="700" text-anchor="start">MoE</text>
+<g data-card="true" aria-label="router: FP32 sigmoid; expert bias for the choice only">
+<rect x="630" y="1637" width="350" height="44" rx="7" fill="#e9f6ec" stroke="#80b396" stroke-width="1"/>
+<text x="641" y="1655" font-size="14" fill="#19583a" font-weight="400" text-anchor="start">router: FP32 sigmoid; expert bias</text>
+<text x="641" y="1672" font-size="14" fill="#19583a">for the choice only</text>
+</g>
+<g data-card="true" aria-label="4 of 8 groups (sum of top 2)">
+<rect x="630" y="1693" width="350" height="44" rx="7" fill="#e9f6ec" stroke="#80b396" stroke-width="1"/>
+<text x="641" y="1720" font-size="14" fill="#19583a" font-weight="400" text-anchor="start">4 of 8 groups (sum of top 2)</text>
+</g>
+<g data-card="true" aria-label="top 8 of 512, renormalize, × 2.5">
+<rect x="630" y="1749" width="350" height="44" rx="7" fill="#e9f6ec" stroke="#80b396" stroke-width="1"/>
+<text x="641" y="1776" font-size="14" fill="#19583a" font-weight="400" text-anchor="start">top 8 of 512, renormalize, × 2.5</text>
+</g>
+<g data-card="true" aria-label="8 routed experts (1,280)">
+<rect x="630" y="1805" width="350" height="61" rx="7" fill="#e9f6ec" stroke="#80b396" stroke-width="1"/>
+<text x="641" y="1829" font-size="14" fill="#19583a" font-weight="400" text-anchor="start">8 routed experts (1,280)</text>
+<rect x="641" y="1843" width="160" height="17" rx="4" fill="#fff1bd" stroke="#c9a13f" stroke-width="1"/>
+<text x="648" y="1855" font-size="11" fill="#644600" font-weight="700" text-anchor="start">+ LoRA (one per layer)</text>
+</g>
+<g data-card="true" aria-label="Shared expert (1,280)">
+<rect x="991" y="1805" width="189" height="61" rx="7" fill="#e9f6ec" stroke="#80b396" stroke-width="1"/>
+<text x="1002" y="1829" font-size="14" fill="#19583a" font-weight="400" text-anchor="start">Shared expert (1,280)</text>
+<rect x="1002" y="1843" width="65" height="17" rx="4" fill="#fff1bd" stroke="#c9a13f" stroke-width="1"/>
+<text x="1009" y="1855" font-size="11" fill="#644600" font-weight="700" text-anchor="start">+ LoRA</text>
+</g>
+<path d="M805 1681 L805 1687 L805 1693" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M805 1737 L805 1743 L805 1749" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M805 1793 L805 1799 L805 1805" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M805 1628 L805 1637" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M805 1628 L1085 1628 L1085 1805" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="630" y="1873" width="550" height="30" rx="7" fill="#f5f7fa" stroke="#a8b2c1" stroke-width="1"/>
+<text x="641" y="1893" font-size="12" fill="#263446" font-weight="700" text-anchor="start">layers 64–71: min(SiLU(gate), 10) × clamp(up, ±10)</text>
+<g data-card="true" aria-label="FP32 weighted sum of the 8, rounded once">
+<rect x="630" y="1916" width="350" height="46" rx="7" fill="#e9f6ec" stroke="#80b396" stroke-width="1"/>
+<text x="641" y="1944" font-size="14" fill="#19583a" font-weight="400" text-anchor="start">FP32 weighted sum of the 8, rounded once</text>
+</g>
+<path d="M805 1866 L805 1869 L623 1869 L623 1910 L805 1910 L805 1916" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M1085 1866 L1085 1869 L1188 1869 L1188 1974 L1085 1974 L1085 1980" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<g data-card="true" aria-label="+ shared expert (1,280), BF16 add">
+<rect x="630" y="1980" width="550" height="44" rx="7" fill="#e9f6ec" stroke="#80b396" stroke-width="1"/>
+<text x="641" y="2007" font-size="14" fill="#19583a" font-weight="400" text-anchor="start">+ shared expert (1,280), BF16 add</text>
+</g>
+<path d="M805 1962 L805 1980" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M565 1674 L592 1674 L592 1624 L615 1624" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)" stroke-dasharray="5 4"/>
+<path d="M171 735 L171 2240 L477 2240 L477 2224" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<path d="M477 213 L477 206 L580 206 L580 183 L1240 183" fill="none" stroke="#465461" stroke-width="1.5" stroke-linejoin="round" marker-end="url(#arrow)"/>
+<rect x="16" y="2296" width="1568" height="113" rx="10" fill="#fff0f0" stroke="#d49996" stroke-width="1"/>
+<text x="30" y="2322" font-size="16" fill="#8b302f" font-weight="700" text-anchor="start">Must be the same bytes in SGLang (rollout) and AReaL Megatron (training)</text>
+<g data-card="true" aria-label="KDA output and state">
+<rect x="29" y="2341" width="247" height="53" rx="7" fill="#fff0f0" stroke="#d49996" stroke-width="1"/>
+<text x="40" y="2372" font-size="13" fill="#8b302f" font-weight="700" text-anchor="start">KDA output and state</text>
+</g>
+<g data-card="true" aria-label="chosen blocks per CSA layer">
+<rect x="288" y="2341" width="247" height="53" rx="7" fill="#fff0f0" stroke="#d49996" stroke-width="1"/>
+<text x="299" y="2372" font-size="13" fill="#8b302f" font-weight="700" text-anchor="start">chosen blocks per CSA layer</text>
+</g>
+<g data-card="true" aria-label="chosen experts per MoE layer">
+<rect x="547" y="2341" width="247" height="53" rx="7" fill="#fff0f0" stroke="#d49996" stroke-width="1"/>
+<text x="558" y="2372" font-size="13" fill="#8b302f" font-weight="700" text-anchor="start">chosen experts per MoE layer</text>
+</g>
+<g data-card="true" aria-label="vision features">
+<rect x="806" y="2341" width="247" height="53" rx="7" fill="#fff0f0" stroke="#d49996" stroke-width="1"/>
+<text x="817" y="2372" font-size="13" fill="#8b302f" font-weight="700" text-anchor="start">vision features</text>
+</g>
+<g data-card="true" aria-label="LoRA adapter terms">
+<rect x="1065" y="2341" width="247" height="53" rx="7" fill="#fff0f0" stroke="#d49996" stroke-width="1"/>
+<text x="1076" y="2372" font-size="13" fill="#8b302f" font-weight="700" text-anchor="start">LoRA adapter terms</text>
+</g>
+<g data-card="true" aria-label="log-probabilities">
+<rect x="1324" y="2341" width="247" height="53" rx="7" fill="#fff0f0" stroke="#d49996" stroke-width="1"/>
+<text x="1335" y="2372" font-size="13" fill="#8b302f" font-weight="700" text-anchor="start">log-probabilities</text>
+</g>
+</svg>
