@@ -48,7 +48,7 @@ where = ["."]
 include = ["rl_engine*"]
 
 [tool.setuptools.package-data]
-rl_engine = ["**/*.json", "**/*.jsonl", "**/*.sh", "**/*.patch", "**/*.yaml", "*.pyi"]
+rl_engine = ["**/*.json", "**/*.jsonl", "**/*.sh", "**/*.patch", "**/*.yaml", "*.pyi", "**/FLASH_ATTENTION_LICENSE"]
 
 [tool.black]
 line-length = 100
