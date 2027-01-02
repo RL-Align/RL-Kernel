@@ -46,6 +46,7 @@ class Rotary3D:
     """Share one FP32 table across the attention blocks on a device."""
 
     def __init__(self, layout: VideoLatentLayout, head_dim: int = 128, *, device="cpu"):
+        self.layout = layout
         phase = rotary_angles(layout, head_dim).to(device)
         self.cos, self.sin = phase.cos(), phase.sin()
 
