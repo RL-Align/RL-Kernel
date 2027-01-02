@@ -12,7 +12,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 from statistics import median
@@ -82,7 +82,8 @@ def record_input(
     ) -> None:
         if kwargs.get("output_atten"):
             recorded[f"{tower}.hidden"] = args[0]
-            outputs.append(output[0])
+            if tower == "expert":
+                outputs.append(output[0])
 
     def store_call(**kwargs: Any) -> Any:
         tower = "prefix" if kwargs["past_key_values"] is None else "expert"
@@ -102,7 +103,7 @@ def record_input(
     ):
         micro_batch = make_micro_batch(model, batch, rollout, slice(index, index + 1))
         loss = score_loss(model, micro_batch, algorithm)
-    recorded["expert.grad"] = torch.autograd.grad(loss, outputs[-1])[0]
+    recorded["expert.grad"] = torch.autograd.grad(loss, outputs)[0]
     recorded |= {f"model.{name}": x for name, x in micro_batch["forward_inputs"].items()}
     return {name: x.detach().cpu().contiguous() for name, x in recorded.items()}
 
@@ -207,7 +208,7 @@ def run_input(model: LingbotVLAV2ActionModel, inputs: Tensors) -> Tensors:
     """Every boundary, the gradients, the velocity, the value and the expert choices."""
     found: Tensors = {}
 
-    def store(tower: str, operator: str, value: torch.Tensor) -> torch.Tensor:
+    def store(operator: str, value: torch.Tensor) -> torch.Tensor:
         name = re.sub(
             r"^.*(blocks|layers)\.\d+|^.*(?=\.(m?rope|rotary_emb|attention$))", tower, operator
         )
@@ -215,18 +216,24 @@ def run_input(model: LingbotVLAV2ActionModel, inputs: Tensors) -> Tensors:
         found[name] = value.detach().cpu()
         return value
 
-    for tower, layer in tower_blocks(model).items():
-        # The second norm reads the sum of the input and the attention.
-        second = layer.norm2 if tower == "vision" else layer.post_attention_layernorm
+    def store_input(name: str, module: torch.nn.Module, args: tuple) -> None:
+        store(name, args[0])
 
-        def on_sum(module: torch.nn.Module, args: tuple, tower: str = tower) -> None:
-            store(tower, f"{tower}.attention_sum", args[0])
-
-        with (
-            tap_operators(model, partial(store, tower)),
-            second.register_forward_pre_hook(on_sum),
-        ):
-            found |= run_block(model, tower, inputs)
+    with tap_operators(model, store):
+        for tower, layer in tower_blocks(model).items():
+            # The second norm reads the sum of the input and the attention.
+            if tower == "vision":
+                readers = {"attention_sum": layer.norm2}
+            else:
+                readers = {
+                    "attention_sum": layer.post_attention_layernorm,
+                    "rounded_attention": layer.self_attn.o_proj,
+                }
+            with ExitStack() as hooks:
+                for name, module in readers.items():
+                    hook = partial(store_input, f"{tower}.{name}")
+                    hooks.enter_context(module.register_forward_pre_hook(hook))
+                found |= run_block(model, tower, inputs)
     prefix = "model."
     batch = {name.removeprefix(prefix): x for name, x in inputs.items() if name.startswith(prefix)}
     velocity_fn = model._velocity
@@ -238,7 +245,7 @@ def run_input(model: LingbotVLAV2ActionModel, inputs: Tensors) -> Tensors:
     with patch.object(model, "_velocity", round_latent):
         scores = replay(model, batch, batch, 1)
     found |= {name: scores[name] for name in ("velocity", "values")}
-    found["experts"], found["routing_weights"] = (scores[name][0] for name in ROUTES)
+    found |= {name: scores[name][0] for name in ROUTES}
     return {name: x.cpu().contiguous() for name, x in found.items()}
 
 
@@ -274,7 +281,9 @@ def run_inputs(model: LingbotVLAV2ActionModel, folder: Path) -> None:
     torch.set_float32_matmul_precision("highest")
     torch.backends.cudnn.allow_tf32 = False
     for index, found in enumerate(results[0]):
-        with run_in_fp32([found["expert.mlp.experts.selected_experts"], *found["experts"]]):
+        with run_in_fp32(
+            [found["expert.mlp.experts.selected_experts"], *found["selected_experts"]]
+        ):
             results[1].append(run_input(model, load_inputs(folder, index)))
     for name, runs in zip(("bfloat16", "float32"), results):
         for index, found in enumerate(runs):

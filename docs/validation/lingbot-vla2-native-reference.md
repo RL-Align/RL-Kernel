@@ -129,9 +129,9 @@ or chunk size was reduced to fit the card.
 
 ## Limits
 
-A strict layer may round at other points or add in another order than the native one. These limits
-say by how much it may differ. A result over a limit still passes if, in both measures, its largest
-distance to the FP32 run is at most 1.1 times that of RLinf. The limits cover block 12 of the vision
+A strict layer may add in another order than the native one. These limits say by how much it may
+differ. A result over the limit of a layer or of the velocity still passes if, in both measures, its
+largest distance to the FP32 run is at most 1.1 times that of RLinf. The limits cover block 12 of the vision
 tower, layer 18 of the prefix and layer 18 of the action experts, in the denoising step that the
 loss scores, and the velocity, the value and the routing weights of the whole model.
 
@@ -161,9 +161,9 @@ sums in the same order stand for the grouped kernel of the routed experts.
 | `limits.json` | for each tensor the limit in relative L2, then the limit of the largest error over the RMS of the reference |
 | `digests.json` | SHA-256 of each file above that holds tensors |
 
-A name starts with `vision`, `prefix` or `expert`, then has the module. `attention_sum` is the
-residual sum after the attention, `prefix.attention` and `expert.attention` are the FP32 attention
-before its rounding, `rope` and `mrope` are Q and K after the rotation, `expert_sum` is the sum of
+The name of a tensor of a layer starts with `vision`, `prefix` or `expert`, then has the module.
+`attention_sum` is the residual sum after the attention, `prefix.attention` and `expert.attention`
+are the FP32 attention, `rounded_attention` is its rounded value, `rope` and `mrope` are Q and K after the rotation, `expert_sum` is the sum of
 the routed and the shared experts, `output` the output of the layer and `expert.grad.NAME` a
 gradient.
 
@@ -173,8 +173,8 @@ the eight inputs. All are valid:
 | Tensors | Relative L2 limits |
 | --- | ---: |
 | 12 boundaries of the vision block, with its output | 0.0033 to 0.0077 |
-| 18 boundaries of the prefix layer, with its output | 0.0023 to 0.0113 |
-| 24 boundaries of the expert layer, with its output | 0.0010 to 0.0128 |
+| 19 boundaries of the prefix layer, with its output | 0.0023 to 0.0113 |
+| 25 boundaries of the expert layer, with its output | 0.0010 to 0.0128 |
 | 25 gradients of the expert layer, of its input, its condition and all trained weights | 0.0063 to 0.0214 |
 | Velocity | 0.0220 |
 | Value | 0.0217 |
