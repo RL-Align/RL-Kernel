@@ -91,7 +91,8 @@ jobs:
           python -m pytest -q -rs \
             tests/contracts/operators/test_moe_router_contract.py \
             tests/reference/test_moe_router_reference.py \
-            tests/ops/moe/test_moe_router.py
+            tests/ops/moe/test_moe_router.py \
+            tests/benchmarks/test_moe_router_benchmark.py
 
       - name: Run Cross-Configuration Contract Tests (CPU-safe)
         run: |
