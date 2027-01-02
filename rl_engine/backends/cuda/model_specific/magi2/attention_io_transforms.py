@@ -93,29 +93,40 @@ class _ModalLinearFn(torch.autograd.Function):
         tokens = int(x_c.shape[0])
         num_modalities = int(w.shape[0])
         out_features = int(w.shape[1])
+        order = None
+        counts: tuple[int, ...] = ()
+        grouped = True
         if tokens == 0:
             out = torch.empty((0, out_features), dtype=x_c.dtype, device=x_c.device)
-            ctx.save_for_backward(x_c, mods, w)
-            ctx.tokens = tokens
-            return out
-        order = torch.argsort(mods, stable=True)
-        counts = torch.bincount(mods, minlength=num_modalities).tolist()
-        sorted_x = x_c.index_select(0, order)
-        out = torch.empty((tokens, out_features), dtype=x_c.dtype, device=x_c.device)
-        start = 0
-        for m, count in enumerate(counts):
-            if count > 0:
-                idx = order[start : start + count]
-                y_m = triton_ops.bf16_det_gemm(
-                    sorted_x[start : start + count],
-                    w[m],
-                    out_dtype=x_c.dtype,
-                    b_t=True,
-                )
-                out.index_copy_(0, idx, y_m)
-            start += count
+        else:
+            counts, grouped = triton_ops._modality_counts_and_grouped(mods, num_modalities)
+            order = None if grouped else torch.argsort(mods, stable=True)
+            out = torch.empty((tokens, out_features), dtype=x_c.dtype, device=x_c.device)
+            start = 0
+            for m, count in enumerate(counts):
+                if count > 0:
+                    if grouped:
+                        x_m = x_c[start : start + count]
+                        out_m = out[start : start + count]
+                    else:
+                        idx = order[start : start + count]
+                        x_m = x_c.index_select(0, idx)
+                        out_m = None
+                    y_m = triton_ops.bf16_det_gemm(
+                        x_m,
+                        w[m],
+                        out_dtype=x_c.dtype,
+                        b_t=True,
+                        out=out_m,
+                    )
+                    if not grouped:
+                        out.index_copy_(0, idx, y_m)
+                start += count
         ctx.save_for_backward(x_c, mods, w)
         ctx.tokens = tokens
+        ctx.order = order
+        ctx.counts = counts
+        ctx.grouped = grouped
         return out
 
     @staticmethod
@@ -123,7 +134,6 @@ class _ModalLinearFn(torch.autograd.Function):
         x_c, mods, w = ctx.saved_tensors
         dy = grad_out.detach().contiguous()
         tokens = int(x_c.shape[0])
-        num_modalities = int(w.shape[0])
         dx = None
         dw = None
         if ctx.needs_input_grad[0]:
@@ -131,20 +141,35 @@ class _ModalLinearFn(torch.autograd.Function):
         if ctx.needs_input_grad[2]:
             dw = torch.zeros_like(w)
         if tokens > 0:
-            order = torch.argsort(mods, stable=True)
-            counts = torch.bincount(mods, minlength=num_modalities).tolist()
+            order = ctx.order
+            counts = ctx.counts
+            grouped = ctx.grouped
             start = 0
             for m, count in enumerate(counts):
                 if count > 0:
-                    idx = order[start : start + count]
-                    x_m = x_c.index_select(0, idx)
-                    dy_m = dy.index_select(0, idx)
+                    if grouped:
+                        x_m = x_c[start : start + count]
+                        dy_m = dy[start : start + count]
+                        dx_out = dx[start : start + count] if dx is not None else None
+                        dw_out = dw[m] if dw is not None else None
+                    else:
+                        idx = order[start : start + count]
+                        x_m = x_c.index_select(0, idx)
+                        dy_m = dy.index_select(0, idx)
+                        dx_out = None
+                        dw_out = None
                     if dx is not None:
-                        dx_m = triton_ops.bf16_det_gemm(dy_m, w[m], out_dtype=dx.dtype)
-                        dx.index_copy_(0, idx, dx_m)
+                        dx_m = triton_ops.bf16_det_gemm(
+                            dy_m, w[m], out_dtype=dx.dtype, out=dx_out
+                        )
+                        if not grouped:
+                            dx.index_copy_(0, idx, dx_m)
                     if dw is not None:
-                        dw_m = triton_ops.bf16_det_gemm(dy_m, x_m, out_dtype=dw.dtype, a_t=True)
-                        dw[m].copy_(dw_m)
+                        dw_m = triton_ops.bf16_det_gemm(
+                            dy_m, x_m, out_dtype=dw.dtype, a_t=True, out=dw_out
+                        )
+                        if not grouped:
+                            dw[m].copy_(dw_m)
                 start += count
         record_backward(
             OPERATOR,
@@ -222,12 +247,15 @@ def _modal_rmsnorm(
     weight: torch.Tensor,
     eps: float,
     out_dtype: torch.dtype,
+    *,
+    row_mods: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if x.ndim == 2:
         return _ModalRMSNormFn.apply(x, mapped, weight, eps, out_dtype)
     if x.ndim == 3:
         tokens, heads, dim = (int(v) for v in x.shape)
-        row_mods = mapped.repeat_interleave(heads).contiguous()
+        if row_mods is None:
+            row_mods = mapped.repeat_interleave(heads).contiguous()
         rows = x.reshape(tokens * heads, dim).contiguous()
         out_rows = _ModalRMSNormFn.apply(rows, row_mods, weight, eps, out_dtype)
         return out_rows.reshape(tokens, heads, dim)
@@ -309,8 +337,14 @@ def magi2_attention_input_transforms(
     q = q.reshape(tokens, num_heads_q, head_dim).contiguous()
     k = k.reshape(tokens, num_heads_kv, head_dim).contiguous()
     v = v.reshape(tokens, num_heads_kv, head_dim).contiguous()
-    q = _modal_rmsnorm(q, mapped_dev, q_w, eps, torch.float32)
-    k = _modal_rmsnorm(k, mapped_dev, k_w, eps, torch.float32)
+    row_mods_q = mapped_dev.repeat_interleave(num_heads_q).contiguous()
+    row_mods_k = (
+        row_mods_q
+        if num_heads_kv == num_heads_q
+        else mapped_dev.repeat_interleave(num_heads_kv).contiguous()
+    )
+    q = _modal_rmsnorm(q, mapped_dev, q_w, eps, torch.float32, row_mods=row_mods_q)
+    k = _modal_rmsnorm(k, mapped_dev, k_w, eps, torch.float32, row_mods=row_mods_k)
     q = _RoPEFn.apply(q, rope_c).to(torch.bfloat16)
     k = _RoPEFn.apply(k, rope_c).to(torch.bfloat16)
     return AttentionInputTransforms(

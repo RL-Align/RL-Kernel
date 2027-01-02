@@ -40,6 +40,18 @@ def _block_size(dim: int, maximum: int | None = None) -> int:
     return int(block)
 
 
+def _modality_counts_and_grouped(
+    modality_ids: torch.Tensor, num_modalities: int
+) -> tuple[tuple[int, ...], bool]:
+    counts = torch.bincount(modality_ids, minlength=num_modalities)
+    if modality_ids.numel() > 1:
+        grouped = torch.all(modality_ids[1:] >= modality_ids[:-1]).to(counts.dtype)
+    else:
+        grouped = torch.ones((), dtype=counts.dtype, device=modality_ids.device)
+    values = torch.cat([counts[:num_modalities], grouped.reshape(1)]).tolist()
+    return tuple(int(v) for v in values[:num_modalities]), bool(values[num_modalities])
+
+
 if HAS_TRITON:
 
     @triton.jit
@@ -347,6 +359,7 @@ def bf16_det_gemm(
     out_dtype: torch.dtype = torch.bfloat16,
     a_t: bool = False,
     b_t: bool = False,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     _require(HAS_TRITON, "Triton is required for MAGI-2 attention IO kernels")
     a2 = a.t() if a_t else a
@@ -354,7 +367,16 @@ def bf16_det_gemm(
     m, k = int(a2.shape[0]), int(a2.shape[1])
     kb, n = int(b2.shape[0]), int(b2.shape[1])
     _require(k == kb, f"reduction axes differ: {k} vs {kb}")
-    out = torch.empty((m, n), dtype=out_dtype, device=a2.device)
+    if out is None:
+        out = torch.empty((m, n), dtype=out_dtype, device=a2.device)
+    else:
+        _require(
+            out.shape == (m, n)
+            and out.dtype == out_dtype
+            and out.device == a2.device
+            and out.is_contiguous(),
+            "bf16_det_gemm out must be a contiguous matching tensor",
+        )
     if m == 0 or n == 0 or k == 0:
         return out.zero_()
     grid = (
@@ -461,14 +483,29 @@ def modal_rmsnorm_bwd_dw(
     dw = torch.zeros((num_modalities, d), dtype=torch.float32, device=x.device)
     if r == 0:
         return dw
-    for m in range(num_modalities):
-        idx = (modality_ids == m).nonzero(as_tuple=False).flatten()
-        if idx.numel() == 0:
-            continue
-        x_m = x.index_select(0, idx).contiguous()
-        dy_m = dy.index_select(0, idx).contiguous()
-        rstd_m = rstd.index_select(0, idx).contiguous()
-        r_m = int(idx.numel())
+    counts, grouped = _modality_counts_and_grouped(modality_ids, num_modalities)
+    grouped_fast_path = (
+        grouped and x.is_contiguous() and dy.is_contiguous() and rstd.is_contiguous()
+    )
+    cursor = 0
+    for m, count in enumerate(counts):
+        if grouped_fast_path:
+            row_start = cursor
+            cursor += count
+            if count == 0:
+                continue
+            x_m = x[row_start : row_start + count]
+            dy_m = dy[row_start : row_start + count]
+            rstd_m = rstd[row_start : row_start + count]
+            r_m = count
+        else:
+            idx = (modality_ids == m).nonzero(as_tuple=False).flatten()
+            if idx.numel() == 0:
+                continue
+            x_m = x.index_select(0, idx).contiguous()
+            dy_m = dy.index_select(0, idx).contiguous()
+            rstd_m = rstd.index_select(0, idx).contiguous()
+            r_m = int(idx.numel())
         num_chunks = int(triton.cdiv(r_m, _RMS_CHUNK_ROWS))
         part = torch.empty((num_chunks, d), dtype=torch.float32, device=x.device)
         out_m = torch.empty((d,), dtype=torch.float32, device=x.device)
@@ -507,14 +544,18 @@ def rope_fwd(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
     tokens, heads, dim = (int(v) for v in x.shape)
     half = int(rope.shape[1]) // 2
     _require(2 * half <= dim, f"rope dim {2 * half} exceeds head dim {dim}")
-    y = x.clone().contiguous()
     if tokens == 0 or heads == 0 or half == 0:
-        return y
+        return x.clone().contiguous()
+    x_c = x.contiguous()
+    y = torch.empty_like(x_c)
+    if 2 * half < dim:
+        rows = tokens * heads
+        y.view(rows, dim)[:, 2 * half :].copy_(x_c.view(rows, dim)[:, 2 * half :])
     block = _block_size(half)
     grid = (tokens * heads, triton.cdiv(half, block))
     with _device_ctx(x):
         _rope_fwd_kernel[grid](
-            x.contiguous(),
+            x_c,
             rope.contiguous(),
             y,
             heads,
@@ -538,12 +579,16 @@ def rope_bwd(
     tokens, heads, dim = (int(v) for v in x.shape)
     half = int(rope.shape[1]) // 2
     dy_f = dy.to(torch.float32).contiguous()
-    dx = dy_f.clone()
     drope = None
     if tokens == 0 or heads == 0 or half == 0:
+        dx = dy_f.clone()
         if need_rope_grad:
             drope = torch.zeros_like(rope)
         return dx, drope
+    dx = torch.empty_like(dy_f)
+    if 2 * half < dim:
+        rows = tokens * heads
+        dx.view(rows, dim)[:, 2 * half :].copy_(dy_f.view(rows, dim)[:, 2 * half :])
     block = _block_size(half)
     grid = (tokens * heads, triton.cdiv(half, block))
     with _device_ctx(x):
