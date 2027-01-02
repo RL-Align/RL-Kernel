@@ -294,8 +294,8 @@ def test_block_report_names_the_failing_rope_node(h3_block_weights_cuda, ops, mo
     """One bad K element must reach the report summary even when Q still passes."""
     run_isolated = h3_block.run_isolated
 
-    def corrupt_one_key(ctx, ops, provider):
-        isolated = run_isolated(ctx, ops, provider)
+    def corrupt_one_key(*args):
+        isolated = run_isolated(*args)
         isolated["rope_k"][0, 0, 0, 0] = torch.nan
         return isolated
 

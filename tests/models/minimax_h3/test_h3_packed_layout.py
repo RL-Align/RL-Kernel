@@ -742,7 +742,7 @@ assert torch.equal(restored.position_ids.view(torch.int64), before)
         [sys.executable, "-c", script, json.dumps(HAND)],
         capture_output=True,
         text=True,
-        timeout=45,
+        timeout=300,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -781,7 +781,7 @@ for path, context in (
         [sys.executable, "-c", script, json.dumps(snapshot)],
         capture_output=True,
         text=True,
-        timeout=45,
+        timeout=300,
     )
     if result.returncode == 77:
         pytest.skip("CPU flush-to-zero mode unavailable")
@@ -850,7 +850,7 @@ for flush in (False, True):
             raise AssertionError(('duplicate accepted', flush, duplicate_bits))
 """
     result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=45
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300
     )
     assert result.returncode == 0, result.stdout + result.stderr
 

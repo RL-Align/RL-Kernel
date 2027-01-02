@@ -51,7 +51,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 import torch
 
-from rl_engine.models.minimax_h3.trajectory import tensor_digest
+from rl_engine.models.minimax_h3.trajectory import _file_sha256, _sha, tensor_digest
 
 CONTRACT_ID = "h3-visual-vae-f16t4d24-v1"
 FINGERPRINT_PATH = Path(__file__).with_name("visual_vae_fingerprint.json")
@@ -115,14 +115,6 @@ def release_latent_stats() -> tuple[torch.Tensor, torch.Tensor]:
     return mean, std
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 24), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def load_release_vae(
     vae_cls: Any,
     root: str | Path,
@@ -148,7 +140,7 @@ def load_release_vae(
         path = root / Path(entry["path"]).name
         if path.stat().st_size != entry["size"]:
             raise ValueError(f"{path.name}: size differs from the pinned checkpoint")
-        if verify_sha256 and _sha256_file(path) != entry["sha256"]:
+        if verify_sha256 and _file_sha256(path) != entry["sha256"]:
             raise ValueError(f"{path.name}: sha256 differs from the pinned checkpoint")
     vae = vae_cls.from_config(config)
     expected = set(vae.state_dict())
@@ -245,20 +237,6 @@ class VisualVAELayout:
             return 1
         clips = -(-num_frames // self.clip_length)
         return clips * self.tokens_chunk_size - self.token_drop
-
-    def is_release_frame_count(self, num_frames: int) -> bool:
-        """``True`` for 1 or ``clip_length * n + (tokens_chunk_size * ... )`` counts.
-
-        These are the counts whose encode needs no trailing pad frames, i.e. the counts the
-        released pipeline accepts (``17 * n + 5`` for the release layout).
-        """
-
-        if num_frames == 1:
-            return True
-        if num_frames < 2:
-            return False
-        latents = self.latent_frames(num_frames)
-        return self.pixel_frames(latents) == num_frames if self.decodable(latents) else False
 
     def decode_chunks(self, num_latent_frames: int) -> int:
         tokens = num_latent_frames + self.token_drop
@@ -416,9 +394,7 @@ class TilePlan:
         return asdict(self)
 
     def digest(self) -> str:
-        return hashlib.sha256(
-            json.dumps(self.as_dict(), sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
+        return _sha(self.as_dict())
 
 
 def plan_tiles(
@@ -449,19 +425,6 @@ def plan_tiles(
         min_overlap_width=min_overlap_width,
         spatial_factor=r,
     )
-
-
-def blend_weights(
-    extent: int, dtype: torch.dtype, device: torch.device | str | None = None
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Linear cross-fade weights of ``AutoencoderKLMiniMaxH3._blend``, in ``dtype``.
-
-    ``positions / extent`` divides a tensor by a Python scalar, which CUDA evaluates as a
-    multiply by the reciprocal; callers comparing devices must account for that.
-    """
-
-    positions = torch.arange(extent, device=device, dtype=dtype)
-    return 1 - positions / extent, positions / extent
 
 
 # --- pinned preprocessing -----------------------------------------------------------------
@@ -670,10 +633,8 @@ def output_digests(rows: Sequence[torch.Tensor]) -> tuple[str, list[str]]:
     """``tensor_digest`` of ``torch.cat(rows)`` and of every row, without copying the bytes.
 
     The values equal ``trajectory.tensor_digest``, i.e. SHA-256 over ``"{dtype}|{shape}|"``
-    and the raw bytes. That helper copies each tensor twice before hashing, which costs
-    hundreds of milliseconds on a decoded video. Here the rows are hashed in place, and with
-    a single row the whole-tensor digest is the row digest (same dtype, shape and bytes), so
-    every byte is hashed once.
+    and the raw bytes. The rows are hashed in place, and with a single row the whole-tensor
+    digest is the row digest (same dtype, shape and bytes), so every byte is hashed once.
     """
 
     if not rows:

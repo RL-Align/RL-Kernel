@@ -18,19 +18,13 @@ __all__ = [
     "H3_ADALN_CHUNK_NAMES",
     "H3_ADALN_CHUNKS",
     "H3_FREQ_DIM",
-    "H3_HIDDEN_SIZE",
     "H3_MAX_PERIOD",
     "H3_MODALITY_NUM",
-    "H3_TIME_EMBED_DIM",
-    "H3_TIME_EMBED_HIDDEN_DIM",
     "NativeH3SigmaScheduleOp",
 ]
 
 H3_FREQ_DIM = 256
 H3_MAX_PERIOD = 10000
-H3_TIME_EMBED_HIDDEN_DIM = 5376
-H3_TIME_EMBED_DIM = 2688
-H3_HIDDEN_SIZE = 5376
 # Modality tags of the packed sequence: 0 video, 1 text, 2 audio.
 H3_MODALITY_NUM = 3
 # shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp

@@ -26,7 +26,7 @@ LoRA through the same patch, so both run the same refiner forward.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from types import MethodType
 
@@ -89,6 +89,27 @@ def shard_block_lora(lora: dict, tp: int, tp_rank: int) -> dict[str, dict[str, t
     """This TP rank's tensors of a full block LoRA (``A`` / ``B`` or ``B.hidden`` / ``B.gate``)."""
 
     return {t: pl.shard_lora(t, p["A"], p["B"], tp, tp_rank) for t, p in lora.items()}
+
+
+def lora_tensors(
+    blocks: Iterable[dict[str, dict[str, torch.Tensor]]], first: int = 0
+) -> Iterator[tuple[int, str, str, torch.Tensor]]:
+    """``(index, target, part, tensor)`` of every tensor of ``blocks`` (one ``{target: {part:
+    tensor}}`` per block, counted from ``first``), block by block in the order of its dicts: the
+    order of the digests and of the byte buffer a pipeline's export sends."""
+
+    for index, by_target in enumerate(blocks, first):
+        for target, parts in by_target.items():
+            for part, t in parts.items():
+                yield index, target, part, t
+
+
+def named_lora_tensors(
+    blocks: Iterable[dict[str, dict[str, torch.Tensor]]], first: int = 0, prefix: str = ""
+) -> dict[str, torch.Tensor]:
+    """``lora_tensors`` under their ``lora_digests`` names, ``<prefix><index>.<target>.<part>``."""
+
+    return {f"{prefix}{i}.{g}.{p}": t for i, g, p, t in lora_tensors(blocks, first)}
 
 
 def leaf_names(target: str) -> list[str]:
@@ -358,21 +379,12 @@ def lora_digests(model) -> dict[str, str]:
     from rl_engine.integrations.engines.rollout.vllm.h3_omni_model import tensor_digests
     from rl_engine.validation.models import h3_parallel_model as pm
 
-    held: dict[str, torch.Tensor] = {}
-    for index, block in enumerate(model.transformer_blocks):
-        lora = getattr(block, pm.LORA_ATTR, None)
-        if lora is None:
-            continue
-        for target, parts in lora["tensors"].items():
-            for part, t in parts.items():
-                held[f"{index}.{target}.{part}"] = t
-    for index, block in enumerate(refiner_blocks(model)):
-        lora = block.__dict__.get(REFINER_ATTR)
-        if lora is None:
-            continue
-        for target, parts in lora["tensors"].items():
-            for part, t in parts.items():
-                held[f"refiner.{index}.{target}.{part}"] = t
+    def tensors(loras) -> list[dict[str, dict[str, torch.Tensor]]]:
+        return [{} if lora is None else lora["tensors"] for lora in loras]
+
+    blocks = tensors(getattr(b, pm.LORA_ATTR, None) for b in model.transformer_blocks)
+    refiner = tensors(b.__dict__.get(REFINER_ATTR) for b in refiner_blocks(model))
+    held = {**named_lora_tensors(blocks), **named_lora_tensors(refiner, prefix="refiner.")}
     return dict(zip(held, tensor_digests(list(held.values()))))
 
 

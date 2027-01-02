@@ -22,7 +22,7 @@ agreement with the provider, error against the golden, and the first drifting no
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import replace
 from typing import Any, Callable
 
 import torch
@@ -36,21 +36,7 @@ HIDDEN = hb.HIDDEN
 PREFIX = "token_refiner.refiner_blocks"
 FINAL_NORM = "token_refiner.final_norm.weight"
 Binding = hb.Binding
-
-
-@dataclass(frozen=True)
-class Node:
-    name: str
-    inputs: tuple[str, ...]
-    binding: Binding
-    candidate: Callable[..., Any]  # (ops, ctx, *inputs)
-    provider: Callable[..., Any]  # (ctx, *inputs)
-    golden: Callable[..., Any]  # (ctx, *inputs)
-    provider_bitwise_isolated: bool
-
-
-def _w(ctx: dict[str, Any], name: str) -> torch.Tensor:
-    return ctx["weights"][f"{ctx['prefix']}.{name}"]
+Node = hb.Node
 
 
 def _norm_node(name: str, source: str, weight: str) -> Node:
@@ -58,63 +44,10 @@ def _norm_node(name: str, source: str, weight: str) -> Node:
         name=name,
         inputs=(source,),
         binding=Binding("h3_rmsnorm", "row", "H3RMSNormCudaOp.forward"),
-        candidate=lambda ops, ctx, x: ops.norm(x, _w(ctx, weight)),
-        provider=lambda ctx, x: prov.provider_head_rmsnorm(x, _w(ctx, weight)),
-        golden=lambda ctx, x: gold.golden_rmsnorm(x, _w(ctx, weight)),
+        candidate=lambda ops, ctx, x: ops.norm(x, hb._w(ctx, weight)),
+        provider=lambda ctx, x: prov.provider_head_rmsnorm(x, hb._w(ctx, weight)),
+        golden=lambda ctx, x: gold.golden_rmsnorm(x, hb._w(ctx, weight)),
         provider_bitwise_isolated=True,
-    )
-
-
-_QKV_WEIGHTS = ("attn.to_q.weight", "attn.to_k.weight", "attn.to_v.weight")
-
-
-def _qkv_node(name: str, weight: str) -> Node:
-    """Q, K or V: one shared ``h3_qkv_gemm`` call for the three nodes, as in the block graph,
-    so the refiner's input gradient is the row's fused ``[Q; K; V]`` backward."""
-
-    index = _QKV_WEIGHTS.index(weight)
-
-    def candidate(ops, ctx, x):
-        """This node's slice of the refiner's one fused ``[Q; K; V]`` call, shaped like ``x``."""
-        weights = tuple(_w(ctx, w) for w in _QKV_WEIGHTS)
-        return hb.fused_qkv(ctx, x, weights, ops)[index].view(*x.shape[:-1], -1)
-
-    return Node(
-        name=name,
-        inputs=("norm1",),
-        binding=Binding("h3_qkv_gemm", "row", "H3QKVGemmCudaOp.forward"),
-        candidate=candidate,
-        provider=lambda ctx, x: prov.provider_linear(x, _w(ctx, weight)),
-        golden=lambda ctx, x: gold.golden_linear(x, _w(ctx, weight)),
-        provider_bitwise_isolated=False,
-    )
-
-
-def _head_norm_node(name: str, source: str, weight: str) -> Node:
-    return Node(
-        name=name,
-        inputs=(source,),
-        binding=Binding("h3_qk_rmsnorm_d128", "row", "H3QKRMSNormCudaOp.forward"),
-        candidate=lambda ops, ctx, x: ops.qk_norm(hb._heads(x), _w(ctx, weight)),
-        provider=lambda ctx, x: prov.provider_head_rmsnorm(hb._heads(x), _w(ctx, weight)),
-        golden=lambda ctx, x: gold.golden_rmsnorm(hb._heads(x), _w(ctx, weight)),
-        provider_bitwise_isolated=True,
-    )
-
-
-def _linear_node(name: str, source: str, weight: str, row: str) -> Node:
-    """A GEMM row node, as in the block (``hb.bindings(ops, NODES)`` reports what ran)."""
-
-    return Node(
-        name=name,
-        inputs=(source,),
-        binding=Binding(row, "row", hb.GEMM_ROW_OPS[row]),
-        candidate=lambda ops, ctx, x: hb.cand_gemm(
-            ops, row, x, _w(ctx, weight), f"{ctx['prefix']}.{weight}"
-        ),
-        provider=lambda ctx, x: prov.provider_linear(x, _w(ctx, weight)),
-        golden=lambda ctx, x: gold.golden_linear(x, _w(ctx, weight)),
-        provider_bitwise_isolated=False,
     )
 
 
@@ -132,56 +65,22 @@ def _residual_node(name: str, residual: str, sublayer: str) -> Node:
     )
 
 
+# Every other node is the transformer block's own: the refiner's ``ctx["prefix"]`` selects the
+# weights, and without RoPE the attention reads the normalised heads.
+_BLOCK = {node.name: node for node in hb.NODES}
 NODES: list[Node] = [
     _norm_node("norm1", "hidden", "norm1.weight"),
-    _qkv_node("q_proj", "attn.to_q.weight"),
-    _qkv_node("k_proj", "attn.to_k.weight"),
-    _qkv_node("v_proj", "attn.to_v.weight"),
-    _head_norm_node("q_norm", "q_proj", "attn.norm_q.weight"),
-    _head_norm_node("k_norm", "k_proj", "attn.norm_k.weight"),
-    Node(
-        name="attention",
-        inputs=("q_norm", "k_norm", "v_proj"),
-        binding=Binding(
-            "h3_full_attention",
-            "row",
-            "rl_engine.backends.cuda.attention.h3_full_attention.H3FullAttentionOp",
-        ),
-        candidate=lambda ops, ctx, q, k, v: hb._cand_attention(ops, q, k, v),
-        provider=lambda ctx, q, k, v: prov.provider_attention(q, k, hb._heads(v)),
-        golden=lambda ctx, q, k, v: gold.golden_attention(q, k, hb._heads(v)),
-        provider_bitwise_isolated=False,
-    ),
-    _linear_node("o_proj", "attention", "attn.to_out.0.weight", "h3_attention_o_gemm"),
+    *(_BLOCK[name] for name in ("q_proj", "k_proj", "v_proj", "q_norm", "k_norm")),
+    replace(_BLOCK["attention"], inputs=("q_norm", "k_norm", "v_proj")),
+    _BLOCK["o_proj"],
     _residual_node("residual_attn", "hidden", "o_proj"),
     _norm_node("norm2", "residual_attn", "norm2.weight"),
-    _linear_node("ffn_gate_up", "norm2", "ff.net.0.proj.weight", "h3_ffn_gate_up_gemm"),
-    Node(
-        name="swiglu",
-        inputs=("ffn_gate_up",),
-        binding=Binding("h3_swiglu", "interim", "SwiGLUCudaOp"),
-        candidate=lambda ops, ctx, x: hb._cand_swiglu(ops, x),
-        provider=lambda ctx, x: prov.provider_swiglu(x),
-        golden=lambda ctx, x: gold.golden_swiglu(x),
-        provider_bitwise_isolated=False,
-    ),
-    _linear_node("ffn_down", "swiglu", "ff.net.2.weight", "h3_ffn_down_gemm"),
+    *(_BLOCK[name] for name in ("ffn_gate_up", "swiglu", "ffn_down")),
     _residual_node("residual_mlp", "residual_attn", "ffn_down"),
 ]
 NODE_NAMES = tuple(node.name for node in NODES)
 OUTPUT = NODES[-1].name
-PARAM_LEAVES = (
-    "norm1.weight",
-    "attn.to_q.weight",
-    "attn.to_k.weight",
-    "attn.to_v.weight",
-    "attn.norm_q.weight",
-    "attn.norm_k.weight",
-    "attn.to_out.0.weight",
-    "norm2.weight",
-    "ff.net.0.proj.weight",
-    "ff.net.2.weight",
-)
+PARAM_LEAVES = tuple(n for n in hb.PARAM_LEAVES if not n.startswith("adaln_proj."))
 
 
 def make_refiner_context(
@@ -209,40 +108,15 @@ def make_refiner_context(
 def run_graph(mode: str, ctx: dict[str, Any], ops: hb.CandidateOps | None = None) -> dict[str, Any]:
     """Every node's output for one refiner block ("candidate", "provider" or "golden")."""
 
-    ctx = hb.evaluation_ctx(ctx)
-    values: dict[str, Any] = {"hidden": ctx["hidden"]}
-    observer = ctx.get("node_observer")
-    with hb.strict_fp32_matmul():
-        for node in NODES:
-            args = [values[name] for name in node.inputs]
-            if mode == "candidate":
-                values[node.name] = node.candidate(ops, ctx, *args)
-            elif mode == "provider":
-                values[node.name] = node.provider(ctx, *args)
-            else:
-                values[node.name] = node.golden(ctx, *args)
-            if observer is not None:
-                observer(node.name)
-    return values
+    return hb.run_graph(mode, ctx, ops, NODES)
 
 
 def run_isolated(
     ctx: dict[str, Any], ops: hb.CandidateOps, provider: dict[str, Any]
 ) -> dict[str, Any]:
-    """Each candidate node fed the provider's inputs to that node (forward only).
+    """Each candidate node fed the provider's inputs to that node (forward only)."""
 
-    The nodes are evaluated one by one on the provider's values, so there is no graph to run a
-    backward through. Without ``no_grad`` a weight that requires grad would make the GEMM rows ask
-    for a canonical backward session.
-    """
-
-    ctx = hb.evaluation_ctx(ctx)
-    # as in ``run_graph``: the GEMM rows refuse TF32, which a caller may have enabled
-    with torch.no_grad(), hb.strict_fp32_matmul():
-        return {
-            node.name: node.candidate(ops, ctx, *[provider[name] for name in node.inputs])
-            for node in NODES
-        }
+    return hb.run_isolated(ctx, ops, provider, NODES)
 
 
 def run_refiner(
@@ -287,13 +161,7 @@ def run_refiner_case(
     ops = ops or hb.CandidateOps(device=hb._weights_device(weights))
     ctx = make_refiner_context(weights, block=block, tokens=tokens, seed=seed, batch=1)
     ctx2 = make_refiner_context(weights, block=block, tokens=tokens, seed=seed, batch=2)
-    with torch.no_grad():
-        provider = run_graph("provider", ctx)
-        golden = run_graph("golden", ctx)
-        chained = run_graph("candidate", ctx, ops)
-        repeat = run_graph("candidate", ctx, ops)
-        batched = run_graph("candidate", ctx2, ops)
-        isolated = run_isolated(ctx, ops, provider)
+    runs = hb.forward_runs(ctx, ctx2, ops, NODES)
     report: dict[str, Any] = {
         "block": block,
         "tokens": tokens,
@@ -302,48 +170,11 @@ def run_refiner_case(
         "nodes": [],
     }
     bound = hb.bindings(ops, NODES)
-    firsts: dict[str, str | None] = dict.fromkeys(
-        ("first_drift", "first_isolated_drift", "first_repeat_drift", "first_batch_drift")
-    )
+    firsts: dict[str, str | None] = dict.fromkeys(hb.FIRST_DRIFTS)
     for node in NODES:
-        name = node.name
-        row0 = hb._batch_row(batched[name], 0, 2)
-        entry: dict[str, Any] = {
-            "node": name,
-            "rfc_row": bound[name].rfc_row,
-            "status": bound[name].status,
-            "backend": bound[name].backend,
-            "provider_bitwise_isolated_promised": node.provider_bitwise_isolated,
-            "repeat_bitwise_equal": hb.bitwise(repeat[name], chained[name]),
-            "batch_row_bitwise_equal": hb.bitwise(row0, chained[name]),
-            "chained_vs_provider": {
-                "bitwise_equal": hb.bitwise(chained[name], provider[name]),
-                "max_abs": hb.max_abs(chained[name], provider[name]),
-            },
-            "isolated_vs_provider": {
-                "bitwise_equal": hb.bitwise(isolated[name], provider[name]),
-                "max_abs": hb.max_abs(isolated[name], provider[name]),
-            },
-            "candidate_rel_err_vs_golden": hb.rel_err(chained[name], golden[name]),
-            "provider_rel_err_vs_golden": hb.rel_err(provider[name], golden[name]),
-            "candidate_sha256": hb.digest(chained[name]),
-        }
-        checks = {
-            "first_drift": entry["chained_vs_provider"]["bitwise_equal"],
-            "first_isolated_drift": entry["isolated_vs_provider"]["bitwise_equal"],
-            "first_repeat_drift": entry["repeat_bitwise_equal"],
-            "first_batch_drift": entry["batch_row_bitwise_equal"],
-        }
-        for key, ok in checks.items():
-            if firsts[key] is None and not ok:
-                firsts[key] = name
-        report["nodes"].append(entry)
+        hb.add_node_entry(report, firsts, *hb.node_entry(node, bound[node.name], runs))
     report.update(firsts)
-    report["output"] = {
-        "candidate_rel_err_vs_golden": hb.rel_err(chained[OUTPUT], golden[OUTPUT]),
-        "provider_rel_err_vs_golden": hb.rel_err(provider[OUTPUT], golden[OUTPUT]),
-        "candidate_vs_provider_max_abs": hb.max_abs(chained[OUTPUT], provider[OUTPUT]),
-    }
+    report["output"] = hb.output_errors(runs, OUTPUT)
     return report
 
 

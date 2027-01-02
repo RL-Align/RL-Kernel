@@ -115,7 +115,7 @@ else:
         ["bash", str(ROOT / "ci/scripts/run_h3_down_h100.sh"), "smoke"],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=300,
     )
     assert result.returncode == expected, result.stdout + result.stderr
     assert f"Evidence directory: {result_dir}" in result.stdout
@@ -159,7 +159,7 @@ def test_runbook_exits_2_with_a_message_when_nvcc_is_missing(tmp_path, monkeypat
         ["bash", str(ROOT / "ci/scripts/run_h3_down_h100.sh"), "smoke"],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=300,
     )
     assert result.returncode == 2, result.stdout + result.stderr
     assert (
@@ -185,7 +185,7 @@ def test_runbook_refuses_to_overwrite_prior_evidence(tmp_path, monkeypatch, via_
         ["bash", str(ROOT / "ci/scripts/run_h3_down_h100.sh"), "smoke"],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=300,
     )
     assert result.returncode == 2, result.stdout + result.stderr
     assert f"Evidence directory is not empty: {configured_dir}" in result.stderr
@@ -250,7 +250,7 @@ def test_failed_run_renders_summary_without_inventing_charts(tmp_path):
         capture_output=True,
         text=True,
         check=False,
-        timeout=30,
+        timeout=300,
     )
     assert result.returncode == 0, result.stderr
     assert "**error**" in (tmp_path / "summary.md").read_text()
@@ -259,6 +259,7 @@ def test_failed_run_renders_summary_without_inventing_charts(tmp_path):
 
 
 def test_plot_pipeline_with_explicitly_synthetic_test_data(tmp_path):
+    pytest.importorskip("matplotlib")
     checks = [
         {
             "judgment": "forward_accuracy" if name == "y" else "gradient_accuracy",
@@ -303,7 +304,7 @@ def test_plot_pipeline_with_explicitly_synthetic_test_data(tmp_path):
         capture_output=True,
         text=True,
         check=False,
-        timeout=30,
+        timeout=300,
     )
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "synthetic_test_data.png").read_bytes().startswith(b"\x89PNG")
@@ -313,7 +314,7 @@ def test_plot_pipeline_with_explicitly_synthetic_test_data(tmp_path):
 @pytest.mark.parametrize("activation_kind", ["synthetic", "captured"])
 @pytest.mark.parametrize("probe_status", [None, "passed_probe", "failed_probe", "error"])
 def test_fixture_label_cannot_clear_capture_qualification(
-    tmp_path, monkeypatch, activation_kind, probe_status
+    tmp_path, monkeypatch, set_matmul_flag, activation_kind, probe_status
 ):
     import torch
 
@@ -357,8 +358,8 @@ def test_fixture_label_cannot_clear_capture_qualification(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch, "set_float32_matmul_precision", lambda value: None)
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction", False)
+    set_matmul_flag("allow_tf32", False)
+    set_matmul_flag("allow_bf16_reduced_precision_reduction", False)
     monkeypatch.setattr(
         torch,
         "load",

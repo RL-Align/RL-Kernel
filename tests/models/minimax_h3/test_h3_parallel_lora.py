@@ -256,18 +256,6 @@ class TestLayout:
                     ]
                     assert sum(counts) == 1, (target, part)
 
-    def test_rollout_layout_follows_upstream(self):
-        full = h3_lora.make_block_lora(0, rank=4, seed=3)
-        out = pl.to_rollout_layout(full)
-        b = full["ff.net.0.proj"]["B"]
-        half = b.shape[0] // 2
-        assert torch.equal(out["mlp.fc1_0.lora_B"], b[half:])  # gate first
-        assert torch.equal(out["mlp.fc1_1.lora_B"], b[:half])  # then up (hidden)
-        assert out["mlp.fc1_0.lora_A"] is out["mlp.fc1_1.lora_A"] is full["ff.net.0.proj"]["A"]
-        assert torch.equal(out["attn.qkv_proj.k.lora_B"], full["attn.to_k"]["B"])
-        assert torch.equal(out["mlp.fc2.lora_A"], full["ff.net.2"]["A"])
-        assert len(out) == 14
-
     def test_refuses_mismatched_shapes(self):
         x = torch.zeros(2, 8)
         with pytest.raises(ValueError):

@@ -14,7 +14,7 @@ Subcommands (each writes JSON; nothing is uploaded):
               features and the released transformer (``--layers K`` keeps the first K blocks;
               ``--mode strict`` binds the RL-Kernel graph, which needs all 50 and Hopper).
 ``compare``   Stage-by-stage comparison and first drift of two runs.
-``toy``       The CPU toy matrix (repeat runs, every injection) for both workflows.
+``text-check``  Our layer-50 conditioner against pinned features, bitwise.
 
 Fixture requests use procedural media (no downloads): FL2VA with first and last keyframes,
 Ref2VA with an image, a video with a soundtrack and an audio reference, both on a 256x448
@@ -25,7 +25,6 @@ recipe (2048 px image short edge, 768 px video canvas).
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import subprocess
@@ -45,6 +44,7 @@ if str(REPO) not in sys.path:
 
 from rl_engine.models.minimax_h3 import full_chain as fc  # noqa: E402
 from rl_engine.models.minimax_h3 import packed_layout as pl  # noqa: E402
+from rl_engine.validation.models.h3_weights import sha256_file  # noqa: E402
 
 SCHEMA = "rlkernel.h3.full_chain.evidence.v1"
 HEIGHT, WIDTH = 256, 448
@@ -120,14 +120,6 @@ def source_state() -> dict[str, Any]:
         return {"commit": git("rev-parse", "HEAD"), "clean": not status}
     except (OSError, subprocess.CalledProcessError):
         return {"commit": None, "clean": None}
-
-
-def _sha_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 24), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 # --- pin-text -----------------------------------------------------------------------------
@@ -490,133 +482,6 @@ def compare(args: argparse.Namespace) -> dict[str, Any]:
     return {"schema": SCHEMA, "kind": "compare", **report}
 
 
-# --- toy ----------------------------------------------------------------------------------
-
-
-TOY_STAGE_INJECTIONS = {
-    "fl2va": [
-        ("media_preprocess", "keyframe_pixels.1", 3),
-        ("text_conditions", "prompt_embeds", 4),
-        ("visual_vae_encode", "condition_latents.0", 0),
-        ("initial_rows", "video_rows", 13),
-        ("unpack", "video_latents", 5),
-        ("video_decode", "video", 0),
-    ],
-    "ref2va": [
-        ("media_preprocess", "reference.1.waveform", 0),
-        ("text_conditions", "prompt_embeds", 9),
-        ("visual_vae_encode", "condition_latents.1", 2),
-        ("audio_vae_encode", "audio_rows.1", 7),
-        ("initial_rows", "audio_rows", 61),
-        ("audio_decode", "waveform", 1),
-    ],
-}
-TOY_MODULE_INJECTIONS = {
-    "fl2va": [
-        (0, "transformer_blocks.0", 20),
-        (2, "transformer_blocks.2", 300),
-        (1, "proj_in", 40),
-    ],
-    "ref2va": [(1, "transformer_blocks.1", 30), (2, "audio_proj_in", 70), (0, "norm_out", 500)],
-}
-
-
-def _expectation(inject: fc.DriftInjection, drift: dict[str, Any] | None) -> dict[str, Any]:
-    if drift is None:
-        return {"localized": False, "reason": "no drift found"}
-    if inject.stage != "denoise":
-        ok = (drift["stage"], drift["component"]) == (inject.stage, inject.component)
-        if (inject.stage, inject.component) in fc._COMPONENT_ROWS:  # rows mapped to the layout
-            ok = ok and drift["first_row"] == inject.row
-        return {"localized": ok, "first_index": drift.get("first_index")}
-    found = drift.get("transformer") or {}
-    ok = (
-        drift["stage"] == "denoise"
-        and drift.get("step") == inject.step
-        and found.get("module") == inject.module
-        and found.get("first_row") == inject.row
-    )
-    return {"localized": ok}
-
-
-def toy(args: argparse.Namespace) -> dict[str, Any]:
-    from tests.models.minimax_h3 import _toy_chain as toy_chain
-
-    out: dict[str, Any] = {"schema": SCHEMA, "kind": "toy", "source": source_state(), "cases": []}
-    for workflow in ("fl2va", "ref2va"):
-        variant = "FL2VA" if workflow == "fl2va" else "Ref2VA"
-        make = toy_chain.fl2va_request if workflow == "fl2va" else toy_chain.ref2va_request
-        request = make()
-        clean = fc.run_chain(
-            request,
-            toy_chain.components(variant),
-            label="clean",
-            keep_tensors=True,
-            text_source=toy_chain.TEXT_SOURCE,
-        )
-        again = fc.run_chain(
-            request,
-            toy_chain.components(variant),
-            label="again",
-            keep_tensors=True,
-            text_source=toy_chain.TEXT_SOURCE,
-        )
-        rep = fc.compare(
-            clean.artifact, again.artifact, tensors_lhs=clean.tensors, tensors_rhs=again.tensors
-        )
-        out["cases"].append(
-            {
-                "workflow": workflow,
-                "case": "repeat",
-                "first_drift": rep["first_drift"],
-                "gate": rep["gate"],
-                "artifact_sha256": [
-                    clean.artifact["artifact_sha256"],
-                    again.artifact["artifact_sha256"],
-                ],
-            }
-        )
-        injections = [
-            fc.DriftInjection(stage, component=component, row=row)
-            for stage, component, row in TOY_STAGE_INJECTIONS[workflow]
-        ] + [
-            fc.DriftInjection("denoise", step=step, module=module, row=row)
-            for step, module, row in TOY_MODULE_INJECTIONS[workflow]
-        ]
-        for inject in injections:
-            run_ = fc.run_chain(
-                request,
-                toy_chain.components(variant),
-                label="injected",
-                text_source=toy_chain.TEXT_SOURCE,
-                keep_tensors=True,
-                inject=inject,
-            )
-            rep = fc.compare(
-                clean.artifact, run_.artifact, tensors_lhs=clean.tensors, tensors_rhs=run_.tensors
-            )
-            out["cases"].append(
-                {
-                    "workflow": workflow,
-                    "case": "injection",
-                    "injection": inject.to_dict(),
-                    "first_drift": rep["first_drift"],
-                    "gate": rep["gate"],
-                    **_expectation(inject, rep["first_drift"]),
-                }
-            )
-    injected = [c for c in out["cases"] if c["case"] == "injection"]
-    out["summary"] = {
-        "repeat_runs_equal": all(
-            c["first_drift"] is None for c in out["cases"] if c["case"] == "repeat"
-        ),
-        "injections": len(injected),
-        "localized": sum(bool(c["localized"]) for c in injected),
-        "runtime": fc.runtime_provenance("cpu"),
-    }
-    return out
-
-
 # --- text-check ---------------------------------------------------------------------------
 
 
@@ -645,7 +510,7 @@ def text_check(args: argparse.Namespace) -> dict[str, Any]:
         "workflow": args.workflow,
         "device": args.device,
         "pinned": {
-            "file_sha256": _sha_file(Path(args.pinned)),
+            "file_sha256": sha256_file(Path(args.pinned)),
             "producer_device": meta["producer"].get("device"),
             "producer_block": meta["producer"].get("block"),
             "conditioner_input_sha256": meta["conditioner_input_sha256"],
@@ -678,19 +543,6 @@ def text_check(args: argparse.Namespace) -> dict[str, Any]:
             relative_l2=float((a.double() - b.double()).norm() / b.double().norm()),
         )
     return report
-
-
-# --- plot ---------------------------------------------------------------------------------
-
-EQUAL, DIFFERS, INK, INK2, SURFACE = "#d9d8d3", "#2a78d6", "#0b0b0b", "#52514e", "#fcfcfb"
-
-
-# --- chart helpers ------------------------------------------------------------------------
-
-SERIES = ("#2a78d6", "#eb6834", "#1baf7a")  # palette slots 1-3 (validated adjacent/all-pairs)
-
-
-PROBE_ONLY = "intermediates only"
 
 
 # --- main ---------------------------------------------------------------------------------
@@ -768,9 +620,6 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--report", required=True)
 
-    p = sub.add_parser("toy")
-    p.add_argument("--report", required=True)
-
     args = parser.parse_args()
     if getattr(args, "offload", False) and getattr(args, "stream_blocks", False):
         parser.error("--offload and --stream-blocks are alternatives")
@@ -778,7 +627,6 @@ def main() -> None:
         "pin-text": pin_text,
         "run": run,
         "compare": compare,
-        "toy": toy,
         "text-check": text_check,
     }[args.command]
     report = handler(args)

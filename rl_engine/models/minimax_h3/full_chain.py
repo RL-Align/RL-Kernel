@@ -32,8 +32,8 @@ packed_layout -> initial_rows -> schedule -> denoise -> unpack -> video_decode -
 * **Drift injection.** :class:`DriftInjection` perturbs one value by one ULP at a chosen
   stage, step, transformer module and row, so a test can prove the report localizes it.
 
-The text encoder sits behind :class:`TextConditioner`. Until the layer-50 contract lands,
-:class:`PinnedTextFeatures` replays features precomputed by the released conditioner,
+The text encoder sits behind :class:`TextConditioner`: :class:`Qwen3VLLayer50Conditioner`, or
+:class:`PinnedTextFeatures`, which replays features precomputed by the released conditioner,
 bound to the exact conditioner input (prompt and preprocessed media) they were computed
 from, and every artifact says so in its ``text_conditions`` provenance.
 
@@ -53,7 +53,7 @@ import math
 import platform
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
@@ -63,7 +63,7 @@ import torch
 from rl_engine.models.minimax_h3 import fingerprint as fp
 from rl_engine.models.minimax_h3 import packed_layout as pl
 from rl_engine.models.minimax_h3 import trajectory as tj
-from rl_engine.models.minimax_h3.trajectory import tensor_digest
+from rl_engine.models.minimax_h3.trajectory import _file_sha256, _sha, tensor_digest
 
 SCHEMA_VERSION = "rlkernel.h3.full_chain.v1"
 CONTRACT = "h3-phase-b-full-chain-v1"
@@ -94,12 +94,6 @@ TEXT_SOURCE_QWEN3VL = "qwen3vl_layer50_contract"
 TEXT_SOURCES = (TEXT_SOURCE_PINNED, TEXT_SOURCE_QWEN3VL)
 _PINNED_METADATA_KEY = "rlkernel.h3.text_features"
 _TAG_NAMES = {pl.VIDEO_TAG: "video", pl.TEXT_TAG: "text", pl.AUDIO_TAG: "audio"}
-
-
-def _sha(payload: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
 
 
 def text_sha256(text: str) -> str:
@@ -175,13 +169,7 @@ class DriftInjection:
             raise ValueError("a stage injection needs a component and no step / module")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "stage": self.stage,
-            "component": self.component,
-            "step": self.step,
-            "module": self.module,
-            "row": self.row,
-        }
+        return asdict(self)
 
 
 _INT_VIEW = {
@@ -253,7 +241,7 @@ class TextConditions:
 
 
 class TextConditioner(Protocol):
-    """The text-encoder stage. ``qwen3vl_layer50_contract`` will provide the strict one."""
+    """The text-encoder stage: our layer-50 conditioner or pinned features."""
 
     def encode(self, request: TextRequest) -> TextConditions: ...
 
@@ -291,14 +279,6 @@ def save_pinned_text_features(
         metadata={_PINNED_METADATA_KEY: json.dumps(meta, sort_keys=True)},
     )
     return _file_sha256(Path(path))
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 24), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 class PinnedTextFeatures:
@@ -499,20 +479,6 @@ class Qwen3VLLayer50Conditioner:
                 "runtime": out.runtime,
                 "load": self.load_report,
             },
-        )
-
-
-class CallableTextConditioner:
-    """Adapter for a conditioner function ``request -> (prompt_embeds, text_token_tags)``."""
-
-    def __init__(self, fn: Callable[[TextRequest], Any], identity: Mapping[str, Any]) -> None:
-        self.fn = fn
-        self.identity = dict(identity)
-
-    def encode(self, request: TextRequest) -> TextConditions:
-        embeds, tags = self.fn(request)
-        return TextConditions(
-            embeds, torch.as_tensor(tags, dtype=torch.long), {"source": "callable", **self.identity}
         )
 
 
@@ -1133,7 +1099,7 @@ def _fl2va_front(
         {"workflow": request.workflow, "variant": "FL2VA"},
     )
     prepared = prepare_fl2va(request)
-    pixels = _record_media(
+    media = _record_media(
         prepared,
         rec,
         {
@@ -1143,21 +1109,7 @@ def _fl2va_front(
         },
     )
     text = _text_stage(components.text, prepared.text_request, rec)
-    condition_latents: list[torch.Tensor] = []
-    vae_provenance: dict[str, Any] = _skip("no keyframes")
-    for i, (_, p) in enumerate(pixels):
-        if components.visual_vae is None:
-            raise ValueError("keyframes need a visual VAE contract")
-        out = components.visual_vae.encode(p)
-        condition_latents.append(
-            rec.apply("visual_vae_encode", f"condition_latents.{i}", out.tensor, 1)
-        )
-        vae_provenance = dict(out.record)
-    rec.record(
-        "visual_vae_encode",
-        [(f"condition_latents.{i}", z) for i, z in enumerate(condition_latents)],
-        vae_provenance,
-    )
+    condition_latents = _visual_vae_stage(components, [p for _, p in media], rec, "keyframes")
     rec.record("audio_vae_encode", [], _skip("FL2VA has no audio conditions"))
     layout = fl2va.build_fl2va_layout(
         text.text_token_tags,
@@ -1196,25 +1148,8 @@ def _ref2va_front(
         },
     )
     text = _text_stage(components.text, prepared.text_request, rec)
-
-    condition_latents: list[torch.Tensor] = []
-    visual_provenance: dict[str, Any] = _skip("no visual references")
-    for name, pixels in media:
-        if not name.endswith(".pixels"):
-            continue
-        if components.visual_vae is None:
-            raise ValueError("visual references need a visual VAE contract")
-        out = components.visual_vae.encode(pixels)
-        i = len(condition_latents)
-        condition_latents.append(
-            rec.apply("visual_vae_encode", f"condition_latents.{i}", out.tensor, 1)
-        )
-        visual_provenance = dict(out.record)
-    rec.record(
-        "visual_vae_encode",
-        [(f"condition_latents.{i}", z) for i, z in enumerate(condition_latents)],
-        visual_provenance,
-    )
+    pixels = [t for name, t in media if name.endswith(".pixels")]
+    condition_latents = _visual_vae_stage(components, pixels, rec, "visual references")
     audio_rows: list[torch.Tensor] = []
     audio_provenance: dict[str, Any] = _skip("no soundtracks")
     for name, wave in media:
@@ -1272,6 +1207,27 @@ def _text_stage(
         {"conditioner_input_sha256": request.input_sha256, **dict(text.provenance)},
     )
     return TextConditions(embeds, tags, text.provenance)
+
+
+def _visual_vae_stage(
+    components: ChainComponents, pixels: Sequence[torch.Tensor], rec: ChainRecorder, what: str
+) -> list[torch.Tensor]:
+    """Encode the visual conditions one by one, in packed order; ``what`` names them."""
+
+    latents: list[torch.Tensor] = []
+    provenance: dict[str, Any] = _skip(f"no {what}")
+    for i, p in enumerate(pixels):
+        if components.visual_vae is None:
+            raise ValueError(f"{what} need a visual VAE contract")
+        out = components.visual_vae.encode(p)
+        latents.append(rec.apply("visual_vae_encode", f"condition_latents.{i}", out.tensor, 1))
+        provenance = dict(out.record)
+    rec.record(
+        "visual_vae_encode",
+        [(f"condition_latents.{i}", z) for i, z in enumerate(latents)],
+        provenance,
+    )
+    return latents
 
 
 def _unpack_video(rows: torch.Tensor, geometry: Mapping[str, Any]) -> torch.Tensor:

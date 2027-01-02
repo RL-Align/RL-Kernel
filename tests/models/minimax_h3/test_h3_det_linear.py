@@ -5,10 +5,6 @@
 
 from __future__ import annotations
 
-import shutil
-import subprocess
-from pathlib import Path
-
 import pytest
 import torch
 
@@ -128,39 +124,3 @@ def test_bf16_forward_is_refused_on_a_pre_sm80_device_with_a_clear_error(monkeyp
     # FP32 does not use mma.sync and is not refused.
     out = det_linear_forward(x.float(), w.float(), None)[0]
     assert out.shape == (1, 8)
-
-
-@pytest.mark.skipif(shutil.which("g++") is None, reason="needs a C++ preprocessor")
-@pytest.mark.parametrize(
-    ("defines", "builds"),
-    [
-        ([], True),
-        (["-DH3_FWD_F32_COLS=2", "-DH3_FWD_F32_AHEAD=6"], True),
-        (["-DH3_FWD_F32_COLS=4"], False),
-        (["-DH3_FWD_F32_AHEAD=4"], False),
-    ],
-)
-def test_the_fp32_launch_shape_knobs_are_overridden_together(tmp_path, defines, builds):
-    """One knob alone would leave the compiled case and the run-time shape apart: say so.
-
-    Only the preprocessor runs, on empty stand-ins for the torch and CUDA headers.
-    """
-
-    for header in (
-        "torch/extension.h",
-        "ATen/cuda/CUDAContext.h",
-        "c10/cuda/CUDAGuard.h",
-        "c10/cuda/CUDAException.h",
-        "cuda_bf16.h",
-    ):
-        (tmp_path / header).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / header).write_text("")
-    source = Path(__file__).resolve().parents[3] / "csrc/cuda/h3/det_linear.cu"
-    done = subprocess.run(
-        ["g++", "-E", "-x", "c++", "-std=c++17", f"-I{tmp_path}", *defines, str(source)],
-        capture_output=True,
-        text=True,
-    )
-    assert (done.returncode == 0) is builds, done.stderr[-400:]
-    if not builds:
-        assert "define H3_FWD_F32_COLS and H3_FWD_F32_AHEAD together" in done.stderr

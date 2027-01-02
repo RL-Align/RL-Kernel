@@ -161,8 +161,8 @@ class TestCuda:
             out.backward(g)
             return returned, x.grad, w.grad
 
-        (full_dx, full_dw, _), full_x_grad, _ = grads(False)
-        (dx, dw, _), x_grad, w_grad = grads(True)
+        (full_dx, full_dw, *_), full_x_grad, _ = grads(False)
+        (dx, dw, *_), x_grad, w_grad = grads(True)
         assert full_dw is not None and dw is None and w_grad is None
         assert _same(dx, full_dx) and _same(x_grad, full_x_grad)
 

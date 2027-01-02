@@ -76,7 +76,7 @@ SIZES = {
 def _inputs(size: str, step: int, n: int) -> dict:
     """Pass ``n`` of optimizer step ``step``: its own latents, text rows and two timesteps."""
 
-    from tools.validation.models.h3_runtime_report import sized_inputs
+    from tools.validation.models.h3_full_model import sized_inputs
 
     base = sized_inputs("cuda", **SIZES[size])
     gen = torch.Generator().manual_seed(7919 * step + 104729 * n + 17)

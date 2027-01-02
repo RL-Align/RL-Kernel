@@ -522,7 +522,7 @@ std::vector<torch::Tensor> packed_index_copy_backward(
 #endif
 
 // MiniMax-H3 (RFC #420) conditioning-path declarations. CUDA only.
-// Fast-math builds omit the H3 sources (bitwise contract), so gate on the build define.
+// Gated on the define that build_tools/extensions.py sets when it compiles the H3 sources.
 #if defined(KERNEL_ALIGN_WITH_H3_KERNELS)
 torch::Tensor h3_timestep_sinusoid_forward(torch::Tensor timestep, int64_t num_channels,
                                            double max_period, bool check_range);

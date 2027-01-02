@@ -152,7 +152,6 @@ class _CudaProjection:
     backward_impl = BACKWARD_IMPL
     contract = CONTRACT
     spec: ref.ProjectionSpec
-    reference_cls: type
 
     def __init__(self) -> None:
         _require_triton()
@@ -213,14 +212,6 @@ class H3QKVGemmCudaOp:
         return _QKV.apply(
             x, weight_q, weight_k, weight_v, *_keyed(logical_keys, x, weight_q, weight_k, weight_v)
         )
-
-    def project(self, x, weight, *, logical_keys=None) -> torch.Tensor:
-        """One of the three projections (what a graph node that owns only Q, K or V runs)."""
-
-        ref.validate_h3_projection(self.spec, x, weight, None)
-        if not x.is_cuda:
-            raise ValueError("h3_qkv_gemm: needs CUDA tensors")
-        return _Projection.apply(self.spec.row, x, weight, None, *_keyed(logical_keys, x, weight))
 
     def forward_fused(self, x, weight_qkv, *, logical_keys=None) -> torch.Tensor:
         """``(T, 3 * N)`` product of the concatenated ``[Q; K; V]`` weight."""

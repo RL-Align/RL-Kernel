@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
+from rl_engine.backends.shared.triton.gemm import h3_projection as g
 from rl_engine.distributed.algorithms.hierarchical import tree_add
 from rl_engine.validation.distributed.h3_ws2 import run_world
 from rl_engine.validation.models import h3_tp
@@ -90,7 +91,7 @@ class TestCanonicalReduction:
         w = (torch.randn(5376, k, generator=gen) / k**0.5).bfloat16().cuda()
         full = par._units_partial(x, w, 1)
         parts = [
-            par._units_partial(par.shard_heads(x, tp, r, 1), par.shard_cols(w, tp, r), tp)
+            par._units_partial(par.shard_cols(x, tp, r), par.shard_cols(w, tp, r), tp)
             for r in range(tp)
         ]
         assert torch.equal(tree_add(parts), full)
@@ -130,7 +131,7 @@ class TestCanonicalReduction:
                 acc = None
                 for grad, w in zip(gs, weights):
                     width = grad.shape[1] // local
-                    piece = par.g.gemm(
+                    piece = g.gemm(
                         grad[:, j * width : (j + 1) * width],
                         w[j * width : (j + 1) * width],
                         out_dtype=torch.float32,
@@ -143,7 +144,7 @@ class TestCanonicalReduction:
         ranks = [
             unit_partials(
                 [par.shard_rows(w, tp, r) for w in ws],
-                [par.shard_heads(g_, tp, r, 1) for g_ in grads],
+                [par.shard_cols(g_, tp, r) for g_ in grads],
                 8 // tp,
             )
             for r in range(tp)
@@ -159,7 +160,7 @@ class TestCanonicalReduction:
         for tp in (2, 4, 8):
             for r in range(tp):
                 (part,) = par.column_parallel_linear(x, [par.shard_rows(w, tp, r)])
-                assert torch.equal(part, par.shard_heads(full, tp, r, 1))
+                assert torch.equal(part, par.shard_cols(full, tp, r))
 
 
 @needs_gpu
@@ -285,12 +286,13 @@ class TestFusedFP32:
             par.unit_sum([])
 
 
+@needs_gpu
 class TestPackedIO:
     @pytest.mark.parametrize("length", [1, 5, 261])
     def test_scatter_then_gather_is_identity_single_rank(self, length):
         t = torch.randn(length, 7).cuda()
         shard = par.SeqShard(length, 1, 0)
-        assert torch.equal(par.gather_packed(par.scatter_packed(t, shard), shard), t)
+        assert torch.equal(par.gather_packed(*par.coshard(shard, t), shard), t)
 
 
 # --- Multi-process grids --------------------------------------------------------------------
@@ -420,7 +422,7 @@ def _ulysses_target(collective, dummy, *, length):
         return op(t(q_), t(k_), t(v_), causal=False).transpose(1, 2).contiguous()
 
     shard = par.SeqShard(length, 2, rank)
-    local = [par.scatter_packed(t, shard, dim=1) for t in (q, k, v)]
+    local = par.coshard(shard, q, k, v, dim=1)
     out = par.ulysses_attention(*local, attend, shard, dist.group.WORLD)
     return {"out": out, "ref": attend(q, k, v)}
 
@@ -595,9 +597,6 @@ def test_compute_paths_refuse_a_sequence_shorter_than_cp_on_every_rank(rank):
     """``seq_len < cp`` is fine for data movement but not for the compute paths: every rank
     (also the one that holds a row) refuses before any GEMM or collective."""
 
-    shard = par.SeqShard(1, 2, rank)
-    with pytest.raises(ValueError, match="at least one row per rank"):
-        par.seq_sharded_linear(torch.ones(shard.hi - shard.lo, 4), torch.ones(3, 4), shard)
     grid = h3_tp.Grid(1, 2, 0, rank)
     with pytest.raises(ValueError, match="at least one row per rank"):
         h3_tp.run_tp_block({}, torch.ones(1, 1, 8), None, torch.zeros(1), (None, None), None, grid)
@@ -641,57 +640,17 @@ def _ops_calls(fn) -> dict[str, int]:
     return calls
 
 
-def _references(source: str) -> set[str]:
-    """Every name the code in ``source`` refers to: names, attributes and imported names (not
-    comments or strings)."""
-
-    import ast
-    import textwrap
-
-    refs: set[str] = set()
-    for node in ast.walk(ast.parse(textwrap.dedent(source))):
-        if isinstance(node, ast.Name):
-            refs.add(node.id)
-        elif isinstance(node, ast.Attribute):
-            refs.add(node.attr)
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            refs.update(alias.name.rsplit(".", 1)[-1] for alias in node.names)
-    return refs
-
-
 def test_grid_block_runs_the_qk_norm_and_rope_rows_it_reports():
     """The grid's ``kernels`` report lists ``CandidateOps``' ``qk_norm`` and ``rope``; the block
-    runs both for Q and K, and no longer the Diffusers rotation.
+    runs both for Q and K.
 
     A wiring check: the rope row's forward is bitwise ``provider_apply_rotary`` (its parity and
     backward are pinned in ``tests/ops/rope/test_h3_mm_rope.py``), so a block forward cannot
     tell the two bindings apart."""
 
-    import inspect
-
     calls = _ops_calls(h3_tp.run_tp_block_rows)
     assert calls.get("qk_norm") == 2  # Q and K
     assert calls.get("rope") == 2  # Q and K
-    assert "provider_apply_rotary" not in _references(inspect.getsource(h3_tp))
-
-
-def test_the_rotation_reference_check_sees_code_not_comments():
-    """The check above fails on the pre-row binding and ignores a comment or string naming it."""
-
-    before = (
-        "from rl_engine.validation.models import h3_provider as prov\n"
-        "q, k = prov.provider_apply_rotary(q, cos, sin), prov.provider_apply_rotary(k, cos, sin)\n"
-    )
-    assert "provider_apply_rotary" in _references(before)
-    assert "provider_apply_rotary" in _references(
-        "from rl_engine.validation.models.h3_provider import provider_apply_rotary\n"
-    )
-    after = (
-        "# bitwise provider_apply_rotary\n"
-        "q = ops.rope(q, cos, sin)\n"
-        "note = 'provider_apply_rotary'\n"
-    )
-    assert "provider_apply_rotary" not in _references(after)
 
 
 class _ProjectionOps:

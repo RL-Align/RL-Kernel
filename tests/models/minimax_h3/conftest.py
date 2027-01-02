@@ -48,11 +48,11 @@ def h3_block_weights_cuda() -> dict[str, torch.Tensor]:
 
 
 def h3_kernels_built() -> bool:
-    """False for KERNEL_ALIGN_USE_FAST_MATH=1 builds, which omit every H3 kernel."""
+    """False for a build without the H3 kernels (ROCm, or no extension)."""
     return bool(_EXT_AVAILABLE and hasattr(_C, "h3_timestep_sinusoid_forward"))
 
 
 @pytest.fixture(scope="module")
 def require_h3_kernels() -> None:
     if not h3_kernels_built():
-        pytest.skip("rl_engine._C has no H3 kernels (not built, or a fast-math build)")
+        pytest.skip("rl_engine._C has no H3 kernels")

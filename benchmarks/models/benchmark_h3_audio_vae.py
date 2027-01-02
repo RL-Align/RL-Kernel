@@ -539,16 +539,10 @@ def run(args: argparse.Namespace, argv: list[str]) -> dict[str, Any]:
     return report
 
 
-# --- charts ---------------------------------------------------------------------------------
+# --- tables ---------------------------------------------------------------------------------
 
 
-# Fixed categorical order (blue, orange, aqua, yellow); identity is also carried by direct labels.
-COLORS = {"diffusers": "#2a78d6", "sglang": "#eb6834", "vllm-omni": "#1baf7a", "ours": "#eda100"}
-# One display name per path, shared by the charts and the --markdown tables.
 LABELS = {"diffusers": "Diffusers", "sglang": "SGLang", "vllm-omni": "vLLM-Omni", "ours": "ours"}
-INK, MUTED, SURFACE = "#1f1f1e", "#6b6a64", "#fcfcfb"
-LOG_FLOOR = 1e-12  # bottom of the log axes; exact zeros are drawn there and labelled
-ZERO_LABEL = "= 0"  # a max |Δ| of exactly zero; byte equality is reported separately
 DIRS = ("encode", "decode")
 
 
@@ -582,7 +576,7 @@ def _sci(v: float) -> str:
 
 
 def markdown(report: dict[str, Any], json_name: str) -> str:
-    """The numbers each chart plots, as Markdown tables with the same labels and rounding."""
+    """The report's numbers as Markdown tables."""
     names = list(report["paths"])
     cases = report["cases"]
     prov = report["provenance"]
@@ -616,8 +610,8 @@ def markdown(report: dict[str, Any], json_name: str) -> str:
         n_dec = sum(bool(c["decode_bitwise_equal_to_ours"][n]) for c in cases)
         parity.append(f"| {_label(n)} | {n_enc}/{len(cases)} | {n_dec}/{len(cases)} |")
     zero = (
-        f"`= 0` is a max abs difference of exactly zero, drawn as `{ZERO_LABEL}` on the chart"
-        " (byte equality is the sha256 comparison in the JSON)."
+        "`= 0` is a max abs difference of exactly zero (byte equality is the sha256 comparison"
+        " in the JSON)."
     )
     sections = [
         ("bi", per_case(batch_drift, _sci), f"Max abs diff. {zero}"),

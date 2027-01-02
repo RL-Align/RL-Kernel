@@ -72,9 +72,9 @@ from rl_engine.validation.models import h3_sharded_load as sl
 from rl_engine.validation.models import h3_tp
 from rl_engine.validation.models.h3_full_model import FullModelTrace
 
-# Layout name -> sized_inputs arguments (None: the 12-token layout of the full-model harness).
+# Layout name -> sized_inputs arguments ("12": the 12-token layout of the full-model harness).
 SIZES = {
-    "12": None,
+    "12": dict(text=4, frames=1, side=4, audio=2),
     "40": dict(text=8, frames=1, side=8, audio=8),
     "925": dict(text=77, frames=3, side=32, audio=40),
     "928": dict(text=80, frames=3, side=32, audio=80),
@@ -84,10 +84,18 @@ INPUTS = ("hidden_states", "audio_hidden_states", "encoder_hidden_states")
 
 def _inputs(size: str):
     """The packed request of ``size`` on CUDA."""
-    from tools.validation.models.h3_full_model import packed_inputs
-    from tools.validation.models.h3_runtime_report import sized_inputs
+    from tools.validation.models.h3_full_model import sized_inputs
 
-    return packed_inputs("cuda") if SIZES[size] is None else sized_inputs("cuda", **SIZES[size])
+    return sized_inputs("cuda", **SIZES[size])
+
+
+def _digest_sink(digest_leaf, digests):
+    """A ``grad_sink`` that keeps only each shard gradient's digest, by ``<block>.<name>``."""
+
+    def sink(block, name, grad):
+        digests[f"{block}.{name}"] = digest_leaf(name, grad)
+
+    return sink
 
 
 def _run(model, base, grid, sp, ops, gradients, digest_leaf, *, strict, inject=None):
@@ -102,12 +110,13 @@ def _run(model, base, grid, sp, ops, gradients, digest_leaf, *, strict, inject=N
     }
     trace = FullModelTrace()
     trace.capture = True
+    digests: dict[str, list[int]] = {}
     began = time.perf_counter()
     with pm.parallel_model_execution(
         model, grid, sp=sp, trace=trace, ops=ops, strict_boundaries=strict
     ) as state:
         state.inject = inject
-        state.digest_leaf = digest_leaf
+        state.grad_sink = _digest_sink(digest_leaf, digests)
         video, audio = model(**inputs)
         torch.autograd.backward([video, audio], list(gradients))
         torch.cuda.synchronize()
@@ -117,7 +126,7 @@ def _run(model, base, grid, sp, ops, gradients, digest_leaf, *, strict, inject=N
         "audio": audio.detach().cpu(),
         "input_grads": {k: inputs[k].grad.detach().cpu() for k in INPUTS},
         "snapshots": dict(trace.snapshots),
-        "leaf_digests": state.digests,
+        "leaf_digests": digests,
         "seconds": seconds,
     }
 
@@ -137,9 +146,10 @@ def _run_pipeline(
     trace.capture = True
     runner = pipe.Pipeline(model, layout, sp=sp, strict_boundaries=strict, ops=ops)
     runner.corrupt = corrupt
+    digests: dict[str, list[int]] = {}
 
     def configure(state):
-        state.digest_leaf = digest_leaf
+        state.grad_sink = _digest_sink(digest_leaf, digests)
         if inject is not None and layout.stage.owns_block(inject[0]):
             state.inject = (inject[0], inject[1], inject[2] - layout.grid.first_rank)
 
@@ -164,8 +174,7 @@ def _run_pipeline(
             k: inputs[k].grad.detach().cpu() for k in INPUTS if inputs[k].grad is not None
         },
         "snapshots": dict(trace.snapshots),
-        # no state: refused before the stages ran (a request check), so nothing was digested
-        "leaf_digests": states[0].digests if states else {},
+        "leaf_digests": digests,
         "ran": bool(states),
         "seconds": seconds,
         "refused": refused,

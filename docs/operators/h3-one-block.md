@@ -45,7 +45,7 @@ forward = run_block_case(weights, layout="small", ops=ops)    # per node, first_
 backward = run_block_backward(weights, layout="small", ops=ops)
 ```
 
-The CLI writes the JSON evidence and the plot script renders it:
+The CLI writes the JSON evidence:
 
 ```bash
 python tools/weights/prepare_h3_weights.py --out <dir> --block   # shard 1 of 14, ~4.8 GB
@@ -156,8 +156,9 @@ evidence includes the raw logs and per-node reports for that run.
 
 ### Historical B200 run with provider-only MM-RoPE
 
-[`report.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr539/reports/experiments/h3-one-block-b200/report.json) was generated from a clean tree
-at `41e4293` on an otherwise idle B200 (torch 2.13.0+cu130), before the Triton MM-RoPE binding:
+[`report.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr539/reports/experiments/h3-one-block-b200/report.json)
+was generated from a clean tree of the first version of #539 (`41e4293`) on an otherwise idle B200
+(torch 2.13.0+cu130), before the Triton MM-RoPE binding:
 
 ![one-block evidence](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr539/reports/experiments/h3-one-block-b200/figure.png)
 

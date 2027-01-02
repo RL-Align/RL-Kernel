@@ -66,24 +66,13 @@
 
 namespace {
 
-// The FP32 forward launch shape is one pair of knobs, and the single compiled case below is built
-// from the same pair, so the shape picked at run time is always one that was compiled. A build that
-// overrides one knob has to override the other (and H3_FWD_CONFIGS for a multi-case sweep).
-#if defined(H3_FWD_F32_COLS) != defined(H3_FWD_F32_AHEAD)
-#error "define H3_FWD_F32_COLS and H3_FWD_F32_AHEAD together"
-#endif
-#ifndef H3_FWD_F32_COLS
-#define H3_FWD_F32_COLS 2
-#define H3_FWD_F32_AHEAD 6
-#endif
-#ifndef H3_FWD_CONFIGS
-#define H3_FWD_CONFIGS H3_FWD_CASE(H3_FWD_F32_COLS, H3_FWD_F32_AHEAD)
-#endif
-
 constexpr int kWarp = 32;
 constexpr int kWarpsPerBlock = 8;
 constexpr int kRowTile = 4;
 constexpr int kDInputChunk = 64;
+// FP32 forward launch shape: columns per warp and load depth.
+constexpr int kFp32Cols = 2;
+constexpr int kFp32Ahead = 6;
 
 enum Activation : int64_t { kActNone = 0, kActSilu = 1 };
 
@@ -406,54 +395,14 @@ int64_t grid_for(int64_t work, int64_t per_block) {
 
 // Launch shape only: the row tile, the columns per warp and the load depth
 // change which loads are in flight, never a column's accumulation order.
-struct ForwardConfig {
-  int rows;
-  int cols;
-  int ahead;
-};
-
-ForwardConfig pick_forward_config(int64_t rows) {
-  const int row_tile = rows <= 1 ? 1 : (rows <= 2 ? 2 : 4);
-  return {row_tile, H3_FWD_F32_COLS, H3_FWD_F32_AHEAD};
-}
-
-template <typename T, int kRows, int kCols, int kAhead>
-void launch_forward_impl(const T* x, const T* w, const T* bias, T* out, float* pre,
+template <int kRows>
+void launch_forward_fp32(const float* x, const float* w, const float* bias, float* out, float* pre,
                          int64_t rows, int64_t n_out, int64_t k_in, int64_t activation,
                          cudaStream_t stream) {
-  const int64_t blocks = grid_for((n_out + kCols - 1) / kCols, kWarpsPerBlock);
-  det_linear_forward_kernel<T, T, T, kRows, kCols, kAhead>
+  const int64_t blocks = grid_for((n_out + kFp32Cols - 1) / kFp32Cols, kWarpsPerBlock);
+  det_linear_forward_kernel<float, float, float, kRows, kFp32Cols, kFp32Ahead>
       <<<static_cast<unsigned>(blocks), kWarpsPerBlock * kWarp, 0, stream>>>(
           x, w, bias, out, pre, rows, n_out, k_in, activation);
-}
-
-template <typename T, int kRows>
-void launch_forward_rows(const ForwardConfig& cfg, const T* x, const T* w, const T* bias, T* out,
-                         float* pre, int64_t rows, int64_t n_out, int64_t k_in,
-                         int64_t activation, cudaStream_t stream) {
-#define H3_FWD_CASE(C, A)                                                                  \
-  if (cfg.cols == C && cfg.ahead == A) {                                                   \
-    launch_forward_impl<T, kRows, C, A>(x, w, bias, out, pre, rows, n_out, k_in, activation, \
-                                        stream);                                           \
-    return;                                                                                \
-  }
-  H3_FWD_CONFIGS
-#undef H3_FWD_CASE
-  TORCH_CHECK(false, "unsupported det_linear forward config cols=", cfg.cols,
-              " ahead=", cfg.ahead);
-}
-
-template <typename T>
-void launch_forward(const ForwardConfig& cfg, const T* x, const T* w, const T* bias, T* out,
-                    float* pre, int64_t rows, int64_t n_out, int64_t k_in, int64_t activation,
-                    cudaStream_t stream) {
-  if (cfg.rows == 1) {
-    launch_forward_rows<T, 1>(cfg, x, w, bias, out, pre, rows, n_out, k_in, activation, stream);
-  } else if (cfg.rows == 2) {
-    launch_forward_rows<T, 2>(cfg, x, w, bias, out, pre, rows, n_out, k_in, activation, stream);
-  } else {
-    launch_forward_rows<T, 4>(cfg, x, w, bias, out, pre, rows, n_out, k_in, activation, stream);
-  }
 }
 
 }  // namespace
@@ -492,11 +441,12 @@ std::vector<torch::Tensor> h3_det_linear_forward(torch::Tensor x, torch::Tensor 
   if (save_pre_activation) pre = torch::empty({rows, n_out}, x.options().dtype(at::kFloat));
   auto stream = at::cuda::getCurrentCUDAStream();
   if (x.scalar_type() == at::kFloat) {
-    const ForwardConfig cfg = pick_forward_config(rows);
-    launch_forward<float>(cfg, cptr<float>(x), cptr<float>(weight),
-                          bias.has_value() ? cptr<float>(*bias) : nullptr, mptr<float>(out),
-                          save_pre_activation ? pre.data_ptr<float>() : nullptr, rows, n_out,
-                          k_in, activation, stream);
+    const auto launch = rows <= 1   ? launch_forward_fp32<1>
+                        : rows <= 2 ? launch_forward_fp32<2>
+                                    : launch_forward_fp32<4>;
+    launch(cptr<float>(x), cptr<float>(weight), bias.has_value() ? cptr<float>(*bias) : nullptr,
+           mptr<float>(out), save_pre_activation ? pre.data_ptr<float>() : nullptr, rows, n_out,
+           k_in, activation, stream);
   } else {
     TORCH_CHECK(at::cuda::getCurrentDeviceProperties()->major >= 8,
                 "the BF16 h3 det_linear forward uses mma.sync and needs SM80 or newer");

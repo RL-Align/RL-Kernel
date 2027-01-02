@@ -21,8 +21,8 @@ import math
 from typing import Any
 
 import numpy as np
+import pytest
 import torch
-from PIL import Image
 from torch import nn
 
 from rl_engine.models.minimax_h3 import audio_vae as av
@@ -246,7 +246,8 @@ class SyntheticTextConditioner:
 # --- requests -----------------------------------------------------------------------------
 
 
-def _image(seed: int, height: int, width: int) -> Image.Image:
+def _image(seed: int, height: int, width: int):
+    Image = pytest.importorskip("PIL.Image")
     rng = np.random.default_rng(seed)
     return Image.fromarray(rng.integers(0, 256, (height, width, 3), dtype=np.uint8))
 

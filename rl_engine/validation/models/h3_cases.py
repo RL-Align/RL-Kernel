@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import torch
 
+from rl_engine.models.minimax_h3 import packed_layout as pl
+
 
 def h3_timesteps(num: int, *, seed: int = 0, device: str = "cuda") -> torch.Tensor:
     """Return seeded FP32 timesteps of shape ``(num,)`` on ``device``.
@@ -69,22 +71,7 @@ def h3_block_layout(
     return timestep_indices.to(device), token_tags.to(device)
 
 
-# diffusers@f53d552 modular_pipelines/minimax_h3/before_denoise.py constants.
-_ROPE_FRAME_RESCALE = 5.0 / 3.0
-_ROPE_FRAMES_PER_LATENT = (1, 4, 4, 4, 4)
-_ROPE_SPATIAL_SCALE = 32
-VIDEO_TAG, TEXT_TAG, AUDIO_TAG = 0, 1, 2
-
-
-def _spatial_grid(dim: int, patch: int, sqrt_area: float) -> torch.Tensor:
-    """One aspect-normalised spatial axis, as numpy's ``linspace(endpoint=False)`` builds it."""
-
-    import numpy as np
-
-    ratio = dim / sqrt_area
-    left = (1.0 - ratio) / 2.0
-    grid = np.linspace(left, left + ratio, dim // patch, endpoint=False) * _ROPE_SPATIAL_SCALE
-    return torch.from_numpy(grid).to(torch.float64)
+_spatial_grid = pl.spatial_position_grid  # the H3-Image position test reads it from here
 
 
 def h3_fl2va_layout(
@@ -94,8 +81,6 @@ def h3_fl2va_layout(
     latent_height: int,
     latent_width: int,
     num_audio_latents: int,
-    audio_channels: int = 2,
-    patch: tuple[int, int] = (2, 2),
     device: str = "cuda",
 ) -> dict[str, torch.Tensor]:
     """Packed text/audio/video rows of a text-only FL2VA request, laid out as diffusers packs them.
@@ -109,11 +94,9 @@ def h3_fl2va_layout(
     row 1, a two-timestep stand-in for the conditioning rows.
     """
 
-    import numpy as np
-
-    patch_h, patch_w = patch
+    _, patch_h, patch_w = pl.PATCH_SIZE
     rows_per_frame = (latent_height // patch_h) * (latent_width // patch_w)
-    num_audio_rows = num_audio_latents * audio_channels
+    num_audio_rows = num_audio_latents * pl.AUDIO_CHANNELS
     num_video_rows = num_latent_frames * rows_per_frame
     seq_len = num_text_tokens + num_audio_rows + num_video_rows
     audio_start = num_text_tokens
@@ -121,40 +104,18 @@ def h3_fl2va_layout(
 
     position_ids = torch.zeros(seq_len, 3, dtype=torch.float64)
     position_ids[:num_text_tokens, 0] = torch.arange(num_text_tokens, dtype=torch.float64)
-    sqrt_area = np.sqrt(latent_height * latent_width)
-    height_grid = _spatial_grid(latent_height, patch_h, sqrt_area)
-    width_grid = _spatial_grid(latent_width, patch_w, sqrt_area)
-    grids = torch.meshgrid(height_grid, width_grid, indexing="ij")
-    frame_grid = torch.stack([grid.reshape(-1) for grid in grids], dim=-1)
-
-    audio_time = float(num_text_tokens) + torch.arange(num_audio_latents, dtype=torch.float64)
-    position_ids[audio_start:video_start, 0] = audio_time.repeat(audio_channels)
-    position_ids[audio_start:video_start, 2] = torch.cat(
-        [
-            torch.full((num_audio_latents,), float(width_grid[0]), dtype=torch.float64),
-            torch.full(
-                (num_audio_rows - num_audio_latents,), float(width_grid[-1]), dtype=torch.float64
-            ),
-        ]
-    )
-    spans = torch.tensor(
-        [
-            _ROPE_FRAME_RESCALE * _ROPE_FRAMES_PER_LATENT[i % len(_ROPE_FRAMES_PER_LATENT)]
-            for i in range(num_latent_frames)
-        ],
-        dtype=torch.float64,
-    )
-    frame_time = float(num_text_tokens) + torch.cat(
-        [torch.zeros(1, dtype=torch.float64), spans[:-1].cumsum(0)]
-    )
+    frame_grid, width_grid = pl.frame_position_grid(latent_height, latent_width)
+    text_end = float(num_text_tokens)
+    audio_rows = slice(audio_start, video_start)
+    pl.fill_audio_positions(position_ids, audio_rows, num_audio_latents, text_end, width_grid)
     video = torch.empty(num_latent_frames, rows_per_frame, 3, dtype=torch.float64)
-    video[:, :, 0] = frame_time[:, None]
+    video[:, :, 0] = pl.temporal_position_grid(num_latent_frames, text_end)[:, None]
     video[:, :, 1:] = frame_grid[None]
     position_ids[video_start:] = video.reshape(-1, 3)
 
-    token_tags = torch.full((seq_len,), VIDEO_TAG, dtype=torch.long)
-    token_tags[:num_text_tokens] = TEXT_TAG
-    token_tags[audio_start:video_start] = AUDIO_TAG
+    token_tags = torch.full((seq_len,), pl.VIDEO_TAG, dtype=torch.long)
+    token_tags[:num_text_tokens] = pl.TEXT_TAG
+    token_tags[audio_rows] = pl.AUDIO_TAG
     timestep_indices = torch.ones(seq_len, dtype=torch.long)
     timestep_indices[:num_text_tokens] = 0
     return {

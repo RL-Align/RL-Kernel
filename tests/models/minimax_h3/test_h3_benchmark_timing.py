@@ -90,26 +90,30 @@ def test_setup_is_outside_backward_events_and_memory_baseline(cuda_clock):
 @pytest.mark.parametrize("keys", [("candidate", "provider"), h3_report.TIMED_KEYS])
 def test_measure_interleaves_and_records_both_orders(cuda_clock, keys):
     calls = []
+    extra_ms = (100, 0, 8, 1, 3, 0)  # warmup, four samples (median 2, mean 3), memory call
     case = {"op": "test", "case": "tiny", "backend": "cpu", "bytes": 4096}
     for position, key in enumerate(keys, start=1):
 
-        def run(key=key, duration=position):
+        def run(key=key, position=position):
+            cuda_clock.time += position + extra_ms[calls.count(key)]
             calls.append(key)
-            cuda_clock.time += duration
 
         case[key] = run
 
-    row = h3_report.measure(case, warmup=2, iters=4)
+    row = h3_report.measure(case, warmup=1, iters=4)
     first, second = list(keys), list(reversed(keys))
-    assert calls == (first + second) * 3 + first  # warmup, samples, then memory calls
+    # warmup, samples (they start with ``first`` again), then memory calls
+    assert calls == first + (first + second) * 2 + first
     assert row["execution_order"] == {
         "policy": "alternating",
         "iteration_0": first,
         "iteration_1": second,
     }
+    assert row["timing_order"] == [first, second] * 2
     for position, key in enumerate(keys, start=1):
-        assert row[f"{key}_us"] == position * 1000.0
-        assert row[f"{key}_gbps"] == pytest.approx(4096 / (position * 1e-3) / 1e9)
+        assert row["timing_samples_us"][key] == [(position + x) * 1000.0 for x in extra_ms[1:5]]
+        assert row[f"{key}_us"] == (position + 2) * 1000.0
+        assert row[f"{key}_gbps"] == pytest.approx(4096 / ((position + 2) * 1e-3) / 1e9)
         assert row[f"{key}_peak_mib"] == 0.0
     assert not any(key.endswith("_setup") for key in row)
 
@@ -211,19 +215,10 @@ def test_backward_perf_cases_prepare_fresh_cpu_graphs_before_events(
         op = forward
         build = h3_report._final_perf
     else:
-        randn = torch.randn
-        cpu_generators = {}
+        randn, cpu_generator = torch.randn, torch.Generator
 
         def cpu_randn(*args, **kwargs):
-            kwargs["device"] = "cpu"
-            # A seeded CUDA generator cannot draw a CPU tensor: continue the same seed on
-            # one CPU generator per CUDA generator.
-            gen = kwargs.get("generator")
-            if gen is not None and gen.device.type != "cpu":
-                if id(gen) not in cpu_generators:
-                    cpu_generators[id(gen)] = torch.Generator().manual_seed(gen.initial_seed())
-                kwargs["generator"] = cpu_generators[id(gen)]
-            return randn(*args, **kwargs)
+            return randn(*args, **(kwargs | {"device": "cpu"}))
 
         provider = h3_report.provider_adaln_row_gather
 
@@ -242,6 +237,7 @@ def test_backward_perf_cases_prepare_fresh_cpu_graphs_before_events(
             return track_backward(outputs) if chunks[0].requires_grad else outputs
 
         monkeypatch.setattr(torch, "randn", cpu_randn)
+        monkeypatch.setattr(torch, "Generator", lambda device: cpu_generator())
         monkeypatch.setattr(h3_report, "GATHER_SEQ_LENS", (2, 3))
         monkeypatch.setattr(
             h3_report,

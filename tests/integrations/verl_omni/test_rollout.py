@@ -6,12 +6,16 @@ The transition's arithmetic is tested in ``tests/models/minimax_h3``. The pipeli
 the digests' way to the actor are not tested here: when they break, the engine refuses the first
 batch.
 """
+# flake8: noqa: E402
+
+import pytest
+
+pytest.importorskip("verl_omni", reason="needs verl-omni (scripts/h3_verl_omni/setup.sh)")
 
 import importlib
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 import torch
 from verl_omni.pipelines.minimax_h3_flow_grpo import common
 from verl_omni.pipelines.model_base import VllmOmniPipelineBase
@@ -20,11 +24,9 @@ from verl_omni.pipelines.schedulers import FlowMatchSDEDiscreteScheduler
 # Before worker_extension, whose import replaces it.
 upstream_transition = common.sample_h3_transition
 
-from rl_engine.integrations.verl_omni import digests as dg  # noqa: E402
-from rl_engine.integrations.verl_omni.rollout import pipeline, transition  # noqa: E402
-from rl_engine.integrations.verl_omni.rollout.worker_extension import (  # noqa: E402
-    RLKernelH3OmniWorkerExtension,
-)
+from rl_engine.integrations.verl_omni import digests as dg
+from rl_engine.integrations.verl_omni.rollout import pipeline, transition
+from rl_engine.integrations.verl_omni.rollout.worker_extension import RLKernelH3OmniWorkerExtension
 
 
 def test_a_mismatch_is_one_modality_of_one_step():

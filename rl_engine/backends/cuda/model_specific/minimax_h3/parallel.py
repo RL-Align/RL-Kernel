@@ -55,7 +55,6 @@ from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import (
     sp_span,
 )
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
-from rl_engine.backends.shared.triton.gemm import h3_projection as g
 from rl_engine.distributed.algorithms.collectives import DeterministicCollective
 from rl_engine.distributed.algorithms.hierarchical import tree_add
 
@@ -116,13 +115,6 @@ def shard_cols(weight: torch.Tensor, tp: int, rank: int) -> torch.Tensor:
     if unit * UNITS != k or unit % fx.BLOCK_K:
         raise ValueError(f"K={k} must split into {UNITS} units of a multiple of the GEMM K tile")
     return weight.narrow(1, rank * k // tp, k // tp).contiguous()
-
-
-def shard_heads(x: torch.Tensor, tp: int, rank: int, dim: int = -1) -> torch.Tensor:
-    """Head shard of a ``(..., 7168)`` activation or weight axis (whole 128-wide heads)."""
-
-    check_tp(tp, rank)
-    return x.narrow(dim, rank * x.shape[dim] // tp, x.shape[dim] // tp).contiguous()
 
 
 def shard_gate_up(weight: torch.Tensor, tp: int, rank: int) -> torch.Tensor:
@@ -553,9 +545,9 @@ class SeqShard:
 
     Slices differ by at most one row (first ``length % cp`` ranks get the extra row). For data
     movement (scatter / gather / all-to-all) any length is legal, including ``length < cp`` (some
-    ranks hold nothing). The compute paths (``seq_sharded_linear``, the parallel block) need a row
-    on every rank and refuse a shorter sequence on every rank alike
-    (``require_rows_on_every_rank``), so no rank is left waiting in a collective.
+    ranks hold nothing). The parallel block needs a row on every rank and refuses a shorter
+    sequence on every rank alike (``require_rows_on_every_rank``), so no rank is left waiting in a
+    collective.
     """
 
     length: int
@@ -601,12 +593,6 @@ def coshard(shard: SeqShard, *tensors: torch.Tensor, dim: int = 0) -> list[torch
             )
         out.append(t.narrow(dim, shard.lo, shard.hi - shard.lo).contiguous())
     return out
-
-
-def scatter_packed(packed: torch.Tensor, shard: SeqShard, dim: int = 0) -> torch.Tensor:
-    """This rank's rows of a packed tensor that every rank holds in full."""
-
-    return coshard(shard, packed, dim=dim)[0]
 
 
 def gather_packed(local: torch.Tensor, shard: SeqShard, group=None, dim: int = 0) -> torch.Tensor:
@@ -859,37 +845,3 @@ def ulysses_attention(q, k, v, attention, shard: SeqShard, group=None):
     got = _AllToAll.apply(send, sizes, [local_rows] * cp, group)
     got = got.reshape(cp, local_rows, batch, hp, dim)
     return got.permute(2, 1, 0, 3, 4).reshape(batch, local_rows, heads, dim)
-
-
-# --- Weight gradients under sequence sharding ----------------------------------------------------
-
-
-class _SeqLinear(torch.autograd.Function):
-    """Row-local linear on a sequence shard whose ``dW`` is computed from gathered rows."""
-
-    @staticmethod
-    def forward(ctx, x, w, shard, group):
-        ctx.save_for_backward(x, w)
-        ctx.shard, ctx.group = shard, group
-        return bg.projection(x, w, b_t=True)
-
-    @staticmethod
-    def backward(ctx, grad):
-        x, w = ctx.saved_tensors
-        grad = grad.contiguous()
-        dx = bg.projection(grad, w)
-        full_x = gather_packed(x, ctx.shard, ctx.group)
-        full_g = gather_packed(grad, ctx.shard, ctx.group)
-        return dx, bg.projection(full_g, full_x, a_t=True), None, None
-
-
-def seq_sharded_linear(x, w, shard: SeqShard, group=None):
-    """``x @ W.T`` for this rank's rows; ``dW`` equals the unsharded GEMM (token sweep)."""
-
-    if shard.cp > 1:
-        require_rows_on_every_rank(shard)
-    return (
-        _SeqLinear.apply(x.contiguous(), w, shard, group)
-        if shard.cp > 1
-        else g.linear_forward(x, w, None)
-    )

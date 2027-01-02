@@ -34,8 +34,9 @@ ot.first_difference(a, b)          # first call where two traces disagree
 and records each node with the operator `ops` bound: the static bindings of `h3_block.NODES`
 are the production ones and would report `row` where this run used the interim GEMM or
 attention. The 14-node refiner block takes `stage="token_refiner"` and
-`bindings=h3_block.bindings(ops, h3_refiner.NODES)`. The one-block replay and the full-model
-replay emit a trace without any change in arithmetic.
+`bindings=h3_block.bindings(ops, h3_refiner.NODES)`. `tools/validation/models/h3_operator_trace.py
+block` records one block this way, without any change in arithmetic. The full-model tools record
+their bindings in their own report (`h3_full_model.FullModelTrace`).
 
 ## What `violations` Reports
 

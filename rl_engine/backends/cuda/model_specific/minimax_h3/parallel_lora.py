@@ -405,7 +405,7 @@ def row_parallel_lora_linear(
     )
 
 
-# --- Sharding, counting and the rollout layout ------------------------------------------------
+# --- Sharding and counting --------------------------------------------------------------------
 
 # The six LoRA targets of an H3 block and how each is cut ("col": B by rows, A whole; "row": A by
 # columns, B whole). ``ff.net.0.proj`` is one LoRA over the fused [hidden, gate] weight.
@@ -463,27 +463,3 @@ def lora_counted(target: str, part: str, tp_rank: int, cp_rank: int) -> bool:
         return False
     replicated = (TARGETS[target] == "col") == (part == "A")
     return tp_rank == 0 if replicated else True
-
-
-def to_rollout_layout(lora: dict[str, dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
-    """The vLLM-Omni names and layout of one block's full (unsharded) LoRA, as upstream
-    ``map_lora_tensors(strict=True)`` maps them: data movement only.
-
-    ``qkv_proj`` keeps one A and one B per slice (q, k, v); ``fc1`` gets the A twice and the
-    B rows reordered from ``[up, gate]`` to ``[gate, up]`` and split into ``fc1_0`` (gate) and
-    ``fc1_1`` (up); ``out_proj`` and ``fc2`` are renames.
-    """
-
-    out = {}
-    for name, slot in (("attn.to_q", "q"), ("attn.to_k", "k"), ("attn.to_v", "v")):
-        out[f"attn.qkv_proj.{slot}.lora_A"] = lora[name]["A"]
-        out[f"attn.qkv_proj.{slot}.lora_B"] = lora[name]["B"]
-    out["attn.out_proj.lora_A"] = lora["attn.to_out.0"]["A"]
-    out["attn.out_proj.lora_B"] = lora["attn.to_out.0"]["B"]
-    a, b = lora["ff.net.0.proj"]["A"], lora["ff.net.0.proj"]["B"]
-    half = b.shape[0] // 2  # Diffusers' fused weight is [hidden(up), gate]
-    out["mlp.fc1_0.lora_A"], out["mlp.fc1_0.lora_B"] = a, b[half:]  # gate
-    out["mlp.fc1_1.lora_A"], out["mlp.fc1_1.lora_B"] = a, b[:half]  # up
-    out["mlp.fc2.lora_A"] = lora["ff.net.2"]["A"]
-    out["mlp.fc2.lora_B"] = lora["ff.net.2"]["B"]
-    return out

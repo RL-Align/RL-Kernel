@@ -93,9 +93,9 @@ two nodes.
 ## Context parallelism
 
 - `SeqShard`: contiguous row slices differing by at most one row, any length >= 0 (including fewer
-  rows than ranks) for the data movement (`scatter_packed` / `gather_packed`, Ulysses all-to-all):
-  `cp_arbitrary_length`. The compute paths (`seq_sharded_linear`, the parallel block) need at
-  least one row per rank; a shorter sequence is refused on every rank alike, before any collective.
+  rows than ranks) for the data movement (`coshard` / `gather_packed`, Ulysses all-to-all):
+  `cp_arbitrary_length`. The parallel block needs at least one row per rank; a shorter sequence is
+  refused on every rank alike, before any collective.
 - `coshard`: hidden, AdaLN row index, token tags, rotary tables are cut with one `SeqShard` so the
   metadata follows its rows: `cp_metadata_coshard`.
 - `ulysses_attention`: all-to-all sequence <-> head (ragged split sizes), attention on `H/cp` heads
@@ -121,17 +121,16 @@ two nodes.
   backward of 7 heads takes 0.72 ms against #553's 44.5 ms. The rollout (`h3_omni_model`) takes the
   actor's attention (`rlk_h3_install(attention=...)`), and the grid report names the FA4 source and
   version (`attention_readback`).
-- `scatter_packed` / `gather_packed`: exact packed IO, ragged gather by padding: `distributed_packed_io`.
+- `coshard` / `gather_packed`: exact packed IO, ragged gather by padding: `distributed_packed_io`.
   `scatter_from_root` (only one rank holds the packed input; point-to-point row ranges),
   `gather_selected` (only the selected rows travel, e.g. `video_indices`, with an adjoint that
   hands each rank its own rows) and `check_row_identity` (fails when the ranks' rows are not the
   packed sequence in order) complete it.
-- `seq_sharded_linear`: weight gradient from gathered rows so it equals the unsharded token sweep.
-  The TP x CP block does the same for its sharded projection weights: under CP the gradient of
-  every column- and row-parallel weight shard (`to_q/k/v`, `to_out`, ff hidden / gate / down) is an
-  exact gather of all CP ranks' rows followed by the same fixed-order token GEMM, so it equals the
-  unsharded `dW` shard bit for bit (`run_tp_block_rows` passes `cp_shard` / `cp_group`). The
-  block's unsharded parameters are not covered (see Limits).
+- Weight gradients under CP come from gathered rows, so they equal the unsharded token sweep: the
+  gradient of every column- and row-parallel weight shard (`to_q/k/v`, `to_out`, ff hidden / gate /
+  down) is an exact gather of all CP ranks' rows followed by the same fixed-order token GEMM, so it
+  equals the unsharded `dW` shard bit for bit (`run_tp_block_rows` passes `cp_shard` /
+  `cp_group`). The block's unsharded parameters are not covered (see Limits).
 
 ## Sequence parallelism
 
@@ -176,7 +175,7 @@ rank.
 boundary modules on the provider in both runs, for GPUs the strict boundary rows do not support.
 
 Weight-shard gradients are reduced to their digest the moment
-they are accumulated and freed (`ParallelState.digest_leaf`), so a run holds one block's shard
+they are accumulated and freed (`ParallelState.grad_sink`), so a run holds one block's shard
 gradients at a time: without that, the canonical run's unsharded leaves and gradients need about
 twice the 33B weights on top of the weights themselves, which does not fit a 94 GB H100. The digest
 (`exact_digest`) is two wrap-around int64 checksums of the bytes, accumulated 2^24 words at a time
@@ -300,8 +299,7 @@ Under CP, `dA` and `dB` sum over tokens from the rows of every CP rank, gathered
 `strict_lora_linear`; where a sum crosses units, the canonical run sums the 8 units and is as close
 to FP64 as `strict_lora_linear` (FP32 adapters: `dA` 3.7e-7 against 9.3e-7 for Q on the released
 block 0). `lora_counted` says which rank counts each LoRA tensor in a gradient norm (TP-replicated
-tensors on TP rank 0, CP rank 0 only), and `to_rollout_layout` gives upstream `map_lora_tensors`'s
-vLLM-Omni names and `fc1` order (`[gate, up]`, `A` shared).
+tensors on TP rank 0, CP rank 0 only).
 
 The full-model runner takes `--lora-rank R --lora-alpha A --lora-seed S [--lora-b-zero]`: every
 block gets a seeded LoRA (`h3_lora.make_block_lora`: `A ~ N(0, 1/R)`, `B` random or the recipe's
@@ -420,10 +418,10 @@ video / audio velocity, the three input gradients, every block output and output
 The negative control (`--inject 17:5:3` on TP4 x CP2) is reported at block 17, row 5, and every
 check that sees it fails.
 
-Mean time per rank of one forward call (ms), from the `h3-ws2-parallel-h100/*.json` reports: TP2
-33.1, TP4 32.6, TP8 32.4, TP4xCP2 31.5, TP4xCP2+SP 33.3 (tiny 264-row case, launch-bound; not a
-scaling claim). Each call also rebuilds the block context, the operators and the weight shards, so
-this is the time of a whole `block_case(..., backward=False)` call, not of the kernels alone.
+Mean time per rank of one forward call (ms): TP2 33.1, TP4 32.6, TP8 32.4, TP4xCP2 31.5, TP4xCP2+SP
+33.3 (tiny 264-row case, launch-bound; not a scaling claim). Each call also rebuilds the block
+context, the operators and the weight shards, so this is the time of a whole `block_case(...,
+backward=False)` call, not of the kernels alone.
 
 ## Limits
 
@@ -455,9 +453,8 @@ this is the time of a whole `block_case(..., backward=False)` call, not of the k
   runner freezes them and compares the 350 shard gradients only; training them on a grid needs a
   reduction that is not part of `h3-parallel-v2`. At `tp > 1` the AdaLN projection is not a
   gradient leaf at all (`tp_adaln_3mod` computes no weight gradient; asking for one is refused).
-- The compute paths (`seq_sharded_linear`, `run_tp_block`, `run_tp_block_rows`, hence the full
-  model) need at least one row on every CP rank; the ring and the packed IO themselves accept ranks
-  that hold no rows.
+- The compute paths (`run_tp_block`, `run_tp_block_rows`, hence the full model) need at least one
+  row on every CP rank; the ring and the packed IO themselves accept ranks that hold no rows.
 - The full-model runner keeps the whole 33B checkpoint on every rank for the canonical run. With
   `--sharded` the grid run holds only the 350 projection shards and the 50 AdaLN row shards of its
   TP rank; the other block parameters (norm weights, about 20 KB per block) stay replicated.

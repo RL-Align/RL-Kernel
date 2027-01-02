@@ -8,14 +8,13 @@ import math
 import sys
 from pathlib import Path
 
-import matplotlib
-import matplotlib.pyplot as plt
 import pytest
 import torch
 
 from rl_engine.validation.operators.h3_down_validation import comparison
 
-matplotlib.use("Agg")
+pytest.importorskip("matplotlib").use("Agg")
+plt = pytest.importorskip("matplotlib.pyplot")
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location(

@@ -29,7 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -142,14 +142,7 @@ class GraphNode:
     precision: str  # "fp32" or "bf16": the declared compute precision at the node
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "path": self.path,
-            "stage": self.stage,
-            "layer": self.layer,
-            "node": self.node,
-            "row": self.row,
-            "precision": self.precision,
-        }
+        return asdict(self)
 
 
 # Checkpoint-compatible FP32 boundary for block nodes: everything in the blocks is BF16.
@@ -274,6 +267,17 @@ def expected_tensor_table(config: Mapping[str, Any]) -> dict[str, tuple[str, tup
     }
 
 
+def _sha(payload: Any) -> str:
+    """sha256 of canonical JSON (sorted keys, no spaces, ASCII escapes).
+
+    The seal of the H3 artifacts and traces: stored fixtures depend on these exact bytes.
+    """
+
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 def tensor_table_digest(table: Mapping[str, tuple[str, Iterable[int]]]) -> str:
     """SHA-256 over the sorted ``name|dtype|shape`` lines of a tensor table."""
 
@@ -341,8 +345,7 @@ def build_graph(config: Mapping[str, Any] | None = None) -> tuple[GraphNode, ...
 
 
 def graph_digest(graph: Iterable[GraphNode]) -> str:
-    payload = json.dumps([node.to_dict() for node in graph], sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(payload.encode()).hexdigest()
+    return _sha([node.to_dict() for node in graph])
 
 
 def rows_in_graph(graph: Iterable[GraphNode] | None = None) -> tuple[str, ...]:
@@ -440,9 +443,7 @@ def fingerprint_digest(fingerprint: Mapping[str, Any]) -> str:
     """Digest of a fingerprint without its own ``fingerprint_sha256`` key."""
 
     body = {key: value for key, value in fingerprint.items() if key != "fingerprint_sha256"}
-    return hashlib.sha256(
-        json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    return _sha(body)
 
 
 # --- Validation against a live model / checkpoint ---------------------------------------------

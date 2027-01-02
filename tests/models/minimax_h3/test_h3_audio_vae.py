@@ -98,19 +98,10 @@ def test_audio_latent_num_frames_matches_diffusers():
         assert av.audio_latent_num_frames(frames) == audio_latent_num_frames(frames)
 
 
-def test_latent_frames_for_samples_and_bad_lengths():
-    assert [av.latent_frames_for_samples(n) for n in (1, 800, 801, 161_600)] == [1, 1, 2, 202]
+def test_audio_latent_num_frames_rejects_bad_lengths():
     for bad in (0, -1):
         with pytest.raises(ValueError):
-            av.latent_frames_for_samples(bad)
-        with pytest.raises(ValueError):
             av.audio_latent_num_frames(bad)
-
-
-def test_rows_are_channel_major():
-    channel, t = av.row_channel_and_time(3)
-    assert channel.tolist() == [0, 0, 0, 1, 1, 1]
-    assert t.tolist() == [0, 1, 2, 0, 1, 2]
 
 
 def test_pack_unpack_roundtrip(tiny_stats):
@@ -134,57 +125,6 @@ def test_pack_unpack_reject_bad_shapes(tiny_stats):
     with pytest.raises(ValueError, match=r"\[2 \* 3, 32\]"):
         av.unpack_audio_rows(torch.zeros(6, 1), 3)  # one column would broadcast in denormalize
     assert av.unpack_audio_rows(torch.zeros(6, 32), 3).shape == (2, 32, 3)
-
-
-# --- preprocessing --------------------------------------------------------------------------
-
-
-def test_prepare_stereo_waveform_upmixes_and_truncates_at_native_rate():
-    mono = torch.arange(10, dtype=torch.float64)[None]
-    out = av.prepare_stereo_waveform(mono, av.SAMPLE_RATE, max_duration=7 / av.SAMPLE_RATE)
-    assert out.dtype == torch.float32 and out.shape == (2, 7) and out.is_contiguous()
-    assert torch.equal(out[0], out[1]) and out[0].tolist() == list(range(7))
-    pair = stereo(100)
-    assert torch.equal(av.prepare_stereo_waveform(pair, av.SAMPLE_RATE), pair)
-
-
-def test_prepare_stereo_waveform_rejects():
-    with pytest.raises(ValueError, match="32000 Hz"):
-        av.prepare_stereo_waveform(stereo(100), 44_100)
-    for bad in (torch.zeros(3, 10), torch.zeros(10), torch.zeros(2, 0)):
-        with pytest.raises(ValueError):
-            av.prepare_stereo_waveform(bad, av.SAMPLE_RATE)
-    with pytest.raises(TypeError):
-        av.prepare_stereo_waveform(torch.zeros(2, 10, dtype=torch.int16), av.SAMPLE_RATE)
-    with pytest.raises(ValueError, match="non-finite"):
-        av.prepare_stereo_waveform(torch.tensor([[0.0, float("nan")]]), av.SAMPLE_RATE)
-    with pytest.raises(ValueError, match="max_duration"):
-        av.prepare_stereo_waveform(stereo(100), av.SAMPLE_RATE, max_duration=-1.0)
-
-
-@pytest.mark.parametrize(("channels", "rate"), [(1, 32_000), (2, 32_000), (1, 44_100), (2, 48_000)])
-def test_prepare_stereo_waveform_matches_diffusers(channels, rate):
-    diffusers_or_skip()
-    pytest.importorskip("torchaudio")
-    from diffusers.modular_pipelines.minimax_h3.before_encoder import MiniMaxH3Ref2VASetupStep
-
-    wave = torch.randn(channels, rate // 3, generator=torch.Generator().manual_seed(rate))
-    expected = MiniMaxH3Ref2VASetupStep._normalize_audio_condition(
-        wave, rate, av.SAMPLE_RATE, 121 / 24
-    )
-    out = av.prepare_stereo_waveform(
-        wave, rate, max_duration=121 / 24, allow_resample=rate != av.SAMPLE_RATE
-    )
-    assert torch.equal(out, expected)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_prepare_stereo_waveform_resamples_a_cuda_waveform_on_the_cpu():
-    pytest.importorskip("torchaudio")
-    wave = torch.randn(2, 48_000 // 3, generator=torch.Generator().manual_seed(3))
-    out = av.prepare_stereo_waveform(wave.cuda(), 48_000, allow_resample=True)
-    assert out.is_cuda
-    assert torch.equal(out.cpu(), av.prepare_stereo_waveform(wave, 48_000, allow_resample=True))
 
 
 # --- contract on a reduced-width module ------------------------------------------------------

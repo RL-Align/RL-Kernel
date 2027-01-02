@@ -8,6 +8,7 @@ other heavy runtime imports.
 """
 
 import os
+import re
 import shlex
 
 
@@ -56,6 +57,27 @@ def h3_strict_cuda_flags() -> list[str]:
         "--prec-div=true",
         "--prec-sqrt=true",
     ]
+
+
+_H3_UNSAFE_NVCC_FLAG = re.compile(
+    r"(?<![\w-])--?(?:use_fast_math|optf|options-file"
+    r"|ftz[=\s]+(?:true|1)|prec-(?:div|sqrt)[=\s]+(?:false|0))\b"
+)
+
+
+def check_h3_nvcc_env() -> None:
+    """Refuse nvcc flags from the environment that relax the FP32 math of the H3 kernels.
+
+    A source cannot check: nvcc (11.6 to 13.0) defines no macro for these options, not even
+    ``__USE_FAST_MATH__``. An options file is refused because its flags would go unseen.
+    """
+    for name in ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "TORCH_NVCC_FLAGS"):
+        found = _H3_UNSAFE_NVCC_FLAG.search(os.environ.get(name, ""))
+        if found:
+            raise RuntimeError(
+                f"{name} contains {found[0]!r}: the bitwise MiniMax-H3 kernels in rl_engine._C "
+                "need precise FP32 math"
+            )
 
 
 KERNEL_ALIGN_FORCE_ASCEND = "KERNEL_ALIGN_FORCE_ASCEND"

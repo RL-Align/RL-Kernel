@@ -42,7 +42,6 @@ if TYPE_CHECKING:  # Pillow is not a base dependency; only the keyframe path imp
     from PIL import Image
 
 WORKFLOW = "fl2va"
-ANCHORS = ("first", "last")
 # Zero, first, last, first-and-last: the four keyframe signatures the released model supports.
 ANCHOR_SETS: tuple[tuple[str, ...], ...] = ((), ("first",), ("last",), ("first", "last"))
 
@@ -188,12 +187,9 @@ def build_fl2va_layout(
     if pl.WORKFLOWS.get(workflow) != "FL2VA":
         raise pl.VariantMismatch(f"workflow {workflow!r} is not an FL2VA workflow")
     text_token_tags = pl.check_text_token_tags(text_token_tags)
-    pl.check_canvas(height, width)
-    num_frames = pl.resolve_num_frames(num_frames)
-    num_latent_frames = pl.video_latent_num_frames(num_frames)
-    latent_height = height // pl.VAE_SPATIAL_COMPRESSION
-    latent_width = width // pl.VAE_SPATIAL_COMPRESSION
-    num_audio_latents = pl.audio_latent_num_frames(num_frames)
+    target = pl.target_geometry(height, width, num_frames)
+    num_latent_frames, num_audio_latents = target["num_latent_frames"], target["num_audio_latents"]
+    latent_height, latent_width = target["latent_height"], target["latent_width"]
 
     _, patch_h, patch_w = pl.PATCH_SIZE
     rows_per_frame = (latent_height // patch_h) * (latent_width // patch_w)
@@ -247,16 +243,7 @@ def build_fl2va_layout(
         audio_indices=audio_indices,
         num_condition_video_rows=num_condition_rows,
         num_condition_audio_rows=0,
-        geometry={
-            "height": height,
-            "width": width,
-            "num_frames": num_frames,
-            "num_latent_frames": num_latent_frames,
-            "latent_height": latent_height,
-            "latent_width": latent_width,
-            "num_audio_latents": num_audio_latents,
-            "keyframe_anchors": list(anchors),
-        },
+        geometry={**target, "keyframe_anchors": list(anchors)},
     )
 
 
@@ -268,8 +255,6 @@ def fl2va_initial_rows(
     device: torch.device | str = "cpu",
     latent_channels: int = pl.VAE_LATENT_CHANNELS,
     audio_latent_channels: int = pl.AUDIO_LATENT_CHANNELS,
-    latents: torch.Tensor | None = None,
-    audio_latents: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Initial ``(video rows, audio rows)`` in ``video_indices`` / ``audio_indices`` order.
 
@@ -285,7 +270,6 @@ def fl2va_initial_rows(
             f"{len(condition_latents)} keyframe latents for anchors "
             f"{layout.geometry['keyframe_anchors']}"
         )
-    geometry = layout.geometry
     video_rows: list[torch.Tensor] = []
     if condition_latents:
         condition_rows = pl.pack_condition_rows(
@@ -298,16 +282,11 @@ def fl2va_initial_rows(
             )
         video_rows.append(condition_rows)
     target_video, audio_rows = pl.draw_generated_rows(
-        num_latent_frames=geometry["num_latent_frames"],
-        latent_height=geometry["latent_height"],
-        latent_width=geometry["latent_width"],
-        num_audio_latents=geometry["num_audio_latents"],
+        layout.geometry,
         generator=generator,
         device=device,
         latent_channels=latent_channels,
         audio_latent_channels=audio_latent_channels,
-        latents=latents,
-        audio_latents=audio_latents,
     )
     video_rows.append(target_video)
     return torch.cat(video_rows), audio_rows

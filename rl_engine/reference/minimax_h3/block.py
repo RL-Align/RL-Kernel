@@ -22,9 +22,6 @@ import math
 import torch
 import torch.nn.functional as F
 
-H3_HEADS = 56
-H3_HEAD_DIM = 128
-H3_ROTARY_DIM = 96
 H3_NORM_EPS = 1e-5
 
 

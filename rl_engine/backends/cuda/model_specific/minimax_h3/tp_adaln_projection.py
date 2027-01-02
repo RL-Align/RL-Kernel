@@ -36,10 +36,10 @@ from rl_engine.backends.cuda.model_specific.minimax_h3.det_linear import (
     DINPUT_CHUNK,
     det_linear_available,
     det_linear_backward_input_partials,
-    det_linear_backward_weight,
     det_linear_device_supported,
     det_linear_fold_chunks,
     det_linear_forward,
+    det_linear_param_grads,
     silu_backward_fp32,
 )
 from rl_engine.backends.cuda.model_specific.minimax_h3.ws2_comm import gather_rows
@@ -167,18 +167,13 @@ class _TPAdaLNProjection(torch.autograd.Function):
         # gradient below stays unconditional, because its gather is a collective every rank must
         # reach, and ``temb`` is replicated.
         _, need_weight, need_bias = ctx.needs_input_grad[:3]
-        dw = db = None
-        if need_weight or need_bias:
-            dw, *rest = det_linear_backward_weight(
-                grad_local, act, weight.dtype, with_bias=need_bias
-            )
-            db = rest[0] if need_bias else None
+        dw, db = det_linear_param_grads(grad_local, act, weight.dtype, need_weight, need_bias)
         partial = det_linear_backward_input_partials(grad_local, weight)
         d_act = det_linear_fold_chunks(gather_rows(ctx.collective, partial), torch.float32)
         record_backward(
             "tp_adaln_3mod", kernel_id=BACKWARD_KERNEL_ID, impl=BACKWARD_IMPL, family="cuda"
         )
-        return silu_backward_fp32(d_act, temb), dw if need_weight else None, db, None, None
+        return silu_backward_fp32(d_act, temb), dw, db, None, None
 
 
 class H3TPAdaLNProjectionCudaOp:

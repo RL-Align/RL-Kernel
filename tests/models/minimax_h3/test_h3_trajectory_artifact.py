@@ -97,8 +97,8 @@ def test_json_roundtrip() -> None:
 
 def test_sigma_grids_are_exact_fp32() -> None:
     artifact = _run().seal()
-    for modality in tj.modalities_of(artifact):
-        decoded = tj.sigmas_of(artifact, modality)
+    for grid in artifact["sigma_grids"].values():
+        decoded = [tj.f32_from_hex(text) for text in grid]
         assert decoded == [tj.f32_from_hex(tj.f32_hex(s)) for s in decoded]
         assert all(torch.tensor(s, dtype=torch.float32).item() == s for s in decoded)
     assert tj.f32_hex(0.1) != (0.1).hex()  # FP32 rounding is applied, not FP64 text

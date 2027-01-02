@@ -22,8 +22,7 @@ an attempt, so a run whose remaining work is only decoding keeps a complete trac
 
 A run is tied to the numerics it started with (``model_trees``: the git tree of every
 path in ``MODEL_PATHS``), not to a commit, so a commit that changes only orchestration
-code can continue it. ``adopt_identity`` moves a run started under a commit-based
-identity onto this one and refuses unless those paths are byte-identical.
+code can continue it.
 """
 
 from __future__ import annotations
@@ -37,6 +36,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import torch
+
+from rl_engine.validation.models.h3_weights import sha256_file
 
 RUN_FILE = "run.json"
 TRACE_FILE = "trace.json"
@@ -98,14 +99,6 @@ def model_trees(revision: str = "HEAD", cwd: Path | None = None) -> dict[str, st
             ["git", "rev-parse", f"{revision}:{path}"], text=True, cwd=cwd
         ).strip()
     return trees
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while block := handle.read(1 << 24):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _atomic_write(path: Path, write: Callable[[Path], object]) -> None:
@@ -175,7 +168,7 @@ class StepStore:
         count = 0
         while self._step(count).exists() and self._sidecar(count).exists():
             sidecar = json.loads(self._sidecar(count).read_text())
-            if _file_sha256(self._step(count)) != sidecar["output_sha256"]:
+            if sha256_file(self._step(count)) != sidecar["output_sha256"]:
                 break
             count += 1
         if count and not (self.directory / "initial.pt").exists():
@@ -186,7 +179,7 @@ class StepStore:
         """Persist one step's outputs, then its sidecar; both atomically."""
 
         _atomic_write(self._step(step), lambda p: torch.save(tuple(values), p))
-        sidecar = {"inputs_sha256": digest, "output_sha256": _file_sha256(self._step(step))}
+        sidecar = {"inputs_sha256": digest, "output_sha256": sha256_file(self._step(step))}
         _atomic_write(
             self._sidecar(step), lambda p: p.write_text(json.dumps(sidecar, indent=2) + "\n")
         )
@@ -207,7 +200,7 @@ class StepStore:
 
     def load(self, step: int) -> tuple[torch.Tensor, ...]:
         sidecar = json.loads(self._sidecar(step).read_text())
-        if _file_sha256(self._step(step)) != sidecar["output_sha256"]:
+        if sha256_file(self._step(step)) != sidecar["output_sha256"]:
             raise ResumeError(f"saved step {step} changed on disk")
         return tuple(torch.load(self._step(step), map_location="cpu", weights_only=True))
 
@@ -291,48 +284,3 @@ class ResumableRun:
             real_forward_calls=self.real_calls,
             attempts=self.store.attempts(),
         )
-
-
-def adopt_identity(
-    directory: Path,
-    new_identity: dict[str, Any],
-    from_commit: str,
-    cwd: Path | None = None,
-    *,
-    dry_run: bool = False,
-) -> None:
-    """Move a run started under a commit-based identity onto a ``model_trees`` identity.
-
-    Refuses unless everything but the commit matches and the model paths at
-    ``from_commit`` are byte-identical to the ones in ``new_identity``; records the
-    adoption in the run's attempt list. ``dry_run`` performs every check and writes nothing.
-    """
-
-    run_file = directory / RUN_FILE
-    stored = json.loads(run_file.read_text())
-    old = stored["identity"]
-    if "model_trees" in old:
-        raise ResumeError("run already has a model-tree identity")
-    if old.get("commit", "").startswith(from_commit) is False:
-        raise ResumeError(f"run was started at {old.get('commit')}, not {from_commit}")
-    rest_old = {k: v for k, v in old.items() if k != "commit"}
-    rest_new = {k: v for k, v in new_identity.items() if k != "model_trees"}
-    if rest_old != rest_new:
-        raise ResumeError("run differs from the new identity in more than the commit")
-    then = model_trees(old["commit"], cwd=cwd)
-    if then != new_identity["model_trees"]:
-        changed = sorted(k for k in then if then[k] != new_identity["model_trees"][k])
-        raise ResumeError(f"model paths changed since {from_commit}: {changed}")
-    if dry_run:
-        return
-    stored["identity"] = new_identity
-    stored["attempts"].append(
-        {
-            "adopted": {
-                "from_commit": old["commit"],
-                "model_paths_identical": True,
-                "when": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            }
-        }
-    )
-    _atomic_write(run_file, lambda p: p.write_text(json.dumps(stored, indent=2) + "\n"))

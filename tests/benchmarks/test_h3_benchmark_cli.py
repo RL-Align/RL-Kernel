@@ -20,7 +20,7 @@ from benchmarks.operators.attention import benchmark_deterministic_attention as 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _run_conditioning(monkeypatch, *extra):
+def _run_conditioning(monkeypatch, set_matmul_flag, *extra):
     row = {
         "op": "fake_op",
         "case": "c0",
@@ -39,16 +39,15 @@ def _run_conditioning(monkeypatch, *extra):
     )
     monkeypatch.setattr(conditioning, "KernelRegistry", lambda: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(
-        torch.backends.cuda.matmul, "allow_tf32", torch.backends.cuda.matmul.allow_tf32
-    )
+    # The CLI turns TF32 off: setting the flag here restores it after the test.
+    set_matmul_flag("allow_tf32", False)
     monkeypatch.setattr(sys, "argv", ["bench", "--op", "fake_op", *extra])
     conditioning.main()
     return row
 
 
-def test_conditioning_labels_backward_gbps_as_forward_bytes(monkeypatch, capsys):
-    _run_conditioning(monkeypatch)
+def test_conditioning_labels_backward_gbps_as_forward_bytes(monkeypatch, set_matmul_flag, capsys):
+    _run_conditioning(monkeypatch, set_matmul_flag)
 
     printed = capsys.readouterr().out
     assert "candidate=2.00us (3.0 GB/s, peak 1.00 MiB)" in printed
@@ -56,9 +55,9 @@ def test_conditioning_labels_backward_gbps_as_forward_bytes(monkeypatch, capsys)
     assert "candidate_backward=2.00us (3.0 GB/s fwd bytes, peak 1.00 MiB)" in printed
 
 
-def test_conditioning_json_parent_is_created(tmp_path, monkeypatch):
+def test_conditioning_json_parent_is_created(tmp_path, monkeypatch, set_matmul_flag):
     output = tmp_path / "missing" / "nested" / "out.json"
-    row = _run_conditioning(monkeypatch, "--json", str(output))
+    row = _run_conditioning(monkeypatch, set_matmul_flag, "--json", str(output))
 
     assert json.loads(output.read_text())["results"] == [row]
 

@@ -19,7 +19,7 @@ from tools.validation.models import h3_chain_replay, h3_evidence
 
 
 @pytest.fixture
-def cpu_chain_cli(monkeypatch):
+def cpu_chain_cli(monkeypatch, set_matmul_flag):
     """Replace CUDA chain stages with CPU stubs that track dependencies and provider drift."""
 
     executed = []
@@ -69,7 +69,7 @@ def cpu_chain_cli(monkeypatch):
     monkeypatch.setattr(h3_chain, "environment", lambda: {})
     monkeypatch.setattr(h3_chain, "git_state", lambda: {})
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    set_matmul_flag("allow_tf32", False)
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     return executed, state
 
@@ -150,7 +150,7 @@ def test_weighted_evidence_requires_pinned_weights(monkeypatch, tmp_path, op, we
         ("adaln_projection_3mod", "pinned_checkpoint"),
     ],
 )
-def test_evidence_records_weight_source(monkeypatch, tmp_path, op, weight_source):
+def test_evidence_records_weight_source(monkeypatch, set_matmul_flag, tmp_path, op, weight_source):
     """Label weighted evidence as pinned and sinusoid evidence as weight-independent."""
 
     if weight_source == "not_applicable":
@@ -158,7 +158,7 @@ def test_evidence_records_weight_source(monkeypatch, tmp_path, op, weight_source
     else:
         monkeypatch.setenv(WEIGHTS_ENV, str(tmp_path))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    set_matmul_flag("allow_tf32", False)
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     monkeypatch.setattr(h3_evidence, "KernelRegistry", lambda: object())
     monkeypatch.setattr(

@@ -177,6 +177,7 @@ STAGE_INJECTIONS = [
     ("fl2va", "initial_rows", "video_rows", 9),
     ("fl2va", "unpack", "video_latents", 5),
     ("ref2va", "media_preprocess", "reference.1.waveform", 0),
+    ("ref2va", "text_conditions", "prompt_embeds", 9),
     ("ref2va", "visual_vae_encode", "condition_latents.1", 2),
     ("ref2va", "audio_vae_encode", "audio_rows.1", 7),
     ("ref2va", "initial_rows", "audio_rows", 61),
@@ -282,17 +283,26 @@ def test_velocity_injection_after_the_heads_has_no_module() -> None:
     assert row["local_row"] == 5 and row["role"] == "reference"
 
 
-def test_decode_drift_is_secondary_and_does_not_fail_the_gate() -> None:
-    clean = clean_run("fl2va", decode=True)
-    run = injected("fl2va", fc.DriftInjection("video_decode", component="video", row=0), True)
+@pytest.mark.parametrize(
+    "workflow,stage,component,row,metric",
+    [
+        ("fl2va", "video_decode", "video", 0, "video_psnr_db"),
+        ("ref2va", "audio_decode", "waveform", 1, "audio_snr_db"),
+    ],
+)
+def test_decode_drift_is_secondary_and_does_not_fail_the_gate(
+    workflow, stage, component, row, metric
+) -> None:
+    clean = clean_run(workflow, decode=True)
+    run = injected(workflow, fc.DriftInjection(stage, component=component, row=row), True)
     gate = fc.gate(clean.artifact, run.artifact)
     assert gate["hard_gate"] == "pass" and gate["latent_trajectory_equal"]
-    assert gate["decoded_media_equal"] == {"video_decode": False, "audio_decode": True}
-    assert gate["first_drift"]["stage"] == "video_decode"
+    assert gate["decoded_media_equal"] == {s: s != stage for s in ("video_decode", "audio_decode")}
+    assert gate["first_drift"]["stage"] == stage
     report = fc.compare(
         clean.artifact, run.artifact, tensors_lhs=clean.tensors, tensors_rhs=run.tensors
     )
-    assert 100.0 < report["secondary_metrics"]["video_psnr_db"] < float("inf")
+    assert 100.0 < report["secondary_metrics"][metric] < float("inf")
 
 
 def test_artifacts_without_tensors_still_localize_stage_step_and_module() -> None:

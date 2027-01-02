@@ -41,7 +41,7 @@ def test_contract_and_rejections(kind):
         op(x, w)
 
 
-def test_hardware_and_backend_fail_closed(monkeypatch, kind):
+def test_hardware_and_backend_fail_closed(monkeypatch, set_matmul_flag, kind):
     from rl_engine.backends.shared.triton.gemm import det_gemm
 
     backend = down.H3ProjectionOp(kind).backend
@@ -49,10 +49,10 @@ def test_hardware_and_backend_fail_closed(monkeypatch, kind):
     with pytest.raises(RuntimeError, match="SM90"):
         down._require_backend(torch.device("cuda"), backend)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    set_matmul_flag("allow_tf32", True)
     with pytest.raises(RuntimeError, match="TF32"):
         down._require_backend(torch.device("cuda"), backend)
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    set_matmul_flag("allow_tf32", False)
     monkeypatch.setattr(det_gemm, "_TRITON_AVAILABLE", False)
     with pytest.raises(RuntimeError, match="fallback is forbidden"):
         down._require_backend(torch.device("cuda"), backend)
@@ -351,8 +351,8 @@ requires_sm90 = pytest.mark.skipif(
 @pytest.mark.cuda_only
 @requires_sm90
 @pytest.mark.parametrize("rows", [1, 33, 129])
-def test_full_h3_accuracy_and_four_judgments_on_gpu(rows, kind, monkeypatch):
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+def test_full_h3_accuracy_and_four_judgments_on_gpu(rows, kind, set_matmul_flag):
+    set_matmul_flag("allow_tf32", False)
     generator = torch.Generator(device="cuda").manual_seed(420)
     input_dim, output_dim = down.SPECS[kind]
     x = torch.randn(rows, input_dim, device="cuda", generator=generator).bfloat16()
@@ -485,8 +485,8 @@ def test_byte_mismatch_count_crosses_comparison_chunk_boundary():
 @pytest.mark.cuda_only
 @requires_sm90
 @pytest.mark.parametrize("chunk_size", [1, 3])
-def test_full_width_all_padding_gradients_on_gpu(kind, chunk_size, monkeypatch):
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+def test_full_width_all_padding_gradients_on_gpu(kind, chunk_size, set_matmul_flag):
+    set_matmul_flag("allow_tf32", False)
     k, n = down.SPECS[kind]
     x = torch.ones(3, k, device="cuda", dtype=torch.bfloat16).requires_grad_(True)
     w = torch.ones(n, k, device="cuda", dtype=torch.bfloat16).requires_grad_(True)

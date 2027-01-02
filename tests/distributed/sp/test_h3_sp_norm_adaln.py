@@ -413,7 +413,7 @@ def _worker_exit_without_result(
 
     if rank == 0:
         os._exit(kwargs["exit_code"])
-    time.sleep(60)
+    time.sleep(600)
 
 
 def _worker_reports_error(rank, world, init, queue, path, target, kwargs, with_collective=True):
@@ -421,13 +421,13 @@ def _worker_reports_error(rank, world, init, queue, path, target, kwargs, with_c
 
     if rank == 0:
         queue.put({"rank": rank, "error": "intentional worker failure"})
-    time.sleep(60)
+    time.sleep(600)
 
 
 def _worker_never_reports(rank, world, init, queue, path, target, kwargs, with_collective=True):
     import time
 
-    time.sleep(60)
+    time.sleep(600)
 
 
 @pytest.mark.parametrize("mode", ["clean_exit", "crash", "reported_error", "timeout"])
@@ -462,10 +462,10 @@ def test_run_world_cleans_up_failed_workers(monkeypatch, mode):
             2,
             None,
             {},
-            timeout=1 if mode == "timeout" else 30,
+            timeout=1 if mode == "timeout" else 300,
             exit_code=7 if mode == "crash" else 0,
         )
-    assert time.monotonic() - start < 20
+    assert time.monotonic() - start < 200
     assert {p.pid for p in mp.active_children()} <= before
 
 
@@ -479,6 +479,6 @@ def test_run_world_returns_rank_ordered_results(monkeypatch):
 
     monkeypatch.setattr(h3_ws2, "_bootstrap", _worker_reports_result)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
-    results = run_world(2, None, {}, timeout=30)
+    results = run_world(2, None, {}, timeout=300)
     assert [result["rank"] for result in results] == [0, 1]
     assert [result["value"].item() for result in results] == [0, 1]

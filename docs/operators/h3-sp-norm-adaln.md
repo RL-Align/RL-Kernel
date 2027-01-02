@@ -112,5 +112,4 @@ to end and need as many GPUs as ranks.
 - CUDA only. `DeterministicCollective` supports world sizes 1, 2, 4 and 8.
 - With interleaved packing, up to a full shard of rows can move in the backward. The result is
   still exact.
-- Attention and FFN are other rows. Until they land, the region uses a seeded stand-in for the
-  sublayer output.
+- The region uses a seeded stand-in for the attention and FFN output.

@@ -89,8 +89,7 @@ class H3TimestepSinusoidCudaOp:
         if not h3_sinusoid_cuda_available():
             raise RuntimeError(
                 "rl_engine._C.h3_timestep_sinusoid_forward is unavailable; rebuild the "
-                "CUDA extension with csrc/cuda/h3/timestep_sinusoid.cu (it is omitted "
-                "from KERNEL_ALIGN_USE_FAST_MATH=1 builds to keep bitwise parity)"
+                "CUDA extension with csrc/cuda/h3/timestep_sinusoid.cu"
             )
 
     def __call__(self, timestep: torch.Tensor, *, num_channels: int = H3_FREQ_DIM):

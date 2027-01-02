@@ -32,15 +32,3 @@ def tree_sum_lastdim_fp32(x: torch.Tensor) -> torch.Tensor:
         half = x.shape[-1] // 2
         x = x[..., :half] + x[..., half:]
     return x[..., 0]
-
-
-def fold_rows_fp32(rows: torch.Tensor) -> torch.Tensor:
-    """Left fold over dim 0 in ascending row order: ((r0 + r1) + r2) + ..."""
-
-    rows = rows.float()
-    if rows.shape[0] == 0:
-        return rows.new_zeros(rows.shape[1:])
-    acc = rows[0].clone()
-    for index in range(1, rows.shape[0]):
-        acc = acc + rows[index]
-    return acc

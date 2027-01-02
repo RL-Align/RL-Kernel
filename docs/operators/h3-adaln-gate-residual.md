@@ -78,7 +78,8 @@ tile setup.
 ![adaln_gate_residual on B200: latency and backward accuracy](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr493/reports/experiments/h3-adaln-gate-residual-b200/figure.png)
 
 The data is in [`report.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr493/reports/experiments/h3-adaln-gate-residual-b200/report.json),
-written by `tools/validation/models/h3_evidence.py` from a clean tree at commit `bde1d8d`. It also records
+written by `tools/validation/models/h3_evidence.py` from a clean tree at commit `a9ed1267`
+(`bde1d8d` in the JSON, from before the branch history was rewritten on 2026-10-23). It also records
 forward bitwise equality with diffusers in bf16, fp16 and fp32, and row invariance.
 
 ## Existing implementations (RFC #420 reuse rule)
@@ -97,14 +98,11 @@ three checks: every row computed alone vs inside full batches of 64, 257 and 204
 "no" means that at least one row, sub-batch or gradient differed. [`gate_residual.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr488/reports/experiments/h3-prior-art-b200/gate_residual.json)
 was written from a clean tree at `4010854`.
 
-Libraries that do not import are skipped and recorded as unavailable in the report.
-
 ### Direct bitwise comparison
 
 Equal FP64 errors do not show equal bits, so the candidates are also compared byte for byte.
-Every candidate above runs on identical inputs
-(each global batch-invariant mode in its own process) and compares every output and leaf
-gradient with diffusers' path and with this kernel.
+Every candidate above ran on identical inputs (each global batch-invariant mode in its own
+process); every output and leaf gradient was compared with diffusers' path and with this kernel.
 
 ![gate_residual bitwise comparison](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr488/reports/experiments/h3-bitwise-reuse-b200/gate_residual.png)
 
@@ -125,6 +123,7 @@ python tools/validation/models/h3_evidence.py --op adaln_gate_residual \
 
 ## Known Limitations
 
-- Until the attention and FFN rows land, the end-to-end chain feeds a seeded stand-in for the
-  sublayer output. The op itself is exercised on random and pinned-table inputs.
+- The end-to-end chain feeds a seeded stand-in for the attention and FFN output; the
+  [one-block replay](h3-one-block.md) runs the real operators. The op itself is exercised on
+  random and pinned-table inputs.
 - There is no ROCm kernel. ROCm dispatches the PyTorch reference.

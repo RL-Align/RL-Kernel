@@ -19,7 +19,7 @@ RL-Kernel/
 │   │   ├── qwen3/                  # Pinned Dense spec, operator inventory, model assembly
 │   │   ├── deepseek_v4/             # Reserved; no registered implementation
 │   │   ├── gemma/                   # Reserved; no registered implementation
-│   │   └── minimax_h3/              # Reserved; no registered implementation
+│   │   └── minimax_h3/              # Fingerprint, pipeline contracts, runtime binding
 │   ├── layers/                     # Extension point for reusable model layers
 │   ├── ops/                        # Hardware-independent operator entry points
 │   │   └── {attention,gemm,norm,activation,rope,embedding,moe,logprob,loss,sampling,packing,autograd}/

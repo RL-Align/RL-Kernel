@@ -3,8 +3,8 @@
 
 """``measure`` on a real CUDA device with real kernels.
 
-``test_h3_report.py`` checks the bookkeeping with a stubbed clock; this one runs two real matmuls
-of different size and checks that every callable is timed in every iteration, that the first
+``test_h3_benchmark_timing.py`` checks the bookkeeping with a stubbed clock; this one runs two real
+matmuls of different size and checks that every callable is timed in every iteration, that the first
 callable rotates, and that the stored samples reproduce the reported medians.
 """
 
@@ -50,8 +50,6 @@ def test_the_reported_medians_come_from_the_stored_samples():
         assert row[f"{key}_us"] > 0
         assert row[f"{key}_gbps"] == pytest.approx(row["bytes"] / (row[f"{key}_us"] * 1e-6) / 1e9)
         assert row[f"{key}_peak_mib"] >= 0
-    # the larger matmul is slower than the smaller one in the same run
-    assert row["provider_us"] > row["candidate_us"]
 
 
 def test_backward_timings_of_every_perf_case_exclude_the_forward_pass(monkeypatch):

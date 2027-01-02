@@ -47,7 +47,6 @@ contract in ``docs/contracts/h3-packed-layout.md`` for the supported v1 domain.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -61,7 +60,7 @@ import numpy as np
 import torch
 
 from rl_engine.models.minimax_h3 import fingerprint as fp
-from rl_engine.models.minimax_h3.trajectory import tensor_digest
+from rl_engine.models.minimax_h3.trajectory import _file_sha256, _sha, tensor_digest
 from rl_engine.reference.minimax_h3.adaln_row_gather import h3_adaln_indices
 
 SCHEMA_VERSION = "rlkernel.h3.packed_layout.v1"
@@ -205,6 +204,26 @@ def resolve_num_frames(
 def check_canvas(height: int, width: int, multiple: int = CANVAS_MULTIPLE) -> None:
     if height % multiple or width % multiple:
         raise ValueError(f"height and width must be multiples of {multiple}, got {height}x{width}")
+
+
+def target_geometry(height: int, width: int, num_frames: int) -> dict[str, int]:
+    """Checked canvas, aligned frame count and latent sizes of the generated video and audio.
+
+    Both pipelines derive the target the same way; these are the leading keys of the
+    ``geometry`` their layouts record.
+    """
+
+    check_canvas(height, width)
+    num_frames = resolve_num_frames(num_frames)
+    return {
+        "height": height,
+        "width": width,
+        "num_frames": num_frames,
+        "num_latent_frames": video_latent_num_frames(num_frames),
+        "latent_height": height // VAE_SPATIAL_COMPRESSION,
+        "latent_width": width // VAE_SPATIAL_COMPRESSION,
+        "num_audio_latents": audio_latent_num_frames(num_frames),
+    }
 
 
 # --- rotary grids -------------------------------------------------------------------------
@@ -607,41 +626,20 @@ def pack_condition_rows(
 
 
 def draw_generated_rows(
+    geometry: Mapping[str, Any],
     *,
-    num_latent_frames: int,
-    latent_height: int,
-    latent_width: int,
-    num_audio_latents: int,
     generator: torch.Generator | None,
     device: torch.device | str = "cpu",
     latent_channels: int = VAE_LATENT_CHANNELS,
     audio_latent_channels: int = AUDIO_LATENT_CHANNELS,
-    audio_channels: int = AUDIO_CHANNELS,
-    latents: torch.Tensor | None = None,
-    audio_latents: torch.Tensor | None = None,
-    patch_size: tuple[int, int, int] = PATCH_SIZE,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Target video noise (latent tensor, then patchified) then audio noise (row layout).
+    """Target video noise (latent tensor, then patchified) then audio noise (row layout), of a
+    layout's ``geometry``. Conditions are drawn *before* this."""
 
-    Conditions are drawn *before* this; passing ``latents`` / ``audio_latents`` skips a draw.
-    """
-
-    if latents is None:
-        latents = randn(
-            (1, latent_channels, num_latent_frames, latent_height, latent_width), generator, device
-        )
-    video_rows = patchify_video_latents(latents.to(device, torch.float32), patch_size)
-    if audio_latents is None:
-        audio_rows = randn(
-            (num_audio_latents * audio_channels, audio_latent_channels), generator, device
-        )
-    else:
-        audio_rows = (
-            audio_latents.to(device, torch.float32)
-            .permute(0, 2, 1)
-            .reshape(-1, audio_latent_channels)
-        )
-    return video_rows, audio_rows
+    size = (geometry["num_latent_frames"], geometry["latent_height"], geometry["latent_width"])
+    video_rows = patchify_video_latents(randn((1, latent_channels, *size), generator, device))
+    audio_shape = (geometry["num_audio_latents"] * AUDIO_CHANNELS, audio_latent_channels)
+    return video_rows, randn(audio_shape, generator, device)
 
 
 # --- pipeline identity (H16) --------------------------------------------------------------
@@ -715,12 +713,6 @@ PIPELINES: dict[str, PipelineIdentity] = {
 }
 
 
-def pipeline_for_workflow(workflow: str) -> PipelineIdentity:
-    if workflow not in WORKFLOWS:
-        raise ValueError(f"unknown workflow {workflow!r}; expected one of {sorted(WORKFLOWS)}")
-    return PIPELINES[WORKFLOWS[workflow]]
-
-
 def _strip_prefix(files: Iterable[Mapping[str, Any]], prefix: str) -> list[dict[str, Any]]:
     out = []
     for f in files:
@@ -782,14 +774,6 @@ def _blob_sha256(path: Path) -> str | None:
         if len(name) == 64 and all(c in "0123456789abcdef" for c in name):
             return name
     return None
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 24), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def identify_transformer_dir(directory: str | Path, *, full_hash: bool = False) -> str:
@@ -909,12 +893,6 @@ def check_pipeline_identity(
 
 
 # --- sealed artifact (H-C7) ---------------------------------------------------------------
-
-
-def _sha(payload: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
 
 
 def _jsonable(value: Any) -> Any:

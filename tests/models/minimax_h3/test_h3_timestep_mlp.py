@@ -274,7 +274,7 @@ class TestCudaSynthetic:
         [("b1",), ("b2",), ("b1", "b2"), ("w1",), ("w2",), ("x",), ("w1", "b1", "w2", "b2")],
     )
     def test_frozen_inputs_get_no_gradient_and_do_not_change_the_others(self, frozen, monkeypatch):
-        from rl_engine.backends.cuda.model_specific.minimax_h3 import timestep_mlp
+        from rl_engine.backends.cuda.model_specific.minimax_h3 import det_linear
 
         op = _cuda_op()
         params = _synthetic_params(256, 5376, 2688, seed=6)
@@ -292,13 +292,13 @@ class TestCudaSynthetic:
 
         full = grads(())
         calls = []
-        real = timestep_mlp.det_linear_backward_weight
+        real = det_linear.det_linear_backward_weight
 
         def recording(*args, **kwargs):
             calls.append(kwargs.get("with_bias", True))
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(timestep_mlp, "det_linear_backward_weight", recording)
+        monkeypatch.setattr(det_linear, "det_linear_backward_weight", recording)
         part = grads(frozen)
         for name, a, b in zip(NAMES, full, part, strict=True):
             if name in frozen:

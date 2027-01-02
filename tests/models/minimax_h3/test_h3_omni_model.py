@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
+from rl_engine.validation.models.h3_weights import sha256_file
 
 
 def _request(
@@ -1190,7 +1191,7 @@ class TestRolloutReportGates:
             {
                 "call": "call0",
                 "video_digest": om.tensor_digest(video),
-                "sha256": tool._file_sha256(calls / "call0.pt"),
+                "sha256": sha256_file(calls / "call0.pt"),
             }
         ]
         ((path, rec),) = tool._listed_captures(args, {"pass": True, "captures": listed})
@@ -1220,9 +1221,7 @@ class TestRolloutReportGates:
         path = tmp_path / "call0.pt"
         torch.save({"audio": torch.tensor([0.0, 1.0])}, path)
         rec, sha256 = tool._load_capture(path)
-        assert sha256 == tool._file_sha256(path) and torch.equal(
-            rec["audio"], torch.tensor([0.0, 1.0])
-        )
+        assert sha256 == sha256_file(path) and torch.equal(rec["audio"], torch.tensor([0.0, 1.0]))
         # torch.equal says these are equal; their bytes are not (the sign of zero)
         assert torch.equal(torch.tensor([-0.0]), torch.tensor([0.0]))
         assert not tool._same_bytes(torch.tensor([-0.0]), torch.tensor([0.0]))

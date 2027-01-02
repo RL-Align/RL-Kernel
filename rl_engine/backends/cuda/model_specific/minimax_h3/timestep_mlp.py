@@ -13,8 +13,8 @@ from rl_engine.backends.cuda.model_specific.minimax_h3.det_linear import (
     CONTRACT,
     det_linear_available,
     det_linear_backward_input,
-    det_linear_backward_weight,
     det_linear_forward,
+    det_linear_param_grads,
     silu_backward_fp32,
 )
 from rl_engine.ops.autograd.backward_runtime import record_backward
@@ -47,32 +47,18 @@ class _H3TimestepMLPCuda(torch.autograd.Function):
         x, w1, w2, pre, hidden = ctx.saved_tensors
         need_x, need_w1, need_b1, need_w2, need_b2 = ctx.needs_input_grad
         grad_out = grad_out.float().contiguous()
-        dw2 = db2 = dw1 = db1 = dx = None
-        if need_w2 or need_b2:
-            # The bias fold is skipped when only the weight needs a gradient.
-            dw2, *rest = det_linear_backward_weight(
-                grad_out, hidden, torch.float32, with_bias=need_b2
-            )
-            db2 = rest[0] if need_b2 else None
-        d_pre = None
+        dw2, db2 = det_linear_param_grads(grad_out, hidden, torch.float32, need_w2, need_b2)
+        d_pre = dx = None
         if need_x or need_w1 or need_b1:
             d_hidden = det_linear_backward_input(grad_out, w2, torch.float32)
             d_pre = silu_backward_fp32(d_hidden, pre).contiguous()
-        if need_w1 or need_b1:
-            dw1, *rest = det_linear_backward_weight(d_pre, x, torch.float32, with_bias=need_b1)
-            db1 = rest[0] if need_b1 else None
+        dw1, db1 = det_linear_param_grads(d_pre, x, torch.float32, need_w1, need_b1)
         if need_x:
             dx = det_linear_backward_input(d_pre, w1, torch.float32)
         record_backward(
             "timestep_mlp_fp32", kernel_id=BACKWARD_KERNEL_ID, impl=BACKWARD_IMPL, family="cuda"
         )
-        return (
-            dx,
-            dw1 if need_w1 else None,
-            db1 if need_b1 else None,
-            dw2 if need_w2 else None,
-            db2 if need_b2 else None,
-        )
+        return dx, dw1, db1, dw2, db2
 
 
 class H3TimestepMLPCudaOp:

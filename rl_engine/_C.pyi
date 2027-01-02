@@ -361,12 +361,10 @@ def packed_index_copy_backward(
     audio_indices: torch.Tensor,
 ) -> list[torch.Tensor]: ...
 
-# MiniMax-H3 kernels (RFC #420). These exist only in a build that compiles the H3 sources: not on
-# ROCm, and not with KERNEL_ALIGN_USE_FAST_MATH=1 or relaxed NVCC_*_FLAGS (build_tools/extensions.py
-# leaves the sources and the KERNEL_ALIGN_WITH_H3_KERNELS define out together). Like the ROCm and
-# SM90 symbols above, they are declared here for type checking; the Python backends test for them
-# (the ``*_available()`` helpers, called by every constructor) so dispatch falls back to the PyTorch
-# reference instead of raising AttributeError.
+# MiniMax-H3 kernels (RFC #420). CUDA builds only (KERNEL_ALIGN_WITH_H3_KERNELS in
+# build_tools/extensions.py). Like the ROCm and SM90 symbols above, they are declared here for type
+# checking; the Python backends test for them (the ``*_available()`` helpers, called by every
+# constructor) so dispatch falls back to the PyTorch reference instead of raising AttributeError.
 def h3_timestep_sinusoid_forward(
     timestep: torch.Tensor,
     num_channels: int = 256,
@@ -631,4 +629,41 @@ def h3_gate_residual_backward_dy(
     grad: torch.Tensor, gate: torch.Tensor, index: torch.Tensor
 ) -> torch.Tensor:
     """``d_y = grad * gate[index[r % S]]``, the exact part of ``h3_gate_residual_backward``."""
+    ...
+
+def h3_fp32_unit_sum(parts: list[torch.Tensor], groups: int) -> torch.Tensor:
+    """The canonical-unit sum of ``h3-parallel-v2`` in one kernel, bitwise the eager additions.
+
+    ``parts`` are contiguous FP32 CUDA tensors of one shape: ``groups`` (1, 2, 4 or 8) units of
+    1 to 4 pieces each, unit after unit. The pieces of a unit are added in order, the units by the
+    balanced tree.
+    """
+    ...
+
+def h3_fp32_unit_sum_blocks(
+    parts: list[torch.Tensor],
+    groups: int,
+    out: torch.Tensor,
+    blocks: int,
+    block_rows: int,
+    first_row: int,
+    stride_rows: int,
+    rows: int,
+) -> None:
+    """Write ``blocks`` row blocks of ``h3_fp32_unit_sum(parts, groups)`` into ``out``.
+
+    ``parts`` are ``(rows, columns)``. Block ``b`` holds rows ``stride_rows * b + first_row`` and
+    the next ``block_rows - 1``; a row at or past ``rows`` is zero. ``out`` is a contiguous FP32
+    tensor of ``blocks * block_rows * columns`` elements on the parts' device.
+    """
+    ...
+
+def h3_fp32_scaled_add_cast(
+    base: torch.Tensor, low: torch.Tensor, scale: float, dtype: torch.dtype
+) -> torch.Tensor:
+    """``(base + scale * low).to(dtype)`` in one kernel, bitwise the eager expression.
+
+    ``base`` and ``low`` are contiguous FP32 CUDA tensors of one shape on one device; ``dtype`` is
+    FP32, FP16 or BF16.
+    """
     ...

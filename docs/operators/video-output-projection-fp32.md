@@ -9,9 +9,8 @@ the model selects video rows.
 
 This operator owns the projection and its input, weight, and bias gradients.
 The model adapter owns final normalization, the FP32 cast, and video selection.
-The `packed_index_select` task in [#420](https://github.com/RL-Align/RL-Kernel/issues/420)
-provides the separate selection implementation. Composition tests use PyTorch
-`index_select` with unique video indices.
+Selection is the shared [`index_select`](index-select.md), whose one implementation is the
+PyTorch reference. Composition tests use PyTorch `index_select` with unique video indices.
 
 The implementation extends the repository's deterministic GEMM infrastructure
 from [#180](https://github.com/RL-Align/RL-Kernel/pull/180), using the FP32 Triton
@@ -305,7 +304,5 @@ Keep generated reports, raw JSON, and plots outside tracked source files.
 
 GPU qualification targets one H20 with CUDA SM90. Distributed parameter
 gradients, higher-order derivatives, and complete training CUDA Graph require
-separate integration contracts. The formal `packed_index_select` backend is an
-integration dependency; the current selection composition uses a PyTorch test
-reference. Operator evidence covers this output head, while full Transformer
-and RL trajectory acceptance remain model-level gates.
+separate integration contracts. Operator evidence covers this output head, while
+full Transformer and RL trajectory acceptance remain model-level gates.

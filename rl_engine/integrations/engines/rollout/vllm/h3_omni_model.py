@@ -47,6 +47,8 @@ from typing import Any
 
 import torch
 
+from rl_engine.models.minimax_h3.trajectory import tensor_digest
+
 CONTRACT = "h3-omni-rollout-v1"
 ROLLOUT_ATTENTIONS = ("h3_full", "fa4")  # the grid attentions an actor can run (h3_tp.ATTENTIONS)
 
@@ -327,15 +329,6 @@ def diffusers_to_omni(
         if audio_update is not None:
             audio = audio * audio_update.view(-1).to(audio.device).unsqueeze(-1)
     return video, audio
-
-
-def tensor_digest(t: torch.Tensor) -> str:
-    """SHA-256 of a tensor's dtype, shape and bytes (exact: any bit changes it)."""
-
-    t = t.detach().contiguous().cpu()
-    h = hashlib.sha256(f"{t.dtype}|{tuple(t.shape)}|".encode())
-    h.update(t.view(torch.uint8).numpy().tobytes() if t.numel() else b"")
-    return h.hexdigest()
 
 
 _DIGEST_THREADS = 8

@@ -108,32 +108,24 @@ class TestShardLeaf:
         assert not leaf.requires_grad and leaf.data_ptr() == weight.data_ptr()
 
 
-class TestDigestOnGrad:
-    """A weight-shard gradient is reduced to its digest as it is accumulated, then freed."""
+class TestSinkOnGrad:
+    """A weight-shard gradient is handed to the sink as it is accumulated, then freed."""
 
     @pytest.mark.parametrize("tp_rank", [0, 1])
-    def test_the_hook_digests_the_shard_and_frees_the_gradient(self, tp_rank):
-        """The hook stores the digest of this rank's shard of the gradient and frees ``grad``."""
+    def test_the_hook_hands_over_the_gradient_and_frees_it(self, tp_rank):
+        """The sink can digest this rank's shard of the gradient; ``grad`` is freed."""
         name = next(iter(pm.SHARDED_WEIGHTS))
         state = pm.ParallelState(None, False)  # type: ignore[arg-type]
-        state.digest_leaf = lambda n, grad: pm.exact_digest(pm.shard_of(grad, n, 2, tp_rank))
+        got = {}
+        state.grad_sink = lambda b, n, grad: got.update(
+            {(b, n): pm.exact_digest(pm.shard_of(grad, n, 2, tp_rank))}
+        )
         leaf = torch.randn(8, 8).bfloat16().requires_grad_()
-        pm._digest_on_grad(state, f"3.{name}", name, leaf)
+        pm._sink_on_grad(state, 3, name, leaf)
         grad = torch.randn(8, 8).bfloat16()
         (leaf * grad).sum().backward()
         assert leaf.grad is None
-        expected = pm.exact_digest(pm.shard_of(grad, name, 2, tp_rank))
-        assert state.digests == {f"3.{name}": expected}
-
-    def test_a_recomputed_leaf_replaces_the_digest_of_the_same_key(self):
-        """A recomputed leaf (checkpointing) overwrites the digest stored under the same key."""
-        state = pm.ParallelState(None, False)  # type: ignore[arg-type]
-        state.digest_leaf = lambda n, grad: pm.exact_digest(grad)
-        for scale in (1.0, 2.0):
-            leaf = torch.ones(4, 4).bfloat16().requires_grad_()
-            pm._digest_on_grad(state, "0.w", "w", leaf)
-            (leaf * scale).sum().backward()
-        assert state.digests == {"0.w": pm.exact_digest(torch.full((4, 4), 2.0).bfloat16())}
+        assert got == {(3, name): pm.exact_digest(pm.shard_of(grad, name, 2, tp_rank))}
 
 
 class TestFirstDrift:
@@ -398,22 +390,32 @@ def _chain_target(collective, dummy, *, tp, cp, sp, cp_mode, depth, through=Fals
 
 @needs_gpu
 @pytest.mark.parametrize(
-    ("tp", "cp", "sp", "mode"),
+    ("tp", "cp", "sp", "mode", "through"),
     [
-        pytest.param(2, 1, False, "ring", marks=gpus(2)),
-        pytest.param(2, 1, True, "ring", marks=gpus(2)),
-        pytest.param(1, 3, False, "ring", marks=gpus(3)),
-        pytest.param(2, 2, False, "ring", marks=gpus(4)),
-        pytest.param(2, 2, True, "ring", marks=gpus(4)),
-        pytest.param(2, 2, True, "ulysses", marks=gpus(4)),
-        pytest.param(4, 2, True, "ring", marks=gpus(8)),
+        pytest.param(2, 1, False, "ring", False, marks=gpus(2)),
+        pytest.param(2, 1, True, "ring", False, marks=gpus(2)),
+        pytest.param(1, 3, False, "ring", False, marks=gpus(3)),
+        pytest.param(2, 2, False, "ring", False, marks=gpus(4)),
+        pytest.param(2, 2, True, "ring", False, marks=gpus(4)),
+        pytest.param(2, 2, True, "ulysses", False, marks=gpus(4)),
+        pytest.param(4, 2, True, "ring", False, marks=gpus(8)),
+        pytest.param(2, 1, False, "ring", True, marks=gpus(2)),
+        pytest.param(2, 1, True, "ring", True, marks=gpus(2)),
+        pytest.param(1, 3, False, "ring", True, marks=gpus(3)),
+        pytest.param(2, 2, False, "ulysses", True, marks=gpus(4)),
+        pytest.param(2, 2, True, "ulysses", True, marks=gpus(4)),
+        pytest.param(4, 2, True, "ring", True, marks=gpus(8)),
     ],
 )
-def test_chained_blocks_equal_the_canonical_chain_bitwise(tp, cp, sp, mode, h3_block_weights_cuda):
+def test_chained_blocks_equal_the_canonical_chain_bitwise(
+    tp, cp, sp, mode, through, h3_block_weights_cuda
+):
     """Chained blocks on a grid equal the canonical chain bitwise, weight gradients included.
 
-    ``h3_block_weights_cuda`` skips the case before any worker starts when the pinned block
-    weights are missing; each worker loads its own copy.
+    ``through``: the grid slices once before the first block and gathers once after the last;
+    the canonical chain slices and gathers around every block. ``h3_block_weights_cuda`` skips
+    the case before any worker starts when the pinned block weights are missing; each worker
+    loads its own copy.
     """
     del h3_block_weights_cuda
     pytest.importorskip("triton")
@@ -432,48 +434,7 @@ def test_chained_blocks_equal_the_canonical_chain_bitwise(tp, cp, sp, mode, h3_b
         sp=sp,
         cp_mode=mode,
         depth=3,
-    )
-    for r in ranks:
-        bad = [k for k, v in r.items() if k != "rank" and int(v) != 1]
-        assert not bad, f"rank {int(r['rank'])}: {bad}"
-
-
-@needs_gpu
-@pytest.mark.parametrize(
-    ("tp", "cp", "sp", "mode"),
-    [
-        pytest.param(2, 1, False, "ring", marks=gpus(2)),
-        pytest.param(2, 1, True, "ring", marks=gpus(2)),
-        pytest.param(1, 3, False, "ring", marks=gpus(3)),
-        pytest.param(2, 2, False, "ulysses", marks=gpus(4)),
-        pytest.param(2, 2, True, "ulysses", marks=gpus(4)),
-        pytest.param(4, 2, True, "ring", marks=gpus(8)),
-    ],
-)
-def test_rows_kept_between_blocks_equal_the_canonical_chain_bitwise(
-    tp, cp, sp, mode, h3_block_weights_cuda
-):
-    """One slice before the first block and one gather after the last give the bytes of the
-    canonical chain, which slices and gathers around every block: output, input gradient and
-    weight-shard gradients."""
-    del h3_block_weights_cuda
-    pytest.importorskip("triton")
-    from rl_engine.backends.cuda.attention import h3_full_attention as fa
-
-    try:
-        fa._extension()
-    except RuntimeError as exc:
-        pytest.skip(str(exc))
-    ranks = _world(
-        tp * cp,
-        _chain_target,
-        {"dummy": torch.zeros(1)},
-        tp=tp,
-        cp=cp,
-        sp=sp,
-        cp_mode=mode,
-        depth=3,
-        through=True,
+        through=through,
     )
     for r in ranks:
         bad = [k for k, v in r.items() if k != "rank" and int(v) != 1]

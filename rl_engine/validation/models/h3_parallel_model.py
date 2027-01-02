@@ -191,14 +191,10 @@ class ParallelState:
         # (block, global row, rank): that rank perturbs that row of that block's output, a
         # negative control for the first-drift report. Never set outside such a control.
         self.inject: tuple[int, int, int] | None = None
-        # With ``digest_leaf`` set, a weight-shard gradient is reduced to its digest the moment it
-        # is accumulated and then freed, and the leaves are not kept: a run then holds one
-        # block's shard gradients at a time instead of a full copy of the model's.
-        self.digest_leaf: Callable[[str, torch.Tensor], list[int]] | None = None
-        self.digests: dict[str, list[int]] = {}
-        # With ``grad_sink`` set (training), each shard gradient is handed to
-        # ``grad_sink(block, name, grad)`` once it is accumulated and then freed; it takes
-        # precedence over ``digest_leaf``. The sink owns ``grad`` (it may keep it).
+        # With ``grad_sink`` set, each shard gradient is handed to ``grad_sink(block, name, grad)``
+        # once it is accumulated and then freed, and the leaves are not kept: a run then holds one
+        # block's shard gradients at a time instead of a full copy of the model's. The sink owns
+        # ``grad`` (it may keep it).
         self.grad_sink: Callable[[int, str, torch.Tensor], None] | None = None
         # With ``trainable`` set (training), only the shards ``trainable(block, name)`` accepts
         # are gradient leaves; the others (a frozen base) get no gradient, not even computed.
@@ -264,22 +260,6 @@ class ParallelState:
             return rows
         _, spans = self.spans(length)
         return _RowsGather.apply(rows, spans, self.grid.rank, length, self.grid.group)
-
-
-def _digest_on_grad(state: ParallelState, key: str, name: str, leaf: torch.Tensor) -> None:
-    """Reduce ``leaf``'s gradient to ``state.digests[key]`` once it is accumulated, then free it."""
-
-    digest_leaf = state.digest_leaf
-    assert digest_leaf is not None
-
-    def hook(param: torch.Tensor) -> None:
-        """Digest the accumulated gradient under ``key`` and free it."""
-        grad = param.grad
-        assert grad is not None
-        state.digests[key] = digest_leaf(name, grad)
-        param.grad = None
-
-    leaf.register_post_accumulate_grad_hook(hook)
 
 
 def _sink_on_grad(state: ParallelState, index: int, name: str, leaf: torch.Tensor) -> None:
@@ -371,9 +351,6 @@ def _block_forward(index: int, grid: h3_tp.Grid, sp: bool | str, ops, state: Par
         if leaves is not None and state.grad_sink is not None:
             for name, leaf in leaves.items():  # a recomputation registers the live ones
                 _sink_on_grad(state, index, name, leaf)
-        elif leaves is not None and state.digest_leaf is not None:
-            for name, leaf in leaves.items():  # a recomputation registers the live ones
-                _digest_on_grad(state, f"{index}.{name}", name, leaf)
         elif leaves is not None:
             state.leaves[index] = leaves  # a recomputation (checkpointing) replaces the entry
         state.calls += 1

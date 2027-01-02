@@ -106,16 +106,14 @@ forward + backward time on an otherwise idle B200. Batch invariance is bitwise a
 three checks: every row computed alone vs inside full batches of 64, 257 and 2048 rows; the full
 131072-token batch vs sub-batches that together cover every row; and a dense batch-size sweep. A
 "no" means that at least one row, sub-batch or gradient differed. [`final_adaln_out.json`](https://github.com/fusheng-ji/RL-Kernel/blob/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr489/reports/experiments/h3-prior-art-b200/final_adaln_out.json)
-was written from a clean tree at `03da729`.
-
-Libraries that do not import are skipped and recorded as unavailable in the report.
+was written from a clean tree at `6231a8c5` (`03da729` in the JSON, from before the branch history
+was rewritten on 2026-10-23).
 
 ### Direct bitwise comparison
 
 Equal FP64 errors do not show equal bits, so the candidates are also compared byte for byte.
-Every candidate above runs on identical inputs
-(each global batch-invariant mode in its own process) and compares every output and leaf
-gradient with diffusers' path and with this kernel.
+Every candidate above ran on identical inputs (each global batch-invariant mode in its own
+process); every output and leaf gradient was compared with diffusers' path and with this kernel.
 
 ![final_adaln_out bitwise comparison](https://raw.githubusercontent.com/fusheng-ji/RL-Kernel/6d6193d94a83266d5f5f62bb9d90fb3215716ee3/pr489/reports/experiments/h3-bitwise-reuse-b200/final_adaln_out.png)
 
