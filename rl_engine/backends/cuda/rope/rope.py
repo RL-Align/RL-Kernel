@@ -73,6 +73,18 @@ def _restore_rope(out_2d: Tensor, x: Tensor, positions: Tensor) -> Tensor:
 class _RoPEFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: Tensor, positions: Tensor, theta: float) -> Tensor:
+        # Validate the head-dim / positions contract even for empty inputs (the
+        # ``numel == 0`` fast path below would otherwise bypass ``_rope_table``'s
+        # checks, e.g. silently accepting an odd head_dim on a zero-element tensor).
+        if x.shape[-1] % 2 != 0:
+            raise ValueError(f"RoPE head_dim must be even, got {x.shape[-1]}")
+        if positions.dim() not in (1, 2):
+            raise ValueError(f"positions must be [S] or [B, S], got shape {tuple(positions.shape)}")
+        if x.numel() == 0:
+            # Empty S=0 / B=0 / D=0 inputs would hit ``% table_len`` (division by
+            # zero) or ``reshape(-1, 0)`` before the C++ zero-grid guard, so
+            # return the input-shaped empty output directly.
+            return torch.empty_like(x)
         x_2d, cos, sin = _rope_table(x, positions, theta)
         ctx.save_for_backward(cos, sin)
         ctx.x_shape = tuple(x.shape)
@@ -82,6 +94,8 @@ class _RoPEFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: Tensor):
+        if grad_out.numel() == 0:
+            return torch.empty_like(grad_out), None, None
         cos, sin = ctx.saved_tensors
         grad_x = None
         if ctx.needs_input_grad[0]:
@@ -107,19 +121,47 @@ def _rope_apply(x: Tensor, cos: Tensor, sin: Tensor, sin_sign: float) -> Tensor:
     return _C.rope_apply_sm90(x, cos, sin, sin_sign)
 
 
-def _is_hopper(device: torch.device) -> bool:
+def _supports_cuda_rope(device: torch.device) -> bool:
+    """CUDA RoPE kernel is validated on SM90 and SM120."""
     try:
-        return torch.cuda.get_device_capability(device)[0] == 9
+        return torch.cuda.get_device_capability(device)[0] in (9, 12)
     except Exception:
         return False
 
 
-class RoPESM90Op:
-    """Custom CUDA RoPE op for SM90 (GPT-NeoX rotate-half), differentiable w.r.t. ``x``.
+def _probe_rope_kernel_runnable() -> None:
+    """One-time launch probe at construction.
 
-    Qwen3 defaults: theta=1e6, head_dim=128, full-dimension rotation. cos/sin are
-    computed in fp32 from ``positions`` and ``theta`` (matching the reference); the
-    rotation runs in the precompiled ``_C.rope_apply_sm90`` CUDA kernel.
+    The extension can expose ``rope_apply_sm90`` yet contain only another arch's
+    cubin (e.g. an ``sm_90`` build loaded on ``sm_120``). Raising here makes the
+    registry's constructor fallback select Triton/native instead of failing on the
+    first real forward (see #1083 WS0 for the shared generalization).
+    """
+    if not torch.cuda.is_available():
+        return
+    try:
+        x = torch.zeros((1, 2), dtype=torch.bfloat16, device="cuda")
+        cos = torch.zeros((1, 1), dtype=torch.float32, device="cuda")
+        sin = torch.zeros((1, 1), dtype=torch.float32, device="cuda")
+        _C.rope_apply_sm90(x, cos, sin, 1.0)
+    except RuntimeError as exc:  # only a wrong-image error means "not runnable"
+        message = str(exc)
+        if "no kernel image" in message or "invalid device function" in message:
+            raise RuntimeError(
+                f"rope_apply_sm90 kernel is not runnable on this device: {exc}"
+            ) from exc
+        raise
+
+
+class RoPESM90Op:
+    """Custom CUDA RoPE op (GPT-NeoX rotate-half), differentiable w.r.t. ``x``.
+
+    Originally gated to Hopper (SM90); the underlying kernel is a plain
+    elementwise rotate-half, so it also runs on Blackwell (SM120 consumer /
+    RTX 5090). Qwen3 defaults: theta=1e6, head_dim=128,
+    full-dimension rotation. cos/sin are computed in fp32 from ``positions`` and
+    ``theta`` (matching the reference); the rotation runs in the precompiled
+    ``_C.rope_apply_sm90`` CUDA kernel.
     """
 
     op_class = "elementwise"
@@ -128,8 +170,18 @@ class RoPESM90Op:
         if not _EXT_AVAILABLE or not hasattr(_C, "rope_apply_sm90"):
             raise RuntimeError(
                 "CUDA RoPE kernel 'rope_apply_sm90' is not compiled into _C. "
-                "Rebuild the extension with 'KERNEL_ALIGN_FORCE_SM90=1 pip install -e .'."
+                "Rebuild the CUDA extension for the target arch "
+                "(e.g. TORCH_CUDA_ARCH_LIST=12.0 on RTX 5090 / SM120)."
             )
+        if not torch.cuda.is_available():
+            raise RuntimeError("RoPESM90Op requires CUDA")
+        current = torch.device("cuda", torch.cuda.current_device())
+        if not _supports_cuda_rope(current):
+            raise RuntimeError(
+                "RoPESM90Op requires SM90 or SM120 CUDA; "
+                f"got compute capability {torch.cuda.get_device_capability(current)}"
+            )
+        _probe_rope_kernel_runnable()
         logger.info("Successfully linked to precompiled _C.rope_apply_sm90 kernel.")
 
     def __call__(self, x: Tensor, positions: Tensor, *, theta: float = 1_000_000.0) -> Tensor:
@@ -138,9 +190,9 @@ class RoPESM90Op:
     def forward(self, x: Tensor, positions: Tensor, *, theta: float = 1_000_000.0) -> Tensor:
         if x.device.type != "cuda":
             raise RuntimeError(f"RoPESM90Op requires a CUDA tensor, got device '{x.device}'.")
-        if not _is_hopper(x.device):
+        if not _supports_cuda_rope(x.device):
             raise RuntimeError(
-                "RoPESM90Op requires Hopper (SM90) CUDA; "
+                "RoPESM90Op requires SM90/SM120 CUDA; "
                 f"got compute capability {torch.cuda.get_device_capability(x.device)}"
             )
         return _RoPEFunction.apply(x, positions, theta)
@@ -172,4 +224,8 @@ class RocmDeterministicRoPEOp:
         return _RoPEFunction.apply(x, positions, theta)
 
 
-__all__ = ["RoPESM90Op", "RocmDeterministicRoPEOp"]
+# The same arch-agnostic rotate-half kernel serves Hopper and Blackwell; expose a
+# clearer alias for SM120 / consumer-Blackwell call sites.
+RoPESM120Op = RoPESM90Op
+
+__all__ = ["RoPESM90Op", "RoPESM120Op", "RocmDeterministicRoPEOp"]
