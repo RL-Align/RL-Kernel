@@ -20,7 +20,7 @@ def test_fp32_backward_preserves_cancellation(monkeypatch):
     hidden = torch.ones(1, 4, dtype=torch.bfloat16)
     weight = torch.ones(2, 4, dtype=torch.bfloat16)  # [N=2, K=4]
     # Upstream gradient arrives in FP32 (output_fp32=True).
-    grad_output = torch.tensor([[1.0 + 2 ** -9, -1.0]], dtype=torch.float32)
+    grad_output = torch.tensor([[1.0 + 2**-9, -1.0]], dtype=torch.float32)
     ctx = SimpleNamespace(
         output_fp32=True,
         has_bias=False,
@@ -31,7 +31,7 @@ def test_fp32_backward_preserves_cancellation(monkeypatch):
     grad_hidden, grad_weight, grad_bias, _ = m._SM90LMHeadFunction.backward(ctx, grad_output)
 
     # dX = grad @ weight = (1 + 2**-9) - 1 = 2**-9, per hidden column.
-    expect = torch.full((1, 4), 2.0 ** -9, dtype=torch.float32)
+    expect = torch.full((1, 4), 2.0**-9, dtype=torch.float32)
     assert torch.allclose(grad_hidden.float(), expect, rtol=1e-3, atol=0)
     # dWeight = grad^T @ hidden, also nonzero.
     assert grad_weight is not None and torch.isfinite(grad_weight).all()

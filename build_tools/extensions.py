@@ -321,7 +321,10 @@ def _native_gencode_flags(
             f"TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST')!r} selects none"
         )
     return _cuda_gencode_flags(
-        cc_major, cc_minor, native_majors=native_majors, also_plain=also_plain,
+        cc_major,
+        cc_minor,
+        native_majors=native_majors,
+        also_plain=also_plain,
         suppress_pre_hopper_ptx=suppress_pre_hopper_ptx,
     )
 
