@@ -66,7 +66,8 @@ OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
 # The form of the released model where an operator has no strict kernel yet.
 KERNELS: dict[str, str] = {
     **dict.fromkeys(OPERATORS, "pytorch-eager"),
-    "embedding": EMBEDDING_NORM_PROFILE,
+    # PyTorch's lookup and the fold kernel for the gradient, ``dw_impl="fold"``.
+    "embedding": f"{EMBEDDING_NORM_PROFILE}:torch:fold",
     # The weight product in FP32 and one rounding.
     "rms_norm": f"{K31_RMSNORM_PROFILE}:fp32_epilogue",
 }
