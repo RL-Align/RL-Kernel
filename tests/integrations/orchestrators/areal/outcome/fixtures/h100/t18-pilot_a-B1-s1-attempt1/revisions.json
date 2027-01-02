@@ -1,0 +1,59 @@
+{
+  "areal": {
+    "commit": null
+  },
+  "created": "2026-12-04T09:50:42Z",
+  "gpus": {
+    "compute_capability": [
+      "9.0"
+    ],
+    "driver": [
+      "580.178.04"
+    ],
+    "models": [
+      "NVIDIA H100"
+    ],
+    "visible": 4
+  },
+  "model": {
+    "architectures": [
+      "Qwen3ForCausalLM"
+    ],
+    "config_sha256_16": "3bd01d7ad7a2e203",
+    "generation_config_sha256_16": "8c970692323e3ea0",
+    "num_hidden_layers": 36,
+    "tokenizer_config_sha256_16": "3c04ed3ca964ea2f"
+  },
+  "packages": {
+    "areal": "2.1.1",
+    "flash-attn": null,
+    "flash-attn-4": "4.0.0b14",
+    "flashinfer-python": "0.6.6",
+    "math-verify": "0.8.0",
+    "mbridge": "0.15.1",
+    "megatron-core": "0.19.0",
+    "nvidia-nccl-cu12": "2.27.5",
+    "ray": "2.55.1",
+    "torch": "2.10.0+cu129",
+    "transformer-engine": "2.11.0",
+    "transformer_engine_torch": "2.11.0",
+    "transformers": "5.7.0",
+    "vllm": "0.19.1"
+  },
+  "python": "3.12.9",
+  "rl_kernel": {
+    "c_ext": {
+      "name": "_C.cpython-312-x86_64-linux-gnu.so",
+      "sha256_16": "1a7bb3ed5d53d4f3"
+    },
+    "git": {
+      "commit": "4f251c9a9902b3340a6e1cf22e4249e6a75549ad",
+      "describe": "4f251c9a",
+      "dirty": false,
+      "tree": "d9f117e27ccaf0c7d6974d772537b47463031d48"
+    },
+    "tree_id": "t18 4f251c9a9"
+  },
+  "schema": "rlkernel.areal.outcome.revisions.v1",
+  "torch_cuda": "12.9"
+}
