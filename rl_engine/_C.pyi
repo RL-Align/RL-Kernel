@@ -796,3 +796,33 @@ def silu_and_mul_clamp_quant_forward(
 def silu_and_mul_clamp_backward(
     dh: torch.Tensor, z: torch.Tensor, limit: float
 ) -> torch.Tensor: ...
+def vidu_w4a8_tile_rows() -> int: ...
+def vidu_w4a8_quantize(
+    x: torch.Tensor,
+    row_index: torch.Tensor | None,
+    expert_ids: torch.Tensor | None,
+    inv_smooth: torch.Tensor,
+    q: torch.Tensor,
+    row_scale: torch.Tensor,
+) -> None: ...
+def vidu_w4a8_lora_down(
+    x: torch.Tensor,
+    row_index: torch.Tensor | None,
+    expert_ids: torch.Tensor | None,
+    a: torch.Tensor,
+    z: torch.Tensor,
+) -> None: ...
+def vidu_w4a8_gemm(
+    q: torch.Tensor,
+    row_scale: torch.Tensor,
+    weight: torch.Tensor,
+    group_scale: torch.Tensor,
+    channel_scale: torch.Tensor,
+    y: torch.Tensor,
+    block_expert: torch.Tensor | None,
+    block_start: torch.Tensor | None,
+    expert_offsets: torch.Tensor | None,
+    z: torch.Tensor | None,
+    lora_b: torch.Tensor | None,
+    lora_scale: float,
+) -> None: ...
