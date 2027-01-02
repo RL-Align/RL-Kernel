@@ -14,6 +14,15 @@ from benchmarks.operators.moe.benchmark_fixed_slot_combine import (
 from rl_engine.reference.moe.fixed_slot_combine import PyTorchFixedSlotCombineOp
 
 
+def test_default_plan_includes_large_token_counts():
+    """Check the whole sweep without allocating the largest expert buffer in CPU CI."""
+    args = build_arg_parser().parse_args(["--dry-run"])
+    report = run_benchmark(args)
+    token_counts = [1, 32, 512, 4096, 8192, 16384, 32768]
+    assert report["shapes"] == [[tokens, 8, 2048] for tokens in token_counts]
+    assert not report["measured"]
+
+
 def test_dry_run_needs_no_accelerator():
     args = build_arg_parser().parse_args(["--dry-run", "--tokens", "1", "7"])
     report = run_benchmark(args)
@@ -37,6 +46,18 @@ def test_accuracy_preflight_detects_a_lost_zero_sign():
     _check_outputs(reference, reference, inputs)
     with pytest.raises(RuntimeError, match="bitwise"):
         _check_outputs(reference, lambda **kwargs: torch.zeros(1, 1), inputs)
+
+
+def test_accuracy_preflight_rejects_strided_output():
+    """A strided candidate can hold the same values while violating the output contract."""
+    inputs = {
+        "expert_outputs": torch.ones(16, 3),
+        "gate_weights": torch.full((2, 8), 0.125),
+        "slot_to_row": torch.arange(16).view(2, 8),
+    }
+    reference = PyTorchFixedSlotCombineOp()
+    with pytest.raises(RuntimeError, match="bitwise"):
+        _check_outputs(reference, lambda **kwargs: torch.ones(3, 2).T, inputs)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA or ROCm GPU")

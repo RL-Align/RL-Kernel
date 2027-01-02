@@ -5,14 +5,11 @@
 
 from __future__ import annotations
 
+import torch
 from torch import Tensor
 from typing_extensions import override
 
-from rl_engine.ops.moe.fixed_slot_combine import (
-    TOP_K,
-    FixedSlotCombineOp,
-    _validate_and_prepare_rows,
-)
+from rl_engine.ops.moe.fixed_slot_combine import TOP_K, FixedSlotCombineOp
 from rl_engine.reference.reduction import ordered
 
 
@@ -21,21 +18,22 @@ class PyTorchFixedSlotCombineOp(FixedSlotCombineOp):
 
     family = "pytorch"
 
-    def forward_fp32(
-        self, expert_outputs: Tensor, gate_weights: Tensor, slot_to_row: Tensor
-    ) -> Tensor:
-        """Expose the sum before the output cast for the operator accuracy suite."""
-        rows = _validate_and_prepare_rows(expert_outputs, gate_weights, slot_to_row)
-        return self._combine(expert_outputs.float(), gate_weights, rows)
+    @override
+    def supported_device_types(self) -> tuple[str, ...] | None:
+        """Accept any device supported by the underlying PyTorch operations."""
+        return None
 
     @override
-    def _combine(self, expert_outputs: Tensor, gate_weights: Tensor, slot_to_row: Tensor) -> Tensor:
-        """Round each product and pairwise addition to FP32, including the last sum."""
+    @torch.no_grad()
+    def combine(self, expert_outputs: Tensor, gate_weights: Tensor, slot_to_row: Tensor) -> Tensor:
+        """Gather with the prepared row map and round each product and pairwise sum to FP32."""
         tokens = gate_weights.size(0)
         hidden = expert_outputs.size(1)
+        # Each group of eight indices belongs to one token, in its original slot order.
         rows = expert_outputs.index_select(0, slot_to_row.flatten())
         slots = rows.view(tokens, TOP_K, hidden)
-        weighted = slots.float() * gate_weights.unsqueeze(-1)
+        # A slot has one FP32 weight shared by all hidden columns in its expert row.
+        weighted = slots.to(torch.float32) * gate_weights.unsqueeze(-1)
 
         # Reduce the slot axis of [tokens, slots, hidden] independently for each column.
         combined = ordered.sum(

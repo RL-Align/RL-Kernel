@@ -30,7 +30,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--dtype", choices=_DTYPES, default="bf16")
-    parser.add_argument("--tokens", type=_positive_int, nargs="+", default=[1, 32, 512, 4096])
+    parser.add_argument(
+        "--tokens",
+        type=_positive_int,
+        nargs="+",
+        default=[1, 32, 512, 4096, 8192, 16384, 32768],
+        help="Token counts per combine call on this device, before expanding the eight slots.",
+    )
     parser.add_argument("--hidden", type=_positive_int, default=2048)
     parser.add_argument("--warmup", type=_positive_int, default=10)
     parser.add_argument("--repeat", type=_positive_int, default=50)
@@ -42,12 +48,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def _check_outputs(
     reference: FixedSlotCombineOp, candidate: FixedSlotCombineOp, inputs: dict[str, torch.Tensor]
 ) -> None:
-    """Require identical stored outputs before reporting any latency ratio."""
+    """Require the output layout, device and stored bits to match before timing."""
     expected = reference(**inputs)
     actual = candidate(**inputs)
     if (
         actual.dtype != expected.dtype
         or actual.shape != expected.shape
+        or actual.device != expected.device
+        or not actual.is_contiguous()
         or not torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
     ):
         raise RuntimeError("fixed_slot_combine failed the bitwise output check")
@@ -59,7 +67,7 @@ def _measure(
     warmup: int,
     repeat: int,
 ) -> dict:
-    """Alternate launch order and measure the whole operator, including map validation."""
+    """Alternate launch order and time forward including row bounds checks and preparation."""
     names = list(ops)
     samples: dict[str, list[float]] = {name: [] for name in names}
     results: dict[str, dict[str, float | int | None]] = {}
@@ -67,6 +75,7 @@ def _measure(
         for _ in range(warmup):
             op(**inputs)
         torch.cuda.synchronize()
+        # Count the output and temporaries for one warm call, excluding resident inputs.
         baseline = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
         op(**inputs)
@@ -104,6 +113,8 @@ def run_benchmark(args: argparse.Namespace) -> dict:
     if device.type != "cuda" or not torch.cuda.is_available():
         raise RuntimeError("timing requires a real CUDA or ROCm GPU")
 
+    import triton
+
     from rl_engine.backends.shared.triton.moe.fixed_slot_combine import TritonFixedSlotCombineOp
 
     reference = PyTorchFixedSlotCombineOp()
@@ -124,6 +135,9 @@ def run_benchmark(args: argparse.Namespace) -> dict:
         measured=True,
         gpu=torch.cuda.get_device_name(device),
         torch_version=torch.__version__,
+        triton_version=triton.__version__,
+        cuda_version=torch.version.cuda,
+        hip_version=torch.version.hip,
         results=results,
     )
     return report
