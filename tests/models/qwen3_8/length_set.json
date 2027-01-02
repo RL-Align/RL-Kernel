@@ -1,0 +1,24 @@
+{
+ "schema": "qwen3_8_27b.length_set.v1",
+ "cases": [
+  {"case_id": "l0-short-p1-r1", "tier": "L0", "sequence_id": "l0-short", "prompt_len": 1, "response_len": 1, "token_sha256": "efe337de15900675f996fcb3ef5753f96ac0c73c7f69fb356858905a9f8a6934"},
+  {"case_id": "l0-short-p3-r1", "tier": "L0", "sequence_id": "l0-short", "prompt_len": 3, "response_len": 1, "token_sha256": "e98e45c2e7ad50f559f35b3b8ae438bd500f04d9403337a2c52c936ab795b2cb"},
+  {"case_id": "l0-short-p4-r1", "tier": "L0", "sequence_id": "l0-short", "prompt_len": 4, "response_len": 1, "token_sha256": "bd0be2115208a7d9a33e8e3ab4a4875092032c210001336059065567a8374d8a"},
+  {"case_id": "l0-short-p3-r5", "tier": "L0", "sequence_id": "l0-short", "prompt_len": 3, "response_len": 5, "token_sha256": "7c2fb184261e9a4a99862b10781d167de715ff876ed62fb24f24406fd3da4b8f"},
+  {"case_id": "l0-short-p5-r3", "tier": "L0", "sequence_id": "l0-short", "prompt_len": 5, "response_len": 3, "token_sha256": "7c2fb184261e9a4a99862b10781d167de715ff876ed62fb24f24406fd3da4b8f"},
+  {"case_id": "l0-chunk-p63-r1", "tier": "L0", "sequence_id": "l0-chunk", "prompt_len": 63, "response_len": 1, "token_sha256": "5e9d6339e24f83611962c40bfdcee97cfd153506ccede0a83dce9ff887eee675"},
+  {"case_id": "l0-chunk-p64-r64", "tier": "L0", "sequence_id": "l0-chunk", "prompt_len": 64, "response_len": 64, "token_sha256": "4ec848663c3083769618287cc0265449693f2f71237cda5cc96533359de49716"},
+  {"case_id": "l0-chunk-p65-r63", "tier": "L0", "sequence_id": "l0-chunk", "prompt_len": 65, "response_len": 63, "token_sha256": "4ec848663c3083769618287cc0265449693f2f71237cda5cc96533359de49716"},
+  {"case_id": "l0-chunk-p256-r257", "tier": "L0", "sequence_id": "l0-chunk", "prompt_len": 256, "response_len": 257, "token_sha256": "f2d2cb39b61304a8160b740f72daa9bbbea23c5a0369de4bd2dc8de9971afe98"},
+  {"case_id": "l0-chunk-p511-r2", "tier": "L0", "sequence_id": "l0-chunk", "prompt_len": 511, "response_len": 2, "token_sha256": "f2d2cb39b61304a8160b740f72daa9bbbea23c5a0369de4bd2dc8de9971afe98"},
+  {"case_id": "l0-full-p1-r1023", "tier": "L0", "sequence_id": "l0-full", "prompt_len": 1, "response_len": 1023, "token_sha256": "5735fb0c81df7857296761baa04a2ed04f90b4f5087300c2f033d69de61b9b95"},
+  {"case_id": "l0-full-p512-r512", "tier": "L0", "sequence_id": "l0-full", "prompt_len": 512, "response_len": 512, "token_sha256": "5735fb0c81df7857296761baa04a2ed04f90b4f5087300c2f033d69de61b9b95"},
+  {"case_id": "l0-full-p1023-r1", "tier": "L0", "sequence_id": "l0-full", "prompt_len": 1023, "response_len": 1, "token_sha256": "5735fb0c81df7857296761baa04a2ed04f90b4f5087300c2f033d69de61b9b95"},
+  {"case_id": "l1-a-p1024-r7168", "tier": "L1", "sequence_id": "l1-a", "prompt_len": 1024, "response_len": 7168, "token_sha256": "baa4071845c8cded72eba5788a3a8c30653987e7c003799009400967da77eecc"},
+  {"case_id": "l1-b-p1024-r7168", "tier": "L1", "sequence_id": "l1-b", "prompt_len": 1024, "response_len": 7168, "token_sha256": "904ae7bd8f36cf8859c3330723440ea208ca7238b2a406a2d8a3273e392d4c71"},
+  {"case_id": "l1-b-p1-r7168", "tier": "L1", "sequence_id": "l1-b", "prompt_len": 1, "response_len": 7168, "token_sha256": "87c40e041118961804fbaac58d2e9d256ec3dcac25fb4c1bad8f5641c523abbc"},
+  {"case_id": "l1-b-p512-r7168", "tier": "L1", "sequence_id": "l1-b", "prompt_len": 512, "response_len": 7168, "token_sha256": "2fe2fa8b9ffbfcc259021c1dbed29b18e29a5f6303fc4af438ce11b10827fb67"},
+  {"case_id": "l1-b-p1023-r7168", "tier": "L1", "sequence_id": "l1-b", "prompt_len": 1023, "response_len": 7168, "token_sha256": "7e4763c3b4ecda6cbde1ac38bd39fbd27f297eedca2a2d9e7a6899cba39c7053"},
+  {"case_id": "l1-b-p1024-r7167", "tier": "L1", "sequence_id": "l1-b", "prompt_len": 1024, "response_len": 7167, "token_sha256": "7e4763c3b4ecda6cbde1ac38bd39fbd27f297eedca2a2d9e7a6899cba39c7053"}
+ ]
+}
