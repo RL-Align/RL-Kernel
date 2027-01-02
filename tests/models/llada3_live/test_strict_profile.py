@@ -150,7 +150,7 @@ def test_other_environment(changes: dict[str, Any], message: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "changes", [{"kernels": {**KERNELS, "rope": "strict-rope"}}, {"platform": "rocm-gfx942"}]
+    "changes", [{"kernels": {**KERNELS, "rope": "strict-rope"}}, {"platform": "another"}]
 )
 def test_profile_mismatch(tmp_path, monkeypatch, changes: dict[str, Any]) -> None:
     monkeypatch.setenv("RANK", "0")
