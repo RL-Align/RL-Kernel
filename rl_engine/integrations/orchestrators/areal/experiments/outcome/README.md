@@ -254,10 +254,13 @@ python -m $FC finish-eval --root "$CMP" --run-id full_async-B0-s1  # after eval_
   too, because the arms of its seed would have no pair. Every attempt is kept and listed.
 - **Primary run**: `comparison.json` names a cell's `done` attempt, or the last attempt of a cell
   that the owner retained; that attempt is evaluated whatever its outcome. Until then `primary`
-  is null, and task 21 does not analyse the cell.
+  is null, and task 21 does not analyse the cell. `requeue` and `retain` rewrite
+  `comparison.json`, and the manifests of the cell and of the arms paired with it.
 - **Evaluation**: `run_record.json` is written when the training ends. `finish-eval` adds the
   scores to it and compares them with the expected (benchmark, update) pairs, so a finished
-  evaluation is one the report can read. Missing and unexpected ones are named.
+  evaluation is one the report can read. Missing and unexpected ones are named, and either keeps
+  the evaluation open: the report would score an unexpected one too. Move it out of `eval/` and
+  call `finish-eval` again.
 - **Records**: `runs/<run id>/manifest.json` per attempt and `comparison.json` (task 21's input)
   with the selection, frozen targets, pairs, attempts and the matched checks. Run ids: `<phase>-<arm>-s<seed>`
   (`B0plus` for B0+), `-a<n>` for attempt n > 1.

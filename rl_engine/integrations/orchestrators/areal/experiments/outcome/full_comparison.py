@@ -638,18 +638,23 @@ def finish_eval(queue: Queue, run_id: str, view: ProtocolView) -> dict[str, Any]
         attempt = cell_state(state, cell.cell_id)["attempts"][index]
         expected = eval_expected(view, int(attempt.get("steps") or 0))
         found, problem = refresh_evals(queue.run_dir(run_id))
-        missing = _eval_names(expected - found)
-        if problem is None and missing:
-            problem = f"missing {', '.join(missing[:3])}" + (", ..." if missing[3:] else "")
+        missing, unexpected = _eval_names(expected - found), _eval_names(found - expected)
+        if problem is None:
+            # The report scores every evaluation in the record, so an unexpected one counts too.
+            problem = "; ".join(
+                f"{what} {', '.join(names[:3])}" + (", ..." if names[3:] else "")
+                for what, names in (("missing", missing), ("unexpected", unexpected))
+                if names
+            )
         ev = dict(state.setdefault("evals", {}).get(run_id) or {})
         ev.update(
             files=len(expected & found),
-            problem=problem,
+            problem=problem or None,
             missing=missing,
-            unexpected=_eval_names(found - expected),
+            unexpected=unexpected,
             expected=len(expected),
             tries=int(ev.get("tries") or 0) + 1,
-            done=not missing,
+            done=not problem,
             at=_now(),
         )
         state["evals"][run_id] = ev
@@ -664,9 +669,12 @@ def owner_decision(
     cell_id: str,
     action: str,
     reason: str,
+    view: ProtocolView,
     limit_min: int | None = None,
     counts_as: str = "rerun",
 ) -> dict[str, Any]:
+    """Requeue or retain a cell, and write the files that report its state and primary run."""
+
     if not reason:
         raise SystemExit("[full] a reason is required")
     queue.cell(cell_id)
@@ -686,6 +694,12 @@ def owner_decision(
         )
         state["cells"][cell_id] = info
         _history(state, action, cell=cell_id, reason=reason)
+    # The decision can change the cell's primary run, which its arms' manifests name.
+    for cell in queue.cells():
+        if cell_id in (cell.cell_id, cell.native_cell_id):
+            for attempt in cell_state(state, cell.cell_id)["attempts"]:
+                write_manifest(queue, attempt["run_id"])
+    write_comparison(queue, view)
     return info
 
 
@@ -1131,6 +1145,7 @@ def main(argv: list[str] | None = None) -> int:
             args.cell,
             args.command,
             args.reason,
+            view,
             getattr(args, "limit_min", None),
             getattr(args, "counts_as", "rerun"),
         )

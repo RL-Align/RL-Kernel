@@ -18,12 +18,12 @@ whether the runs behind them can be compared at all:
   mean of the last evaluations found, so a gap would score an earlier checkpoint.
 
 A failed check makes the comparison ``invalid``: neither a positive nor a negative verdict
-follows from it. A check that nobody recorded is ``missing``: it blocks a positive verdict.
+follows from it. A check that nobody recorded is ``missing``: it blocks a positive verdict. So
+does a file of a run that is ``unreadable``; it is named, and what it should show is not recorded.
 """
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +39,7 @@ GENERATION_CONTROLS = ("rollout_and_eval_sampling", "effective_batch")
 EVAL_SETTINGS = ("protocol", "grader_sha256", "samples")
 # The relaxed arm exports its preset; task 20 lists these keys apart, a pilot's file does not.
 PRESET_EXPORT = "spec.extra_env.RL_KERNEL_"
+VERDICT_FILES = ("consistency.json", "matching.json", "check.json")
 
 
 @dataclass(frozen=True)
@@ -53,13 +54,17 @@ class Evidence:
     eval_gaps: Mapping[str, Sequence[Any]] = field(default_factory=dict)
     # runs with evaluation files that run_record.json does not list
     stale_records: tuple[str, ...] = ()
+    # "<run id>/<file>" of verdict and evaluation files that cannot be read
+    unreadable: tuple[str, ...] = ()
 
 
 def _verdict_file(run_dir: Path | None, name: str) -> dict[str, Any]:
+    """The run's recorded verdict; empty if there is none or ``unreadable_files`` names it."""
+
     path = None if run_dir is None else run_dir / name
     if path is None or not path.is_file():
         return {}
-    return dict(json.loads(path.read_text(encoding="utf-8")))
+    return matching.read_object(path) or {}
 
 
 def _unmatched_controls(run_dir: Path | None) -> list[str]:
@@ -96,23 +101,48 @@ def rejected_by(run_dir: Path | None) -> list[str]:
     return out
 
 
+def _eval_files(run_dir: Path | None) -> list[Path]:
+    return [] if run_dir is None else sorted((run_dir / "eval").glob("*/step_*.json"))
+
+
+def _eval_update(path: Path) -> int | None:
+    """The update in an evaluation file's name (``step_NNNNN.json``)."""
+
+    number = path.stem.partition("_")[2]
+    return int(number) if number.isdecimal() else None
+
+
+def unreadable_files(run_dir: Path | None) -> list[str]:
+    """Verdict files without a JSON object, and evaluation files without one or without an update
+    in their name."""
+
+    if run_dir is None:
+        return []
+    verdicts = [run_dir / name for name in VERDICT_FILES if (run_dir / name).is_file()]
+    return [
+        path.relative_to(run_dir).as_posix()
+        for path in verdicts + _eval_files(run_dir)
+        if matching.read_object(path) is None
+        or (path not in verdicts and _eval_update(path) is None)
+    ]
+
+
 def stale_record(run_dir: Path | None, record: Mapping[str, Any]) -> bool:
     """Whether the run has evaluation files that its record does not list."""
 
-    if run_dir is None or not (run_dir / "eval").is_dir():
-        return False
     evals = record.get("evals") or {}
     listed = {(bench, int(p["updates"])) for bench, points in evals.items() for p in points}
     return any(
-        (path.parent.name, int(path.stem.partition("_")[2])) not in listed
-        for path in (run_dir / "eval").glob("*/step_*.json")
+        (path.parent.name, update) not in listed
+        for path in _eval_files(run_dir)
+        if (update := _eval_update(path)) is not None
     )
 
 
 def _consistency(
     strict: bool, arm: Mapping[Any, Any], native: Mapping[Any, Any], seeds: Sequence[Any]
 ) -> tuple[bool | None, list[str], list[str]]:
-    failed, mismatching, unmeasured = [], [], []
+    failed, mismatching, unmeasured, no_rate = [], [], [], []
     native_failed = [
         seed
         for seed in seeds
@@ -121,12 +151,15 @@ def _consistency(
     for seed in seeds:
         run = arm[seed]
         gate = _verdict_file(run.attempt.run_dir, "consistency.json").get("verdict")
+        rate = run.correction.get("same_version_mismatch_rate")
         if gate == "FAIL":
             failed.append(seed)
-        elif strict and (run.correction.get("same_version_mismatch_rate") or 0.0) > 0:
+        elif strict and (rate or 0.0) > 0:
             mismatching.append(seed)
         elif strict and gate != "PASS":
             unmeasured.append(seed)
+        elif strict and rate is None:
+            no_rate.append(seed)
     invalid = []
     if failed:
         invalid.append(f"the consistency gate failed for seeds {failed}")
@@ -135,6 +168,8 @@ def _consistency(
     if mismatching:
         invalid.append(f"strict has same-version mismatches in seeds {mismatching}")
     missing = [f"no strict consistency gate result for seeds {unmeasured}"] if unmeasured else []
+    if no_rate:
+        missing.append(f"no same-version mismatch rate recorded for strict seeds {no_rate}")
     return (False if invalid else (True if strict and not missing else None)), invalid, missing
 
 
@@ -214,9 +249,14 @@ def _generation_settings(view: ProtocolView, runs: Sequence[Any]) -> tuple[list[
         for bench, points in (run.attempt.record.get("evals") or {}).items():
             for setting in EVAL_SETTINGS:
                 evals.setdefault((bench, setting), set()).update(p.get(setting) for p in points)
+    unrecorded = []
     for (bench, setting), values in evals.items():
         if len(values) > 1:
             keys[f"evaluation {setting} of {bench}"] = None
+        elif values == {None}:
+            unrecorded.append(f"{setting} of {bench}")
+    if unrecorded:
+        missing.append(f"evaluation settings that no run recorded: {', '.join(unrecorded)}")
     if keys:
         invalid.append("generation or evaluation settings differ: " + ", ".join(keys))
     return invalid, missing
@@ -254,9 +294,13 @@ def assess(
             match_invalid.append(f"{run.run_id}: controls not matched ({', '.join(names)})")
         if _untrusted(run.attempt.run_dir):
             invalid.append(f"{run.run_id}: run not trusted (check.json)")
+    unreadable = [
+        f"{run.run_id}/{name}" for run in runs for name in unreadable_files(run.attempt.run_dir)
+    ]
+    match_unknown = match_missing or any(name.endswith("/matching.json") for name in unreadable)
     return Evidence(
         consistent=consistent,
-        matched=False if match_invalid else (None if match_missing else True),
+        matched=False if match_invalid else (None if match_unknown else True),
         invalid=(*invalid, *match_invalid),
         missing=(*missing, *match_missing),
         eval_gaps={
@@ -274,7 +318,8 @@ def assess(
         stale_records=tuple(
             run.run_id for run in runs if stale_record(run.attempt.run_dir, run.attempt.record)
         ),
+        unreadable=tuple(unreadable),
     )
 
 
-__all__ = ["Evidence", "assess", "eval_gaps", "rejected_by", "stale_record"]
+__all__ = ["Evidence", "assess", "eval_gaps", "rejected_by", "stale_record", "unreadable_files"]

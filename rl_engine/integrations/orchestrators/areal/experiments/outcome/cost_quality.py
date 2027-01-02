@@ -754,6 +754,8 @@ def verdict(
             "run_record.json does not list every evaluation file (capture the run again; task 20: "
             f"finish-eval): {', '.join(evidence.stale_records)}"
         )
+    if evidence.unreadable:
+        reasons.append(f"files that cannot be read: {', '.join(evidence.unreadable)}")
     cost = cmp["cost"].get(view.primary, {}).get("hours")
     # A run with evaluation gaps may have reached the target where nobody looked.
     decidable = cost is not None and not evidence.eval_gaps.get(view.primary)

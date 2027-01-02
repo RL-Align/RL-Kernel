@@ -179,7 +179,7 @@ A verdict also needs runs that can be compared (`cost_quality_evidence.py`):
 
 | Check | Source | Failed | Not recorded |
 | --- | --- | --- | --- |
-| Strict arm consistent in every paired seed | `consistency.json` is `PASS` and the run record has no same-version mismatch; for other arms and for B0 only a recorded `FAIL` counts | no verdict (`inconclusive`) | blocks `worthwhile` |
+| Strict arm consistent in every paired seed | `consistency.json` is `PASS` and the run record has a same-version mismatch rate of zero; for other arms and for B0 only a recorded `FAIL` counts | no verdict (`inconclusive`) | blocks `worthwhile` |
 | Controls matched | `matched` in `comparison.json`: each arm against its seed's B0, and each B0 against the first seed's, for exactly the runs analysed; no run's own `matching.json` says otherwise | no verdict | blocks `worthwhile` |
 | Generation and evaluation settings equal across arms and seeds | `run_spec.json` and `launch/config.yaml` (sampling, samples per prompt, batch); protocol, grader hash and sample count of every evaluation | no verdict | blocks `worthwhile` |
 | Runs trusted | no run's `check.json` says otherwise | no verdict | – |
@@ -187,6 +187,11 @@ A verdict also needs runs that can be compared (`cost_quality_evidence.py`):
 
 A failed check gives no verdict in either direction: a difference between runs
 with other settings says nothing about the arm.
+
+A verdict file (`consistency.json`, `matching.json`, `check.json`) or an evaluation
+file that cannot be read, or an evaluation file without an update in its name, is
+listed with the reasons and blocks `worthwhile`; what it should show counts as not
+recorded. An evaluation setting that no run recorded counts as not recorded too.
 
 | Verdict | When |
 | --- | --- |
