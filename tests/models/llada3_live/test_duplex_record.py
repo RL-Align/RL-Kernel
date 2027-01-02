@@ -211,7 +211,18 @@ OTHER_SPLIT = (_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 
             DuplexMismatch("output_versions", 0, PROMPT + INPUT + 1),
         ),
         (
-            replace(SESSION, routed_experts=_make_variant(ROUTED_EXPERTS, PROMPT + INPUT, 0, 0)),
+            replace(
+                SESSION,
+                chunks=(replace(_make_silence(), rounds=(_make_round([21, 22, 24], 0),)), CHUNK),
+            ),
+            DuplexMismatch("draft", 0, PROMPT + INPUT + 3),
+        ),
+        (
+            replace(
+                SESSION,
+                chunks=(_make_silence(), CHUNK),
+                routed_experts=_make_variant(ROUTED_EXPERTS, PROMPT + INPUT, 0, 0),
+            ),
             DuplexMismatch("routed_experts", 0, PROMPT + INPUT, 1),
         ),
         (
