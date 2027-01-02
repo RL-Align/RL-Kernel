@@ -27,7 +27,9 @@ from rl_engine.integrations.common.readiness import deterministic_projection_ver
 from rl_engine.runtime.groups import MODEL_GROUPS, OperatorGroup
 from rl_engine.runtime.plan import Implementation, IntegrationPlan
 from rl_engine.runtime.provenance.dispatch import (
+    SettledProvenance,
     fallback_reasons,
+    read_evidence,
     resolve_backend_evidence,
     resolve_observed_phase,
 )
@@ -360,6 +362,13 @@ class FrameworkOperatorIntegration:
         module = _GROUP_MODULES.get((group, subpath))
         with self._lock:
             evidence = self._subpath(group, subpath)
+            if (
+                module is not None
+                and event.fallback_reason is None
+                and self._count_repeat(module, event.provenance, execution_mode, event.call_count)
+            ):
+                evidence.call_count += event.call_count
+                return
             changed = evidence.call_count == 0
             if event.topology and not evidence.call_count:
                 changed = evidence.topology != event.topology
@@ -466,7 +475,7 @@ class FrameworkOperatorIntegration:
             result=result,
             infer_platform=not compiling,
         )
-        if profile_only or _contains_profile_only(provenance):
+        if profile_only or read_evidence(_contains_profile_only, provenance):
             return result
         self._record_group_result(
             group, subpath, backend, provenance, coupled_collective, result=result
@@ -487,9 +496,11 @@ class FrameworkOperatorIntegration:
     ) -> None:
         # Retain explicit production IDs even when the manifest resolver would
         # otherwise treat them as placeholders.
-        observed, ambiguous = resolve_backend_evidence(provenance, None, None, subpath)
+        observed, ambiguous = read_evidence(
+            resolve_backend_evidence, provenance, None, None, subpath
+        )
         actual = observed or (backend.strip() if isinstance(backend, str) else "")
-        reasons = fallback_reasons(provenance)
+        reasons = read_evidence(fallback_reasons, provenance)
         if ambiguous:
             reason = "operator reported conflicting backend evidence"
         elif reasons or ".production." in actual or actual.startswith("native."):
@@ -762,8 +773,8 @@ class FrameworkOperatorIntegration:
                         dependency=_output_dependency(result),
                     )
             return result
-        raw_provenance = getattr(selected, "provenance", {})
-        if profile_only or _contains_profile_only(raw_provenance):
+        raw_provenance = _operator_provenance(selected)
+        if profile_only or read_evidence(_contains_profile_only, raw_provenance):
             self.record_profile_call(normalized)
         else:
             self.record_execution(
@@ -831,7 +842,7 @@ class FrameworkOperatorIntegration:
                 if provenance:
                     supplied["operator_provenance"] = provenance
                 provenance = supplied
-            if _contains_profile_only(provenance):
+            if read_evidence(_contains_profile_only, provenance):
                 self.record_profile_call(normalized)
                 return
             self._record_group_result(
@@ -853,16 +864,22 @@ class FrameworkOperatorIntegration:
         if execution_provenance is None:
             raw_provenance = getattr(selected, "provenance", {})
             provenance = dict(raw_provenance) if isinstance(raw_provenance, Mapping) else {}
+        elif isinstance(execution_provenance, SettledProvenance):
+            provenance = execution_provenance
         else:
             provenance = dict(execution_provenance)
-        observed_backend, ambiguous = resolve_backend_evidence(
-            provenance, backend_id, self.framework, normalized
+        observed_backend, ambiguous = read_evidence(
+            resolve_backend_evidence, provenance, backend_id, self.framework, normalized
         )
-        reasons = fallback_reasons(provenance)
+        reasons = read_evidence(fallback_reasons, provenance)
         actual_backend = observed_backend or backend_id
         strict = implementation is Implementation.RL_KERNEL
         should_report = False
         with self._lock:
+            if not reasons and self._count_repeat(
+                normalized, provenance, execution_mode, call_count
+            ):
+                return
             route_changed = self._update_operator_readback(
                 normalized,
                 implementation,
@@ -901,6 +918,21 @@ class FrameworkOperatorIntegration:
                 f"{self.framework} {normalized} strict RL-Kernel route reported fallback"
             )
 
+    def _count_repeat(
+        self, module: str, provenance: Mapping[str, Any], execution_mode: str, call_count: int
+    ) -> bool:
+        """Count calls whose settled provenance is the one on record: nothing else can change."""
+        last = self._readbacks.get(module)
+        if (
+            last is None
+            or last.provenance is not provenance
+            or last.execution_mode != execution_mode
+            or not isinstance(provenance, SettledProvenance)
+        ):
+            return False
+        self._counts[module] += call_count
+        return True
+
     def _update_operator_readback(
         self,
         normalized: str,
@@ -912,7 +944,7 @@ class FrameworkOperatorIntegration:
         call_count: int,
     ) -> bool:
         """Update Task 9 evidence under the same lock as the group counters."""
-        phase = resolve_observed_phase(self.target, provenance)
+        phase = read_evidence(_observed_phase, provenance, self.target)
         # Repeated phase switches add no evidence, but a change in strict
         # readiness must still reach disk even on an already observed route.
         route_fingerprint: tuple[Any, ...] = ()
@@ -920,9 +952,9 @@ class FrameworkOperatorIntegration:
             route_fingerprint = (
                 backend_id,
                 execution_mode,
-                _runtime_platform(provenance),
-                deterministic_projection_verified(provenance),
-                _contains_triton(provenance),
+                read_evidence(_runtime_platform, provenance),
+                read_evidence(deterministic_projection_verified, provenance),
+                read_evidence(_contains_triton, provenance),
             )
         self._counts[normalized] += call_count
         case = self.plan.cases[normalized]
@@ -1059,6 +1091,7 @@ class FrameworkOperatorIntegration:
 
     def _live_operator_readback(self, module: str, readback: OperatorReadback) -> dict[str, Any]:
         payload = readback.to_dict()
+        payload["call_count"] = self._counts[module]
         payload["has_ambiguous_execution"] = module in self._ambiguous_modules
         payload["observed_backends"] = [
             {"backend": backend, "phase": phase}
@@ -1199,6 +1232,20 @@ def _runtime_platform(value: Any) -> str | None:
     return None
 
 
+def _operator_provenance(selected: Callable[..., Any]) -> Any:
+    """Prefer the record an operator keeps while only its live counters change."""
+
+    if not torch._dynamo.is_compiling():
+        settled = getattr(selected, "settled_provenance", None)
+        if isinstance(settled, SettledProvenance):
+            return settled
+    return getattr(selected, "provenance", {})
+
+
+def _observed_phase(provenance: object, target: str) -> str | None:
+    return resolve_observed_phase(target, provenance)
+
+
 def _execution_provenance(
     *,
     selected: Callable[..., Any],
@@ -1209,9 +1256,12 @@ def _execution_provenance(
 ) -> dict[str, Any]:
     """Capture backend evidence from the callable, result, and real tensors."""
 
-    raw = getattr(selected, "provenance", {})
+    raw = _operator_provenance(selected)
+    result_provenance = getattr(result, "provenance", None)
+    if isinstance(raw, SettledProvenance) and not result_provenance:
+        if not infer_platform or read_evidence(_runtime_platform, raw) is not None:
+            return raw
     provenance = dict(raw) if isinstance(raw, Mapping) else {}
-    result_provenance = getattr(result, "provenance", {})
     if isinstance(result_provenance, Mapping) and result_provenance:
         if not provenance:
             provenance.update(result_provenance)

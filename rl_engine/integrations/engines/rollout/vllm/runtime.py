@@ -14,7 +14,7 @@ import sys
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from threading import Lock
 from types import MethodType
@@ -67,6 +67,7 @@ from rl_engine.runtime.plan import (
     configure_integration_environment,
     integration_plan_from_environment,
 )
+from rl_engine.runtime.provenance.dispatch import SettledProvenance
 from rl_engine.utils.eager_dispatch import register_dispatch_transparent_type
 
 G1, G2, G3, G4, G5, _, _ = OperatorGroup
@@ -1111,6 +1112,58 @@ def _patch_strict_lm_head_linear(
         integration.record_group_hook(G4, "lm_head", f"{linear_method_cls.__name__}.apply")
 
 
+_SM90_ROPE_COS = "_rl_kernel_sm90_rope_cos_bits"
+_SM90_ROPE_SIN = "_rl_kernel_sm90_rope_sin_bits"
+_SM90_ROPE_VIEWS = "_rl_kernel_sm90_rope_views"
+_SM90_QK_NORM_ROPE = "_rl_kernel_sm90_qk_norm_rope"
+_SM90_QK_NORM_ROPE_BACKEND = "rlkernel.qk_norm_rope.fused_sm90.v1"
+_SM90_QK_NORM_ROPE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _prepare_sm90_rope_table(operator: Any, instance: Any) -> None:
+    """Build the FP32 table of every position once, before any graph capture.
+
+    Instances without a table keep the per-call one, which has the same bits.
+
+    The buffers hold the FP32 bits as INT32. ``Module.to(dtype)`` casts floating-point
+    buffers, and casting back would leave rounded values. They stay buffers so that they
+    move with the module and survive vLLM's sleep mode, which saves ``named_buffers()``.
+    """
+    cache = getattr(instance, "cos_sin_cache", None)
+    head_size = getattr(instance, "head_size", 0)
+    if (
+        operator is None
+        or not isinstance(cache, torch.Tensor)
+        or not cache.is_cuda
+        or torch.cuda.get_device_capability(cache.device)[0] != 9
+        or getattr(instance, "rotary_dim", None) != head_size
+        or not getattr(instance, "is_neox_style", True)
+    ):
+        return
+    table = operator.position_table(
+        int(instance.max_position_embeddings),
+        int(head_size),
+        theta=float(instance.base),
+        device=cache.device,
+    )
+    for name, value in zip((_SM90_ROPE_COS, _SM90_ROPE_SIN), table, strict=True):
+        instance.register_buffer(name, value.view(torch.int32), persistent=False)
+
+
+def _sm90_rope_table(instance: Any) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The prepared FP32 cos/sin table of a rotary module, if it has one."""
+    cos = getattr(instance, _SM90_ROPE_COS, None)
+    if cos is None:
+        return None
+    # The views share the buffers' memory. They are made again if the module got new buffers.
+    source, table = getattr(instance, _SM90_ROPE_VIEWS, (None, None))
+    if source is not cos or torch.compiler.is_compiling():
+        table = cos.view(torch.float32), getattr(instance, _SM90_ROPE_SIN).view(torch.float32)
+        if not torch.compiler.is_compiling():
+            setattr(instance, _SM90_ROPE_VIEWS, (cos, table))
+    return table
+
+
 def _sm90_rotary_embedding(
     operator: Any,
     instance: Any,
@@ -1148,12 +1201,41 @@ def _sm90_rotary_embedding(
         ):
             raise UnsupportedGroupPath("CUDA RoPE expects [tokens, heads * head_size] Q/K")
     flat = positions.reshape(-1)
+    table = _sm90_rope_table(instance)
+    if key is not None and table is not None:
+        return op.rotate_pair(query, key, flat.to(torch.int64), *table, head_dim=dim)
 
     def rotate(value: torch.Tensor) -> torch.Tensor:
         heads = value.view(value.size(0), -1, dim).transpose(0, 1)
         return op(heads, flat, theta=float(theta)).transpose(0, 1).contiguous().view_as(value)
 
     return rotate(query), None if key is None else rotate(key)
+
+
+def _sm90_qk_norm_rope_supported(
+    operator: Any, attention: Any, rms_norm_cls: type[Any], rotary_cls: type[Any] | None
+) -> bool:
+    """Whether Q/K norm and RoPE of this module can run as one kernel with the same bits."""
+    norms = [getattr(attention, name, None) for name in ("q_norm", "k_norm")]
+    dtype = getattr(getattr(norms[0], "weight", None), "dtype", None)
+    rotary = getattr(attention, "rotary_emb", None)
+    cos = getattr(rotary, _SM90_ROPE_COS, None)
+    return (
+        operator is not None
+        and type(rotary) is rotary_cls
+        and cos is not None
+        and getattr(attention, "head_dim", None) == operator.norm_head_dim
+        and dtype in _SM90_QK_NORM_ROPE_DTYPES
+        and all(
+            norm is not None
+            and type(norm) is rms_norm_cls
+            and norm.has_weight
+            and norm.variance_size_override is None
+            and norm.weight.dtype == dtype
+            for norm in norms
+        )
+        and operator.norm_matches_torch(cos.device, dtype)
+    )
 
 
 def _patch_strict_rocm_rotary_embedding(rotary_cls: type[Any]) -> None:
@@ -1380,6 +1462,27 @@ def _filter_group_execution(event: GroupExecution) -> bool:
     return not _is_strict_profile_forward()
 
 
+def _merge_group_calls(calls: Iterable[GroupExecution]) -> tuple[GroupExecution, ...]:
+    """Merge equal consecutive evidence of each path, so a replay publishes it once per route.
+
+    Publishing one event with the summed call count leaves the same evidence as publishing its
+    parts. The paths are independent, so only the order within a path matters.
+    """
+    merged: list[GroupExecution] = []
+    last: dict[tuple[OperatorGroup, str], int] = {}
+    for event in calls:
+        path = (event.group, event.subpath)
+        index = last.get(path)
+        if index is not None and replace(merged[index], call_count=event.call_count) == event:
+            total = merged[index].call_count + event.call_count
+            merged[index] = replace(merged[index], call_count=total)
+            continue
+        last[path] = len(merged)
+        # The captured calls never change again, so their evidence is read once for all replays.
+        merged.append(replace(event, provenance=SettledProvenance(event.provenance)))
+    return tuple(merged)
+
+
 def _count_captured_ffn() -> None:
     capture = _FFN_GRAPH_CAPTURE.get()
     if capture is not None:
@@ -1492,7 +1595,10 @@ def _patch_graph_replay(
                     setattr(
                         context.cuda_graph,
                         _GROUP_GRAPH_CALLS,
-                        (state["integration"], tuple(context._rl_kernel_capture.group_calls)),
+                        (
+                            state["integration"],
+                            _merge_group_calls(context._rl_kernel_capture.group_calls),
+                        ),
                     )
                 setattr(context.cuda_graph, _FFN_GRAPH_CALLS, context._rl_kernel_capture.calls)
                 setattr(
@@ -2321,6 +2427,7 @@ def _patch_qwen3_strict_model(
         if integration is not None:
             integration.record_group_hook(G1, "rmsnorm", "vllm.RMSNorm.forward_cuda")
 
+    cuda_rope: Any = None
     if (
         use_strict_norm
         and rotary_cls is not None
@@ -2330,7 +2437,8 @@ def _patch_qwen3_strict_model(
         rotary_forward = rotary_cls.forward_cuda
         original_rotary = getattr(rotary_cls, _STRICT_ROCM_ROPE_PATCH_MARKER, None)
 
-        cuda_rope = sm90_rope_operator() if integration is not None else None
+        if integration is not None:
+            cuda_rope = sm90_rope_operator()
 
         def routed_rotary(instance: Any, *args: Any, **kwargs: Any):
             assert integration is not None
@@ -2359,6 +2467,8 @@ def _patch_qwen3_strict_model(
             prepare = getattr(instance, "_rl_kernel_prepare_strict_rocm_tables", None)
             if isinstance(cache, torch.Tensor) and cache.is_cuda and callable(prepare):
                 prepare(cache.device)
+            if original_rotary is None and type(instance) is rotary_cls:
+                _prepare_sm90_rope_table(cuda_rope, instance)
 
         set_patch_attribute(rotary_cls, _STRICT_ROTARY_INIT_MARKER, rotary_init)
         if integration is not None:
@@ -2440,9 +2550,47 @@ def _patch_qwen3_strict_model(
             )
             return output
 
+        def sm90_attention_forward(instance, positions, hidden_states):
+            assert integration is not None
+            if (
+                # The dtype whose bits were compared with F.rms_norm; None: no fused path.
+                getattr(instance, _SM90_QK_NORM_ROPE, None) != hidden_states.dtype
+                or positions.ndim != 1
+                or hidden_states.ndim != 2
+                or hidden_states.dtype != instance.q_norm.weight.dtype
+                or hidden_states.dtype != instance.k_norm.weight.dtype
+            ):
+                return attention_forward(instance, positions, hidden_states)
+            qkv, _ = instance.qkv_proj(hidden_states)
+            q, k, v = qkv.split([instance.q_size, instance.kv_size, instance.kv_size], dim=-1)
+            query, key = cuda_rope.normalize_and_rotate_pair(
+                q,
+                k,
+                instance.q_norm.weight,
+                instance.k_norm.weight,
+                positions.to(torch.int64),
+                *_sm90_rope_table(instance.rotary_emb),
+                query_eps=instance.q_norm.variance_epsilon,
+                key_eps=instance.k_norm.variance_epsilon,
+            )
+            # The "rmsnorm" record is shared with the hidden-size norms of the layer, which are
+            # separate operators, so the "rope" record names the fused kernel.
+            integration.record_group_execution(
+                G1, "rmsnorm", "rlkernel.rms_norm.strict.v1", dependency=query
+            )
+            integration.record_group_execution(
+                G1, "rope", _SM90_QK_NORM_ROPE_BACKEND, dependency=key
+            )
+            output, _ = instance.o_proj(instance.attn(query, key, v))
+            return output
+
         def attention_init_wrapped(instance: Any, *args: Any, **kwargs: Any) -> None:
             require_rocm_graph_runtime()
             attention_init(instance, *args, **kwargs)
+            if cuda_rope is not None and _sm90_qk_norm_rope_supported(
+                cuda_rope, instance, rms_norm_cls, rotary_cls
+            ):
+                setattr(instance, _SM90_QK_NORM_ROPE, instance.q_norm.weight.dtype)
             if use_strict_projections:
                 if getattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, None) != "qkv":
                     setattr(instance.qkv_proj, _STRICT_PROJECTION_MARKER, "qkv")
@@ -2476,6 +2624,8 @@ def _patch_qwen3_strict_model(
             and attention_forward is not None
         ):
             set_patch_attribute(target_cls, "forward", strict_attention_forward)
+        elif cuda_rope is not None and attention_forward is not None:
+            set_patch_attribute(target_cls, "forward", sm90_attention_forward)
 
     for target_cls in attention_classes:
         patch_attention_class(target_cls)

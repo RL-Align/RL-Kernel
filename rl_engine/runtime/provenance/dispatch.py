@@ -1,9 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read backend and fallback evidence from operator dispatch provenance."""
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from typing import Any, TypeVar
 
 _FALLBACK_KEYS = {"fallback", "fallback_used", "split_kv_fallback", "used_fallback"}
+_Answer = TypeVar("_Answer")
+
+
+class SettledProvenance(dict[str, Any]):
+    """Provenance that no one changes after it is published.
+
+    An operator that runs once per layer returns the same object while its evidence stays the
+    same, so every question about the nested record is answered once instead of once per layer.
+    """
+
+    __slots__ = ("_answers",)
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._answers: dict[tuple[Any, ...], Any] = {}
+
+    def answer(self, question: Callable[..., _Answer], *args: Any) -> _Answer:
+        key = (question, *args)
+        if key not in self._answers:
+            self._answers[key] = question(self, *args)
+        return self._answers[key]
+
+
+def read_evidence(question: Callable[..., _Answer], provenance: object, *args: Any) -> _Answer:
+    """Ask ``question(provenance, *args)``, reusing the answer of settled provenance."""
+    if isinstance(provenance, SettledProvenance):
+        return provenance.answer(question, *args)
+    return question(provenance, *args)
 
 
 def _provenance_records(value: object) -> Iterator[Mapping[object, object]]:

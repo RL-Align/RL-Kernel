@@ -11,6 +11,7 @@ Wrapped in autograd.Function so #108 harness can .backward() through it.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Optional
 
@@ -38,7 +39,7 @@ class DeterministicAttentionCoreResult:
 
     out: torch.Tensor
     lse: torch.Tensor
-    provenance: dict[str, object]
+    provenance: Mapping[str, object]
 
 
 class _DeterministicAttentionFn(Function):

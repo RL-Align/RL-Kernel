@@ -55,6 +55,8 @@ and G4 requires `RL_KERNEL_VLLM_REAL_VOCAB_SIZE` and
 
 On Hopper with the SM90 extension, G1 routes full-width NeoX rotation
 through `RoPESM90Op` and records `rlkernel.rope.aligned.v1` after execution.
+Where vLLM's Qwen3 attention runs the Q/K RMSNorm and RoPE in one kernel, the
+RoPE record is `rlkernel.qk_norm_rope.fused_sm90.v1`; the bits are the same.
 vLLM supplies flattened Q and K, token positions and the rotary base.
 Megatron supplies fixed FP32 frequencies in `[S, 1, 1, D]` format. Both
 adapters put tokens next to the head dimension before rotation. This keeps

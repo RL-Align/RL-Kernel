@@ -10,7 +10,9 @@ logical position IDs.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -34,7 +36,7 @@ from rl_engine.contracts.operators.attention import (
 class StrictCUDAAttentionResult:
     out: torch.Tensor
     lse: torch.Tensor
-    provenance: dict[str, Any]
+    provenance: Mapping[str, Any]
 
 
 class StrictCUDAAttentionRuntime:
@@ -64,6 +66,7 @@ class StrictCUDAAttentionRuntime:
         self.communication_executed = False
         self._position_layout_cache: dict[tuple[Any, ...], tuple[torch.Tensor, ...]] = {}
         self._validated_global_position_layouts: dict[tuple[Any, ...], None] = {}
+        self._paged_record: tuple[Mapping[str, Any], int, Mapping[str, Any]] | None = None
 
     def _position_layout(
         self,
@@ -311,6 +314,68 @@ class StrictCUDAAttentionRuntime:
             },
         )
 
+    @property
+    def supports_packed(self) -> bool:
+        """Whether the core can run :meth:`forward_packed_with_lse`."""
+        return bool(getattr(self._core, "supports_varlen", False))
+
+    def forward_packed_with_lse(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        causal: bool,
+        scale: float | None,
+    ) -> StrictCUDAAttentionResult:
+        """Run CP=1 training Attention over packed [T, H, D] sequences in one launch."""
+
+        self._require_nvidia_cuda(q)
+        packed_core = getattr(self._core, "forward_varlen_with_lse", None)
+        if not callable(packed_core):
+            raise RuntimeError("strict CUDA packed Attention requires a varlen FA4 core")
+        result = packed_core(
+            q,
+            k,
+            v,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            causal=causal,
+            scale=scale,
+            output_dtype=q.dtype,
+        )
+        self.communication_executed = False
+        backend = result.provenance.get("attention_backend") or getattr(
+            self._core, "backend_id", None
+        )
+        return StrictCUDAAttentionResult(
+            out=result.out,
+            lse=result.lse,
+            provenance={
+                "strict_core_id": self.core_id,
+                "strict_schedule": self.strict_schedule,
+                "actual_backend": self.backend_id,
+                "communication_backend": "none",
+                "communication_executed": False,
+                "native_attention_arithmetic": True,
+                "production_ready": True,
+                "fallback": False,
+                "fallback_reason": None,
+                "reference_only": False,
+                "split_kv": "disabled",
+                "framework_position_reorder": False,
+                "query_schedule": "packed_varlen_causal_single_launch",
+                "backward_schedule": "fa4_deterministic_varlen",
+                "core_row_count": q.size(0),
+                "core_launch_count": 1,
+                "core_batch_size": cu_seqlens.numel() - 1,
+                "core_query_length": max_seqlen,
+                "core_actual_backends": [] if backend is None else [str(backend)],
+            },
+        )
+
     def forward_paged_with_lse(
         self,
         q: torch.Tensor,
@@ -330,13 +395,12 @@ class StrictCUDAAttentionRuntime:
             out.shape != q.shape or out.dtype != q.dtype or out.device != q.device
         ):
             raise ValueError("paged Attention out must match q shape, dtype, and device")
-        paged_out = None
-        if out is not None:
-            paged_out = torch.empty(
-                q.transpose(1, 2).shape,
-                dtype=q.dtype,
-                device=q.device,
-            )
+        # [B, H, 1, D] and [B, 1, H, D] are the same bytes, so the kernel can write into a dense
+        # ``out`` directly. A strided ``out`` still gets a temporary and a copy.
+        paged_out = None if out is None else out.transpose(1, 2)
+        direct_out = paged_out is not None and paged_out.is_contiguous()
+        if paged_out is not None and not direct_out:
+            paged_out = torch.empty(paged_out.shape, dtype=q.dtype, device=q.device)
         result = self._core.forward_paged_bshd_with_lse(
             q.transpose(1, 2).contiguous(),
             k_cache,
@@ -349,15 +413,27 @@ class StrictCUDAAttentionRuntime:
             out=paged_out,
         )
         self.communication_executed = False
-        result_out = result.out.transpose(1, 2).contiguous()
-        if out is not None:
-            out.copy_(result_out)
+        if out is None:
+            result_out = result.out.transpose(1, 2).contiguous()
+        else:
+            if not direct_out or result.out.data_ptr() != out.data_ptr():
+                out.copy_(result.out.transpose(1, 2))
             result_out = out
         return StrictCUDAAttentionResult(
             out=result_out,
             lse=result.lse,
-            provenance={
-                **result.provenance,
+            provenance=self._paged_provenance(result.provenance, q.size(0)),
+        )
+
+    def _paged_provenance(self, core: Mapping[str, Any], rows: int) -> Mapping[str, Any]:
+        """Describe a paged call. The core returns the same record for every layer of a forward."""
+
+        cached = self._paged_record
+        if cached is not None and cached[0] is core and cached[1] == rows:
+            return cached[2]
+        provenance = MappingProxyType(
+            {
+                **core,
                 "strict_core_id": self.core_id,
                 "strict_schedule": self.strict_schedule,
                 "actual_backend": self.backend_id,
@@ -369,14 +445,16 @@ class StrictCUDAAttentionRuntime:
                 "fallback_reason": None,
                 "reference_only": False,
                 "query_schedule": "paged_single_query_batch",
-                "core_row_count": q.size(0),
+                "core_row_count": rows,
                 "core_launch_count": 1,
-                "core_batch_size": q.size(0),
+                "core_batch_size": rows,
                 "core_actual_backends": [
-                    result.provenance.get("attention_backend", "flash_attention_4.cute.paged")
+                    core.get("attention_backend", "flash_attention_4.cute.paged")
                 ],
-            },
+            }
         )
+        self._paged_record = (core, rows, provenance)
+        return provenance
 
     @staticmethod
     def _require_nvidia_cuda(tensor: torch.Tensor) -> None:

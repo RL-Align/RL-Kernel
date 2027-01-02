@@ -14,6 +14,7 @@ import torch
 from torch import Tensor
 
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+from rl_engine.utils.eager_dispatch import direct_call_allowed, eager_body
 from rl_engine.utils.logger import logger
 
 
@@ -81,6 +82,102 @@ def _rope_apply_sm90_fake(x: Tensor, cos: Tensor, sin: Tensor, direction: float)
     return torch.empty_like(x)
 
 
+def _unit_stride(x: Tensor) -> Tensor:
+    """``x`` for the token-major kernels: rows may have a stride, the values in them may not."""
+    return x if x.stride(-1) == 1 else x.contiguous()
+
+
+@torch.library.custom_op("rl_kernel::rope_apply_token_major_sm90", mutates_args=())
+def _rope_apply_token_major_sm90(
+    query: Tensor,
+    key: Tensor,
+    positions: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    head_dim: int,
+    direction: float,
+) -> tuple[Tensor, Tensor]:
+    # Keep the extension call opaque to Dynamo and Inductor.
+    return _C.rope_apply_token_major_sm90(
+        _unit_stride(query),
+        _unit_stride(key),
+        _unit_stride(positions),
+        cos,
+        sin,
+        head_dim,
+        direction,
+    )
+
+
+@_rope_apply_token_major_sm90.register_fake
+def _rope_apply_token_major_sm90_fake(
+    query: Tensor,
+    key: Tensor,
+    positions: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    head_dim: int,
+    direction: float,
+) -> tuple[Tensor, Tensor]:
+    return tuple(torch.empty(x.shape, dtype=x.dtype, device=x.device) for x in (query, key))
+
+
+def _launch_qk_norm_rope(
+    query: Tensor,
+    key: Tensor,
+    query_weight: Tensor,
+    key_weight: Tensor,
+    positions: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    query_eps: float,
+    key_eps: float,
+) -> tuple[Tensor, Tensor]:
+    return _C.qk_norm_rope_token_major_sm90(
+        _unit_stride(query),
+        _unit_stride(key),
+        query_weight,
+        key_weight,
+        _unit_stride(positions),
+        cos,
+        sin,
+        query_eps,
+        key_eps,
+    )
+
+
+@torch.library.custom_op("rl_kernel::qk_norm_rope_token_major_sm90", mutates_args=())
+def _qk_norm_rope_token_major_sm90(
+    query: Tensor,
+    key: Tensor,
+    query_weight: Tensor,
+    key_weight: Tensor,
+    positions: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    query_eps: float,
+    key_eps: float,
+) -> tuple[Tensor, Tensor]:
+    return _launch_qk_norm_rope(
+        query, key, query_weight, key_weight, positions, cos, sin, query_eps, key_eps
+    )
+
+
+@_qk_norm_rope_token_major_sm90.register_fake
+def _qk_norm_rope_token_major_sm90_fake(
+    query: Tensor,
+    key: Tensor,
+    query_weight: Tensor,
+    key_weight: Tensor,
+    positions: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    query_eps: float,
+    key_eps: float,
+) -> tuple[Tensor, Tensor]:
+    return tuple(torch.empty(x.shape, dtype=x.dtype, device=x.device) for x in (query, key))
+
+
 def _rope_apply(x: Tensor, cos: Tensor, sin: Tensor, sin_sign: float) -> Tensor:
     if torch.version.hip is not None:
         return _C.deterministic_rope_apply_rocm(x, cos, sin, sin_sign)
@@ -99,6 +196,22 @@ class _RoPEFunction(torch.autograd.Function):
         return _rope_apply(grad_out.contiguous(), cos, sin, -1.0), None, None
 
 
+class _TokenMajorRoPEFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: Tensor, positions: Tensor, cos: Tensor, sin: Tensor, head_dim: int):
+        x, positions = _unit_stride(x), _unit_stride(positions)
+        ctx.save_for_backward(positions, cos, sin)
+        ctx.head_dim = head_dim
+        return _C.rope_apply_token_major_sm90(x, None, positions, cos, sin, head_dim, 1.0)[0]
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor):
+        grad = _C.rope_apply_token_major_sm90(
+            grad_out.contiguous(), None, *ctx.saved_tensors, ctx.head_dim, -1.0
+        )[0]
+        return grad, None, None, None, None
+
+
 def _rotate_positions(x: Tensor, positions: Tensor, theta: float) -> Tensor:
     # Leave the layout operations in autograd so both table sources share
     # the same inverse rotation, including the batched head permutation.
@@ -113,20 +226,32 @@ def _is_hopper(device: torch.device) -> bool:
         return False
 
 
+def sm90_rope_available() -> bool:
+    return _EXT_AVAILABLE and all(
+        hasattr(_C, name) for name in ("rope_apply_sm90", "rope_apply_token_major_sm90")
+    )
+
+
 class RoPESM90Op:
     """Custom CUDA RoPE op for SM90 (GPT-NeoX rotate-half), differentiable w.r.t. ``x``.
 
     Qwen3 defaults: theta=1e6, head_dim=128, full-dimension rotation. cos/sin are
     computed in fp32 from ``positions`` and ``theta`` (matching the reference); the
     rotation runs in the precompiled ``_C.rope_apply_sm90`` CUDA kernel.
+
+    ``rotate`` and ``rotate_pair`` give the same bits on the frameworks' own
+    ``[tokens, heads * head_dim]`` layout. They read a cos/sin table that the
+    caller builds once, so one call is one kernel.
     """
 
     op_class = "elementwise"
+    norm_head_dim = 128
 
     def __init__(self) -> None:
-        if not _EXT_AVAILABLE or not hasattr(_C, "rope_apply_sm90"):
+        self._norm_matches: dict[tuple[torch.device, torch.dtype], bool] = {}
+        if not sm90_rope_available():
             raise RuntimeError(
-                "CUDA RoPE kernel 'rope_apply_sm90' is not compiled into _C. "
+                "CUDA RoPE kernels 'rope_apply[_token_major]_sm90' are not compiled into _C. "
                 "Rebuild the extension with 'KERNEL_ALIGN_FORCE_SM90=1 pip install -e .'."
             )
         logger.info("Successfully linked to precompiled _C.rope_apply_sm90 kernel.")
@@ -154,6 +279,111 @@ class RoPESM90Op:
         rows = x.contiguous().view(-1, x.shape[-1])
         angles = angles.contiguous()
         return _RoPEFunction.apply(rows, angles.cos(), angles.sin()).view_as(x)
+
+    @staticmethod
+    def position_table(
+        rows: int, head_dim: int, *, theta: float, device: torch.device
+    ) -> tuple[Tensor, Tensor]:
+        """FP32 cos/sin of positions ``0 .. rows - 1``, the values ``forward`` computes."""
+        if rows <= 0 or head_dim <= 0 or head_dim % 2:
+            raise ValueError("RoPE table needs positive rows and a positive even head_dim")
+        positions = torch.arange(rows, dtype=torch.int64, device=device)
+        return _build_cos_sin(positions, head_dim // 2, float(theta), device)
+
+    def rotate(
+        self, x: Tensor, positions: Tensor, cos: Tensor, sin: Tensor, *, head_dim: int
+    ) -> Tensor:
+        """Differentiable rotation of ``[tokens, heads * head_dim]`` by table row."""
+        self._check_device(x)
+        return _TokenMajorRoPEFunction.apply(x, positions, cos, sin, head_dim)
+
+    def rotate_pair(
+        self,
+        query: Tensor,
+        key: Tensor,
+        positions: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        *,
+        head_dim: int,
+    ) -> tuple[Tensor, Tensor]:
+        """Rotate rollout Q and K in one launch. Positions outside the table give NaN."""
+        self._check_device(query)
+        return _rope_apply_token_major_sm90(query, key, positions, cos, sin, head_dim, 1.0)
+
+    def normalize_and_rotate_pair(
+        self,
+        query: Tensor,
+        key: Tensor,
+        query_weight: Tensor,
+        key_weight: Tensor,
+        positions: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        *,
+        query_eps: float,
+        key_eps: float,
+    ) -> tuple[Tensor, Tensor]:
+        """Per-head RMSNorm of rollout Q and K, then ``rotate_pair``, in one launch.
+
+        Heads are ``norm_head_dim`` wide. The bits are those of ``F.rms_norm`` and
+        ``rotate_pair`` if :meth:`norm_matches_torch` is true for the device and dtype.
+        """
+        self._check_device(query)
+        tensors = (query, key, query_weight, key_weight, positions, cos, sin)
+        if direct_call_allowed(*tensors):
+            with eager_body():
+                return _launch_qk_norm_rope(*tensors, query_eps, key_eps)
+        return _qk_norm_rope_token_major_sm90(*tensors, query_eps, key_eps)
+
+    def norm_matches_torch(self, device: torch.device, dtype: torch.dtype) -> bool:
+        """Whether the fused kernel has the bits of the separate operators here.
+
+        The kernel repeats the operations of PyTorch's RMSNorm kernel, which other
+        PyTorch versions may change. Rows of ``dtype`` take the path of the real calls.
+        FP32 rows also have to match: they show a difference in the last bit, which a
+        BF16 output would mostly hide. Checked once per device and dtype, outside graph
+        capture.
+        """
+        if not hasattr(_C, "qk_norm_rope_token_major_sm90"):
+            return False
+        checked = dict.fromkeys((dtype, torch.float32))
+        for probe in checked:
+            if (device, probe) not in self._norm_matches:
+                self._norm_matches[device, probe] = self._compare_with_torch_norm(device, probe)
+                if not self._norm_matches[device, probe]:
+                    logger.warning(
+                        "The fused QK-Norm and RoPE kernel does not match F.rms_norm of PyTorch %s "
+                        "bit for bit for %s on %s; the separate strict operators stay in use.",
+                        torch.__version__,
+                        probe,
+                        device,
+                    )
+        return all(self._norm_matches[device, probe] for probe in checked)
+
+    def _compare_with_torch_norm(self, device: torch.device, dtype: torch.dtype) -> bool:
+        dim, tokens, eps = self.norm_head_dim, 256, 1e-6
+        generator = torch.Generator(device=device).manual_seed(0)
+
+        def random(*shape: int) -> Tensor:
+            values = torch.randn(*shape, device=device, dtype=torch.float32, generator=generator)
+            return values.to(dtype)
+
+        with torch.inference_mode():
+            rows = (random(tokens, 2 * dim), random(tokens, dim))
+            weights = (random(dim), random(dim))
+            positions = torch.arange(tokens, device=device)
+            cos, sin = self.position_table(tokens, dim, theta=1_000_000.0, device=device)
+            query, key = (
+                torch.nn.functional.rms_norm(x.view(tokens, -1, dim), (dim,), w, eps).view_as(x)
+                for x, w in zip(rows, weights, strict=True)
+            )
+            expected = self.rotate_pair(query, key, positions, cos, sin, head_dim=dim)
+            actual = self.normalize_and_rotate_pair(
+                *rows, *weights, positions, cos, sin, query_eps=eps, key_eps=eps
+            )
+            # torch.equal compares values, and no value here is NaN or a zero of either sign.
+            return all(torch.equal(a, b) for a, b in zip(actual, expected, strict=True))
 
     @staticmethod
     def _check_device(x: Tensor) -> None:
@@ -192,4 +422,4 @@ class RocmDeterministicRoPEOp:
         return _rotate_positions(x, positions, theta)
 
 
-__all__ = ["RoPESM90Op", "RocmDeterministicRoPEOp"]
+__all__ = ["RoPESM90Op", "RocmDeterministicRoPEOp", "sm90_rope_available"]

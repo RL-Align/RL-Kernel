@@ -50,6 +50,7 @@ from rl_engine.integrations.common.operators import (
     _tensor_cache_token,
     _weight,
 )
+from rl_engine.integrations.common.readiness import deterministic_projection_verified
 from rl_engine.integrations.common.runtime import (
     FrameworkOperatorIntegration,
     UnsupportedGroupPath,
@@ -60,6 +61,7 @@ from rl_engine.ops.gemm.det_gemm import det_gemm_backend_id
 from rl_engine.reference.logprob.vocab_parallel_logp import BACKEND_ID as LOGP_BACKEND_ID
 from rl_engine.reference.logprob.vocab_parallel_logp import DEFAULT_NUM_VOCAB_TILES
 from rl_engine.runtime.groups import OperatorGroup
+from rl_engine.runtime.provenance.dispatch import SettledProvenance
 
 
 def _optional_env_int(name: str) -> int | None:
@@ -259,6 +261,8 @@ class VllmAttentionOperator:
         self._rocm_paged_metadata_value: dict[str, Any] | None = None
         self._rocm_kv_indptr_cache: dict[tuple[Any, ...], torch.Tensor] = {}
         self._phase_provenance: dict[str, dict[str, Any]] = {}
+        self._phase_keys: dict[str, tuple[Any, ...] | None] = {}
+        self._settled: tuple[dict[str, Any], bool | None, SettledProvenance] | None = None
         self._pcp: Any | None = None
 
     def bind_inference(self) -> None:
@@ -424,8 +428,38 @@ class VllmAttentionOperator:
             }
         )
 
-    def _record_phase_provenance(self, phase: str, provenance: dict[str, Any]) -> None:
+    @property
+    def settled_provenance(self) -> SettledProvenance | None:
+        """Return ``provenance`` as one object that is kept while only its live counters move.
+
+        A readback refreshes those counters through ``live_provenance``. Whether they verify the
+        strict projections is evidence, so a change of that starts a new record.
+        """
+
+        phase = self._last_phase
+        if phase is None:
+            return None
+        execution = self._phase_provenance[phase]
+        verified = (
+            None
+            if self._projection_stats is None
+            else deterministic_projection_verified(
+                {"deterministic_projection": self._projection_stats()}
+            )
+        )
+        if (
+            self._settled is None
+            or self._settled[0] is not execution
+            or self._settled[1] != verified
+        ):
+            self._settled = (execution, verified, SettledProvenance(self.provenance))
+        return self._settled[2]
+
+    def _record_phase_provenance(
+        self, phase: str, provenance: dict[str, Any], *, key: tuple[Any, ...] | None = None
+    ) -> None:
         self._phase_provenance[phase] = provenance
+        self._phase_keys[phase] = key
         self._last_phase = phase
 
     @staticmethod
@@ -1230,6 +1264,16 @@ class VllmAttentionOperator:
             if self._projection_collective_backend is not None:
                 projection_collective_backend = self._projection_collective_backend() or "unbound"
         phase = "decode" if int(getattr(attn_metadata, "num_decodes", 0)) > 0 else "prefill"
+        # Layers that ran the same way share one record. The rest of it is fixed for the process.
+        record_key = (
+            last_operator_provenance,
+            metadata_summary,
+            direct_output_buffer,
+            projection_collective_backend,
+        )
+        if self._phase_keys.get(phase) == record_key:
+            self._last_phase = phase
+            return output
         self._record_phase_provenance(
             phase,
             {
@@ -1252,6 +1296,7 @@ class VllmAttentionOperator:
                 **metadata_summary,
                 "operator": last_operator_provenance,
             },
+            key=record_key,
         )
         return output
 
