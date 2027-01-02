@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+from importlib.util import find_spec
+from unittest import mock
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -20,7 +23,9 @@ from rl_engine.validation.common.batch_invariance import (
 
 HIDDEN, EXPERTS = 1536, 128  # LLaDA3.0-Live
 GROUPS, KEPT_GROUPS, TOP_K, SCALE, EPSILON = 8, 4, 8, 2.5, 1e-20
-needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+needs_gpu = pytest.mark.skipif(
+    not torch.cuda.is_available() or find_spec("triton") is None, reason="needs a GPU and Triton"
+)
 
 
 def _make_values(*shape: int, seed: int, scale: float = 1.0) -> Tensor:
@@ -41,26 +46,23 @@ def _weights(logits: Tensor, experts: Tensor, floor: bool = True) -> Tensor:
     return route_weights(logits, experts, scale=SCALE, epsilon=EPSILON, floor=floor)
 
 
-def _released_route(logits: Tensor, bias: Tensor) -> tuple[Tensor, Tensor]:
-    """``LLaDA3LiveGate`` of the released model after its product, in the dtype of ``logits``."""
+def _released_route(logits: Tensor, bias: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """``LLaDA3LiveGate`` of the released model after its product, in the dtype of ``logits``.
+
+    Experts, weights and the smallest gap that decides a group or the order of the experts.
+    """
     scores = logits.sigmoid()
     grouped = (scores + bias).view(len(logits), GROUPS, -1)
-    best = grouped.topk(2).values.sum(-1).topk(KEPT_GROUPS).indices
+    sums = grouped.topk(2).values.sum(-1)
+    best = sums.topk(KEPT_GROUPS).indices
     mask = grouped.new_zeros(grouped.shape[:2], dtype=torch.bool).scatter_(1, best, True)
     ranked = grouped.masked_fill(~mask.unsqueeze(-1), -torch.inf).flatten(1)
     indices = ranked.topk(TOP_K).indices
     weights = scores.gather(1, indices)
-    return indices, weights / weights.sum(-1, keepdim=True).clamp_min(EPSILON) * SCALE
-
-
-def _margins(logits: Tensor, bias: Tensor) -> Tensor:
-    """The smallest gap of each token that decides a group or the order of its experts."""
-    scores = (logits.sigmoid() + bias).unflatten(1, (GROUPS, -1))
-    sums = scores.topk(2).values.sum(-1)
-    last, first_dropped = sums.topk(KEPT_GROUPS + 1).values[:, -2:].unbind(1)
-    kept = scores.masked_fill((sums < last[:, None])[..., None], -torch.inf).flatten(1)
-    gaps = -kept.topk(TOP_K + 1).values.diff()
-    return torch.minimum(last - first_dropped, gaps.amin(1))
+    weights = weights / weights.sum(-1, keepdim=True).clamp_min(EPSILON) * SCALE
+    group_gap = -sums.topk(KEPT_GROUPS + 1).values.diff()[:, -1]
+    expert_gaps = -ranked.topk(TOP_K + 1).values.diff()
+    return indices, weights, torch.minimum(group_gap, expert_gaps.amin(1))
 
 
 def _assert_close(actual: Tensor, expected: Tensor, judgment: str, dtype: str) -> None:
@@ -115,7 +117,6 @@ def test_accuracy(dtype: str) -> None:
 
     Near-ties, a few tokens of 4,096, are left out after the logits.
     """
-    pytest.importorskip("triton")
     weight, bias = _make_gate()
     weight = weight.to(getattr(torch, dtype)).requires_grad_()
     hidden = _make_values(4096, HIDDEN, seed=3).cuda().to(weight.dtype).requires_grad_()
@@ -125,12 +126,13 @@ def test_accuracy(dtype: str) -> None:
     weights = _weights(logits, experts)
     wide = [tensor.detach().double().requires_grad_() for tensor in (hidden, weight)]
     expected_logits = F.linear(wide[0], wide[1])
-    expected_experts, expected_weights = _released_route(expected_logits, bias.double())
-    assert logits.dtype == weights.dtype == torch.float32
+    expected_experts, expected_weights, margin = _released_route(expected_logits, bias.double())
+    assert logits.dtype == torch.float32
     _assert_close(logits, expected_logits, "forward_accuracy", "float32")
-    clear = _margins(expected_logits, bias.double()) > 1e-6
+    clear = margin > 1e-6
     assert (~clear).sum() < 20
     assert torch.equal(experts[clear], expected_experts[clear])
+    assert weights.dtype == torch.float32
     _assert_close(weights[clear], expected_weights[clear], "forward_accuracy", "float32")
     grad[~clear] = 0
     gradients = torch.autograd.grad(weights, (hidden, weight), grad)
@@ -141,9 +143,20 @@ def test_accuracy(dtype: str) -> None:
 
 
 @needs_gpu
+def test_long_sums() -> None:
+    """Small terms between two large ones that cancel stay in the sum."""
+    column = torch.tensor([4.0] * 1024 + [2.0**-13] * 2048 + [-4.0] * 1024, device="cuda")
+    column = column[:, None].bfloat16()
+    one = torch.ones(1, 1, dtype=torch.bfloat16, device="cuda")
+    assert gate_logits(column.t(), column.t().sign().abs()).item() == 0.25
+    weight = one.clone().requires_grad_()
+    gate_logits(column, weight).sum().backward()
+    assert weight.grad is not None and weight.grad.item() == 0.25
+
+
+@needs_gpu
 def test_rows() -> None:
     """A token has the same bits alone, in a verify tile, in prefill and in training."""
-    pytest.importorskip("triton")
     weight, bias = _make_gate()
 
     def run(inputs: list[Tensor]) -> list[Tensor]:
@@ -177,50 +190,40 @@ def test_rows() -> None:
 @needs_gpu
 def test_weight_gradient() -> None:
     """Padding, a second run and the layout of the incoming gradient keep its bits."""
-    pytest.importorskip("triton")
     weight, bias = _make_gate()
     hidden = _make_values(300, HIDDEN, seed=5).bfloat16().cuda()
     grad = _make_values(300, TOP_K, seed=6).cuda()
 
-    def differentiate(hidden: Tensor, grad: Tensor) -> Tensor:
+    def weight_gradient(hidden: Tensor, grad: Tensor) -> Tensor:
         leaf = weight.detach().requires_grad_()
         logits = gate_logits(hidden, leaf)
         return torch.autograd.grad(_weights(logits, _experts(logits, bias)), leaf, grad)[0]
 
-    gradient = differentiate(hidden, grad)
-    assert bits_equal(gradient, differentiate(hidden, grad))
+    gradient = weight_gradient(hidden, grad)
+    assert bits_equal(gradient, weight_gradient(hidden, grad))
     padded = F.pad(hidden, (0, 0, 0, 84)), F.pad(grad, (0, 0, 0, 84))
-    assert bits_equal(gradient, differentiate(*padded))
+    assert bits_equal(gradient, weight_gradient(*padded))
     by_column = grad.t().contiguous().t()
-    assert bits_equal(gradient, differentiate(hidden, by_column))
+    assert bits_equal(gradient, weight_gradient(hidden, by_column))
 
 
 @needs_gpu
-def test_frozen_inputs(monkeypatch) -> None:
+def test_frozen_inputs() -> None:
     """The backward multiplies only for the input that needs a gradient."""
-    pytest.importorskip("triton")
-    weight, _ = _make_gate()
     hidden = _make_values(8, HIDDEN, seed=5).bfloat16().cuda()
+    weight, _ = _make_gate()
     for trained in (hidden, weight):
-        logits = gate_logits(
-            *(tensor.clone().requires_grad_(tensor is trained) for tensor in (hidden, weight))
-        )
-        calls: list[int] = []
-
-        def multiply(left: Tensor, right: Tensor, calls: list[int] = calls) -> Tensor:
-            calls.append(1)
-            return left.float() @ right.float()
-
-        monkeypatch.setattr(grouped_router, "_triton_gemm_fp32", multiply)
-        logits.sum().backward()
-        monkeypatch.undo()
-        assert len(calls) == 1
+        logits = gate_logits(*(x.detach().requires_grad_(x is trained) for x in (hidden, weight)))
+        name = "_triton_chunked_gemm_fp32"
+        multiply = getattr(grouped_router, name)
+        with mock.patch.object(grouped_router, name, wraps=multiply) as product:
+            logits.sum().backward()
+        product.assert_called_once()
 
 
 @needs_gpu
 def test_tile_products() -> None:
     """One plain product over a tile changes logits and, at near-ties, experts. Ours does not."""
-    pytest.importorskip("triton")
     weight, _ = _make_gate()
     hidden = _make_values(8, HIDDEN, seed=7).bfloat16().cuda()
     alone = torch.cat([gate_logits(row, weight) for row in hidden.split(1)])
@@ -232,4 +235,5 @@ def test_tile_products() -> None:
     assert not torch.equal(plain, rows)
     near_tie = 1 - rows[3].sigmoid()  # all experts of token 3 score 1, up to the rounding
     assert torch.equal(_experts(tile, near_tie), _experts(alone, near_tie))
-    assert not torch.equal(_experts(plain, near_tie)[3], _experts(rows, near_tie)[3])
+    released = [_released_route(x, near_tie)[0][3].sort().values for x in (plain, rows)]
+    assert not torch.equal(*released)

@@ -10,7 +10,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_gemm_fp32
+from rl_engine.backends.shared.triton.gemm.det_gemm import _triton_chunked_gemm_fp32
 from rl_engine.kernels.ops.pytorch.router.dsv4_router import _sum_slots
 
 
@@ -19,22 +19,22 @@ class _GateLogits(torch.autograd.Function):
     def forward(ctx, hidden: Tensor, weight: Tensor) -> Tensor:
         needs_hidden, needs_weight = ctx.needs_input_grad
         ctx.save_for_backward(hidden if needs_weight else None, weight if needs_hidden else None)
-        return _triton_gemm_fp32(hidden, weight.t())
+        return _triton_chunked_gemm_fp32(hidden, weight.t())
 
     @staticmethod
     def backward(ctx, grad: Tensor) -> tuple[Tensor | None, Tensor | None]:
         hidden, weight = ctx.saved_tensors
         # PyTorch rounds each gradient to the dtype of its input.
         return (
-            None if weight is None else _triton_gemm_fp32(grad, weight),
-            None if hidden is None else _triton_gemm_fp32(grad.t(), hidden),
+            None if weight is None else _triton_chunked_gemm_fp32(grad, weight),
+            None if hidden is None else _triton_chunked_gemm_fp32(grad.t(), hidden),
         )
 
 
 def gate_logits(hidden: Tensor, weight: Tensor) -> Tensor:
     """FP32 logits [T, experts] of ``hidden`` [T, H] and ``weight`` [experts, H], each BF16 or FP32.
 
-    Every logit is one sum over H in a fixed order, whatever the number of tokens.
+    Every logit is a sum over H in chunks of 128, in the same order for any number of tokens.
     """
     return _GateLogits.apply(hidden, weight)
 
