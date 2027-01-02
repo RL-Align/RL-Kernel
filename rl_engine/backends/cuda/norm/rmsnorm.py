@@ -25,6 +25,11 @@ class RMSNormCuda(torch.autograd.Function):
         Output:
           y: [T, H]
         """
+        for name, tensor in (("weight", weight), ("mask", mask)):
+            if tensor is not None and tensor.device != x.device:
+                raise ValueError(
+                    f"{name} must be on the same device as x, got {tensor.device} and {x.device}"
+                )
         assert x.is_cuda, "x must be CUDA tensor"
         assert weight.is_cuda, "weight must be CUDA tensor"
         assert x.is_contiguous(), "x must be contiguous"
