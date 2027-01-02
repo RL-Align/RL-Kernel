@@ -160,6 +160,10 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
         "rl_engine.backends.shared.triton.model_specific.qwenimage."
         "latent_pack_unpack.TritonLatentUnpackOp"
     )
+    CUDA_QWENIMAGE_QKV_BIAS_GEMM = (
+        "rl_engine.backends.cuda.model_specific.qwenimage."
+        "qkv_bias_gemm.QwenImageQKVBiasGemmCudaOp"
+    )
     CUDA_QWENIMAGE_TP_QKV_BIAS_GEMM = (
         "rl_engine.backends.cuda.model_specific.qwenimage."
         "tp_qkv_bias_gemm.QwenImageTPQKVBiasGemmCudaOp"
@@ -179,6 +183,10 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     PYTORCH_QWENIMAGE_TP_ATTN_OUT_BIAS_GEMM = (
         "rl_engine.reference.model_specific.qwenimage."
         "tp_attn_out_bias_gemm.QwenImageTPAttnOutBiasGemmReference"
+    )
+    PYTORCH_QWENIMAGE_QKV_BIAS_GEMM = (
+        "rl_engine.reference.model_specific.qwenimage."
+        "qkv_bias_gemm.QwenImageQKVBiasGemmReference"
     )
     PYTORCH_QWENIMAGE_TP_QKV_BIAS_GEMM = (
         "rl_engine.reference.model_specific.qwenimage."
@@ -995,6 +1003,14 @@ class KernelRegistry:
                 if platform == "cuda":
                     backends.insert(0, OpBackend[f"CUDA_LATENT_{direction}"])
                 ops[f"latent_{direction.lower()}"] = backends
+        for platform in ("rocm", "npu", "musa"):
+            self._priority_map[platform]["qwenimage_qkv_bias_gemm"] = []
+        self._priority_map["cuda"]["qwenimage_qkv_bias_gemm"] = [
+            OpBackend.CUDA_QWENIMAGE_QKV_BIAS_GEMM
+        ]
+        self._priority_map["cpu"]["qwenimage_qkv_bias_gemm"] = [
+            OpBackend.PYTORCH_QWENIMAGE_QKV_BIAS_GEMM
+        ]
         for platform in ("rocm", "npu", "musa"):
             self._priority_map[platform]["qwenimage_tp_qkv_bias_gemm"] = []
         self._priority_map["cuda"]["qwenimage_tp_qkv_bias_gemm"] = [
