@@ -15,6 +15,7 @@ import os
 import threading
 import time
 from collections.abc import Mapping
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,11 @@ class Readback:
         if self.out_dir is not None:
             atexit.register(self.flush)
 
+    @cached_property
+    def rank(self) -> int:
+        """Read once, because the process group may be gone when the exit flushes."""
+        return _rank()
+
     def visit(self, operator: str, actual: str, *, entry: str) -> None:
         """Count one call of ``operator`` on ``actual``. ``entry`` names the calling module."""
         with self._lock:
@@ -83,7 +89,7 @@ class Readback:
             **self.header,
             "t": time.time(),
             "side": self.side,
-            "rank": _rank(),
+            "rank": self.rank,
             "pid": os.getpid(),
             "ops": operators,
         }

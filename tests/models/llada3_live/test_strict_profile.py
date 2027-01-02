@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import Any
 
 import pytest
@@ -29,23 +29,25 @@ DRAFT = {"right_conv", "backward_kda_scan"}
 
 
 HIDDEN, VOCABULARY, HEADS, EXPERTS = 1536, 157248, 16, 128
-KDA, MLA = HEADS * 128, HEADS * 192
+PROJECTION_WIDTH = HEADS * 128
 AUDIO, CHANNELS = 1280, 480
 SHAPES = {
     "embedding": {(VOCABULARY, HIDDEN)},
     "rms_norm": {(HIDDEN,), (256,), (512,)},
     "linear": {
-        *((HIDDEN, size) for size in (KDA, HEADS, 5 * KDA + HEADS, 256, 576, 4608, 512)),
-        *((size, HIDDEN) for size in (KDA, 4608, 512, AUDIO)),
-        *((256, MLA), (512, HEADS * 256), (HIDDEN, VOCABULARY)),
+        *((HIDDEN, size) for size in (PROJECTION_WIDTH, HEADS, 5 * PROJECTION_WIDTH + HEADS)),
+        *((HIDDEN, size) for size in (256, 576, 256 + 576, 4608, 2 * 4608, 512, 2 * 512)),
+        *((size, HIDDEN) for size in (PROJECTION_WIDTH, 4608, 512, AUDIO)),
+        *((256, HEADS * 192), (HIDDEN, VOCABULARY)),
         *((CHANNELS * 16, AUDIO), (AUDIO, AUDIO), (AUDIO, 4 * AUDIO), (4 * AUDIO, AUDIO)),
     },
-    "short_conv": {(KDA, 4), (3 * KDA, 4)},
+    "short_conv": {(PROJECTION_WIDTH, 4), (3 * PROJECTION_WIDTH, 4)},
     "kda_scan": {(HEADS, 128)},
     "gated_rms_norm": {(128,)},
-    "right_conv": {(KDA, 3)},
+    "right_conv": {(PROJECTION_WIDTH, 3), (3 * PROJECTION_WIDTH, 3)},
     "backward_kda_scan": {(HEADS, 128)},
     "rope": {(64,)},
+    "head_linear": {(HEADS, 128, 512), (HEADS, 512, 128)},
     "mla_attention": {(HEADS, 512 + 64, 512)},
     "head_gate": {(HEADS,)},
     "grouped_router": {(HIDDEN, EXPERTS, 8, 8)},
@@ -55,6 +57,7 @@ SHAPES = {
     "log_softmax": {(VOCABULARY,)},
     "token_draw": {(VOCABULARY,)},
     "rejection_accept": {(VOCABULARY,)},
+    "greedy_accept": {(VOCABULARY,)},
     "whisper_features": {(6400,)},
     "conv2d": {(1, CHANNELS), (CHANNELS, CHANNELS)},
     "gelu": {(CHANNELS,), (4 * AUDIO,), (AUDIO,)},
@@ -63,14 +66,17 @@ SHAPES = {
 }
 
 
+def test_packages() -> None:
+    assert {"torch", "triton", "pytorch-triton-rocm", "transformers"} < PROFILE.versions.keys()
+
+
 def test_operators() -> None:
     """The widths of the released configuration, in the forms that section 3 of the RFC allows."""
     assert {name: shapes for name, (_, shapes) in OPERATORS.items()} == SHAPES
-    assert {name for name, (dtype, _) in OPERATORS.items() if dtype != torch.bfloat16} == {
-        "token_draw",
-        "rejection_accept",
-        "whisper_features",
-    }
+    other = {"token_draw": torch.float32, "rejection_accept": torch.float32}
+    other["whisper_features"] = torch.int16
+    for name, (dtype, _) in OPERATORS.items():
+        assert dtype == other.get(name, torch.bfloat16), name
 
 
 def test_approved_runs(tmp_path, monkeypatch) -> None:
@@ -83,7 +89,7 @@ def test_approved_runs(tmp_path, monkeypatch) -> None:
             for shape in shapes:
                 readback.record_call(f"module.{name}", name, KERNELS[name], dtype, shape)
         readback.flush()
-    assert check_runs(tmp_path, both)["profile_id"] == PROFILE.profile_id
+    assert check_runs(tmp_path, both) == asdict(PROFILE)
     with pytest.raises(ValueError, match=r"trainer rank 0 did not run \['right_conv'\]"):
         check_runs(tmp_path, {**both, "trainer": {"right_conv", "linear"}})
     with pytest.raises(ValueError, match="an unexpected one, of .'trainer'"):
@@ -106,7 +112,7 @@ def test_rejected_call(call: dict[str, Any], message: str) -> None:
     readback = StrictReadback(PROFILE, "rollout", "tp1")
     approved: dict[str, Any] = {
         "operator": "grouped_router",
-        "kernel": "pytorch-eager",
+        "kernel": KERNELS["grouped_router"],
         "dtype": torch.bfloat16,
         "shape": (1536, 128, 8, 8),
     }
@@ -114,7 +120,7 @@ def test_rejected_call(call: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=f"^{ROUTER}: .*{message}"):
         readback.record_call(ROUTER, **{**approved, **call})
     entries = readback.snapshot()["ops"]["grouped_router"]["entries"]
-    assert entries == {ROUTER: {"pytorch-eager": 1}}
+    assert entries == {ROUTER: {KERNELS["grouped_router"]: 1}}
 
 
 @pytest.mark.parametrize(
@@ -140,17 +146,18 @@ def test_profile_mismatch(tmp_path, monkeypatch) -> None:
         readback = StrictReadback(profile, side, profile.layouts[side], tmp_path)
         readback.record_call("rotary", "rope", profile.kernels["rope"], torch.bfloat16, (64,))
         readback.flush()
-    with pytest.raises(ValueError, match="rotary: rope ran 'pytorch-eager'"):
-        readback.record_call("rotary", "rope", "pytorch-eager", torch.bfloat16, (64,))
+    with pytest.raises(ValueError, match="rotary: rope ran"):
+        readback.record_call("rotary", "rope", KERNELS["rope"], torch.bfloat16, (64,))
     with pytest.raises(ValueError, match="trainer rank 0 ran another profile than rollout"):
         check_runs(tmp_path, {"rollout": {"rope"}, "trainer": {"rope"}})
 
 
 def test_recorded_fallback(tmp_path, monkeypatch) -> None:
-    """A file that holds another kernel is rejected, however it got there."""
+    """A file that holds another kernel is rejected, also beside the approved one."""
     monkeypatch.setenv("RANK", "0")
     readback = StrictReadback(PROFILE, "rollout", "tp1", tmp_path)
+    readback.visit("rope", KERNELS["rope"], entry="rotary")
     readback.visit("rope", "fallback", entry="rotary")
     readback.flush()
-    with pytest.raises(ValueError, match=r"rollout rank 0: rotary ran rope on \['fallback'\]"):
+    with pytest.raises(ValueError, match="rollout rank 0: rotary ran rope on .*'fallback'"):
         check_runs(tmp_path, {"rollout": {"rope"}})
