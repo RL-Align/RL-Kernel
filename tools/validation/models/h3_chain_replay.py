@@ -52,7 +52,7 @@ def main() -> None:
         "--backward",
         action="store_true",
         help="also replay the chain backward (needs every stage): parameter-gradient "
-        "determinism and accuracy for the separate-op, fused and diffusers chains",
+        "determinism and accuracy for the RL-Kernel and diffusers chains",
     )
     args = parser.parse_args()
 

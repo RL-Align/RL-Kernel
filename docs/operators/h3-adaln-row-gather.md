@@ -75,32 +75,40 @@ Measured on a B200 (torch 2.13.0+cu130):
 | `d_rows` correctly rounded from the FP64 sum | 99.99931% | 7.9% |
 | `d_rows` max abs error vs FP64 | 0.25 (1 ULP) | 4.99 |
 
-### Fused modulation: `H3AdaLNModulationCudaOp`
+### Projection and gather stay two operators
 
-`rl_engine.backends.cuda.model_specific.minimax_h3.adaln_modulation.H3AdaLNModulationCudaOp(temb, weight, bias,
-timestep_indices, token_tags)` runs [`adaln_projection_3mod`](h3-adaln-projection.md) and
-this gather as one autograd node. Its forward uses the same kernels and is bitwise equal
-to calling the two ops in sequence.
+An H3 block runs [`adaln_projection_3mod`](h3-adaln-projection.md) and then this gather, as
+two operators; these are the implementations kept. A variant that ran both as one autograd
+node (`H3AdaLNModulationCudaOp`) was removed. No production path used it, and its forward
+bytes were the same.
 
-The difference is in the backward. When the ops are called separately, autograd returns
-the gather's FP32 segment sum to the projection in the table's BF16 dtype, which rounds it
-once more. The fused node feeds the FP32 table gradient straight into the projection
-backward. Use it wherever both ops run back to back, as they do in an H3 block.
+The two differed in the backward. Between separate operators, autograd hands the gather's
+FP32 segment sum to the projection in the table's BF16 dtype, which rounds it once more. The
+removed variant kept that sum in FP32, so its embedding gradient was closer to FP64. On one
+B200 (PyTorch 2.14.0+cu130, median of 30 calls, blocks 0, 25 and 49 with T = 2, S = 3957):
+
+| | Separate operators (kept) | One node (removed) |
+| --- | ---: | ---: |
+| Forward | 0.305-0.308 ms | 0.333-0.334 ms |
+| Backward | 2.474-2.476 ms | 2.466-2.473 ms |
+| Peak memory | 772 MiB | 1015 MiB |
+| `d_temb` relative L2 error against FP64 | 3.8e-4 to 1.3e-3 | 3.0e-7 to 6.1e-7 |
 
 ### Whole-chain backward
 
 `tools/validation/models/h3_chain_replay.py --backward` runs on the pinned weights for
 T in {1, 2, 3, 4} × S in {3, 257, 4097, 32768}. It checks six parameter gradients in each
 of the 16 cases (the time embedder's `linear_{1,2}.{weight,bias}` and block 0's AdaLN
-weight and bias) against an FP64 golden in which every declared cast is straight-through:
+weight and bias) against an FP64 golden in which every declared cast is straight-through.
+The one-node column was measured before that variant was removed:
 
-| S >= 257 (72 gradients) | RL-Kernel, separate ops | RL-Kernel, fused | diffusers |
+| S >= 257 (72 gradients) | RL-Kernel (kept) | RL-Kernel, one node (removed) | diffusers |
 | --- | --- | --- | --- |
 | repeat-bitwise | 72 / 72 | 72 / 72 | 0 / 72 |
 | time embedder: max abs error / golden max | 5.3e-4 to 2.4e-3 | 6.5e-7 to 4.9e-6 | 3.8e-3 to 1.3e-1, varying run to run |
 | AdaLN weight/bias: correctly rounded BF16, worst case | 59.8% | 99.57% | 1.6% |
 
-At S = 3 all three chains are deterministic. Both RL-Kernel variants reach 1.5e-6 on the
+At S = 3 all three chains are deterministic. Both RL-Kernel columns reach 1.5e-6 on the
 time embedder, against 3.2e-3 for diffusers.
 
 ## Performance Notes
@@ -175,7 +183,7 @@ There is no reuse candidate beyond diffusers' six index_select calls. The forwar
 
 ```bash
 export RL_KERNEL_H3_WEIGHTS=<dir written by tools/weights/prepare_h3_weights.py>
-python -m pytest tests/models/minimax_h3/test_h3_adaln_row_gather.py tests/models/minimax_h3/test_h3_adaln_modulation.py -v
+python -m pytest tests/models/minimax_h3/test_h3_adaln_row_gather.py -v
 python -m pytest tests/models/minimax_h3/test_h3_conditioning_e2e.py -v       # whole chain, forward + backward
 python tools/validation/operators/check_operator.py --op adaln_row_gather --candidate cuda --device cuda \
     --dtype bf16 --batch 3 --seq 1365 --normalized-dim 5376 --check-grad

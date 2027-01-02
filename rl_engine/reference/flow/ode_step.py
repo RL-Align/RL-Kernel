@@ -34,7 +34,7 @@ def _as_sigma(value: Any, reference: Tensor, name: str) -> Tensor:
     A bare ``[R]`` must not survive: it broadcasts against the channel axis of
     ``[R, C]``, which is silently wrong whenever ``R == C``.  Schedule tensors are
     detached: ``sigma`` / ``sigma_next`` are not differentiable inputs here, and
-    both GPU backends expose gradients only for ``xt`` and ``v``.
+    the GPU backend exposes gradients only for ``xt`` and ``v``.
     """
     if not isinstance(value, Tensor):
         value = torch.as_tensor(value, dtype=torch.float32, device=reference.device)
@@ -71,9 +71,9 @@ def _check_xt_v(xt: Tensor, v: Tensor) -> None:
 def _check_sigma_layout(sigma: Tensor, sigma_next: Tensor) -> None:
     """Reject a scalar/per-row mix before it can be broadcast silently.
 
-    The Triton and CUDA kernels select one ``ROW_SIGMA`` branch from ``sigma`` and
-    apply it to both operands, so the reference must not accept an input pair the
-    candidates cannot represent.
+    The Triton kernels select one ``ROW_SIGMA`` branch from ``sigma`` and apply it
+    to both operands, so the reference must not accept an input pair the candidate
+    cannot represent.
     """
     if sigma.dim() != sigma_next.dim():
         raise ValueError(
@@ -85,8 +85,8 @@ def _check_sigma_layout(sigma: Tensor, sigma_next: Tensor) -> None:
 def _check_sigma_values(sigma: Tensor, sigma_next: Tensor) -> None:
     """Reject geometry the pinned H3 shifted grid can never produce.
 
-    One folded predicate keeps this identical to the CUDA and Triton wrappers, so a
-    caller sees the same rejection whichever backend resolves.
+    One folded predicate keeps this identical to the Triton wrapper, so a caller
+    sees the same rejection whichever backend resolves.
     """
     ok = (
         torch.isfinite(sigma)

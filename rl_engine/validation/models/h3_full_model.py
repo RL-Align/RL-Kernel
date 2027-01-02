@@ -463,8 +463,7 @@ def _packed_rows(model, trace):
 
     pack = resolve("packed_index_copy", OpBackend.CUDA_PACKED_INDEX_COPY, "cuda")
     # The output selection is the shared operator's PyTorch reference on every device. It gives
-    # the provider's bytes, and on H100 it is 2.3x faster than the Triton gather (#663), so the
-    # Triton backend is not bound here.
+    # the provider's bytes.
     select = NativeIndexSelectOp()
 
     with ExitStack() as stack:

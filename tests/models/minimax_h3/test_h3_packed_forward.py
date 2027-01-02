@@ -249,10 +249,9 @@ def _run_cuda(forward, model):
 @needs_cuda
 @pytest.mark.parametrize("text_dtype", [torch.bfloat16, torch.float32])
 def test_the_cuda_row_is_bitwise_the_providers(text_dtype):
-    """Compare the registry's CUDA scatter and Triton gather with the actual provider."""
+    """Compare the registry's CUDA scatter and output gather with the actual provider."""
 
     from rl_engine.backends.cuda.packing.packed_index_copy import PackedIndexCopyCudaOp
-    from rl_engine.backends.shared.triton.embedding.index_select import TritonIndexSelectOp
     from rl_engine.runtime.registry import KernelRegistry
 
     variant = _variant()
@@ -260,7 +259,7 @@ def test_the_cuda_row_is_bitwise_the_providers(text_dtype):
     pack = registry.get_op("packed_index_copy", device="cuda")
     select = registry.get_op("index_select", device="cuda")
     assert isinstance(pack, PackedIndexCopyCudaOp)
-    assert isinstance(select, TritonIndexSelectOp)
+    assert isinstance(select, NativeIndexSelectOp)
     model = _Model(text_dtype).cuda()
     provider = inspect.unwrap(MODEL.forward)
     ours = inspect.unwrap(hpf._packed_forward(MODEL, pack, variant, select=select))
@@ -303,8 +302,7 @@ def test_the_full_model_binds_the_cuda_rows_and_reports_them(monkeypatch, pack_a
 
 
 def test_the_full_model_binds_the_pytorch_reference_for_selection(monkeypatch):
-    """H3 selects its outputs with the shared operator's PyTorch reference, not the Triton gather:
-    both give the provider's bytes, and the reference is the faster one (#663)."""
+    """H3 selects its outputs with the shared operator's PyTorch reference (#663)."""
 
     from rl_engine.validation.models import h3_full_model as hfm
 

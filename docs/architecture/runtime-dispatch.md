@@ -39,11 +39,9 @@ default linear logp backend when the extension is built on Hopper.
 
 ## H3 Sigma Schedule
 
-`sigma_schedule_h3` lists only the PyTorch reference on every platform, CUDA
-included; the NVIDIA Triton backend is opt-in through the semantic
-`requested_backend="rlkernel.h3_sigma_schedule.triton"` or direct construction,
-because its device-side build measured 2.5–3.2x slower than CPU construction
-plus transfer at typical H3 sizes (PR #566 evidence). See
+`sigma_schedule_h3` has one implementation, the PyTorch reference, on every
+platform, CUDA included: CPU construction plus transfer is faster than building
+the grid on the device at typical H3 sizes. See
 [H3 Sigma Schedule](../operators/h3-sigma-schedule.md).
 
 ## Relevant Files

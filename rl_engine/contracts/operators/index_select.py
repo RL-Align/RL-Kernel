@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
-"""Index selection modes shared by the reference and backend implementations."""
+"""Index selection modes of the shared ``index_select`` operator."""
 
 from importlib.metadata import PackageNotFoundError, version
 

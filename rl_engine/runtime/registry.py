@@ -78,7 +78,6 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     # Deterministic standard-softmax attention (issue #147); not FlashAttention.
     CUDA_H3_FULL_ATTENTION = "rl_engine.backends.cuda.attention.h3_full_attention.H3FullAttentionOp"
     # Deterministic rectified-flow Euler step (RFC #420 h3_ode_step).
-    CUDA_H3_ODE_STEP = "rl_engine.backends.cuda.flow.ode_step.H3OdeStepCUDAOp"
     PYTORCH_H3_ODE_STEP = "rl_engine.reference.flow.ode_step.NativeH3OdeStepOp"
     TRITON_H3_ODE_STEP = "rl_engine.backends.shared.triton.flow.ode_step.H3OdeStepTritonOp"
     CUDA_DETERMINISTIC_ATTENTION = (
@@ -232,24 +231,14 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     # WS1 pure-PyTorch ground-truth embedding ops
     TRITON_EMBEDDING = "rl_engine.kernels.ops.triton.linear.embedding.TritonEmbeddingOp"
     PYTORCH_NATIVE_EMBEDDING = "rl_engine.kernels.ops.pytorch.linear.embedding.NativeEmbeddingOp"
-    TRITON_INDEX_SELECT = (
-        "rl_engine.backends.shared.triton.embedding.index_select.TritonIndexSelectOp"
-    )
     PYTORCH_NATIVE_INDEX_SELECT = "rl_engine.reference.embedding.index_select.NativeIndexSelectOp"
     CUDA_SM90_LM_HEAD = "rl_engine.kernels.ops.cuda.linear.lm_head.SM90LMHeadOp"
     CUDA_SM90_EMBEDDING = "rl_engine.kernels.ops.cuda.linear.embedding.SM90EmbeddingOp"
 
-    # MiniMax-H3 (RFC #420) scheduler grid. The PyTorch reference is the
-    # legacy ``get_op`` default on every platform; the Triton CUDA backend is
-    # opt-in only — select it through the semantic path with
-    # requested_backend="rlkernel.h3_sigma_schedule.triton", or construct
-    # H3SigmaScheduleCudaOp directly (default backend change per review,
-    # PR #566).
+    # MiniMax-H3 (RFC #420) scheduler grid. The PyTorch reference is the only
+    # implementation, on every platform.
     PYTORCH_H3_SIGMA_SCHEDULE = (
         "rl_engine.reference.minimax_h3.sigma_schedule.NativeH3SigmaScheduleOp"
-    )
-    CUDA_H3_SIGMA_SCHEDULE = (
-        "rl_engine.backends.cuda.model_specific.minimax_h3." "sigma_schedule.H3SigmaScheduleCudaOp"
     )
     # MiniMax-H3 (RFC #420) conditioning path
     PYTORCH_H3_TIMESTEP_SINUSOID = (
@@ -544,35 +533,6 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
         ),
         OperatorBackendDescriptor(
             semantic_op="h3_ode_step",
-            backend_id="rlkernel.cuda.h3_ode_step.euler_fp32.v1",
-            supported_targets=frozenset({"rollout", "training"}),
-            supported_devices=frozenset({"cuda"}),
-            supported_dtypes=frozenset({"float32", "float16", "bfloat16"}),
-            supported_topologies={
-                "rollout": {
-                    "world_size": (1,),
-                    "tensor_parallel_size": (1,),
-                    "context_parallel_size": (1,),
-                },
-                "training": {"world_size": (1,), "sharding": ("unsharded",)},
-            },
-            determinism_or_alignment_properties={
-                "deterministic": True,
-                "batch_invariant": True,
-                "strict_observable": True,
-                "arithmetic_profile": "h3-cuda-strict-v1",
-                "accumulator_dtype": "float32",
-                "epilogue_cast": "storage_dtype",
-                "reduction": "none",
-                "sigma_layout": "per_packed_row",
-            },
-            lifecycle=OperatorLifecycle.REQUEST,
-            implementation_class_or_factory=OpBackend.CUDA_H3_ODE_STEP.value,
-            fallback_policy=OperatorFallbackPolicy.ERROR,
-            version_or_build_fingerprint=("h3-euler-fp32-v1; binary profile checked at invocation"),
-        ),
-        OperatorBackendDescriptor(
-            semantic_op="h3_ode_step",
             backend_id="rlkernel.triton.h3_ode_step.euler_fp32.v1",
             supported_targets=frozenset({"rollout", "training"}),
             supported_devices=frozenset({"cuda", "rocm"}),
@@ -605,7 +565,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             backend_id="rlkernel.pytorch.h3_ode_step.euler_fp32.v1",
             supported_targets=frozenset({"rollout", "training"}),
             # The reference is the CPU/NPU path only: the GPU profiles keep the
-            # strict CUDA/Triton candidates and deliberately declare no reference
+            # strict Triton candidate and deliberately declare no reference
             # fallback ("no silent fallback" in the operator page), so advertising
             # CPU-only here keeps the declared capability resolvable.
             supported_devices=frozenset({"cpu"}),
@@ -636,7 +596,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
         ),
         OperatorBackendDescriptor(
             semantic_op="index_select",
-            backend_id="triton-index-select",
+            backend_id="pytorch-index-select",
             supported_targets=frozenset({"rollout", "training"}),
             supported_devices=frozenset({"cuda"}),
             supported_dtypes=frozenset({"float32", "float16", "bfloat16"}),
@@ -649,19 +609,19 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
                 "training": {"world_size": (1,), "sharding": ("unsharded",)},
             },
             determinism_or_alignment_properties={
-                "algorithm": "unique_index_scatter_fp32_cast_once",
+                "algorithm": "torch.index_select with autograd's one-writer index_add backward",
                 "layout": "strided_rank_ge_1_explicit_dim",
                 "unique_indices_required": True,
-                "gradient_compute_dtype": "float32",
+                "gradient_compute_dtype": "input_dtype",
                 "deterministic": True,
                 "batch_invariant": True,
                 "strict_observable": True,
                 "split_policy": "none",
             },
             lifecycle=OperatorLifecycle.REQUEST,
-            implementation_class_or_factory=OpBackend.TRITON_INDEX_SELECT.value,
+            implementation_class_or_factory=OpBackend.PYTORCH_NATIVE_INDEX_SELECT.value,
             fallback_policy=OperatorFallbackPolicy.ERROR,
-            version_or_build_fingerprint="rlkernel-index-select-unique-fp32-v1",
+            version_or_build_fingerprint="NativeIndexSelectOp-v1",
         ),
         OperatorBackendDescriptor(
             semantic_op="selected_logprob",
@@ -831,29 +791,6 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             ),
             fallback_policy=OperatorFallbackPolicy.ERROR,
             version_or_build_fingerprint="NativeH3SigmaScheduleOp-v1",
-        ),
-        OperatorBackendDescriptor(
-            semantic_op="sigma_schedule_h3",
-            backend_id="rlkernel.h3_sigma_schedule.triton",
-            supported_targets=frozenset({"rollout", "training"}),
-            # NVIDIA-only backend (inline PTX div.rn.f32); HIP/ROCm stays
-            # on the reference — the kernels cannot run on AMD.
-            supported_devices=frozenset({"cuda"}),
-            supported_dtypes=frozenset({"float32"}),
-            supported_topologies={"*": "*"},
-            determinism_or_alignment_properties={
-                "algorithm": "device-side pinned law; ieee division, no FMA fusion",
-                "batch_invariant": True,
-                "deterministic": True,
-                "strict_observable": True,
-            },
-            lifecycle=OperatorLifecycle.ENGINE_CONSTRUCTION,
-            implementation_class_or_factory=(
-                "rl_engine.backends.cuda.model_specific.minimax_h3."
-                "sigma_schedule.H3SigmaScheduleCudaOp"
-            ),
-            fallback_policy=OperatorFallbackPolicy.ERROR,
-            version_or_build_fingerprint="H3SigmaScheduleTritonOp-v1",
         ),
     )
 
@@ -1093,7 +1030,7 @@ class KernelRegistry:
                 "pack": [OpBackend.PYTORCH_PACK],
                 "packed_index_copy": [OpBackend.CUDA_PACKED_INDEX_COPY],
                 "video_patch_pack_unpack": [OpBackend.PYTORCH_VIDEO_PATCH_PACK_UNPACK],
-                "h3_ode_step": [OpBackend.CUDA_H3_ODE_STEP, OpBackend.TRITON_H3_ODE_STEP],
+                "h3_ode_step": [OpBackend.TRITON_H3_ODE_STEP],
                 "det_gemm": [OpBackend.CUDA_DET_GEMM, OpBackend.TRITON_DET_GEMM],
                 "video_input_projection_fp32": [OpBackend.TRITON_VIDEO_INPUT_PROJECTION_FP32],
                 "video_output_projection_fp32": [OpBackend.TRITON_VIDEO_OUTPUT_PROJECTION_FP32],
@@ -1104,7 +1041,7 @@ class KernelRegistry:
                 "rms_norm": [OpBackend.PYTORCH_NATIVE_RMS_NORM],
                 "lm_head": [OpBackend.PYTORCH_NATIVE_LM_HEAD],
                 "embedding": [OpBackend.PYTORCH_NATIVE_EMBEDDING],
-                "index_select": [OpBackend.TRITON_INDEX_SELECT],
+                "index_select": [OpBackend.PYTORCH_NATIVE_INDEX_SELECT],
                 "silu": [
                     OpBackend.CUDA_SILU,
                     OpBackend.TRITON_SILU,
@@ -1127,11 +1064,6 @@ class KernelRegistry:
                     OpBackend.TRITON_ROPE,
                     OpBackend.PYTORCH_NATIVE_ROPE,
                 ],
-                # Reference only, like every other platform: the device-side
-                # Triton build is slower than CPU build + copy at typical H3
-                # sizes and nothing requires on-device construction. Triton is
-                # opt-in via the semantic path or direct construction (see
-                # docs/operators/h3-sigma-schedule.md).
                 "sigma_schedule_h3": [OpBackend.PYTORCH_H3_SIGMA_SCHEDULE],
                 "timestep_sinusoid_h3": [
                     OpBackend.CUDA_H3_TIMESTEP_SINUSOID,

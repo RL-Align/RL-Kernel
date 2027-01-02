@@ -72,61 +72,6 @@ def test_sigma_json_parent_is_created(tmp_path, monkeypatch):
     assert json.loads(output.read_text())["operator"] == "h3_sigma_schedule"
 
 
-def _changed_timesteps(ref):
-    return SimpleNamespace(
-        sigmas=ref.sigmas, timesteps=ref.timesteps + 1.0, num_model_evals=ref.num_model_evals
-    )
-
-
-def _bit_equal_prefix(ref):
-    return SimpleNamespace(
-        sigmas=ref.sigmas[:-1], timesteps=ref.timesteps, num_model_evals=ref.num_model_evals - 1
-    )
-
-
-@pytest.mark.parametrize(
-    ("mutate", "expected", "absent"),
-    [
-        (
-            _changed_timesteps,
-            ["timesteps: length 24 (triton) vs 24 (reference), first mismatching index 0"],
-            ["sigmas:", "num_model_evals:"],
-        ),
-        (
-            _bit_equal_prefix,
-            [
-                "sigmas: length 24 (triton) vs 25 (reference), first mismatching index 24",
-                "num_model_evals: 23 (triton) vs 24 (reference)",
-            ],
-            ["timesteps:"],
-        ),
-    ],
-    ids=["timesteps-only", "length-and-eval-count"],
-)
-def test_sigma_gate_names_the_failing_field(monkeypatch, capsys, mutate, expected, absent):
-    from rl_engine.backends.cuda.model_specific.minimax_h3 import sigma_schedule
-
-    reference = sigma._reference_op()
-
-    class MutatedOp:
-        def __call__(self, n, *, shift):
-            return mutate(reference(n, shift=shift))
-
-    monkeypatch.setattr(sigma_schedule, "H3SigmaScheduleCudaOp", MutatedOp)
-    monkeypatch.setattr(sigma, "_SIZES", [25])
-
-    with pytest.raises(SystemExit) as exit_info:
-        sigma._verify_triton_matches_reference()
-
-    assert exit_info.value.code == 2
-    printed = capsys.readouterr().out
-    assert "correctness gate FAILED at N=25, shift=3.0" in printed
-    for text in expected:
-        assert text in printed
-    for text in absent:
-        assert text not in printed
-
-
 def test_h3_matrix_parity_gate_is_not_a_bare_assert():
     tree = ast.parse(Path(attention.__file__).read_text())
     h3_main = next(

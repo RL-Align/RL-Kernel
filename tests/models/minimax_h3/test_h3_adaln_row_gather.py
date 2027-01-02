@@ -75,6 +75,16 @@ class TestReference:
         with pytest.raises(error):
             NativeH3AdaLNRowGatherOp().forward(rows, ti, tags)
 
+    def test_rejects_indices_on_another_device_than_the_rows(self):
+        """The CUDA op calls the same validation, also with ``check_range=False``."""
+
+        rows = _rows(2, hidden=4, device="cpu")
+        ti, tags = h3_packed_layout(9, 2, device="cpu")
+        with pytest.raises(ValueError, match="rows are on"):
+            NativeH3AdaLNRowGatherOp().forward(
+                rows, ti.to("meta"), tags.to("meta"), check_range=False
+            )
+
     def test_rejects_bad_rows(self):
         ti, tags = h3_packed_layout(4, 1, device="cpu")
         with pytest.raises(ValueError):

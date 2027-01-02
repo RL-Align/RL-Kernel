@@ -276,6 +276,16 @@ for measured peak memory at representative shapes.
 
 This implements the CUDA `h3_full_attention` work item in [RFC #420](https://github.com/RL-Align/RL-Kernel/issues/420), with an independent PyTorch reference. It covers the attention core after Q/K normalization and RoPE; it does not close the complete model roadmap.
 
+Two H3 attention implementations are kept: FlashAttention 4 (`attention="fa4"`, see [H3 Parallel Rows](h3-parallel.md)) for production runs, and the operator described here as the reference. A third one, the Triton `h3-flash-attention-v1` (`H3FlashAttentionOp`), was removed. On captured inputs of the 56-head attention at 3,957 rows on one B200 (PyTorch 2.14.0+cu130, Triton 3.8.0; median of 15 calls, wall time):
+
+| Implementation | Forward (ms) | Backward (ms) | Relative L2 error against FP64, output / worst gradient |
+| --- | ---: | ---: | ---: |
+| FlashAttention 4 (kept) | 0.56-0.60 | 1.35-1.42 | 1.8e-3 / 3.6e-2 |
+| `H3FullAttentionOp` (kept, reference) | 80 | 183-184 | 1.7e-3 / 1.7e-3 |
+| `H3FlashAttentionOp` (removed) | 1.74-1.76 | 7.97-8.06 | 1.7e-3 / 1.7e-3 |
+
+The three are each deterministic and not bitwise equal to each other. FlashAttention 4 rounds the softmax probabilities to BF16 before `P @ V`, as SDPA does.
+
 ### Interface and scope
 
 ```python
