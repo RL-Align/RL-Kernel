@@ -18,6 +18,7 @@ from rl_engine.models.magi2.modality_positions_rope import (
     RefImagePositionSpec,
     build_modality_positions,
     build_modality_positions_and_rope,
+    build_position_tables_482b,
     build_rope_phase_inputs,
     elementwise_fourier_embed,
     get_coords,
@@ -279,6 +280,20 @@ def test_ref_image_spec_validation() -> None:
         RefImagePositionSpec(token_count=5, feat_shape=(2, 2))
     with pytest.raises(ModalityPositionsError, match="positive"):
         RefImagePositionSpec(token_count=0)
+
+
+def test_482b_position_table_interface_is_reserved_for_row06() -> None:
+    coords = get_coords((1, 1, 1), (1, 1, 1))
+    with pytest.raises(NotImplementedError, match="row 06"):
+        elementwise_fourier_embed(coords, 128, position_layout="magi2_482b")
+    with pytest.raises(NotImplementedError, match="row 06"):
+        build_position_tables_482b(
+            {
+                "coords": coords,
+                "modality": torch.zeros(1, dtype=torch.int64),
+                "valid": 1,
+            }
+        )
 
 
 def test_validate_against_row06_packed_layout_when_available() -> None:

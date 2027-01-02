@@ -41,6 +41,12 @@ ROW_NAME = "modality_positions_rope"
 DEFAULT_HEAD_DIM = 128
 DEFAULT_ROPE_TEMPERATURE = 10000.0
 COORD_COLUMNS = 9
+COORD_COLUMNS_482B = 10
+POSITION_LAYOUT_PREVIEW = "preview"
+POSITION_LAYOUT_482B = "magi2_482b"
+_POSITION_LAYOUTS = (POSITION_LAYOUT_PREVIEW, POSITION_LAYOUT_482B)
+MAGI2_482B_NUM_BANDS = 12
+MAGI2_482B_ROTARY_CHANNELS = 2 * 4 * MAGI2_482B_NUM_BANDS
 _VIDEO_COLUMNS = 3
 _TIME_TOKEN_COORDS = (0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
 _SPATIAL_INTERPOLATIONS = ("extra", "inter")
@@ -48,6 +54,13 @@ _SPATIAL_INTERPOLATIONS = ("extra", "inter")
 
 class ModalityPositionsError(ValueError):
     """Raised when position metadata, coordinates, or RoPE phases violate the contract."""
+
+
+def _raise_482b_unimplemented() -> None:
+    raise NotImplementedError(
+        "magi2_482b position tables (RFC #1654 row 06) are owned by the row 06 task; "
+        "row 07 reserves only the interface"
+    )
 
 
 def _require(condition: bool, message: str) -> None:
@@ -175,6 +188,28 @@ class ModalityPositions:
         return len(self.branch_token_counts)
 
 
+@dataclass(frozen=True)
+class PositionTables482B:
+    """Reserved interface for MAGI-2 482B valid-row position tables (RFC #1654 row 06).
+
+    ``coords`` keeps valid rows, while ``tables`` has shape ``[L, 96]``:
+    four axes of 12 bands give 48 ``sin`` values followed by 48 ``cos`` values.
+    """
+
+    coords: Tensor
+    tables: Tensor
+    valid_tokens: int
+    total_tokens: int
+
+    @property
+    def sin(self) -> Tensor:
+        return self.tables[:, : self.tables.shape[1] // 2]
+
+    @property
+    def cos(self) -> Tensor:
+        return self.tables[:, self.tables.shape[1] // 2 :]
+
+
 def get_coords(
     shape: tuple[int, int, int],
     ref_feat_shape: tuple[int, int, int],
@@ -259,13 +294,22 @@ def elementwise_fourier_embed(
     temperature: float = DEFAULT_ROPE_TEMPERATURE,
     in_pixels: bool = False,
     out_dtype: torch.dtype = torch.float32,
+    num_bands: int | None = None,
+    position_layout: str = POSITION_LAYOUT_PREVIEW,
 ) -> Tensor:
-    """Map ``[L, 9]`` coordinates to FP32 RoPE phases matching SandAI.
+    """Map ``[L, 9]`` Preview coordinates to FP32 RoPE phases matching SandAI.
 
     The returned tensor has shape ``[L, 6 * (dim // 8)]``:
     ``[sin(time, h, w), cos(time, h, w)]`` with each axis contributing
-    ``dim // 8`` bands.
+    ``dim // 8`` bands. ``position_layout="magi2_482b"`` reserves the RFC #1654
+    row 06 four-axis interface; its implementation belongs to that task.
     """
+    _require(
+        position_layout in _POSITION_LAYOUTS,
+        f"position_layout must be one of {_POSITION_LAYOUTS}, got {position_layout!r}",
+    )
+    if position_layout == POSITION_LAYOUT_482B:
+        _raise_482b_unimplemented()
     _require(isinstance(coords, Tensor), "coords must be a torch.Tensor")
     _require(
         coords.ndim == 2 and coords.shape[1] == COORD_COLUMNS,
@@ -284,6 +328,10 @@ def elementwise_fourier_embed(
         out_dtype == torch.float32,
         f"RoPE phases declare float32 output, got {out_dtype}",
     )
+    if num_bands is None:
+        num_bands = dim // 8
+    else:
+        num_bands = _check_positive_int(num_bands, "num_bands")
 
     coords_xyz = coords[:, :3]
     sizes = coords[:, 3:6]
@@ -297,7 +345,7 @@ def elementwise_fourier_embed(
     )
     centers = (sizes - 1.0) / 2.0
     centers = torch.cat([torch.zeros_like(centers[:, :1]), centers[:, 1:]], dim=1)
-    bands = freq_bands(dim // 8, temperature=temperature, device=coords.device).to(out_dtype)
+    bands = freq_bands(num_bands, temperature=temperature, device=coords.device).to(out_dtype)
     proj = (coords_xyz - centers).unsqueeze(-1) * scales.unsqueeze(-1) * bands
     sin_proj = proj.sin()
     cos_proj = proj.cos()
@@ -309,8 +357,16 @@ def rope_phase_embedding(
     *,
     head_dim: int = DEFAULT_HEAD_DIM,
     temperature: float = DEFAULT_ROPE_TEMPERATURE,
+    num_bands: int | None = None,
+    position_layout: str = POSITION_LAYOUT_PREVIEW,
 ) -> Tensor:
     """Build the FP32 attention RoPE input (``sin`` then ``cos`` phases) for ``coords``."""
+    _require(
+        position_layout in _POSITION_LAYOUTS,
+        f"position_layout must be one of {_POSITION_LAYOUTS}, got {position_layout!r}",
+    )
+    if position_layout == POSITION_LAYOUT_482B:
+        _raise_482b_unimplemented()
     _require(
         coords.ndim == 2 and coords.shape[1] == COORD_COLUMNS,
         f"coords must have shape [L, {COORD_COLUMNS}], got {tuple(coords.shape)}",
@@ -325,6 +381,8 @@ def rope_phase_embedding(
         temperature=temperature,
         in_pixels=False,
         out_dtype=torch.float32,
+        num_bands=num_bands,
+        position_layout=position_layout,
     )
 
 
@@ -442,9 +500,32 @@ def build_rope_phase_inputs(
     *,
     head_dim: int = DEFAULT_HEAD_DIM,
     temperature: float = DEFAULT_ROPE_TEMPERATURE,
+    num_bands: int | None = None,
+    position_layout: str = POSITION_LAYOUT_PREVIEW,
 ) -> Tensor:
     """Build FP32 RoPE phase inputs ``[L, 6 * (head_dim // 8)]`` from coords."""
-    return rope_phase_embedding(coords, head_dim=head_dim, temperature=temperature)
+    return rope_phase_embedding(
+        coords,
+        head_dim=head_dim,
+        temperature=temperature,
+        num_bands=num_bands,
+        position_layout=position_layout,
+    )
+
+
+def build_position_tables_482b(
+    record: object,
+    *,
+    head_dim: int = DEFAULT_HEAD_DIM,
+    temperature: float = DEFAULT_ROPE_TEMPERATURE,
+    device: torch.device | str | None = None,
+) -> PositionTables482B:
+    """Reserved interface for RFC #1654 row 06 482B position tables.
+
+    The row 06 task owns the packed-record validation, padding handling, and
+    four-axis 12-band table implementation behind this signature.
+    """
+    _raise_482b_unimplemented()
 
 
 def build_modality_positions_and_rope(
@@ -548,13 +629,20 @@ def permute_position_tensors(
 __all__ = [
     "BranchPositionSpec",
     "COORD_COLUMNS",
+    "COORD_COLUMNS_482B",
     "DEFAULT_HEAD_DIM",
     "DEFAULT_ROPE_TEMPERATURE",
+    "MAGI2_482B_NUM_BANDS",
+    "MAGI2_482B_ROTARY_CHANNELS",
     "ModalityPositions",
     "ModalityPositionsError",
+    "POSITION_LAYOUT_482B",
+    "POSITION_LAYOUT_PREVIEW",
+    "PositionTables482B",
     "RefImagePositionSpec",
     "build_modality_positions",
     "build_modality_positions_and_rope",
+    "build_position_tables_482b",
     "build_rope_phase_inputs",
     "elementwise_fourier_embed",
     "freq_bands",
