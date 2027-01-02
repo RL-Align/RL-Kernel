@@ -71,6 +71,14 @@ constexpr int kBK = 128;      // K elements per pipeline stage (4 MX blocks)
 constexpr int kMxBlock = 32;
 constexpr int kNumThreads = 384;  // warpgroup 0 = producer, warpgroups 1..2 = consumers (64 cols each)
 
+// Small-M inline specialization (PERF-08): BN=64, 1 producer WG + 1 consumer WG (256 threads),
+// 3-stage pipeline (63 KB smem), persistent over actual *tiles.count * num_nt (zero dead CTAs).
+constexpr int kBNSm = 64;
+constexpr int kNumThreadsSm = 256;
+constexpr int kStagesSm = 3;
+constexpr int kStageBBytesSm = kBNSm * kBK;        // 8 KB (E4M3, 128B swizzle)
+constexpr int kStageWBytesSm = kBNSm * (kBK / 2);  // 4 KB raw packed E2M1 tile
+
 constexpr int kStageABytes = kBM * kBK;          // 8 KB  (E4M3 bytes, 128B swizzle)
 constexpr int kStageBBytes = kBN * kBK;          // 16 KB (E4M3 bytes, 128B swizzle)
 constexpr int kStageWBytes = kBN * (kBK / 2);    // 8 KB  raw packed E2M1 tile (TMA staging)
@@ -801,6 +809,353 @@ sm90_moe_gemm_kernel(const __grid_constant__ CUtensorMap a_tmap,
 }
 
 
+template <int STAGES>
+struct SmemLayoutSm {
+  static constexpr int kA = 0;
+  static constexpr int kB = kA + STAGES * kStageABytes;
+  static constexpr int kW = kB + STAGES * kStageBBytesSm;
+  static constexpr int kSA = kW + STAGES * kStageWBytesSm;
+  static constexpr int kBar = kSA + STAGES * kStageSABytes;
+  static constexpr int kTotal = kBar + 3 * STAGES * 8;   // full[], empty[], raw[]
+};
+
+template <Mode MODE>
+__device__ __forceinline__ int b_row_to_weight_row_sm(int r, int n_tile, int N) {
+  if constexpr (MODE == Mode::FC3_Y) {
+    return n_tile * kBNSm + r;
+  } else {
+    const int F = N >> 1;
+    return (r < 32) ? (n_tile * 32 + r) : (F + n_tile * 32 + (r - 32));
+  }
+}
+
+__device__ __forceinline__ void convert_b_stage_sm(const uint8_t* sW, uint8_t* sB,
+                                                   const uint32_t res_plus8[2], int tid) {
+  const int q = tid & 3;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int r = (tid >> 2) + 32 * i;
+    const uint4 packed = *reinterpret_cast<const uint4*>(sW + r * (kBK / 2) + q * 16);
+    const uint32_t lut_lo = kFoldLut[res_plus8[i]][0], lut_hi = kFoldLut[res_plus8[i]][1];
+    const uint32_t pk[4] = {packed.x, packed.y, packed.z, packed.w};
+    uint32_t out[8];
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      out[2 * w] = e2m1x4_packed_to_e4m3x4(pk[w], lut_lo, lut_hi);
+      out[2 * w + 1] = e2m1x4_packed_to_e4m3x4(pk[w] >> 16, lut_lo, lut_hi);
+    }
+    const uint32_t c0 = q * 32, c1 = q * 32 + 16;
+    *reinterpret_cast<uint4*>(sB + swz128(r, c0)) = make_uint4(out[0], out[1], out[2], out[3]);
+    *reinterpret_cast<uint4*>(sB + swz128(r, c1)) = make_uint4(out[4], out[5], out[6], out[7]);
+  }
+}
+
+template <Mode MODE>
+__device__ __forceinline__ void load_residuals_sm(const GemmArgs& a, int expert, int n_tile,
+                                                  int kb, int tid, uint32_t out[2]) {
+  const int blocks = a.K >> 5;
+  const int q = tid & 3;
+  const uint8_t* res = a.w_res + static_cast<int64_t>(expert) * a.N * blocks;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int grow = b_row_to_weight_row_sm<MODE>((tid >> 2) + 32 * i, n_tile, a.N);
+    out[i] = __ldg(res + static_cast<int64_t>(grow) * blocks + kb * 4 + q);
+  }
+}
+
+// Persistent inline small-M kernel: BN=64, 256 threads (1 producer WG + 1 consumer WG),
+// 2 CTAs/SM target on SM90. Identical wgmma.m64n64k32, K=128 ascending order, kFoldLut
+// conversion, and epilogue to sm90_moe_gemm_kernel<MODE, 4, false> -> bit-identical output.
+template <Mode MODE, int STAGES>
+__global__ void __launch_bounds__(kNumThreadsSm, 2)
+sm90_moe_gemm_small_m_kernel(const __grid_constant__ CUtensorMap a_tmap,
+                             const __grid_constant__ CUtensorMap w_tmap, GemmArgs args) {
+  using L = SmemLayoutSm<STAGES>;
+  extern __shared__ __align__(1024) uint8_t smem[];
+  uint8_t* sA = smem + L::kA;
+  uint8_t* sB = smem + L::kB;
+  uint8_t* sW = smem + L::kW;
+  uint8_t* sSA = smem + L::kSA;
+  uint64_t* bars = reinterpret_cast<uint64_t*>(smem + L::kBar);
+
+  const int actual_tb = *args.tiles.count;
+  const int total_tiles = actual_tb * args.num_nt;
+  if (blockIdx.x >= total_tiles) return;
+
+  const int tid = threadIdx.x;
+  const int wg = tid >> 7;     // 0 producer, 1 consumer
+  const int tig = tid & 127;
+
+  const uint32_t bar0 = static_cast<uint32_t>(__cvta_generic_to_shared(bars));
+  auto full = [&](int s) { return bar0 + 8u * s; };
+  auto empty = [&](int s) { return bar0 + 8u * (STAGES + s); };
+  auto raw = [&](int s) { return bar0 + 8u * (2 * STAGES + s); };
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < STAGES; ++s) {
+      det_gemm::mbar_init(full(s), 128);
+      det_gemm::mbar_init(empty(s), 128);
+      det_gemm::mbar_init(raw(s), 1);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+
+  const int K = args.K;
+  const int num_kb = K / kBK;
+  const int blocks = K >> 5;
+
+  // 128 * 64 + 128 * 192 = 32,768 regs/CTA -> 2 CTAs/SM fit in 64K regs.
+  if (wg == 0) asm volatile("setmaxnreg.dec.sync.aligned.u32 64;\n" ::: "memory");
+  else asm volatile("setmaxnreg.inc.sync.aligned.u32 192;\n" ::: "memory");
+
+  constexpr int kRasterGroup = 16;
+  auto decode = [&](int tile, int& nt, int& ex, int& rw0, int& rwe) {
+    const int group = tile / (kRasterGroup * args.num_nt);
+    const int g_rows = min(kRasterGroup, actual_tb - group * kRasterGroup);
+    const int within = tile - group * kRasterGroup * args.num_nt;
+    nt = within / g_rows;
+    const int bid = group * kRasterGroup + within % g_rows;
+    ex = args.tiles.expert[bid];
+    rw0 = args.tiles.row0[bid];
+    rwe = args.offsets[ex + 1];
+  };
+
+  if (wg == 0) {
+    const uint32_t sA_base = static_cast<uint32_t>(__cvta_generic_to_shared(sA));
+    const uint32_t sW_base = static_cast<uint32_t>(__cvta_generic_to_shared(sW));
+    auto issue_tma = [&](int s, int kb, int row0, int expert, int n_tile) {
+      mbar_expect_tx(full(s), kStageABytes);
+      det_gemm::tma_2d_g2s(sA_base + s * kStageABytes, &a_tmap, kb * kBK, row0, full(s));
+      det_gemm::mbar_arrive_expect_tx(raw(s), kStageWBytesSm);
+      const uint32_t dst = sW_base + s * kStageWBytesSm;
+      const int koff = kb * (kBK / 2);
+      if constexpr (MODE == Mode::FC3_Y) {
+        det_gemm::tma_2d_g2s(dst, &w_tmap, koff, expert * args.N + n_tile * kBNSm, raw(s));
+      } else {
+        const int F = args.N >> 1;
+        const int64_t e0 = static_cast<int64_t>(expert) * args.N;
+        det_gemm::tma_2d_g2s(dst, &w_tmap, koff, static_cast<int>(e0 + n_tile * 32), raw(s));
+        det_gemm::tma_2d_g2s(dst + 32 * (kBK / 2), &w_tmap, koff,
+                             static_cast<int>(e0 + F + n_tile * 32), raw(s));
+      }
+    };
+    auto load_sa = [&](int kb, int row0) -> uint32_t {
+      uint32_t v = 127u * 0x01010101u;
+      if (tig < kBM) {
+        const int m = row0 + tig;
+        if (m < args.M) {
+          v = __ldg(reinterpret_cast<const uint32_t*>(
+              args.a_scales + static_cast<int64_t>(m) * blocks + kb * 4));
+        }
+      }
+      return v;
+    };
+
+    int it = 0;
+    for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+      int n_tile, expert, row0, row_end;
+      decode(tile, n_tile, expert, row0, row_end);
+      uint32_t sa_cur = load_sa(0, row0);
+      uint32_t res_cur[2];
+      load_residuals_sm<MODE>(args, expert, n_tile, 0, tig, res_cur);
+      if (tig == 0) {
+        const int s0 = it % STAGES;
+        det_gemm::mbar_wait(empty(s0), ((it / STAGES) & 1) ^ 1);
+        issue_tma(s0, 0, row0, expert, n_tile);
+      }
+      for (int kb = 0; kb < num_kb; ++kb, ++it) {
+        const int s = it % STAGES;
+        asm volatile("bar.sync 1, 128;" ::: "memory");
+        uint32_t sa_nxt = sa_cur, res_nxt[2] = {res_cur[0], res_cur[1]};
+        if (kb + 1 < num_kb) {
+          sa_nxt = load_sa(kb + 1, row0);
+          load_residuals_sm<MODE>(args, expert, n_tile, kb + 1, tig, res_nxt);
+          if (tig == 0) {
+            const int it1 = it + 1;
+            const int s1 = it1 % STAGES;
+            det_gemm::mbar_wait(empty(s1), ((it1 / STAGES) & 1) ^ 1);
+            issue_tma(s1, kb + 1, row0, expert, n_tile);
+          }
+        }
+        if (tig < kBM) {
+          float* sf = reinterpret_cast<float*>(sSA + s * kStageSABytes);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) sf[j * kBM + tig] = e8m0_to_f32((sa_cur >> (8 * j)) & 0xFF);
+        }
+        det_gemm::mbar_wait(raw(s), (it / STAGES) & 1);
+        convert_b_stage_sm(sW + s * kStageWBytesSm, sB + s * kStageBBytesSm, res_cur, tig);
+        fence_proxy_async();
+        mbar_arrive(full(s));
+        sa_cur = sa_nxt;
+        res_cur[0] = res_nxt[0];
+        res_cur[1] = res_nxt[1];
+      }
+      asm volatile("bar.sync 1, 128;" ::: "memory");
+    }
+    return;
+  }
+
+  // Consumer warpgroup: m64n64k32
+  const int lane = tig & 31;
+  int r0, r1;
+  frag_rows(tig, r0, r1);
+  const int c0 = (lane & 3) * 2;
+  float acc[32], blk0[32], blk1[32];
+  const uint32_t sA_base = static_cast<uint32_t>(__cvta_generic_to_shared(sA));
+  const uint32_t sB_base = static_cast<uint32_t>(__cvta_generic_to_shared(sB));
+  const uint64_t da0 = make_smem_desc_sw128(sA_base), db0 = make_smem_desc_sw128(sB_base);
+
+  auto promote = [&](const float* blk, int s, int j) {
+    const float* fa = reinterpret_cast<const float*>(sSA + s * kStageSABytes) + j * kBM;
+    const float fa0 = fa[r0], fa1 = fa[r1];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[4 * i + 0] = fmaf(blk[4 * i + 0], fa0, acc[4 * i + 0]);
+      acc[4 * i + 1] = fmaf(blk[4 * i + 1], fa0, acc[4 * i + 1]);
+      acc[4 * i + 2] = fmaf(blk[4 * i + 2], fa1, acc[4 * i + 2]);
+      acc[4 * i + 3] = fmaf(blk[4 * i + 3], fa1, acc[4 * i + 3]);
+    }
+  };
+  auto issue = [&](float* buf, int s, int j) {
+    wgmma_fence();
+    wgmma_m64n64k32_e4m3(buf, da0 + (s * (kStageABytes >> 4)) + 2 * j,
+                         db0 + (s * (kStageBBytesSm >> 4)) + 2 * j, 0);
+    wgmma_commit();
+  };
+
+  int it0 = 0;
+  for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x, it0 += num_kb) {
+    int n_tile, expert, row0, row_end;
+    decode(tile, n_tile, expert, row0, row_end);
+#pragma unroll
+    for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+    det_gemm::mbar_wait(full(it0 % STAGES), (it0 / STAGES) & 1);
+    issue(blk0, it0 % STAGES, 0);
+    for (int kb = 0; kb + 1 < num_kb; ++kb) {
+      const int g = it0 + kb;
+      const int s = g % STAGES, s1 = (g + 1) % STAGES;
+      issue(blk1, s, 1);
+      wgmma_wait<1>();
+      promote(blk0, s, 0);
+      issue(blk0, s, 2);
+      wgmma_wait<1>();
+      promote(blk1, s, 1);
+      issue(blk1, s, 3);
+      wgmma_wait<1>();
+      promote(blk0, s, 2);
+      det_gemm::mbar_wait(full(s1), ((g + 1) / STAGES) & 1);
+      issue(blk0, s1, 0);
+      wgmma_wait<1>();
+      promote(blk1, s, 3);
+      mbar_arrive(empty(s));
+    }
+    {
+      const int s = (it0 + num_kb - 1) % STAGES;
+      issue(blk1, s, 1);
+      wgmma_wait<1>();
+      promote(blk0, s, 0);
+      issue(blk0, s, 2);
+      wgmma_wait<1>();
+      promote(blk1, s, 1);
+      issue(blk1, s, 3);
+      wgmma_wait<1>();
+      promote(blk0, s, 2);
+      wgmma_wait<0>();
+      promote(blk1, s, 3);
+      mbar_arrive(empty(s));
+    }
+
+    const int m0 = row0 + r0, m1 = row0 + r1;
+    const bool v0 = m0 < row_end, v1 = m1 < row_end;
+    {
+      const uint8_t* wref = args.w_ref + static_cast<int64_t>(expert) * args.N;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        int grow0;
+        if constexpr (MODE == Mode::FC3_Y) {
+          grow0 = n_tile * kBNSm + 8 * i + c0;
+        } else {
+          const int F = args.N >> 1;
+          grow0 = (i < 4) ? (n_tile * 32 + 8 * i + c0) : (F + n_tile * 32 + 8 * (i - 4) + c0);
+        }
+        const float f0 = e8m0_to_f32(__ldg(wref + grow0));
+        const float f1 = e8m0_to_f32(__ldg(wref + grow0 + 1));
+        acc[4 * i + 0] *= f0; acc[4 * i + 1] *= f1;
+        acc[4 * i + 2] *= f0; acc[4 * i + 3] *= f1;
+      }
+    }
+    if constexpr (MODE == Mode::FC1_Z) {
+      const int F = args.N >> 1;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int col = (i < 4) ? (n_tile * 32 + 8 * i + c0) : (F + n_tile * 32 + 8 * (i - 4) + c0);
+        if (v0) *reinterpret_cast<float2*>(args.z + static_cast<int64_t>(m0) * args.N + col) =
+            make_float2(acc[4 * i + 0], acc[4 * i + 1]);
+        if (v1) *reinterpret_cast<float2*>(args.z + static_cast<int64_t>(m1) * args.N + col) =
+            make_float2(acc[4 * i + 2], acc[4 * i + 3]);
+      }
+    } else if constexpr (MODE == Mode::FC3_Y) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int col = n_tile * kBNSm + 8 * i + c0;
+        if (v0) *reinterpret_cast<__nv_bfloat162*>(args.y + static_cast<int64_t>(m0) * args.N + col) =
+            __floats2bfloat162_rn(acc[4 * i + 0], acc[4 * i + 1]);
+        if (v1) *reinterpret_cast<__nv_bfloat162*>(args.y + static_cast<int64_t>(m1) * args.N + col) =
+            __floats2bfloat162_rn(acc[4 * i + 2], acc[4 * i + 3]);
+      }
+    } else {
+      const int F = args.N >> 1;
+      const float p0 = v0 ? __ldg(args.p_s + m0) : 0.0f;
+      const float p1 = v1 ? __ldg(args.p_s + m1) : 0.0f;
+      float h0[8], h1[8];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        h0[2 * i + 0] = swiglu_bf16(acc[4 * i + 0], acc[4 * (i + 4) + 0], p0);
+        h0[2 * i + 1] = swiglu_bf16(acc[4 * i + 1], acc[4 * (i + 4) + 1], p0);
+        h1[2 * i + 0] = swiglu_bf16(acc[4 * i + 2], acc[4 * (i + 4) + 2], p1);
+        h1[2 * i + 1] = swiglu_bf16(acc[4 * i + 3], acc[4 * (i + 4) + 3], p1);
+      }
+      float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        a0 = fmaxf(a0, fabsf(h0[t]));
+        a1 = fmaxf(a1, fabsf(h1[t]));
+      }
+      a0 = fmaxf(a0, __shfl_xor_sync(0xFFFFFFFFu, a0, 1));
+      a0 = fmaxf(a0, __shfl_xor_sync(0xFFFFFFFFu, a0, 2));
+      a1 = fmaxf(a1, __shfl_xor_sync(0xFFFFFFFFu, a1, 1));
+      a1 = fmaxf(a1, __shfl_xor_sync(0xFFFFFFFFu, a1, 2));
+      const int code0 = e8m0_code_from_amax(a0);
+      const int code1 = e8m0_code_from_amax(a1);
+      const float inv0 = e8m0_to_f32(254 - code0);
+      const float inv1 = e8m0_to_f32(254 - code1);
+      const int hcol0 = n_tile * 32;
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const int col = hcol0 + 8 * t + c0;
+        if (v0) {
+          const uint8_t q0 = f32_to_e4m3_sat(h0[2 * t] * inv0);
+          const uint8_t q1 = f32_to_e4m3_sat(h0[2 * t + 1] * inv0);
+          *reinterpret_cast<uint16_t*>(args.h_codes + static_cast<int64_t>(m0) * F + col) =
+              static_cast<uint16_t>(q0 | (q1 << 8));
+        }
+        if (v1) {
+          const uint8_t q0 = f32_to_e4m3_sat(h1[2 * t] * inv1);
+          const uint8_t q1 = f32_to_e4m3_sat(h1[2 * t + 1] * inv1);
+          *reinterpret_cast<uint16_t*>(args.h_codes + static_cast<int64_t>(m1) * F + col) =
+              static_cast<uint16_t>(q0 | (q1 << 8));
+        }
+      }
+      if ((lane & 3) == 0) {
+        const int sidx = hcol0 / kMxBlock;
+        if (v0) args.h_scales[static_cast<int64_t>(m0) * (F / kMxBlock) + sidx] = static_cast<uint8_t>(code0);
+        if (v1) args.h_scales[static_cast<int64_t>(m1) * (F / kMxBlock) + sidx] = static_cast<uint8_t>(code1);
+      }
+    }
+  }
+}
+
 // --------------------------------------------------------------- host ------
 
 constexpr int kStages = 4;
@@ -878,7 +1233,8 @@ constexpr int kPreStages = 6;   // 6 x (16 + 16) KB
 
 template <Mode MODE>
 void launch_gemm(const torch::Tensor& a_codes, const torch::Tensor& w_codes, const c10::optional<torch::Tensor>& w8,
-                 GemmArgs args, int64_t M, int64_t E, int64_t K, int grid_y, cudaStream_t stream) {
+                 GemmArgs args, int64_t M, int64_t E, int64_t K, int grid_y, cudaStream_t stream,
+                 bool small_m = false) {
   CUtensorMap a_tmap, w_tmap;
   init_tmap_u8_sw128(&a_tmap, a_codes.data_ptr(), static_cast<uint64_t>(M),
                      static_cast<uint64_t>(K), kBM, kBK);
@@ -911,6 +1267,27 @@ void launch_gemm(const torch::Tensor& a_codes, const torch::Tensor& w_codes, con
     const int64_t tiles = static_cast<int64_t>(args.num_tb) * grid_y;
     const dim3 pgrid(static_cast<unsigned>(std::min<int64_t>(tiles, sms)));
     kernel<<<pgrid, kNumThreads, L::kTotal, stream>>>(a_tmap, w_tmap, args);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+  if (small_m) {
+    // BN=64 persistent inline kernel: doubles N tiles and runs 2 CTAs/SM with zero dead CTAs.
+    const int num_nt_sm = MODE == Mode::FC3_Y ? static_cast<int>(args.N / kBNSm)
+                                              : static_cast<int>((args.N >> 1) / 32);
+    args.num_nt = num_nt_sm;
+    init_tmap_u8_plain(&w_tmap, w_codes.data_ptr(), static_cast<uint64_t>(E) * args.N,
+                       static_cast<uint64_t>(K / 2), MODE == Mode::FC3_Y ? kBNSm : 32, kBK / 2);
+    using L = SmemLayoutSm<kStagesSm>;
+    auto* kernel = sm90_moe_gemm_small_m_kernel<MODE, kStagesSm>;
+    static bool attr_set_sm = false;
+    if (!attr_set_sm) {
+      C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, L::kTotal));
+      attr_set_sm = true;
+    }
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const int64_t tiles = static_cast<int64_t>(args.num_tb) * num_nt_sm;
+    const dim3 pgrid(static_cast<unsigned>(std::min<int64_t>(tiles, static_cast<int64_t>(sms) * 2)));
+    kernel<<<pgrid, kNumThreadsSm, L::kTotal, stream>>>(a_tmap, w_tmap, args);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
@@ -961,7 +1338,7 @@ std::vector<torch::Tensor> sm90_moe_prepare_weight_ref(torch::Tensor w_scales) {
 torch::Tensor sm90_moe_fc1_forward(torch::Tensor a_codes, torch::Tensor a_scales,
                                    torch::Tensor w1_codes, torch::Tensor w1_scales,
                                    torch::Tensor w_ref, torch::Tensor w_res, torch::Tensor expert_offsets,
-                                   c10::optional<torch::Tensor> w8) {
+                                   c10::optional<torch::Tensor> w8, bool small_m) {
 #if defined(RL_KERNEL_ENABLE_MOE_SM90)
   int64_t M, K, E, N;
   check_grouped_inputs(a_codes, a_scales, w1_codes, w1_scales, w_ref, w_res, expert_offsets, M, K, E, N);
@@ -980,7 +1357,7 @@ torch::Tensor sm90_moe_fc1_forward(torch::Tensor a_codes, torch::Tensor a_scales
   args.z = z.data_ptr<float>();
   args.M = static_cast<int>(M); args.N = static_cast<int>(N); args.K = static_cast<int>(K); args.E = static_cast<int>(E);
   launch_gemm<Mode::FC1_Z>(a_codes, w1_codes, w8, args, M, E, K, static_cast<int>(N / 128),
-                           at::cuda::getCurrentCUDAStream());
+                           at::cuda::getCurrentCUDAStream(), small_m);
   return z;
 #else
   TORCH_CHECK(false, "sm90_moe_fc1_forward: not compiled (build with KERNEL_ALIGN_MOE_SM90=1)");
@@ -991,7 +1368,7 @@ torch::Tensor sm90_moe_fc1_forward(torch::Tensor a_codes, torch::Tensor a_scales
 std::vector<torch::Tensor> sm90_moe_fc1_swiglu_quant_forward(
     torch::Tensor a_codes, torch::Tensor a_scales, torch::Tensor w1_codes,
     torch::Tensor w1_scales, torch::Tensor w_ref, torch::Tensor w_res, torch::Tensor expert_offsets, torch::Tensor p_s,
-    c10::optional<torch::Tensor> w8) {
+    c10::optional<torch::Tensor> w8, bool small_m) {
 #if defined(RL_KERNEL_ENABLE_MOE_SM90)
   int64_t M, K, E, N;
   check_grouped_inputs(a_codes, a_scales, w1_codes, w1_scales, w_ref, w_res, expert_offsets, M, K, E, N);
@@ -1017,7 +1394,7 @@ std::vector<torch::Tensor> sm90_moe_fc1_swiglu_quant_forward(
   args.h_scales = h_scales.data_ptr<uint8_t>();
   args.M = static_cast<int>(M); args.N = static_cast<int>(N); args.K = static_cast<int>(K); args.E = static_cast<int>(E);
   launch_gemm<Mode::FC1_HQ>(a_codes, w1_codes, w8, args, M, E, K, static_cast<int>(F / 64),
-                            at::cuda::getCurrentCUDAStream());
+                            at::cuda::getCurrentCUDAStream(), small_m);
   return {h_codes, h_scales};
 #else
   TORCH_CHECK(false, "sm90_moe_fc1_swiglu_quant_forward: not compiled (build with KERNEL_ALIGN_MOE_SM90=1)");
@@ -1028,7 +1405,7 @@ std::vector<torch::Tensor> sm90_moe_fc1_swiglu_quant_forward(
 torch::Tensor sm90_moe_fc3_forward(torch::Tensor h_codes, torch::Tensor h_scales,
                                    torch::Tensor w2_codes, torch::Tensor w2_scales,
                                    torch::Tensor w_ref, torch::Tensor w_res, torch::Tensor expert_offsets,
-                                   c10::optional<torch::Tensor> w8) {
+                                   c10::optional<torch::Tensor> w8, bool small_m) {
 #if defined(RL_KERNEL_ENABLE_MOE_SM90)
   int64_t M, K, E, N;
   check_grouped_inputs(h_codes, h_scales, w2_codes, w2_scales, w_ref, w_res, expert_offsets, M, K, E, N);
@@ -1047,7 +1424,7 @@ torch::Tensor sm90_moe_fc3_forward(torch::Tensor h_codes, torch::Tensor h_scales
   args.y = reinterpret_cast<__nv_bfloat16*>(y.data_ptr<at::BFloat16>());
   args.M = static_cast<int>(M); args.N = static_cast<int>(N); args.K = static_cast<int>(K); args.E = static_cast<int>(E);
   launch_gemm<Mode::FC3_Y>(h_codes, w2_codes, w8, args, M, E, K, static_cast<int>(N / kBN),
-                           at::cuda::getCurrentCUDAStream());
+                           at::cuda::getCurrentCUDAStream(), small_m);
   return y;
 #else
   TORCH_CHECK(false, "sm90_moe_fc3_forward: not compiled (build with KERNEL_ALIGN_MOE_SM90=1)");
