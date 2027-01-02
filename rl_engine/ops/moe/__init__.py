@@ -1,2 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Package extension point; implementations are registered explicitly."""
+"""Local mixture-of-experts operators."""
+
+from rl_engine.ops.moe.per_expert_mlp import per_expert_mlp
+
+__all__ = ["per_expert_mlp"]
