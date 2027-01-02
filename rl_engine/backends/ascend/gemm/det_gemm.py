@@ -3,11 +3,14 @@
 
 """Ascend NPU batch-invariant deterministic GEMM (WS1 #146).
 
-Forward: hand-written Ascend C kernel (`_C_npu.det_gemm_ascend_*`). Every
-output row-tile is reduced end-to-end by exactly one AI-core block with a
-fixed ascending 32-element leaf order and the CUDA mid-split BF16-add tree,
-so per-element numerics are batch-invariant (the same algorithm as the CUDA
-`det_gemm_kernel.cu` and the Triton tree reference).
+Forward: hand-written Ascend C Cube + Vector kernels (`_C_npu.det_gemm_ascend_*`).
+32-element leaves along the reduction dimension are accumulated in FP32 on the
+Cube unit (Mmad), rounded once to BF16 (Fixpipe F322BF16), and merged pairwise
+on the Vector unit by the CUDA mid-split BF16-add tree, so per-element numerics
+are batch-invariant; for a leaf-aligned half-K split (``K % 64 == 0``) a
+simulated TP=2 (a+b) matches TP=1 bitwise (matching the CUDA SM90 half-K
+contract). A split that lands inside a 32-element leaf pads each half
+separately and is not bitwise.
 
 Backward: reuses the forward kernel on transposed operands, exactly like the
 CUDA op: dA = dC @ B^T, dB = A^T @ dC (with the canonical [N,K] layout
@@ -41,6 +44,20 @@ _REQUIRED = (
     "det_gemm_ascend_db",
     "det_gemm_ascend_db_transposed",
 )
+
+# dW = dY^T @ X is a reduction over tokens.  On 910B3 (BF16, 20 iterations)
+# the direct form is 1.03-1.81x faster than db_transposed whenever the weight
+# is not tall-skinny (N >= K); for N < K it regresses up to 0.73x in the
+# 64-128 token window, so keep the canonical layout there.  The direct form
+# materializes a [N, tokens] transposed dY, so cap that copy to bound peak
+# memory (64M BF16 elements = 128 MiB).
+_DIRECT_DW_MAX_COPY_ELEMS = 64 * 1024 * 1024
+
+
+def _use_direct_weight_grad(weight: torch.Tensor, tokens: int) -> bool:
+    return (
+        weight.shape[0] >= weight.shape[1] and weight.shape[0] * tokens <= _DIRECT_DW_MAX_COPY_ELEMS
+    )
 
 
 class _DetGemmAscendFn(Function):
@@ -98,15 +115,19 @@ class _DetLinearAscendFn(Function):
         # weight is physical [N,K]: reading it as logical [K'=N, N'=K] yields
         # dA = dC @ weight, the same trick the CUDA linear backward uses.
         da = _C_npu.det_gemm_ascend_fwd(grad_out, weight) if ctx.needs_input_grad[0] else None
-        dweight = (
-            _C_npu.det_gemm_ascend_db_transposed(a, grad_out) if ctx.needs_input_grad[1] else None
-        )
+        direct_dw = ctx.needs_input_grad[1] and _use_direct_weight_grad(weight, a.shape[0])
+        dweight = None
+        kernels = ["rl_engine._C_npu.det_gemm_ascend_fwd"] if da is not None else []
+        if ctx.needs_input_grad[1]:
+            if direct_dw:
+                dweight = _C_npu.det_gemm_ascend_fwd(grad_out.t().contiguous(), a)
+                kernels.append("rl_engine._C_npu.det_gemm_ascend_fwd")
+            else:
+                dweight = _C_npu.det_gemm_ascend_db_transposed(a, grad_out)
+                kernels.append("rl_engine._C_npu.det_gemm_ascend_db_transposed")
         record_backward(
             "det_gemm",
-            kernel_id=(
-                "rl_engine._C_npu.det_gemm_ascend_fwd+"
-                "rl_engine._C_npu.det_gemm_ascend_db_transposed"
-            ),
+            kernel_id="+".join(kernels),
             impl="ascend_det_gemm_linear",
             family="ascend",
         )
