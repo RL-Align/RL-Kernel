@@ -68,7 +68,7 @@ class _PackFunction(torch.autograd.Function):
         if ctx.all_active:
             # Preserve the normal pack contract: callers may mutate the packed
             # tensor without changing the dense input.
-            packed = flat_x.clone()
+            packed = flat_x.clone(memory_format=torch.contiguous_format)
             ctx.save_for_backward()
         elif ctx.none_active:
             packed = flat_x[:0].clone()
