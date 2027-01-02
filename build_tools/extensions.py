@@ -146,6 +146,173 @@ _ROCM_NVCC_FLAGS_WITH_SEPARATE_VALUE = {
 }
 
 
+# PyTorch accepts numeric ("12.0", "9.0a", "8.6", "12.0+PTX") and named aliases
+# in TORCH_CUDA_ARCH_LIST. This table maps each named alias to the concrete
+# (major, minor) targets torch expands it to (mirrors torch's named_arches).
+_NAMED_CUDA_ARCH_TARGETS: dict[str, tuple[tuple[int, int], ...]] = {
+    "maxwell": ((5, 0), (5, 2)),
+    "pascal": ((6, 0), (6, 1)),
+    "volta": ((7, 0),),
+    "turing": ((7, 5),),
+    "ampere": ((8, 0), (8, 6)),
+    "ada": ((8, 9),),
+    "hopper": ((9, 0),),
+    "blackwell": ((10, 0), (12, 0)),
+}
+
+
+def _parse_cuda_arch_token(raw: str) -> tuple[int, int, bool, bool] | None:
+    """Parse a token -> (major, minor, want_ptx, want_native).
+
+    e.g. "12.0", "9.0a" (want_native), "86", "12.0+PTX" (want_ptx).
+    """
+    parts = raw.split("+")
+    raw_base = parts[0].strip()
+    want_native = raw_base.endswith(("a", "A"))
+    want_ptx = any(p.strip().upper() == "PTX" for p in parts[1:])
+    base = raw_base.rstrip("aA")
+    if "." in base:
+        try:
+            major, minor = base.split(".", 1)
+            return (int(major), int(minor), want_ptx, want_native)
+        except ValueError:
+            return None
+    if base.isdigit():
+        value = int(base)
+        pair = (value // 10, value % 10) if value >= 10 else (value, 0)
+        return (pair[0], pair[1], want_ptx, want_native)
+    return None
+
+
+def _cuda_arch_entries(cc_major: int, cc_minor: int) -> list[tuple[int, int, bool, bool]]:
+    """(major, minor, want_ptx, want_native) targets from TORCH_CUDA_ARCH_LIST, else the host."""
+    arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()
+    if not arch_list:
+        return [(cc_major, cc_minor, False, False)]
+    merged: dict[tuple[int, int], list[bool]] = {}
+    seen_special = False
+    for token in arch_list.replace(";", " ").replace(",", " ").split():
+        raw = token.strip()
+        low = raw.split("+")[0].strip().lower()
+        if low in ("native", "all", "all-major"):
+            # PyTorch special tokens: "native" means the build-host GPU;
+            # "all"/"all-major" enumerate every arch (not expanded here). Handle
+            # "native" as the host target and never hard-fail on these.
+            seen_special = True
+            if low == "native":
+                cur = merged.setdefault((cc_major, cc_minor), [False, False])
+                if any(p.strip().upper() == "PTX" for p in raw.split("+")[1:]):
+                    cur[0] = True
+            continue
+        named = _NAMED_CUDA_ARCH_TARGETS.get(low)
+        if named is not None:
+            # Named aliases are words ("Ada", "Volta", "Hopper", ...); some of
+            # them end in the letter "a" but never carry the arch-native 'a'
+            # suffix (e.g. there is no sm_89a / sm_70a). Only numeric tokens
+            # like "9.0a" request the native variant, so aliases stay plain.
+            native = False
+            ptx = any(p.strip().upper() == "PTX" for p in raw.split("+")[1:])
+            for target in named:
+                cur = merged.setdefault(target, [False, False])
+                cur[0] = cur[0] or ptx
+                cur[1] = cur[1] or native
+            continue
+        entry = _parse_cuda_arch_token(raw)
+        if entry is None:
+            continue
+        major, minor, ptx, native = entry
+        cur = merged.setdefault((major, minor), [False, False])
+        cur[0] = cur[0] or ptx
+        cur[1] = cur[1] or native
+    if not merged:
+        if seen_special:
+            # Unsupported-but-valid torch token(s) (e.g. "all"/"all-major"):
+            # fall back to the build host rather than aborting at configure time.
+            return [(cc_major, cc_minor, False, False)]
+        raise RuntimeError(f"TORCH_CUDA_ARCH_LIST={arch_list!r} contains no valid CUDA arch target")
+    return [(major, minor, flags[0], flags[1]) for (major, minor), flags in merged.items()]
+
+
+def _cuda_arch_targets(cc_major: int, cc_minor: int) -> list[tuple[int, int]]:
+    """Concrete (major, minor) targets selected by TORCH_CUDA_ARCH_LIST."""
+    return [(major, minor) for major, minor, _, _ in _cuda_arch_entries(cc_major, cc_minor)]
+
+
+def _target_cuda_arch_majors(cc_major: int) -> set[int]:
+    """Architecture majors selected by TORCH_CUDA_ARCH_LIST, else the build host."""
+    return {major for major, _ in _cuda_arch_targets(cc_major, 0)}
+
+
+def _add_gencode(flags: list[str], arch: str, want_ptx: bool) -> None:
+    for code in ("sm", "compute") if want_ptx else ("sm",):
+        flag = f"-gencode=arch=compute_{arch},code={code}_{arch}"
+        if flag not in flags:
+            flags.append(flag)
+
+
+def _cuda_gencode_flags(
+    cc_major: int,
+    cc_minor: int,
+    *,
+    native_majors: set[int] | None = None,
+    also_plain: bool = False,
+) -> list[str]:
+    """-gencode flags for TORCH_CUDA_ARCH_LIST (incl. +PTX), else ``[]``.
+
+    * ``native_majors is None`` — plain build; a per-token ``a`` suffix is honored.
+    * ``native_majors`` set — emit the arch-native ``a`` image for those majors.
+      With ``also_plain`` also emit a plain image for the *other* requested majors
+      (so a cross/multi-arch build keeps e.g. ``sm_86`` for the plain sources);
+      without it the other targets are dropped (arch-native-only build).
+
+    ``+PTX`` adds a ``code=compute_XX`` image. Returns ``[]`` when the env var is
+    unset so the caller keeps the build-host default.
+    """
+    if not os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip():
+        return []
+    flags: list[str] = []
+    for major, minor, want_ptx, want_native in _cuda_arch_entries(cc_major, cc_minor):
+        if native_majors is None:
+            _add_gencode(flags, f"{major}{minor}" + ("a" if want_native else ""), want_ptx)
+        elif major in native_majors:
+            _add_gencode(flags, f"{major}{minor}a", want_ptx)
+        elif also_plain:
+            _add_gencode(flags, f"{major}{minor}", want_ptx)
+    return flags
+
+
+def _native_gencode_flags(
+    cc_major: int,
+    cc_minor: int,
+    native_majors: set[int],
+    label: str,
+    *,
+    also_plain: bool = False,
+) -> list[str]:
+    """Arch-native gencode, honoring TORCH_CUDA_ARCH_LIST or the validated host.
+
+    Raises (instead of silently building for an unsupported host) when the host
+    or the arch list selects no target in ``native_majors``.
+    """
+    if not os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip():
+        if cc_major not in native_majors:
+            raise RuntimeError(
+                f"{label} requires a build target in {sorted(native_majors)} but the host "
+                f"compute capability is {cc_major}.{cc_minor}"
+            )
+        return [f"-gencode=arch=compute_{cc_major}{cc_minor}a,code=sm_{cc_major}{cc_minor}a"]
+    if not any(
+        major in native_majors for major, _m, _p, _n in _cuda_arch_entries(cc_major, cc_minor)
+    ):
+        raise RuntimeError(
+            f"{label} requires a build target in {sorted(native_majors)} but "
+            f"TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST')!r} selects none"
+        )
+    return _cuda_gencode_flags(
+        cc_major, cc_minor, native_majors=native_majors, also_plain=also_plain
+    )
+
+
 def _filter_rocm_incompatible_nvcc_flags(flags: list[str]) -> list[str]:
     """Remove CUDA-only device compiler flags before BuildExtension calls hipcc."""
     filtered_flags = []
@@ -297,16 +464,30 @@ def get_extensions():
             cc_major, cc_minor = torch.cuda.get_device_capability()
             enable_sm90 = os.environ.get("KERNEL_ALIGN_FORCE_SM90") == "1"
             enable_moe_sm90 = os.environ.get("KERNEL_ALIGN_MOE_SM90") == "1"
-            if enable_moe_sm90 and cc_major != 9:
+            if enable_moe_sm90 and 9 not in {
+                major for major, _ in _cuda_arch_targets(cc_major, cc_minor)
+            }:
                 raise RuntimeError(
-                    "KERNEL_ALIGN_MOE_SM90=1 requires an SM90 (Hopper) build target, "
-                    f"got compute capability {cc_major}.{cc_minor}"
+                    "KERNEL_ALIGN_MOE_SM90=1 requires an SM90 (Hopper) build target "
+                    f"(TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST')!r} / "
+                    f"host {cc_major}.{cc_minor} selects none)"
                 )
-            if not enable_sm90 and not enable_moe_sm90:
-                # SM90 build emits 90a below; mixing plain compute_90 breaks TMA ptxas.
-                nvcc_flags.append(
-                    f"-gencode=arch=compute_{cc_major}{cc_minor},code=sm_{cc_major}{cc_minor}"
-                )
+            if (
+                not enable_sm90
+                and not enable_moe_sm90
+                and os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") != "1"
+            ):
+                # The SM90/det_gemm/MoE paths emit their arch-native ``a`` image
+                # below; mixing a plain compute_90 pass breaks TMA ptxas. Prefer
+                # TORCH_CUDA_ARCH_LIST (cross-compile targets 12.0 on an SM80 host);
+                # fall back to the build host only when it is unset.
+                arch_gencodes = _cuda_gencode_flags(cc_major, cc_minor)
+                if arch_gencodes:
+                    nvcc_flags.extend(arch_gencodes)
+                else:
+                    nvcc_flags.append(
+                        f"-gencode=arch=compute_{cc_major}{cc_minor},code=sm_{cc_major}{cc_minor}"
+                    )
             nvcc_flags.append("--expt-relaxed-constexpr")
             nvcc_flags.append("--expt-extended-lambda")
         nvcc_flags.extend(
@@ -397,9 +578,14 @@ def get_extensions():
             enable_sm90 = envs.env_flag(envs.KERNEL_ALIGN_FORCE_SM90)
             present_sm90 = [s for s in sm90_srcs if os.path.exists(s)]
             if enable_sm90 and present_sm90:
-                tma_arch = f"{cc_major}{cc_minor}a"  # WGMMA/TMA require the arch-native 'a' variant
+                # WGMMA/TMA require the arch-native 'a' variant; honor
+                # TORCH_CUDA_ARCH_LIST when cross-building.
                 cuda_sources.extend(present_sm90)
-                nvcc_flags.append(f"-gencode=arch=compute_{tma_arch},code=sm_{tma_arch}")
+                for flag in _native_gencode_flags(
+                    cc_major, cc_minor, {9}, "KERNEL_ALIGN_FORCE_SM90"
+                ):
+                    if flag not in nvcc_flags:
+                        nvcc_flags.append(flag)
                 cxx_flags.append("-DKERNEL_ALIGN_WITH_SM90")
                 if "-lcuda" not in extra_link_args:
                     extra_link_args.append("-lcuda")
@@ -409,10 +595,22 @@ def get_extensions():
             # the shared tma_utils.cuh). det_gemm uses its own gemm/det_gemm_tma.cuh.
             enable_det_gemm_sm90 = os.environ.get("KERNEL_ALIGN_DET_GEMM_SM90") == "1"
             if enable_det_gemm_sm90:
-                tma_arch = f"{cc_major}{cc_minor}a"
-                arch_flag = f"-gencode=arch=compute_{tma_arch},code=sm_{tma_arch}"
-                if arch_flag not in nvcc_flags:
-                    nvcc_flags.append(arch_flag)
+                # det_gemm (mma.sync+TMA) supports SM90/100/120. When the wgmma
+                # SM90 bundle is also enabled, restrict to Hopper so its sources
+                # are not compiled for a wider arch; otherwise keep the *other*
+                # requested arches as plain images (also_plain) so e.g. sm_86 is
+                # not dropped from the extension.
+                wgmma_hopper_only = enable_sm90 or enable_moe_sm90
+                det_native = {9} if wgmma_hopper_only else {9, 10, 12}
+                for flag in _native_gencode_flags(
+                    cc_major,
+                    cc_minor,
+                    det_native,
+                    "KERNEL_ALIGN_DET_GEMM_SM90",
+                    also_plain=not wgmma_hopper_only,
+                ):
+                    if flag not in nvcc_flags:
+                        nvcc_flags.append(flag)
                 if "-lcuda" not in extra_link_args:
                     extra_link_args.append("-lcuda")
                 nvcc_flags.append("-DRL_KERNEL_ENABLE_SM90")
@@ -426,16 +624,39 @@ def get_extensions():
                 cuda_sources.append("csrc/cuda/moe/sm90_moe_mlp_backward.cu")
                 nvcc_flags.append("-DRL_KERNEL_ENABLE_MOE_SM90")
                 cxx_flags.append("-DRL_KERNEL_ENABLE_MOE_SM90")
-                tma_arch = f"{cc_major}{cc_minor}a"
-                arch_flag = f"-gencode=arch=compute_{tma_arch},code=sm_{tma_arch}"
-                if arch_flag not in nvcc_flags:
-                    nvcc_flags.append(arch_flag)
+                for flag in _native_gencode_flags(cc_major, cc_minor, {9}, "KERNEL_ALIGN_MOE_SM90"):
+                    if flag not in nvcc_flags:
+                        nvcc_flags.append(flag)
                 if "-lcuda" not in extra_link_args:
                     extra_link_args.append("-lcuda")
                 if "-DRL_KERNEL_ENABLE_SM90" not in nvcc_flags:
                     nvcc_flags.append("-DRL_KERNEL_ENABLE_SM90")
                 if "-DRL_KERNEL_ENABLE_SM90" not in cxx_flags:
                     cxx_flags.append("-DRL_KERNEL_ENABLE_SM90")
+
+            # RoPE rotate-half is a plain elementwise kernel (no WGMMA/TMA). The
+            # SM90 build above already adds it via sm90_srcs. On Blackwell (SM120)
+            # builds compile it too so the CUDA RoPE backend is selectable instead
+            # of silently falling back to Triton/PyTorch.
+            # Gate on the same capability set the wrapper supports (SM90/SM120):
+            # Ampere/Ada (major 8) must NOT register the wrapper, otherwise
+            # RoPESM90Op() would succeed and then reject the device at forward
+            # time, breaking the previous Triton fallback.
+            rope_src = "csrc/cuda/rope/rope_sm90.cu"
+            target_majors = _target_cuda_arch_majors(cc_major)
+            if (
+                os.path.exists(rope_src)
+                and target_majors & {9, 12}
+                and rope_src not in cuda_sources
+            ):
+                cuda_sources.append(rope_src)
+            # Register the rope pybind only when the source is actually compiled.
+            # csrc/bindings/ops.cpp guards it with KERNEL_ALIGN_WITH_ROPE; a
+            # CUDA-wide guard would take the address of rope_apply_sm90 on builds
+            # where the source is omitted (Ampere/Ada), leaving an unresolved
+            # symbol that makes the whole rl_engine._C import fail.
+            if rope_src in cuda_sources and "-DKERNEL_ALIGN_WITH_ROPE" not in cxx_flags:
+                cxx_flags.append("-DKERNEL_ALIGN_WITH_ROPE")
 
         if is_rocm:
             nvcc_flags = _filter_rocm_incompatible_nvcc_flags(nvcc_flags)
