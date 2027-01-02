@@ -273,14 +273,19 @@ online — the forward peak is independent of `V`.
 ## Tests
 
 ```bash
-python -m pytest tests/ops/loss/test_grpo_loss.py -v            # single-GPU backends
+python -m pytest tests/ops/loss/test_grpo_loss.py -v            # Native and optional Triton
+python -m pytest tests/ops/loss/test_group_advantages_bitwise.py -v
 python -m pytest tests/contracts/operators/test_grpo_loss_contract.py -v   # TP/DP/CP contract, CPU only
 python -m pytest tests/distributed/tp/test_distributed_grpo_loss.py -v
 ```
 
 `test_grpo_loss.py` covers the native reference (group advantages + loss from logits),
 Triton forward/backward vs native, masked-token invariance, an SGD loss step, and
-registry dispatch. Triton tests skip without CUDA + Triton.
+registry dispatch. The group normalization regressions compare FP32, FP16 and BF16
+reward inputs with an FP64 reference, including ragged groups and singletons.
+They also check exact zeros for seven equal FP32 rewards of `100.1` and exact
+`[-1, 1]` advantages for `[100000000, 100000008]`, whose midpoint cannot be
+represented in FP32. Triton tests skip without CUDA and Triton.
 
 `test_distributed_grpo_loss.py` covers every `(TP, DP)` combination reachable with
 four ranks — `tp2`, `tp4`, `dp2`, `dp4`, `tp2xdp2` — each compared bitwise against a
