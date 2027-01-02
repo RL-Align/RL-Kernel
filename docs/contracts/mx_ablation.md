@@ -84,7 +84,7 @@ The backward is the input gradient dX only: `dY @ W + scale * (dY @ B) @ A` on t
 
 ## 6. Results (NVIDIA H20, torch 2.8.0+cu128; see `docs/assets/validation/kimi-k31-abl-mxfp/summary.md` for the full tables)
 
-Run `PYTHONPATH=. python benchmarks/benchmark_kimi_k31_abl_mxfp.py` (assets: `mx-ablation-consistency.png`, `mx-ablation-perf.png`, `mx-ablation-roofline.png`, `results.json`, `perf.json`).
+Run `PYTHONPATH=. python benchmarks/benchmark_kimi_k31_abl_mxfp.py` (charts: `mx-ablation-consistency.png`, `mx-ablation-perf.png`, `mx-ablation-roofline.png`). It also writes `results.json` and `perf.json`, which are not committed.
 
 Consistency (96 tokens, hidden 7168; first divergent is (token, element) of the first differing BF16 output; `%` is the share of output elements that differ):
 

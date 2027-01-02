@@ -17,10 +17,9 @@ loss, scoped to one operator.
 
     python -m tools.validation.kimi_k31_h100_consistency artifacts/kimi-k31-h100/consistency-new
 
-The [summary table](../../reports/kimi-k31-h100/consistency/summary-table.md),
-the [per-update table](../../reports/kimi-k31-h100/consistency/steps-table.md)
-and the [consistency figure](../../reports/kimi-k31-h100/consistency/h100.png)
-were recorded on an NVIDIA H100 80 GB. Raw token captures are not committed.
+The summary table, the per-update table and the consistency figure
+(`summary-table.md`, `steps-table.md` and `h100.png` in
+`reports/kimi-k31-h100/consistency/`) were recorded on an NVIDIA H100 80 GB. Raw token captures are not committed.
 
 
 This follow-up only hardens the token/update evidence validator and the

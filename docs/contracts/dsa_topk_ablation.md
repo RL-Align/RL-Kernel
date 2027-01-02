@@ -5,8 +5,8 @@ the #230 taxonomy (`rl_engine/contracts/diagnostics/modules.py`, `attention_matr
 on items 15-19 and #230. The strict selector it exercises is item 16
 ([dsa_topk.md](dsa_topk.md)). Evidence is produced by
 `benchmarks/benchmark_kimi_k31_abl_dsa_topk.py` into
-`docs/assets/validation/kimi-k31-abl-dsa-topk/` (PNGs, `summary.md`, `ablation.json`,
-`perf.json`). It qualifies a single NVIDIA H20 (sm_90) with DeepGEMM
+`docs/assets/validation/kimi-k31-abl-dsa-topk/` (PNGs, `summary.md`).
+It qualifies a single NVIDIA H20 (sm_90) with DeepGEMM
 `vllm-project/DeepGEMM@e21c821`; it does not cover ROCm or multi-GPU CP.
 
 ## Stand-ins (items 15, 17, 18 are other people's work)
