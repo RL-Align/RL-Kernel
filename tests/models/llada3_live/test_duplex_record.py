@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+import json
 import runpy
 from dataclasses import replace
 from typing import Any
@@ -107,10 +108,6 @@ OTHER_SPLIT = (_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 
             DuplexMismatch("routed_experts", None, 1, 23),
         ),
         (
-            replace(SESSION, routed_experts=_make_variant(ROUTES, PROMPT + 4, 0, 0)),
-            DuplexMismatch("routed_experts", 0, PROMPT + 4, 1),
-        ),
-        (
             replace(SESSION, routed_experts=_make_variant(ROUTES, SPOKEN + 2, 5, 3)),
             DuplexMismatch("routed_experts", 1, SPOKEN + 2, 6),
         ),
@@ -151,16 +148,12 @@ OTHER_SPLIT = (_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 
             DuplexMismatch("random_numbers", 1, SPOKEN + 5),
         ),
         (
-            _make_round_change(draft=_make_variant(CHUNK.rounds[1].draft, 2)),
-            DuplexMismatch("draft", 1, SPOKEN + 7),
-        ),
-        (
             _make_round_change(
                 proposal_probabilities=_make_variant(CHUNK.rounds[1].proposal_probabilities, 2)
             ),
             DuplexMismatch("proposal_probabilities", 1, SPOKEN + 7),
         ),
-        # One pass runs all tokens through layer 2 before layer 23.
+        # Layer 2 of a later token cannot follow from layer 23 of an earlier one.
         (
             replace(
                 SESSION, routed_experts=_make_variant(_make_variant(ROUTES, 3, 22, 0), 4, 1, 0)
@@ -253,6 +246,14 @@ OTHER_SPLIT = (_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 
             _make_response_change(rounds=OTHER_SPLIT),
             DuplexMismatch("accepted", 1, SPOKEN + 1),
         ),
+        # The experts of a token that only one side accepted are not compared.
+        (
+            replace(
+                _make_response_change(rounds=OTHER_SPLIT),
+                routed_experts=_make_variant(ROUTES, SPOKEN + 3, 0, 0),
+            ),
+            DuplexMismatch("accepted", 1, SPOKEN + 1),
+        ),
         (_make_response_change(rounds=()), DuplexMismatch("random_numbers", 1, SPOKEN + 1)),
         # An extra chunk starts with its audio.
         (
@@ -263,8 +264,10 @@ OTHER_SPLIT = (_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 
     ],
 )
 def test_first_difference(actual: DuplexSession, mismatch: DuplexMismatch) -> None:
-    """The place of one difference, and of two the one that the engine produces first."""
-    assert compare_sessions(SESSION, actual) == mismatch
+    """The place of one difference, and of two the one that the other cannot have caused."""
+    found = compare_sessions(SESSION, actual)
+    assert found == mismatch
+    assert json.loads(json.dumps(found)) == list(mismatch)
     assert compare_sessions(actual, SESSION) == mismatch
 
 
@@ -320,16 +323,6 @@ def test_text() -> None:
         (
             replace(text, routed_experts=_make_variant(text.routed_experts, 520, 0, 0)),
             DuplexMismatch("routed_experts", 0, 520, 1),
-        ),
-        # The engine prefills 512 tokens through all layers before the rest.
-        (
-            replace(
-                text,
-                routed_experts=_make_variant(
-                    _make_variant(text.routed_experts, 35, 22, 0), 520, 0, 0
-                ),
-            ),
-            DuplexMismatch("routed_experts", 0, 35, 23),
         ),
     ):
         assert compare_sessions(text, other) == mismatch

@@ -25,7 +25,6 @@ CHUNK_SAMPLES = 6400  # 400 ms at 16 kHz
 DENSE_LAYERS = 1  # layer 0 has no experts
 EXPERT_LAYERS = 23
 EXPERTS_PER_TOKEN = 8
-PREFILL_TOKENS = 512  # ``chunked_prefill_size`` of SGLang-Omni for this model
 STATES = ("listen", "silence", "response", "backchannel", "invalid")
 
 
@@ -116,7 +115,10 @@ class DuplexChunk:
 
 
 class DuplexMismatch(NamedTuple):
-    """``token`` counts from the start of the session, ``chunk`` is None in the system prompt."""
+    """``token`` counts from the start of the session, ``chunk`` is None in the system prompt.
+
+    For ``random_numbers`` and ``accepted`` it is the first token of the round.
+    """
 
     field: str
     chunk: int | None = None
@@ -205,27 +207,24 @@ def _draft_difference(
 
 
 def _differences(expected: DuplexSession, actual: DuplexSession) -> Iterator[DuplexMismatch]:
-    """Differences in the order of the engine. Only the first is valid, the caller stops there.
+    """Differences, causes before effects. Only the first is valid, the caller stops there.
 
-    A pass runs all its tokens through one layer after the other. The last token of the system
-    prompt and of each chunk enters the model in the prefill of the next chunk.
+    A layer depends only on lower layers, so the lowest layer that differs comes first, however the
+    engine splits a prefill. The last token of the system prompt and of each chunk counts to the
+    prefill of the next chunk.
     """
-    routed = 0
 
-    def compare_experts(chunk: int | None, end: int) -> Iterator[DuplexMismatch]:
-        nonlocal routed
-        for start in range(routed, end, PREFILL_TOKENS):
-            stop = min(start + PREFILL_TOKENS, end)
-            lhs, rhs = (side.routed_experts[start:stop] for side in (expected, actual))
-            for layer, token in (lhs != rhs).any(-1).T.nonzero()[:1].tolist():
-                yield DuplexMismatch("routed_experts", chunk, start + token, DENSE_LAYERS + layer)
-        routed = end
+    def compare_experts(chunk: int | None, start: int, end: int) -> Iterator[DuplexMismatch]:
+        lhs, rhs = (side.routed_experts[start:end] for side in (expected, actual))
+        for layer, token in (lhs != rhs).any(-1).T.nonzero()[:1].tolist():
+            yield DuplexMismatch("routed_experts", chunk, start + token, DENSE_LAYERS + layer)
 
     yield from _token_difference(
         "prompt_tokens", None, 0, expected.prompt_tokens, actual.prompt_tokens
     )
     token = expected.prompt_tokens.numel()
-    yield from compare_experts(None, max(token - 1, 0))
+    routed = max(token - 1, 0)
+    yield from compare_experts(None, 0, routed)
     for chunk, (left, right) in enumerate(zip_longest(expected.chunks, actual.chunks)):
         if left is None or right is None or not torch.equal(left.pcm, right.pcm):
             yield DuplexMismatch("pcm", chunk)
@@ -235,7 +234,7 @@ def _differences(expected: DuplexSession, actual: DuplexSession) -> Iterator[Dup
         token += left.input_tokens.numel()
         outputs = partial(_output_difference, chunk, token, left, right)
         yield from outputs(0, 1, "output_versions")
-        yield from compare_experts(chunk, token)
+        yield from compare_experts(chunk, routed, token)
         yield from outputs(0, 1, "sampled", "output_tokens", "output_logprobs")
         if left.state != right.state:
             yield DuplexMismatch("state", chunk, token)
@@ -250,19 +249,19 @@ def _differences(expected: DuplexSession, actual: DuplexSession) -> Iterator[Dup
             common = min(lhs.accepted, rhs.accepted)
             end = emitted + common + 1
             yield from outputs(emitted, end, "output_versions")
-            if lhs is not rhs:
-                yield from _draft_difference(chunk, start, lhs, rhs)
-            yield from compare_experts(chunk, start + common)
+            yield from _draft_difference(chunk, start, lhs, rhs)
+            yield from compare_experts(chunk, start - 1, start + common)
             yield from outputs(emitted, end, "sampled")
             if lhs.accepted != rhs.accepted:
                 yield DuplexMismatch("accepted", chunk, start)
             yield from outputs(emitted, end, "output_tokens", "output_logprobs")
             emitted = end
         token += emitted
+        routed = token - 1
 
 
 def compare_sessions(expected: DuplexSession, actual: DuplexSession) -> DuplexMismatch | None:
-    """The first difference in the order of the run. Sessions of two setups are rejected."""
+    """The first difference, causes before effects. Sessions of two setups are rejected."""
     for field in fields(DuplexSession)[:4]:
         lhs, rhs = getattr(expected, field.name), getattr(actual, field.name)
         if lhs != rhs:
