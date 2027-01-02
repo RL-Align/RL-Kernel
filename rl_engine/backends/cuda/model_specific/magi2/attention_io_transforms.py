@@ -45,13 +45,14 @@ def _require_same_device(tensors: list[tuple[str, torch.Tensor]]) -> None:
 
 class _ModalRMSNormFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, modality_ids, weight, eps, out_dtype):
+    def forward(ctx, x, modality_ids, weight, eps, out_dtype, meta=None):
         x_c = x.detach().contiguous()
         mods = modality_ids.detach().contiguous()
         w_c = weight.detach().contiguous()
         y, rstd = triton_ops.modal_rmsnorm_fwd(x_c, mods, w_c, float(eps), out_dtype)
         ctx.save_for_backward(x_c, mods, w_c, rstd)
         ctx.dx_dtype = x_c.dtype
+        ctx.meta = meta
         return y
 
     @staticmethod
@@ -70,7 +71,9 @@ class _ModalRMSNormFn(torch.autograd.Function):
             )
         dw = None
         if ctx.needs_input_grad[2]:
-            dw = triton_ops.modal_rmsnorm_bwd_dw(x_c, mods, dy, rstd, int(w_c.shape[0]))
+            dw = triton_ops.modal_rmsnorm_bwd_dw(
+                x_c, mods, dy, rstd, int(w_c.shape[0]), meta=ctx.meta
+            )
         record_backward(
             OPERATOR,
             kernel_id=(
@@ -81,12 +84,12 @@ class _ModalRMSNormFn(torch.autograd.Function):
             impl="modal_rmsnorm_bias1",
             family="cuda",
         )
-        return dx, None, dw, None, None
+        return dx, None, dw, None, None, None
 
 
 class _ModalLinearFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, modality_ids, weight3d):
+    def forward(ctx, x, modality_ids, weight3d, meta=None):
         x_c = x.detach().contiguous()
         mods = modality_ids.detach().contiguous()
         w = weight3d.detach().contiguous()
@@ -99,7 +102,10 @@ class _ModalLinearFn(torch.autograd.Function):
         if tokens == 0:
             out = torch.empty((0, out_features), dtype=x_c.dtype, device=x_c.device)
         else:
-            counts, grouped = triton_ops._modality_counts_and_grouped(mods, num_modalities)
+            if meta is None:
+                counts, grouped = triton_ops._modality_counts_and_grouped(mods, num_modalities)
+            else:
+                counts, grouped = meta
             order = None if grouped else torch.argsort(mods, stable=True)
             out = torch.empty((tokens, out_features), dtype=x_c.dtype, device=x_c.device)
             start = 0
@@ -177,7 +183,7 @@ class _ModalLinearFn(torch.autograd.Function):
             impl="triton_bf16_det_gemm",
             family="cuda",
         )
-        return dx, None, dw
+        return dx, None, dw, None
 
 
 class _RoPEFn(torch.autograd.Function):
@@ -249,21 +255,28 @@ def _modal_rmsnorm(
     out_dtype: torch.dtype,
     *,
     row_mods: torch.Tensor | None = None,
+    meta: tuple[tuple[int, ...], bool] | None = None,
 ) -> torch.Tensor:
     if x.ndim == 2:
-        return _ModalRMSNormFn.apply(x, mapped, weight, eps, out_dtype)
+        return _ModalRMSNormFn.apply(x, mapped, weight, eps, out_dtype, meta)
     if x.ndim == 3:
         tokens, heads, dim = (int(v) for v in x.shape)
         if row_mods is None:
             row_mods = mapped.repeat_interleave(heads).contiguous()
         rows = x.reshape(tokens * heads, dim).contiguous()
-        out_rows = _ModalRMSNormFn.apply(rows, row_mods, weight, eps, out_dtype)
+        out_rows = _ModalRMSNormFn.apply(rows, row_mods, weight, eps, out_dtype, meta)
         return out_rows.reshape(tokens, heads, dim)
     raise ValueError(f"x must be 2-D or 3-D, got shape {tuple(x.shape)}")
 
 
-def _modal_linear(x: torch.Tensor, mapped: torch.Tensor, weight3d: torch.Tensor) -> torch.Tensor:
-    return _ModalLinearFn.apply(x, mapped, weight3d)
+def _modal_linear(
+    x: torch.Tensor,
+    mapped: torch.Tensor,
+    weight3d: torch.Tensor,
+    *,
+    meta: tuple[tuple[int, ...], bool] | None = None,
+) -> torch.Tensor:
+    return _ModalLinearFn.apply(x, mapped, weight3d, meta)
 
 
 def magi2_attention_input_transforms(
@@ -330,21 +343,29 @@ def magi2_attention_input_transforms(
         ]
     )
     mapped_dev = mapped.to(device=hidden_states.device)
-    x_norm = _modal_rmsnorm(hidden_states, mapped_dev, pre_w, eps, torch.bfloat16)
-    g_logits = _modal_linear(x_norm, mapped_dev, g_w)
-    qkv = _modal_linear(x_norm, mapped_dev, qkv_w)
+    counts, grouped = triton_ops._modality_counts_and_grouped(mapped_dev, NUM_MODALITIES)
+    meta = (counts, grouped)
+    x_norm = _modal_rmsnorm(hidden_states, mapped_dev, pre_w, eps, torch.bfloat16, meta=meta)
+    g_logits = _modal_linear(x_norm, mapped_dev, g_w, meta=meta)
+    qkv = _modal_linear(x_norm, mapped_dev, qkv_w, meta=meta)
     q, k, v = torch.split(qkv, [q_size, kv_size, kv_size], dim=-1)
     q = q.reshape(tokens, num_heads_q, head_dim).contiguous()
     k = k.reshape(tokens, num_heads_kv, head_dim).contiguous()
     v = v.reshape(tokens, num_heads_kv, head_dim).contiguous()
     row_mods_q = mapped_dev.repeat_interleave(num_heads_q).contiguous()
-    row_mods_k = (
-        row_mods_q
-        if num_heads_kv == num_heads_q
-        else mapped_dev.repeat_interleave(num_heads_kv).contiguous()
+    meta_q = (tuple(count * num_heads_q for count in counts), grouped)
+    if num_heads_kv == num_heads_q:
+        row_mods_k = row_mods_q
+        meta_k = meta_q
+    else:
+        row_mods_k = mapped_dev.repeat_interleave(num_heads_kv).contiguous()
+        meta_k = (tuple(count * num_heads_kv for count in counts), grouped)
+    q = _modal_rmsnorm(
+        q, mapped_dev, q_w, eps, torch.float32, row_mods=row_mods_q, meta=meta_q
     )
-    q = _modal_rmsnorm(q, mapped_dev, q_w, eps, torch.float32, row_mods=row_mods_q)
-    k = _modal_rmsnorm(k, mapped_dev, k_w, eps, torch.float32, row_mods=row_mods_k)
+    k = _modal_rmsnorm(
+        k, mapped_dev, k_w, eps, torch.float32, row_mods=row_mods_k, meta=meta_k
+    )
     q = _RoPEFn.apply(q, rope_c).to(torch.bfloat16)
     k = _RoPEFn.apply(k, rope_c).to(torch.bfloat16)
     return AttentionInputTransforms(
@@ -405,9 +426,10 @@ def magi2_attention_output_transform(
         ]
     )
     mapped_dev = mapped.to(device=attn_out.device)
+    meta = triton_ops._modality_counts_and_grouped(mapped_dev, NUM_MODALITIES)
     gated = _GateMulFn.apply(attn_3d.contiguous(), g_logits.contiguous())
     mixed = gated.reshape(tokens, q_size).contiguous()
-    return _modal_linear(mixed, mapped_dev, proj_w)
+    return _modal_linear(mixed, mapped_dev, proj_w, meta=meta)
 
 
 def magi2_attention_io_transforms(

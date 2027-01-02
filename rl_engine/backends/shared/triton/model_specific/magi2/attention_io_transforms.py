@@ -22,6 +22,18 @@ _RMS_BLOCK_MAX = 1024
 _RMS_BLOCK_DW = 64
 _RMS_CHUNK_ROWS = 64
 _BF16_GEMM_CFG = dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=32, num_warps=8, num_stages=3)
+_BF16_GEMM_GROUP_M = 16
+_BF16_GEMM_SMALL_TILE_STAGES = 6
+_SM_COUNT_CACHE: dict[int, int] = {}
+
+
+def _sm_count(device: torch.device) -> int:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    count = _SM_COUNT_CACHE.get(index)
+    if count is None:
+        count = int(torch.cuda.get_device_properties(index).multi_processor_count)
+        _SM_COUNT_CACHE[index] = count
+    return count
 
 
 def _device_ctx(tensor: torch.Tensor):
@@ -71,9 +83,18 @@ if HAS_TRITON:
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
     ):
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
+        pid = tl.program_id(0)
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+        local = pid % num_pid_in_group
+        pid_m = first_pid_m + (local % group_size_m)
+        pid_n = local // group_size_m
         om = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
         on = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
         m_mask = om < M
@@ -379,12 +400,16 @@ def bf16_det_gemm(
         )
     if m == 0 or n == 0 or k == 0:
         return out.zero_()
-    grid = (
-        triton.cdiv(m, _BF16_GEMM_CFG["BLOCK_M"]),
-        triton.cdiv(n, _BF16_GEMM_CFG["BLOCK_N"]),
+    grid_m = triton.cdiv(m, _BF16_GEMM_CFG["BLOCK_M"])
+    grid_n = triton.cdiv(n, _BF16_GEMM_CFG["BLOCK_N"])
+    total_tiles = grid_m * grid_n
+    num_stages = (
+        _BF16_GEMM_SMALL_TILE_STAGES
+        if total_tiles <= 2 * _sm_count(a2.device)
+        else _BF16_GEMM_CFG["num_stages"]
     )
     with _device_ctx(a2):
-        _bf16_det_gemm_kernel[grid](
+        _bf16_det_gemm_kernel[(total_tiles,)](
             a2,
             b2,
             out,
@@ -400,8 +425,9 @@ def bf16_det_gemm(
             BLOCK_M=_BF16_GEMM_CFG["BLOCK_M"],
             BLOCK_N=_BF16_GEMM_CFG["BLOCK_N"],
             BLOCK_K=_BF16_GEMM_CFG["BLOCK_K"],
+            GROUP_M=_BF16_GEMM_GROUP_M,
             num_warps=_BF16_GEMM_CFG["num_warps"],
-            num_stages=_BF16_GEMM_CFG["num_stages"],
+            num_stages=num_stages,
             enable_fp_fusion=False,
         )
     return out
@@ -477,13 +503,18 @@ def modal_rmsnorm_bwd_dw(
     dy: torch.Tensor,
     rstd: torch.Tensor,
     num_modalities: int,
+    *,
+    meta: tuple[tuple[int, ...], bool] | None = None,
 ) -> torch.Tensor:
     _require(HAS_TRITON, "Triton is required for MAGI-2 attention IO kernels")
     r, d = int(x.shape[0]), int(x.shape[1])
     dw = torch.zeros((num_modalities, d), dtype=torch.float32, device=x.device)
     if r == 0:
         return dw
-    counts, grouped = _modality_counts_and_grouped(modality_ids, num_modalities)
+    if meta is None:
+        counts, grouped = _modality_counts_and_grouped(modality_ids, num_modalities)
+    else:
+        counts, grouped = meta
     grouped_fast_path = (
         grouped and x.is_contiguous() and dy.is_contiguous() and rstd.is_contiguous()
     )
