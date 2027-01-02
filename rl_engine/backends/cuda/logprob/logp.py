@@ -14,6 +14,7 @@ from rl_engine.backends.cuda.logprob._deterministic_autograd import selection as
 from rl_engine.backends.cuda.logprob._deterministic_autograd import (
     storage_tensor as _storage_tensor,
 )
+from rl_engine.backends.cuda.logprob.online_memory import check_online_logp_inputs
 from rl_engine.backends.extension import _C, _EXT_AVAILABLE
 from rl_engine.utils.logger import logger
 
@@ -276,18 +277,41 @@ class FusedLogpGenericOp:
         )
         return results.view(orig_shape)
 
+    @staticmethod
+    def _online_inputs(
+        logits: torch.Tensor,
+        token_ids: torch.Tensor,
+        row_indices: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        check_online_logp_inputs(logits, token_ids, row_indices, output)
+
+        def flatten_ids(ids: torch.Tensor) -> torch.Tensor:
+            # Convert directly to contiguous int64 before flattening. Reshaping
+            # first can keep a second temporary alive during the conversion.
+            converted = ids.to(
+                device=logits.device, dtype=torch.long, memory_format=torch.contiguous_format
+            )
+            return converted.contiguous().view(-1)
+
+        return (
+            logits.reshape(-1, logits.size(-1)),
+            flatten_ids(token_ids),
+            None if row_indices is None else flatten_ids(row_indices),
+        )
+
     def online_out(
         self, logits: torch.Tensor, token_ids: torch.Tensor, output: torch.Tensor
     ) -> torch.Tensor:
-        logits_2d, token_ids_1d, orig_shape = self._prepare_inputs(logits, token_ids)
-        output_1d = self._prepare_output(output, orig_shape)
+        logits_2d, token_ids_1d, _ = self._online_inputs(logits, token_ids, output=output)
+        output_1d = output.view(-1)
         results = self._backend.fused_logp_forward_online_out(logits_2d, token_ids_1d, output_1d)
-        return results.view(orig_shape)
+        return results.view(logits.shape[:-1])
 
     def online_fp32(self, logits: torch.Tensor, token_ids: torch.Tensor) -> torch.Tensor:
-        logits_2d, token_ids_1d, orig_shape = self._prepare_inputs(logits, token_ids)
+        logits_2d, token_ids_1d, _ = self._online_inputs(logits, token_ids)
         results = self._backend.fused_logp_forward_online_fp32(logits_2d, token_ids_1d)
-        return results.view(orig_shape)
+        return results.view(logits.shape[:-1])
 
     def online_indexed_out(
         self,
@@ -296,23 +320,25 @@ class FusedLogpGenericOp:
         row_indices: torch.Tensor,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        logits_2d, token_ids_1d, orig_shape = self._prepare_inputs(logits, token_ids)
-        row_indices_1d = self._prepare_indices(row_indices, logits)
-        output_1d = self._prepare_output(output, orig_shape)
+        logits_2d, token_ids_1d, row_indices_1d = self._online_inputs(
+            logits, token_ids, row_indices, output
+        )
+        output_1d = output.view(-1)
         results = self._backend.fused_logp_forward_online_indexed_out(
             logits_2d, token_ids_1d, row_indices_1d, output_1d
         )
-        return results.view(orig_shape)
+        return results.view(logits.shape[:-1])
 
     def online_indexed_fp32(
         self, logits: torch.Tensor, token_ids: torch.Tensor, row_indices: torch.Tensor
     ) -> torch.Tensor:
-        logits_2d, token_ids_1d, orig_shape = self._prepare_inputs(logits, token_ids)
-        row_indices_1d = self._prepare_indices(row_indices, logits)
+        logits_2d, token_ids_1d, row_indices_1d = self._online_inputs(
+            logits, token_ids, row_indices
+        )
         results = self._backend.fused_logp_forward_online_indexed_fp32(
             logits_2d, token_ids_1d, row_indices_1d
         )
-        return results.view(orig_shape)
+        return results.view(logits.shape[:-1])
 
 
 class DeterministicLogpCUDAOp(FusedLogpGenericOp):
