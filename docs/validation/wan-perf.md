@@ -31,13 +31,19 @@ Serialize the returned mapping with `json.dump(report, file, allow_nan=False)`.
 Each mode has its own fixture, profile, input digest, order and measurements.
 Each operation retains all elapsed times, median milliseconds, peak allocated
 bytes and peak bytes above the live baseline. Time ratios divide each median
-by the native median. Peak ratios use total allocated bytes when the native
-peak is positive. Other resident arms contribute to the live baseline.
+by the native median. Use `peak_extra_ratio_to_native` in result
+tables. It compares each arm's peak above its own live baseline, excluding
+weights already resident for the other arms. For example, with 12 GiB live,
+peaks of 14 and 16 GiB give an incremental ratio of 4 / 2 = 2.
+Keep `peak_ratio_to_native` (16 / 14 here) for total allocation diagnostics.
+Omit a ratio when its native denominator is zero and report the raw bytes.
 
 ## Sign-off runs
 
-Declare three distinct seeds and more than three updates before running
-`paired_report(seeds, updates, run)`. The callback receives the arm name,
+Declare a nonempty sequence of distinct integer seeds and a positive update
+count before running. Row 44 can use `paired_report([0], 120, run)`.
+Row 22 must pass `row22=True` to enforce three distinct seeds and more
+than three updates. The callback receives the arm name,
 seed and update count and must reload the initial state for each run. Return
 `seed`, `inputs_sha256` and an ordered `updates` list. Each zero-based
 `step` records `reward`, `rollout_corr/logprob_abs_diff_max` and `seconds`.

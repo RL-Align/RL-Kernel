@@ -62,6 +62,11 @@ def compare(fixture: str, profile: str, mode: str, arms: Mapping[str, Arm]) -> d
         peaks = stats["peak_allocated_bytes"]
         if peaks["native"] > 0:
             stats["peak_ratio_to_native"] = {name: p / peaks["native"] for name, p in peaks.items()}
+        extra = stats["peak_extra_bytes"]
+        if extra["native"] > 0:
+            stats["peak_extra_ratio_to_native"] = {
+                name: value / extra["native"] for name, value in extra.items()
+            }
         results[field] = stats
     return dict(
         fixture=fixture,
@@ -73,7 +78,7 @@ def compare(fixture: str, profile: str, mode: str, arms: Mapping[str, Arm]) -> d
     )
 
 
-def paired_report(seeds, updates: int, run: Callable) -> dict:
+def paired_report(seeds, updates: int, run: Callable, *, row22: bool = False) -> dict:
     """Run the predeclared sign-off plan. Keep every observation, including regressions.
 
     run(arm, seed, updates) returns the actual seed, initial input digest and
@@ -81,12 +86,14 @@ def paired_report(seeds, updates: int, run: Callable) -> dict:
     """
     seeds = tuple(seeds)
     if (
-        len(seeds) != 3
+        not seeds
         or any(type(s) is not int for s in seeds)
-        or len(set(seeds)) != 3
+        or len(set(seeds)) != len(seeds)
         or type(updates) is not int
-        or updates <= 3
+        or updates < 1
     ):
+        raise ValueError("Expected distinct integer seeds and a positive update count")
+    if row22 and (len(seeds) != 3 or updates <= 3):
         raise ValueError("Expected three distinct integer seeds and more than three updates")
 
     results = []

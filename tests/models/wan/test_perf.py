@@ -125,12 +125,12 @@ def test_signoff(fault):
             "order": "Missing or reordered update",
             "digest": "Mismatched initial inputs",
             "nan": "Invalid reward, replay error or time",
-            "plan": "Expected three distinct integer seeds",
+            "plan": "Expected distinct integer seeds",
         }
         with pytest.raises(ValueError, match=reasons[fault]):
             paired_report([1, 2, 2 if fault == "plan" else 3], 4, run)
     else:
-        report = paired_report([1, 2, 3], 4, run)
+        report = paired_report([1, 2, 3], 4, run, row22=True)
         assert [x["seed"] for x in report["results"]] == [1, 2, 3]
         assert report["results"][2]["observations"]["strict"][-1]["reward"] == -1
 
@@ -162,22 +162,54 @@ def test_cuda_comparison():
         assert result["measurements"]["train"]["peak_extra_bytes"]["strict"] > 0
 
 
-def test_ratio_and_mode_identity(monkeypatch):
+@pytest.mark.parametrize("native_extra", [0, 2])
+def test_ratio_and_mode_identity(monkeypatch, native_extra):
     def measure(steps, **kwargs):
         times = dict(native=2.0, aligned=1.0, strict=3.0)
         return dict(
             median_ms=times,
             step_ms={k: [v] for k, v in times.items()},
-            peak_allocated_bytes=dict(native=8, aligned=12, strict=4),
+            peak_allocated_bytes=dict(native=14, aligned=15, strict=16),
+            peak_extra_bytes=dict(native=native_extra, aligned=3, strict=4),
         )
 
     monkeypatch.setattr("rl_engine.validation.models.wan_perf.measure_steps", measure)
     stats = compare("wan13-short", "strict", "eager", build("eager", []))["measurements"]["train"]
     assert stats["ratio_to_native"]["strict"] == 1.5
-    assert stats["peak_ratio_to_native"]["strict"] == 0.5
+    assert stats["peak_ratio_to_native"]["strict"] == 16 / 14
+    if native_extra:
+        assert stats["peak_extra_ratio_to_native"]["strict"] == 2
+    else:
+        assert "peak_extra_ratio_to_native" not in stats
     with pytest.raises(ValueError, match="between modes"):
         compare_modes(
             "wan13-short",
             "strict",
             lambda mode: build(mode, [], ("a" if mode == "eager" else "b") * 64),
         )
+
+
+def test_public_comparison_plan():
+    def run(arm, seed, updates):
+        rows = [
+            {"step": i, "reward": 0.0, "seconds": 1.0, "rollout_corr/logprob_abs_diff_max": 0.0}
+            for i in range(updates)
+        ]
+        return dict(seed=seed, inputs_sha256="a" * 64, updates=rows)
+
+    report = paired_report([0], 120, run)
+    assert report["seeds"] == [0]
+    assert len(report["results"][0]["observations"]["strict"]) == 120
+    assert paired_report([3, 4], 1, run)["seeds"] == [3, 4]
+
+
+@pytest.mark.parametrize("seeds,updates", [([], 1), ([True], 1), ([0], 0), ([0], True)])
+def test_bad_public_plan(seeds, updates):
+    with pytest.raises(ValueError):
+        paired_report(seeds, updates, None)
+
+
+@pytest.mark.parametrize("seeds,updates", [([0], 120), ([1, 2, 3], 3)])
+def test_row22_plan(seeds, updates):
+    with pytest.raises(ValueError, match="three distinct"):
+        paired_report(seeds, updates, None, row22=True)
