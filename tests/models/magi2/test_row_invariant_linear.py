@@ -788,7 +788,7 @@ def test_modal_linear_dw_isolation_chunked_order_and_determinism() -> None:
 def test_modal_linear_dw_reduces_tokens_in_original_order() -> None:
     _require_cuda()
     gen = torch.Generator(device="cuda").manual_seed(9035)
-    t_len, k, n = 37, 256, 128
+    t_len, k, n = 211, 256, 128
     x = torch.randn((t_len, k), generator=gen, device="cuda", dtype=torch.float32).to(
         torch.bfloat16
     )
