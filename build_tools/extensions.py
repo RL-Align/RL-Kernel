@@ -321,7 +321,10 @@ def _native_gencode_flags(
             f"TORCH_CUDA_ARCH_LIST={os.environ.get('TORCH_CUDA_ARCH_LIST')!r} selects none"
         )
     return _cuda_gencode_flags(
-        cc_major, cc_minor, native_majors=native_majors, also_plain=also_plain,
+        cc_major,
+        cc_minor,
+        native_majors=native_majors,
+        also_plain=also_plain,
         suppress_pre_hopper_ptx=suppress_pre_hopper_ptx,
     )
 
@@ -621,7 +624,10 @@ def get_extensions():
                 wgmma_hopper_only = enable_sm90 or enable_moe_sm90
                 tc_native = {9} if wgmma_hopper_only else {9, 10, 12}
                 for flag in _native_gencode_flags(
-                    cc_major, cc_minor, tc_native, "KERNEL_ALIGN_DET_GEMM_TC",
+                    cc_major,
+                    cc_minor,
+                    tc_native,
+                    "KERNEL_ALIGN_DET_GEMM_TC",
                     also_plain=not wgmma_hopper_only,
                     suppress_pre_hopper_ptx=True,
                 ):
