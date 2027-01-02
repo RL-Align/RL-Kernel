@@ -16,32 +16,34 @@ from typing import Any
 
 import torch
 
-from rl_engine.runtime.provenance.environment import extension, platform, versions
+from rl_engine.runtime.provenance.environment import extension, read_platform, versions
 from rl_engine.runtime.provenance.readback import Readback, load
 
-# Input dtype and approved shapes of each operator. Row counts are not listed, because a token gets
-# the same bits for any number of rows.
+# Input dtype and approved shapes of each operator, for the embedding the dtype of its table. Row
+# counts are not listed, because a token gets the same bits for any number of rows.
 OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
     "embedding": (torch.bfloat16, {(157248, 1536)}),
     "rms_norm": (torch.bfloat16, {(1536,), (256,), (512,)}),
-    # In and out features: KDA, MLA, dense and shared MLP, head, audio encoder, projector.
+    # In and out features: KDA, also with its six projections in one, MLA, dense and shared MLP,
+    # head, audio encoder, projector.
     "linear": (
         torch.bfloat16,
-        {(1536, 2048), (1536, 16), (2048, 1536)}
+        {(1536, 2048), (1536, 16), (1536, 10256), (2048, 1536)}
         | {(1536, 256), (256, 3072), (1536, 576), (512, 4096)}
         | {(1536, 4608), (4608, 1536), (1536, 512), (512, 1536)}
         | {(1536, 157248)}
         | {(7680, 1280), (1280, 1280), (1280, 5120), (5120, 1280)}
         | {(1280, 1536)},
     ),
-    "short_conv": (torch.bfloat16, {(2048, 4)}),
+    "short_conv": (torch.bfloat16, {(2048, 4), (6144, 4)}),
     "kda_scan": (torch.bfloat16, {(16, 128)}),
     "gated_rms_norm": (torch.bfloat16, {(128,)}),
     # The draft pass only.
     "right_conv": (torch.bfloat16, {(2048, 3)}),
     "backward_kda_scan": (torch.bfloat16, {(16, 128)}),
     "rope": (torch.bfloat16, {(64,)}),
-    "mla_attention": (torch.bfloat16, {(16, 192, 128)}),
+    # Absorbed form: heads, query and key width with the rotated 64, latent value width.
+    "mla_attention": (torch.bfloat16, {(16, 576, 512)}),
     "head_gate": (torch.bfloat16, {(16,)}),
     # Width, experts, groups and chosen experts.
     "grouped_router": (torch.bfloat16, {(1536, 128, 8, 8)}),
@@ -49,6 +51,7 @@ OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
     "swiglu": (torch.bfloat16, {(512,), (4608,)}),
     "expert_sum": (torch.bfloat16, {(8, 1536)}),
     "log_softmax": (torch.bfloat16, {(157248,)}),
+    "token_draw": (torch.float32, {(157248,)}),
     "rejection_accept": (torch.float32, {(157248,)}),
     "whisper_features": (torch.int16, {(6400,)}),
     "conv2d": (torch.bfloat16, {(1, 480), (480, 480)}),
@@ -70,9 +73,9 @@ class StrictProfile:
 
     profile_id: str
     platform: str
-    versions: Mapping[str, str | None]
-    layouts: Mapping[str, str]
-    kernels: Mapping[str, str]
+    versions: dict[str, str | None]
+    layouts: dict[str, str]
+    kernels: dict[str, str]
 
 
 class StrictReadback(Readback):
@@ -88,8 +91,8 @@ class StrictReadback(Readback):
         if missing := OPERATORS.keys() ^ profile.kernels.keys():
             raise ValueError(f"{profile.profile_id} must name a kernel of each operator: {missing}")
         for name, approved, found in (
-            ("platform", profile.platform, platform()),
-            ("versions", dict(profile.versions), versions(PACKAGES)),
+            ("platform", profile.platform, read_platform()),
+            ("versions", profile.versions, versions(PACKAGES)),
             ("layout", profile.layouts.get(side), layout),
         ):
             if found != approved:
@@ -114,8 +117,8 @@ class StrictReadback(Readback):
             )
         if dtype != approved:
             raise ValueError(f"{module}: {operator} got {dtype}, approved {approved}")
-        if tuple(shape) not in shapes:
-            raise ValueError(f"{module}: {operator} got shape {tuple(shape)}, approved {shapes}")
+        if shape not in shapes:
+            raise ValueError(f"{module}: {operator} got shape {shape}, approved {shapes}")
         self.visit(operator, kernel, entry=module)
 
 
@@ -133,6 +136,10 @@ def check_runs(
         where = f"{record['side']} rank {record['rank']}"
         if record["profile"] != records[0]["profile"]:
             raise ValueError(f"{where} ran another profile than {records[0]['side']}")
+        for name, state in record["ops"].items():
+            for module, counts in state["entries"].items():
+                if counts.keys() != {state["requested"]}:
+                    raise ValueError(f"{where}: {module} ran {name} on {sorted(counts)}")
         visited = {name for name, state in record["ops"].items() if state["entries"]}
         if missing := set(operators[record["side"]]) - visited:
             raise ValueError(f"{where} did not run {sorted(missing)}")

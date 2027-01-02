@@ -37,11 +37,11 @@ def extension() -> dict[str, Any]:
         return {"loaded": True, "path": path, "sha256": hashlib.sha256(file.read()).hexdigest()}
 
 
-def platform() -> str:
+def read_platform() -> str:
     """``cuda-8.9`` with the compute capability, ``rocm-gfx942``, or ``cpu``."""
     if not torch.cuda.is_available():
         return "cpu"
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
     if torch.version.hip is not None:
-        return f"rocm-{properties.gcnArchName}"
+        return f"rocm-{properties.gcnArchName.split(':')[0]}"
     return f"cuda-{properties.major}.{properties.minor}"

@@ -18,6 +18,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import torch.distributed as dist
+
 SCHEMA = "rlkernel.readback.v1"
 _FLUSH_SECONDS = 30.0
 
@@ -27,6 +29,8 @@ def _rank() -> int:
         value = os.environ.get(var)
         if value is not None and value.isdigit():
             return int(value)
+    if dist.is_available() and dist.is_initialized():
+        return dist.get_rank()
     return 0
 
 
@@ -51,13 +55,13 @@ class Readback:
         self._entries: dict[str, dict[str, dict[str, int]]] = {
             operator: {} for operator in self.requested
         }
-        self._lock = threading.Lock()
-        self._last_flush = 0.0
+        self._lock = threading.RLock()
+        self._last_flush = float("-inf")
         if self.out_dir is not None:
             atexit.register(self.flush)
 
     def visit(self, operator: str, actual: str, *, entry: str) -> None:
-        """Count one call of ``operator`` on kernel ``actual``. ``entry`` names the calling module."""
+        """Count one call of ``operator`` on ``actual``. ``entry`` names the calling module."""
         with self._lock:
             counts = self._entries[operator].setdefault(entry, {})
             counts[actual] = counts.get(actual, 0) + 1
@@ -67,9 +71,12 @@ class Readback:
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
-            entries = {
-                operator: {e: dict(c) for e, c in v.items()}
-                for operator, v in self._entries.items()
+            operators = {
+                operator: {
+                    "requested": kernel,
+                    "entries": {e: dict(c) for e, c in self._entries[operator].items()},
+                }
+                for operator, kernel in self.requested.items()
             }
         return {
             "schema": SCHEMA,
@@ -78,17 +85,14 @@ class Readback:
             "side": self.side,
             "rank": _rank(),
             "pid": os.getpid(),
-            "ops": {
-                operator: {"requested": kernel, "entries": entries[operator]}
-                for operator, kernel in self.requested.items()
-            },
+            "ops": operators,
         }
 
     def flush(self) -> None:
         if self.out_dir is None:
             return
-        record = self.snapshot()
         with self._lock:
+            record = self.snapshot()
             self._last_flush = time.monotonic()
             self.out_dir.mkdir(parents=True, exist_ok=True)
             path = self.out_dir / f"{self.side}-r{record['rank']}-p{record['pid']}.jsonl"
