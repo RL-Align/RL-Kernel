@@ -85,8 +85,9 @@ def main() -> int:
     parser.add_argument("--lora", action="store_true")
     parser.add_argument("--static", action="store_true", help="static exchange (forward)")
     parser.add_argument("--graph", action="store_true", help="static, in a CUDA graph")
+    parser.add_argument("--packed", action="store_true", help="pack static expert dispatch")
     args = parser.parse_args()
-    args.static |= args.graph
+    args.static |= args.graph or args.packed
     args.forward_only |= args.static
 
     dist.init_process_group("nccl")
@@ -173,6 +174,7 @@ def main() -> int:
             outs, grads, lgrads = [], [], []
             if args.static:
                 # Slack over the largest rank: padding rows on every rank.
+                ep_moe.ep_packed = args.packed
                 ep_moe.ep_static_tokens = max(sizes) + 3
             run = None
             if args.graph:
