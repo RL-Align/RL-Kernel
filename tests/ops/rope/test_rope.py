@@ -295,9 +295,9 @@ class TestCandidateRoPELayouts:
         try:
             from rl_engine.backends.cuda.rope.rope import RoPESM90Op
 
-            # SM90 kernel may be present in a prebuilt extension on SM86 hosts;
-            # only add the candidate when the active device can actually launch it.
-            if torch.cuda.get_device_capability(0)[0] == 9:
+            # The CUDA rotate-half kernel is arch-agnostic (SM90/SM120); add
+            # the candidate whenever the active device can actually launch it.
+            if torch.cuda.get_device_capability(0)[0] in (9, 12):
                 ops.append(("cuda-sm90", RoPESM90Op()))
         except RuntimeError:
             pass
@@ -329,6 +329,64 @@ class TestCandidateRoPELayouts:
         for name, op in self._candidates():
             got = op.forward(packed, packed_pos, theta=QWEN3_THETA).float()
             assert torch.allclose(got, gold, atol=2e-2, rtol=1.6e-2), name
+
+    def test_empty_batch_kernel_does_not_leave_pending_error(self):
+        from rl_engine.backends.extension import _C, _EXT_AVAILABLE
+
+        if not _EXT_AVAILABLE or not hasattr(_C, "rope_apply_sm90"):
+            pytest.skip("rope_apply_sm90 not compiled")
+        if torch.cuda.get_device_capability()[0] not in (9, 12):
+            pytest.skip("rope_apply_sm90 image requires an SM90/SM120 device")
+        # n_rows == 0 with a valid sequence length exercises the <<<0, threads>>>
+        # launch path; it must return early instead of leaving a sticky CUDA error.
+        x = torch.empty(0, QWEN3_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+        cos = torch.empty(4, QWEN3_HEAD_DIM // 2, device="cuda", dtype=torch.float32)
+        sin = torch.empty(4, QWEN3_HEAD_DIM // 2, device="cuda", dtype=torch.float32)
+        out = _C.rope_apply_sm90(x, cos, sin, 1.0)
+        assert out.shape == (0, QWEN3_HEAD_DIM)
+        # A zero-grid launch fails synchronously and only latches the last error;
+        # cudaDeviceSynchronize does not surface it, so run a checked ATen kernel
+        # afterwards to force any pending launch error to raise.
+        torch.ones(1, device="cuda").add_(1).item()
+
+
+@pytest.mark.parametrize(
+    "x_shape,pos",
+    [
+        ((1, 2, 0, QWEN3_HEAD_DIM), lambda: torch.empty(0, dtype=torch.long)),
+        ((0, 2, 8, QWEN3_HEAD_DIM), lambda: torch.zeros(0, 8, dtype=torch.long)),
+        ((1, 2, 8, 0), lambda: torch.arange(8, dtype=torch.long)),
+    ],
+)
+def test_cuda_rope_empty_inputs_return_shaped_empty(x_shape, pos):
+    # S=0 / B=0 / D=0 have zero elements; the op must return the input-shaped
+    # empty output instead of hitting ``% table_len`` (division by zero) or
+    # ``reshape(-1, 0)`` before the C++ zero-grid guard.
+    from rl_engine.backends.cuda.rope.rope import RoPESM90Op
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if torch.cuda.get_device_capability()[0] not in (9, 12):
+        pytest.skip("RoPESM90Op requires SM90/SM120")
+    op = RoPESM90Op()
+    x = torch.empty(*x_shape, device="cuda", dtype=torch.bfloat16)
+    out = op.forward(x, pos().cuda(), theta=QWEN3_THETA)
+    assert out.shape == x.shape
+    assert out.dtype == x.dtype
+
+
+def test_cuda_rope_empty_input_still_validates_head_dim():
+    # The empty-input fast path must not bypass the even-head-dim contract.
+    from rl_engine.backends.cuda.rope.rope import RoPESM90Op
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if torch.cuda.get_device_capability()[0] not in (9, 12):
+        pytest.skip("RoPESM90Op requires SM90/SM120")
+    op = RoPESM90Op()
+    x = torch.empty(1, 2, 0, 3, device="cuda", dtype=torch.bfloat16)  # odd head_dim, empty
+    with pytest.raises(ValueError, match="head_dim must be even"):
+        op.forward(x, torch.empty(0, dtype=torch.long, device="cuda"), theta=QWEN3_THETA)
 
 
 # ---------------------------------------------------------------------------
@@ -436,3 +494,35 @@ class TestRoPEAscend:
         out = self._op()(x, positions)
         assert out.shape == x.shape
         assert out.dtype == x.dtype
+
+
+def test_rope_probe_raises_on_incompatible_image(monkeypatch):
+    """Constructor probes a real launch, so a wrong-arch / symbol-only image
+    raises at construction (registry then falls back to Triton/native) instead of
+    on the first forward."""
+    from rl_engine.backends.cuda.rope import rope as rope_mod
+
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    if torch.cuda.get_device_capability()[0] not in (9, 12):
+        pytest.skip("probe image check requires an SM90/SM120 device")
+    if not (rope_mod._EXT_AVAILABLE and hasattr(rope_mod._C, "rope_apply_sm90")):
+        pytest.skip("rope_apply_sm90 not compiled")
+
+    class _FakeC:
+        @staticmethod
+        def rope_apply_sm90(*args, **kwargs):
+            raise RuntimeError("no kernel image is available for execution on the device")
+
+    monkeypatch.setattr(rope_mod, "_C", _FakeC())
+    monkeypatch.setattr(rope_mod.torch.cuda, "synchronize", lambda *a, **k: None)
+
+    with pytest.raises(RuntimeError, match="not runnable on this device"):
+        rope_mod.RoPESM90Op()
+
+    from rl_engine.runtime.registry import KernelRegistry
+
+    op = KernelRegistry().get_op("rope", device="cuda")
+    assert (
+        "SM90" not in type(op).__name__
+    ), f"should fall back to Triton/native, got {type(op).__name__}"
