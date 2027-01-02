@@ -33,17 +33,21 @@ def _make_rows(rows: int, heads: int, channels: int, seed: int, device: str) -> 
 
 
 def _make_positions(rows: int, device: str) -> Tensor:
-    """Up to the longest context of the model, 262,144 tokens."""
-    return (torch.arange(rows, device=device) * 7919 + 3) % 262144
+    """Backwards from the longest context of the model, 262,144 tokens."""
+    return 262143 - torch.arange(rows, device=device) * 7919 % 262144
 
 
-def _eager_rotate(rows: Tensor, positions: Tensor) -> Tensor:
-    """``_rotate`` of the released model before its rounding."""
-    exponents = torch.arange(0, WIDTH, 2, device=rows.device, dtype=torch.float32)
-    phase = positions[:, None, None].float() * THETA ** (-exponents / WIDTH)
+def _make_angles(positions: Tensor) -> Tensor:
+    """``phase`` of the released ``_rotate``."""
+    exponents = torch.arange(0, WIDTH, 2, device=positions.device, dtype=torch.float32)
+    return positions[:, None, None].float() * THETA ** (-exponents / WIDTH)
+
+
+def _rotation(rows: Tensor, angles: Tensor, table: torch.dtype = torch.float32) -> Tensor:
+    """The released ``_rotate`` with its sines and cosines kept in ``table``."""
     first, second = rows.float().unflatten(-1, (-1, 2)).unbind(-1)
-    cos, sin = phase.cos(), phase.sin()
-    return torch.cat((first * cos - second * sin, second * cos + first * sin), dim=-1)
+    cos, sin = angles.cos().to(table).float(), angles.sin().to(table).float()
+    return torch.cat((first * cos - second * sin, second * cos + first * sin), -1).to(rows.dtype)
 
 
 def _rotate(rows: Tensor, positions: Tensor, halves: bool = True) -> Tensor:
@@ -56,14 +60,19 @@ def test_released_form(heads: int, channels: int, device: str) -> None:
     """The bits of the released model, forward and backward. The other channels are copied."""
     rows = _make_rows(512, heads, channels, 1, device).requires_grad_()
     grad = _make_rows(512, heads, channels, 2, device)
+    grad[5] = 0  # the sign of a zero counts too
     positions = _make_positions(512, device)
-    rotated = _rotate(rows, positions)
-    kept = channels - WIDTH
-    eager = torch.cat(
-        (rows[..., :kept], _eager_rotate(rows[..., kept:], positions).to(torch.bfloat16)), dim=-1
+    kept, turned = rows.split((channels - WIDTH, WIDTH), -1)
+    released = torch.cat((kept, _rotation(turned, _make_angles(positions))), -1)
+    torch.set_default_dtype(torch.bfloat16)  # as an engine has it while it runs the model
+    try:
+        rotated = _rotate(rows, positions)
+    finally:
+        torch.set_default_dtype(torch.float32)
+    assert bits_equal(rotated, released)
+    assert bits_equal(
+        *(torch.autograd.grad(output, rows, grad)[0] for output in (rotated, released))
     )
-    assert bits_equal(rotated, eager)
-    assert bits_equal(*(torch.autograd.grad(output, rows, grad)[0] for output in (rotated, eager)))
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -73,8 +82,7 @@ def test_accuracy(dtype: str, device: str) -> None:
     rows = _make_rows(512, 16, WIDTH, 1, device).to(getattr(torch, dtype)).requires_grad_()
     grad = _make_rows(512, 16, WIDTH, 2, device).to(rows.dtype)
     positions = _make_positions(512, device)
-    exponents = torch.arange(0, WIDTH, 2, device=device, dtype=torch.float32)
-    phase = (positions[:, None, None].float() * THETA ** (-exponents / WIDTH)).double()
+    phase = _make_angles(positions).double()
     wide = rows.detach().double().requires_grad_()
     turned = torch.view_as_complex(wide.unflatten(-1, (-1, 2))) * torch.polar(
         torch.ones_like(phase), phase
@@ -135,12 +143,6 @@ def test_angles(device: str) -> None:
     rows, positions = _make_rows(512, 16, WIDTH, 1, device), _make_positions(512, device)
     rotated = _rotate(rows, positions)
     exponents = torch.arange(0, WIDTH, 2, device=device, dtype=torch.float32) / WIDTH
-    first, second = rows.float().unflatten(-1, (-1, 2)).unbind(-1)
-    for frequencies, table in (
-        (1 / THETA**exponents, torch.float32),
-        (THETA**-exponents, torch.bfloat16),
-    ):
-        angles = positions[:, None, None].float() * frequencies
-        cos, sin = angles.cos().to(table).float(), angles.sin().to(table).float()
-        other = torch.cat((first * cos - second * sin, second * cos + first * sin), dim=-1)
-        assert not torch.equal(rotated, other.to(torch.bfloat16))
+    usual = positions[:, None, None].float() * (1 / THETA**exponents)
+    assert not torch.equal(rotated, _rotation(rows, usual))
+    assert not torch.equal(rotated, _rotation(rows, _make_angles(positions), torch.bfloat16))

@@ -8,36 +8,6 @@ import torch
 from torch import Tensor
 
 
-def _rotate_pairs(rows: Tensor, cos: Tensor, sin: Tensor, halves: bool) -> Tensor:
-    first, second = rows.float().unflatten(-1, (-1, 2)).unbind(-1)
-    rotated = (first * cos - second * sin, second * cos + first * sin)
-    joined = torch.cat(rotated, -1) if halves else torch.stack(rotated, -1).flatten(-2)
-    return joined.to(rows.dtype)
-
-
-def _unrotate_pairs(grad: Tensor, cos: Tensor, sin: Tensor, halves: bool) -> Tensor:
-    wide = grad.float()
-    first, second = wide.chunk(2, -1) if halves else wide.unflatten(-1, (-1, 2)).unbind(-1)
-    pairs = (first * cos + second * sin, second * cos - first * sin)
-    return torch.stack(pairs, -1).flatten(-2).to(grad.dtype)
-
-
-class _InterleavedRoPE(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, rows: Tensor, cos: Tensor, sin: Tensor, halves: bool) -> Tensor:
-        ctx.save_for_backward(cos, sin)
-        ctx.halves = halves
-        kept = rows.shape[-1] - 2 * cos.shape[-1]
-        return torch.cat((rows[..., :kept], _rotate_pairs(rows[..., kept:], cos, sin, halves)), -1)
-
-    @staticmethod
-    def backward(ctx, grad: Tensor) -> tuple[Tensor, None, None, None]:
-        cos, sin = ctx.saved_tensors
-        kept = grad.shape[-1] - 2 * cos.shape[-1]
-        rotated = _unrotate_pairs(grad[..., kept:], cos, sin, ctx.halves)
-        return torch.cat((grad[..., :kept], rotated), -1), None, None, None
-
-
 def interleaved_rope(
     rows: Tensor, positions: Tensor, *, width: int, theta: float, halves: bool
 ) -> Tensor:
@@ -51,4 +21,9 @@ def interleaved_rope(
     exponents = torch.arange(0, width, 2, device=rows.device, dtype=torch.float32)
     frequencies = theta ** (-exponents / width)
     angles = positions[:, None, None].float() * frequencies
-    return _InterleavedRoPE.apply(rows, angles.cos(), angles.sin(), halves)
+    cos, sin = angles.cos(), angles.sin()
+    kept, turned = rows.split((rows.shape[-1] - width, width), -1)
+    first, second = turned.float().unflatten(-1, (-1, 2)).unbind(-1)
+    pairs = (first * cos - second * sin, second * cos + first * sin)
+    rotated = torch.cat(pairs, -1) if halves else torch.stack(pairs, -1).flatten(-2)
+    return torch.cat((kept, rotated.to(rows.dtype)), -1)

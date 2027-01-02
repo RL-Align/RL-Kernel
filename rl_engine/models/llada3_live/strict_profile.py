@@ -62,11 +62,9 @@ OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
 }
 
 # The form of the released model where an operator has no strict kernel yet.
-KERNELS: dict[str, str] = {
-    **dict.fromkeys(OPERATORS, "pytorch-eager"),
-    # FP32 angles and rotation, one rounding, the output in two halves.
-    "rope": "interleaved-rope-fp32:halves",
-}
+KERNELS: dict[str, str] = dict.fromkeys(OPERATORS, "pytorch-eager")
+# FP32 angles and rotation, one rounding, the output in two halves.
+KERNELS["rope"] = "interleaved-rope-fp32:halves"
 
 PACKAGES = ("torch", "triton", "transformers")
 
