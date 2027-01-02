@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 RL-Kernel Contributors
 
+import runpy
 from dataclasses import replace
 from typing import Any
 
 import pytest
 import torch
 
+from rl_engine.models.llada3_live import duplex_record
 from rl_engine.models.llada3_live.duplex_record import (
     DraftRound,
     DuplexChunk,
@@ -89,6 +91,10 @@ def _make_round_change(**changes: Any) -> DuplexSession:
     return _make_response_change(rounds=(first, replace(second, **changes)))
 
 
+# The same tokens as in CHUNK, with one draft less accepted in the first round.
+OTHER_SPLIT = (_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 2))
+
+
 @pytest.mark.parametrize(
     "actual, mismatch",
     [
@@ -150,13 +156,114 @@ def _make_round_change(**changes: Any) -> DuplexSession:
         ),
         (
             _make_round_change(
-                proposal_probabilities=_make_variant(CHUNK.rounds[1].proposal_probabilities, 0)
+                proposal_probabilities=_make_variant(CHUNK.rounds[1].proposal_probabilities, 2)
             ),
-            DuplexMismatch("proposal_probabilities", 1, SPOKEN + 5),
+            DuplexMismatch("proposal_probabilities", 1, SPOKEN + 7),
         ),
+        # One pass runs all tokens through layer 2 before layer 23.
+        (
+            replace(
+                SESSION, routed_experts=_make_variant(_make_variant(ROUTES, 3, 22, 0), 4, 1, 0)
+            ),
+            DuplexMismatch("routed_experts", 0, 4, 2),
+        ),
+        # The last token of the prompt and of chunk 0 is routed in the next prefill, after the
+        # audio of that chunk.
+        (
+            replace(
+                SESSION,
+                chunks=(replace(SESSION.chunks[0], pcm=CHUNK.pcm), CHUNK),
+                routed_experts=_make_variant(ROUTES, PROMPT - 1, 0, 0),
+            ),
+            DuplexMismatch("pcm", 0),
+        ),
+        (
+            replace(
+                _make_response_change(pcm=_make_variant(CHUNK.pcm, 0)),
+                routed_experts=_make_variant(ROUTES, PROMPT + INPUT + 1, 0, 0),
+            ),
+            DuplexMismatch("pcm", 1),
+        ),
+        (
+            replace(SESSION, routed_experts=_make_variant(ROUTES, PROMPT + INPUT + 1, 0, 0)),
+            DuplexMismatch("routed_experts", 1, PROMPT + INPUT + 1, 1),
+        ),
+        # The weight version comes before what the weights compute.
+        (
+            replace(
+                _make_response_change(output_versions=_make_variant(CHUNK.output_versions, 0)),
+                routed_experts=_make_variant(ROUTES, SPOKEN - 1, 0, 0),
+            ),
+            DuplexMismatch("output_versions", 1, SPOKEN),
+        ),
+        # The experts of the prefill come before its output.
+        (
+            replace(
+                _make_response_change(output_tokens=_make_variant(CHUNK.output_tokens, 0)),
+                routed_experts=_make_variant(ROUTES, SPOKEN - 1, 0, 0),
+            ),
+            DuplexMismatch("routed_experts", 1, SPOKEN - 1, 1),
+        ),
+        # The state follows from the first token.
+        (
+            _make_response_change(
+                state="backchannel", output_tokens=_make_variant(CHUNK.output_tokens, 0)
+            ),
+            DuplexMismatch("output_tokens", 1, SPOKEN),
+        ),
+        # Within a draft the first changed token counts, its identity before its probability.
+        (
+            _make_round_change(
+                draft=_make_variant(CHUNK.rounds[1].draft, 2),
+                proposal_probabilities=_make_variant(CHUNK.rounds[1].proposal_probabilities, 1),
+            ),
+            DuplexMismatch("proposal_probabilities", 1, SPOKEN + 6),
+        ),
+        (
+            _make_round_change(
+                draft=_make_variant(CHUNK.rounds[1].draft, 2),
+                proposal_probabilities=_make_variant(CHUNK.rounds[1].proposal_probabilities, 2),
+            ),
+            DuplexMismatch("draft", 1, SPOKEN + 7),
+        ),
+        # A round drafts, verifies, accepts and then emits. A forced token is known before.
+        (
+            _make_response_change(
+                rounds=OTHER_SPLIT,
+                sampled=torch.tensor([False, False, True, True, True, True, False]),
+                output_logprobs=torch.tensor([0, 0, -1.25, -0.75, -2, -0.25, 0]),
+            ),
+            DuplexMismatch("sampled", 1, SPOKEN + 1),
+        ),
+        (
+            replace(
+                _make_round_change(draft=_make_variant(CHUNK.rounds[1].draft, 1)),
+                routed_experts=_make_variant(ROUTES, SPOKEN + 4, 0, 0),
+            ),
+            DuplexMismatch("draft", 1, SPOKEN + 6),
+        ),
+        (
+            replace(
+                _make_response_change(rounds=OTHER_SPLIT),
+                routed_experts=_make_variant(ROUTES, SPOKEN + 2, 0, 0),
+            ),
+            DuplexMismatch("routed_experts", 1, SPOKEN + 2, 1),
+        ),
+        (
+            _make_response_change(rounds=OTHER_SPLIT),
+            DuplexMismatch("accepted", 1, SPOKEN + 1),
+        ),
+        (_make_response_change(rounds=()), DuplexMismatch("random_numbers", 1, SPOKEN + 1)),
+        # An extra chunk starts with its audio.
+        (
+            _make_session(_make_silence(), _make_response(), _make_silence()),
+            DuplexMismatch("pcm", 2),
+        ),
+        (_make_session(_make_response(), _make_response()), DuplexMismatch("pcm", 0)),
     ],
 )
 def test_first_difference(actual: DuplexSession, mismatch: DuplexMismatch) -> None:
+    """The place of one difference, and of two the one that the engine produces first."""
     assert compare_sessions(SESSION, actual) == mismatch
     assert compare_sessions(actual, SESSION) == mismatch
 
@@ -165,78 +272,6 @@ GREEDY: dict[str, Any] = {
     "proposal_probabilities": torch.empty(0),
     "random_numbers": torch.empty(0),
 }
-
-
-@pytest.mark.parametrize(
-    "actual, mismatch",
-    [
-        # One pass runs all tokens through layer 2 before layer 23.
-        (
-            replace(
-                SESSION, routed_experts=_make_variant(_make_variant(ROUTES, 3, 22, 0), 4, 1, 0)
-            ),
-            ("routed_experts", 0, 4, 2),
-        ),
-        # The closing token of chunk 0 is routed in the prefill of chunk 1, after the new audio.
-        (
-            replace(
-                _make_response_change(pcm=_make_variant(CHUNK.pcm, 0)),
-                routed_experts=_make_variant(ROUTES, PROMPT + INPUT + 1, 0, 0),
-            ),
-            ("pcm", 1),
-        ),
-        (
-            replace(SESSION, routed_experts=_make_variant(ROUTES, PROMPT + INPUT + 1, 0, 0)),
-            ("routed_experts", 1, PROMPT + INPUT + 1, 1),
-        ),
-        # The weight version comes before what the weights compute.
-        (
-            replace(
-                _make_response_change(output_versions=_make_variant(CHUNK.output_versions, 0)),
-                routed_experts=_make_variant(ROUTES, SPOKEN - 1, 0, 0),
-            ),
-            ("output_versions", 1, SPOKEN),
-        ),
-        # The state follows from the first token.
-        (
-            _make_response_change(
-                state="backchannel", output_tokens=_make_variant(CHUNK.output_tokens, 0)
-            ),
-            ("output_tokens", 1, SPOKEN),
-        ),
-        # A round drafts, verifies, accepts and then emits.
-        (
-            replace(
-                _make_round_change(draft=_make_variant(CHUNK.rounds[1].draft, 1)),
-                routed_experts=_make_variant(ROUTES, SPOKEN + 4, 0, 0),
-            ),
-            ("draft", 1, SPOKEN + 6),
-        ),
-        (
-            replace(
-                _make_response_change(
-                    rounds=(_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 2))
-                ),
-                routed_experts=_make_variant(ROUTES, SPOKEN + 2, 0, 0),
-            ),
-            ("routed_experts", 1, SPOKEN + 2, 1),
-        ),
-        (
-            _make_response_change(
-                rounds=(_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 2))
-            ),
-            ("accepted", 1, SPOKEN + 1),
-        ),
-        (_make_response_change(rounds=()), ("random_numbers", 1, SPOKEN + 1)),
-        # An extra chunk starts with its audio.
-        (_make_session(_make_silence(), _make_response(), _make_silence()), ("pcm", 2)),
-        (_make_session(_make_response(), _make_response()), ("pcm", 0)),
-    ],
-)
-def test_order(actual: DuplexSession, mismatch: tuple[Any, ...]) -> None:
-    """Of two differences, the one that the engine produces first."""
-    assert compare_sessions(SESSION, actual) == DuplexMismatch(*mismatch)
-    assert compare_sessions(actual, SESSION) == DuplexMismatch(*mismatch)
 
 
 def test_greedy_rounds() -> None:
@@ -251,12 +286,50 @@ def test_decode_steps() -> None:
     """Without rounds each step routes the last token and emits one."""
     decoded = _make_response_change(rounds=())
     assert compare_sessions(decoded, decoded) is None
-    changed = replace(
-        _make_response_change(rounds=(), output_logprobs=_make_variant(CHUNK.output_logprobs, 3)),
-        routed_experts=_make_variant(ROUTES, SPOKEN + 3, 0, 0),
+    changed = _make_response_change(
+        rounds=(), output_logprobs=_make_variant(CHUNK.output_logprobs, 3)
     )
-    mismatch = DuplexMismatch("output_logprobs", 1, SPOKEN + 3)
-    assert compare_sessions(decoded, changed) == mismatch
+    for token, mismatch in (
+        (SPOKEN + 2, DuplexMismatch("routed_experts", 1, SPOKEN + 2, 1)),
+        (SPOKEN + 3, DuplexMismatch("output_logprobs", 1, SPOKEN + 3)),
+    ):
+        routes = _make_variant(ROUTES, token, 0, 0)
+        assert compare_sessions(decoded, replace(changed, routed_experts=routes)) == mismatch
+
+
+def _make_text(length: int, sampled: bool = False) -> DuplexSession:
+    chunk = DuplexChunk(
+        pcm=torch.empty(0, dtype=torch.int16),
+        input_tokens=torch.arange(length),
+        state=None,
+        output_tokens=torch.tensor([RESPONSE, WORDS[0], IM_END]),
+        output_logprobs=torch.zeros(3),
+        output_versions=torch.tensor([4, 4, 4]),
+        sampled=torch.tensor([sampled, False, False]),
+        rounds=(replace(CHUNK.rounds[0], accepted=1, **GREEDY),),
+    )
+    routes = torch.zeros(length + 2, 23, 8, dtype=torch.int32)
+    return replace(SESSION, prompt_tokens=torch.arange(0), chunks=(chunk,), routed_experts=routes)
+
+
+def test_text() -> None:
+    text = _make_text(600)
+    for other, mismatch in (
+        (_make_text(590), DuplexMismatch("input_tokens", 0, 590)),
+        (_make_text(600, sampled=True), DuplexMismatch("sampled", 0, 600)),
+        # The engine prefills 512 tokens through all layers before the rest.
+        (
+            replace(
+                text,
+                routed_experts=_make_variant(
+                    _make_variant(text.routed_experts, 35, 22, 0), 520, 0, 0
+                ),
+            ),
+            DuplexMismatch("routed_experts", 0, 35, 23),
+        ),
+    ):
+        assert compare_sessions(text, other) == mismatch
+        assert compare_sessions(other, text) == mismatch
 
 
 def test_extra_token() -> None:
@@ -287,31 +360,21 @@ def test_different_setup(changes: dict[str, Any]) -> None:
     other = replace(SESSION, **changes, prompt_tokens=_make_variant(SESSION.prompt_tokens, 0))
     with pytest.raises(ValueError, match=f"{next(iter(changes))} differs"):
         compare_sessions(SESSION, other)
+    with pytest.raises(ValueError, match=f"{next(iter(changes))} differs"):
+        compare_sessions(other, SESSION)
 
 
 def test_save_load(tmp_path) -> None:
-    greedy = DraftRound(
-        draft=torch.tensor(WORDS[:3]),
-        proposal_probabilities=torch.empty(0),
-        random_numbers=torch.empty(0),
-        accepted=1,
-    )
-    text = DuplexChunk(
-        pcm=torch.empty(0, dtype=torch.int16),
-        input_tokens=torch.arange(INPUT),
-        state=None,
-        output_tokens=torch.tensor([RESPONSE, WORDS[0], IM_END]),
-        output_logprobs=torch.zeros(3),
-        output_versions=torch.tensor([4, 4, 4]),
-        sampled=torch.zeros(3, dtype=torch.bool),
-        rounds=(greedy,),
-    )
-    for name, session in (("spoken", SESSION), ("text", _make_session(text))):
+    for name, session in (("spoken", SESSION), ("text", _make_text(INPUT))):
         session.save(tmp_path / name)
         assert compare_sessions(session, DuplexSession.load(tmp_path / name)) is None
 
 
-def test_tensor_copies() -> None:
+def test_copies() -> None:
+    sampling = {"temperature": 1.0}
+    session = replace(SESSION, sampling=sampling)
+    sampling["temperature"] = 0.5
+    assert session.sampling == {"temperature": 1.0}
     logprobs = torch.tensor([0.0, -1.0], requires_grad=True)
     chunk = replace(_make_silence(), output_logprobs=logprobs, sampled=torch.tensor([False, True]))
     with torch.no_grad():
@@ -371,3 +434,17 @@ def test_wrong_lengths() -> None:
         replace(CHUNK.rounds[0], random_numbers=torch.zeros(6))
     with pytest.raises(ValueError, match="proposal_probabilities must be"):
         replace(CHUNK.rounds[0], random_numbers=torch.empty(0))
+    with pytest.raises(ValueError, match="proposal_probabilities must be"):
+        replace(CHUNK.rounds[0], proposal_probabilities=torch.zeros(2))
+
+
+@pytest.mark.parametrize("dtype, device", [(torch.bfloat16, "cpu"), (torch.float64, "meta")])
+def test_import_defaults(dtype: torch.dtype, device: str) -> None:
+    """An engine may import the module while it builds its model."""
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        with torch.device(device):
+            runpy.run_path(duplex_record.__file__)
+    finally:
+        torch.set_default_dtype(default)

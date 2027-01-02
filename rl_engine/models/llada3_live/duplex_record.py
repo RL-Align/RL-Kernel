@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, fields
 from functools import partial
 from itertools import zip_longest
+from operator import attrgetter
 from pathlib import Path
 from typing import NamedTuple
 
@@ -24,6 +25,7 @@ CHUNK_SAMPLES = 6400  # 400 ms at 16 kHz
 DENSE_LAYERS = 1  # layer 0 has no experts
 EXPERT_LAYERS = 23
 EXPERTS_PER_TOKEN = 8
+PREFILL_TOKENS = 512  # ``chunked_prefill_size`` of SGLang-Omni for this model
 STATES = ("listen", "silence", "response", "backchannel", "invalid")
 
 
@@ -60,18 +62,21 @@ class DraftRound:
         _keep(self, "random_numbers", torch.float32, (2 * drafted + 1 if sampled else 0,))
 
 
-# A decode step emits one token, like a round without a draft.
+# A decode step emits one token, like a round without a draft. Dtype and device are explicit because
+# an engine may import this module while it builds its model under other defaults.
 _DECODE = DraftRound(
-    draft=torch.empty(0, dtype=torch.int64),
-    proposal_probabilities=torch.empty(0),
-    random_numbers=torch.empty(0),
+    draft=torch.empty(0, dtype=torch.int64, device="cpu"),
+    proposal_probabilities=torch.empty(0, dtype=torch.float32, device="cpu"),
+    random_numbers=torch.empty(0, dtype=torch.float32, device="cpu"),
     accepted=0,
 )
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
 class DuplexChunk:
-    """400 ms of audio and the tokens that answer it. A text request is one chunk without audio.
+    """400 ms of audio and the tokens that answer it.
+
+    A text request is one chunk without audio, in a session without a system prompt.
 
     The first output token comes from the prefill, the others from ``rounds`` or, without rounds,
     from one decode step each. A token that is forced or taken greedily has probability 1.
@@ -138,6 +143,7 @@ class DuplexSession:
 
     def __post_init__(self) -> None:
         _keep(self, "prompt_tokens", torch.int64, (self.prompt_tokens.numel(),))
+        object.__setattr__(self, "sampling", dict(self.sampling))
         tokens = self.prompt_tokens.numel() + sum(
             chunk.input_tokens.numel() + chunk.output_tokens.numel() for chunk in self.chunks
         )
@@ -174,47 +180,65 @@ def _token_difference(
 
 
 def _output_difference(
-    index: int, token: int, left: DuplexChunk, right: DuplexChunk, start: int, end: int, *names: str
+    chunk: int, token: int, left: DuplexChunk, right: DuplexChunk, start: int, end: int, *names: str
 ) -> Iterator[DuplexMismatch]:
     """Compare the output tokens ``start`` to ``end`` of a chunk whose first one is ``token``."""
     for name in names:
         lhs, rhs = (getattr(side, name)[start:end] for side in (left, right))
-        yield from _token_difference(name, index, token + start, lhs, rhs)
+        yield from _token_difference(name, chunk, token + start, lhs, rhs)
+
+
+def _draft_difference(
+    chunk: int, start: int, left: DraftRound, right: DraftRound
+) -> Iterator[DuplexMismatch]:
+    """Compare what the draft pass leaves behind, token by token after the random numbers."""
+    if not bits_equal(left.random_numbers, right.random_numbers):
+        yield DuplexMismatch("random_numbers", chunk, start)
+    differences = [
+        mismatch
+        for name in ("draft", "proposal_probabilities")
+        for mismatch in _token_difference(
+            name, chunk, start, getattr(left, name), getattr(right, name)
+        )
+    ]
+    yield from sorted(differences, key=attrgetter("token"))  # a tie goes to the draft
 
 
 def _differences(expected: DuplexSession, actual: DuplexSession) -> Iterator[DuplexMismatch]:
     """Differences in the order of the engine. Only the first is valid, the caller stops there.
 
-    A pass runs all its tokens through one layer after the other. The last token of a chunk enters
-    the model in the prefill of the next one.
+    A pass runs all its tokens through one layer after the other. The last token of the system
+    prompt and of each chunk enters the model in the prefill of the next chunk.
     """
     routed = 0
 
-    def expert_difference(chunk: int | None, end: int) -> Iterator[DuplexMismatch]:
+    def compare_experts(chunk: int | None, end: int) -> Iterator[DuplexMismatch]:
         nonlocal routed
-        lhs, rhs = (side.routed_experts[routed:end] for side in (expected, actual))
-        for layer, token in (lhs != rhs).any(-1).T.nonzero().tolist()[:1]:
-            yield DuplexMismatch("routed_experts", chunk, routed + token, DENSE_LAYERS + layer)
+        for start in range(routed, end, PREFILL_TOKENS):
+            stop = min(start + PREFILL_TOKENS, end)
+            lhs, rhs = (side.routed_experts[start:stop] for side in (expected, actual))
+            for layer, token in (lhs != rhs).any(-1).T.nonzero()[:1].tolist():
+                yield DuplexMismatch("routed_experts", chunk, start + token, DENSE_LAYERS + layer)
         routed = end
 
     yield from _token_difference(
         "prompt_tokens", None, 0, expected.prompt_tokens, actual.prompt_tokens
     )
     token = expected.prompt_tokens.numel()
-    yield from expert_difference(None, token)
-    for index, (left, right) in enumerate(zip_longest(expected.chunks, actual.chunks)):
+    yield from compare_experts(None, max(token - 1, 0))
+    for chunk, (left, right) in enumerate(zip_longest(expected.chunks, actual.chunks)):
         if left is None or right is None or not torch.equal(left.pcm, right.pcm):
-            yield DuplexMismatch("pcm", index)
+            yield DuplexMismatch("pcm", chunk)
         yield from _token_difference(
-            "input_tokens", index, token, left.input_tokens, right.input_tokens
+            "input_tokens", chunk, token, left.input_tokens, right.input_tokens
         )
         token += left.input_tokens.numel()
-        outputs = partial(_output_difference, index, token, left, right)
+        outputs = partial(_output_difference, chunk, token, left, right)
         yield from outputs(0, 1, "output_versions")
-        yield from expert_difference(index, token)
-        yield from outputs(0, 1, "output_tokens", "sampled", "output_logprobs")
+        yield from compare_experts(chunk, token)
+        yield from outputs(0, 1, "sampled", "output_tokens", "output_logprobs")
         if left.state != right.state:
-            yield DuplexMismatch("state", index, token)
+            yield DuplexMismatch("state", chunk, token)
         emitted = 1
         steps = (
             side.rounds or (_DECODE,) * (side.output_tokens.numel() - 1) for side in (left, right)
@@ -222,19 +246,17 @@ def _differences(expected: DuplexSession, actual: DuplexSession) -> Iterator[Dup
         for lhs, rhs in zip_longest(*steps):
             start = token + emitted
             if lhs is None or rhs is None:
-                yield DuplexMismatch("output_tokens", index, start)
+                yield DuplexMismatch("output_tokens", chunk, start)
             common = min(lhs.accepted, rhs.accepted)
             end = emitted + common + 1
             yield from outputs(emitted, end, "output_versions")
-            if not bits_equal(lhs.random_numbers, rhs.random_numbers):
-                yield DuplexMismatch("random_numbers", index, start)
-            for name in ("draft", "proposal_probabilities"):
-                sides = getattr(lhs, name), getattr(rhs, name)
-                yield from _token_difference(name, index, start, *sides)
-            yield from expert_difference(index, start + common)
+            if lhs is not rhs:
+                yield from _draft_difference(chunk, start, lhs, rhs)
+            yield from compare_experts(chunk, start + common)
+            yield from outputs(emitted, end, "sampled")
             if lhs.accepted != rhs.accepted:
-                yield DuplexMismatch("accepted", index, start)
-            yield from outputs(emitted, end, "output_tokens", "sampled", "output_logprobs")
+                yield DuplexMismatch("accepted", chunk, start)
+            yield from outputs(emitted, end, "output_tokens", "output_logprobs")
             emitted = end
         token += emitted
 
