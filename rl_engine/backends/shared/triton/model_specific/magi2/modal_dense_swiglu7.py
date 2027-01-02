@@ -131,6 +131,7 @@ if HAS_TRITON:
         rstd_ptr,
         D,
         eps,
+        ADD_ONE: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
@@ -147,7 +148,9 @@ if HAS_TRITON:
             od = d0 + tl.arange(0, BLOCK_D)
             mask = od < D
             xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
-            wv = tl.load(w_ptr + od, mask=mask, other=0.0).to(tl.float32) + 1.0
+            wv = tl.load(w_ptr + od, mask=mask, other=0.0).to(tl.float32)
+            if ADD_ONE:
+                wv += 1.0
             tl.store(y_ptr + base + od, (xv * rstd * wv).to(y_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
@@ -160,6 +163,7 @@ if HAS_TRITON:
         dw_part_ptr,
         D,
         NEED_DW: tl.constexpr,
+        ADD_ONE: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
@@ -170,7 +174,9 @@ if HAS_TRITON:
             od = d0 + tl.arange(0, BLOCK_D)
             mask = od < D
             xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
-            wv = tl.load(w_ptr + od, mask=mask, other=0.0).to(tl.float32) + 1.0
+            wv = tl.load(w_ptr + od, mask=mask, other=0.0).to(tl.float32)
+            if ADD_ONE:
+                wv += 1.0
             dyv = tl.load(dy_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
             dot_acc = dot_acc + (dyv * wv) * xv
         coeff = tl.sum(dot_acc, axis=0) * (rstd * rstd) / D.to(tl.float32)
@@ -178,7 +184,9 @@ if HAS_TRITON:
             od = d0 + tl.arange(0, BLOCK_D)
             mask = od < D
             xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
-            wv = tl.load(w_ptr + od, mask=mask, other=0.0).to(tl.float32) + 1.0
+            wv = tl.load(w_ptr + od, mask=mask, other=0.0).to(tl.float32)
+            if ADD_ONE:
+                wv += 1.0
             dyv = tl.load(dy_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
             dxv = (dyv * wv - xv * coeff) * rstd
             tl.store(dx_ptr + base + od, dxv.to(dx_ptr.dtype.element_ty), mask=mask)
@@ -297,7 +305,12 @@ def bf16_det_gemm(
 
 
 def rmsnorm_bias1_fwd(
-    x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    out_dtype: torch.dtype,
+    *,
+    add_one: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     t, d = x.shape
     y = torch.empty((t, d), device=x.device, dtype=out_dtype)
@@ -306,7 +319,16 @@ def rmsnorm_bias1_fwd(
         return y, rstd
     with torch.cuda.device(x.device):
         _rmsnorm_bias1_fwd_kernel[(t,)](
-            x, weight, y, rstd, d, eps, BLOCK_D=_RMS_BLOCK_D, num_warps=8, enable_fp_fusion=False
+            x,
+            weight,
+            y,
+            rstd,
+            d,
+            eps,
+            ADD_ONE=add_one,
+            BLOCK_D=_RMS_BLOCK_D,
+            num_warps=8,
+            enable_fp_fusion=False,
         )
     return y, rstd
 
@@ -318,6 +340,7 @@ def rmsnorm_bias1_bwd(
     rstd: torch.Tensor,
     *,
     need_dw: bool,
+    add_one: bool = True,
     dx_dtype: torch.dtype,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     t, d = x.shape
@@ -335,6 +358,7 @@ def rmsnorm_bias1_bwd(
             dw_part,
             d,
             NEED_DW=need_dw,
+            ADD_ONE=add_one,
             BLOCK_D=_RMS_BLOCK_D,
             num_warps=8,
             enable_fp_fusion=False,
