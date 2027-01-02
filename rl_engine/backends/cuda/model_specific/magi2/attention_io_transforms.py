@@ -106,28 +106,31 @@ class _ModalLinearFn(torch.autograd.Function):
                 counts, grouped = triton_ops._modality_counts_and_grouped(mods, num_modalities)
             else:
                 counts, grouped = meta
-            order = None if grouped else torch.argsort(mods, stable=True)
             out = torch.empty((tokens, out_features), dtype=x_c.dtype, device=x_c.device)
-            start = 0
-            for m, count in enumerate(counts):
-                if count > 0:
-                    if grouped:
-                        x_m = x_c[start : start + count]
-                        out_m = out[start : start + count]
-                    else:
-                        idx = order[start : start + count]
-                        x_m = x_c.index_select(0, idx)
-                        out_m = None
-                    y_m = triton_ops.bf16_det_gemm(
-                        x_m,
-                        w[m],
-                        out_dtype=x_c.dtype,
-                        b_t=True,
-                        out=out_m,
-                    )
-                    if not grouped:
-                        out.index_copy_(0, idx, y_m)
-                start += count
+            if grouped and num_modalities == 3:
+                triton_ops.bf16_det_modal_gemm(x_c, w, counts, out=out, b_t=True)
+            else:
+                order = None if grouped else torch.argsort(mods, stable=True)
+                start = 0
+                for m, count in enumerate(counts):
+                    if count > 0:
+                        if grouped:
+                            x_m = x_c[start : start + count]
+                            out_m = out[start : start + count]
+                        else:
+                            idx = order[start : start + count]
+                            x_m = x_c.index_select(0, idx)
+                            out_m = None
+                        y_m = triton_ops.bf16_det_gemm(
+                            x_m,
+                            w[m],
+                            out_dtype=x_c.dtype,
+                            b_t=True,
+                            out=out_m,
+                        )
+                        if not grouped:
+                            out.index_copy_(0, idx, y_m)
+                    start += count
         ctx.save_for_backward(x_c, mods, w)
         ctx.tokens = tokens
         ctx.order = order
@@ -140,6 +143,7 @@ class _ModalLinearFn(torch.autograd.Function):
         x_c, mods, w = ctx.saved_tensors
         dy = grad_out.detach().contiguous()
         tokens = int(x_c.shape[0])
+        num_modalities = int(w.shape[0])
         dx = None
         dw = None
         if ctx.needs_input_grad[0]:
@@ -150,33 +154,39 @@ class _ModalLinearFn(torch.autograd.Function):
             order = ctx.order
             counts = ctx.counts
             grouped = ctx.grouped
-            start = 0
-            for m, count in enumerate(counts):
-                if count > 0:
-                    if grouped:
-                        x_m = x_c[start : start + count]
-                        dy_m = dy[start : start + count]
-                        dx_out = dx[start : start + count] if dx is not None else None
-                        dw_out = dw[m] if dw is not None else None
-                    else:
-                        idx = order[start : start + count]
-                        x_m = x_c.index_select(0, idx)
-                        dy_m = dy.index_select(0, idx)
-                        dx_out = None
-                        dw_out = None
-                    if dx is not None:
-                        dx_m = triton_ops.bf16_det_gemm(
-                            dy_m, w[m], out_dtype=dx.dtype, out=dx_out
-                        )
-                        if not grouped:
-                            dx.index_copy_(0, idx, dx_m)
-                    if dw is not None:
-                        dw_m = triton_ops.bf16_det_gemm(
-                            dy_m, x_m, out_dtype=dw.dtype, a_t=True, out=dw_out
-                        )
-                        if not grouped:
-                            dw[m].copy_(dw_m)
-                start += count
+            if grouped and num_modalities == 3:
+                if dx is not None:
+                    triton_ops.bf16_det_modal_gemm(dy, w, counts, out=dx, b_t=False)
+                if dw is not None:
+                    triton_ops.bf16_det_modal_dw(dy, x_c, counts, out=dw)
+            else:
+                start = 0
+                for m, count in enumerate(counts):
+                    if count > 0:
+                        if grouped:
+                            x_m = x_c[start : start + count]
+                            dy_m = dy[start : start + count]
+                            dx_out = dx[start : start + count] if dx is not None else None
+                            dw_out = dw[m] if dw is not None else None
+                        else:
+                            idx = order[start : start + count]
+                            x_m = x_c.index_select(0, idx)
+                            dy_m = dy.index_select(0, idx)
+                            dx_out = None
+                            dw_out = None
+                        if dx is not None:
+                            dx_m = triton_ops.bf16_det_gemm(
+                                dy_m, w[m], out_dtype=dx.dtype, out=dx_out
+                            )
+                            if not grouped:
+                                dx.index_copy_(0, idx, dx_m)
+                        if dw is not None:
+                            dw_m = triton_ops.bf16_det_gemm(
+                                dy_m, x_m, out_dtype=dw.dtype, a_t=True, out=dw_out
+                            )
+                            if not grouped:
+                                dw[m].copy_(dw_m)
+                    start += count
         record_backward(
             OPERATOR,
             kernel_id=(f"{_TRITON_PREFIX}._bf16_det_gemm_kernel"),

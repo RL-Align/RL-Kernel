@@ -166,6 +166,152 @@ if HAS_TRITON:
         )
 
     @triton.jit
+    def _bf16_det_modal_gemm_kernel(
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        N,
+        K,
+        c0,
+        c1,
+        c2,
+        stride_am,
+        stride_ak,
+        stride_bk,
+        stride_bn,
+        stride_cm,
+        stride_cn,
+        stride_bm,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        tm0 = tl.cdiv(c0, BLOCK_M)
+        tm01 = tm0 + tl.cdiv(c1, BLOCK_M)
+        num_pid_m = tm01 + tl.cdiv(c2, BLOCK_M)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+        local = pid % num_pid_in_group
+        pid_m = first_pid_m + (local % group_size_m)
+        pid_n = local // group_size_m
+        if pid_m < tm0:
+            mod = 0
+            local_m = pid_m
+            count = c0
+            row_start = 0
+        elif pid_m < tm01:
+            mod = 1
+            local_m = pid_m - tm0
+            count = c1
+            row_start = c0
+        else:
+            mod = 2
+            local_m = pid_m - tm01
+            count = c2
+            row_start = c0 + c1
+        om = local_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        on = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = om < count
+        n_mask = on < N
+        a_rows = (row_start + om).to(tl.int64)
+        on64 = on.to(tl.int64)
+        b_base = b_ptr + mod.to(tl.int64) * stride_bm
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            ok = (k0 + tl.arange(0, BLOCK_K)).to(tl.int64)
+            k_mask = ok < K
+            a = tl.load(
+                a_ptr + a_rows[:, None] * stride_am + ok[None, :] * stride_ak,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            b = tl.load(
+                b_base + ok[:, None] * stride_bk + on64[None, :] * stride_bn,
+                mask=k_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            )
+            acc = tl.dot(a, b, acc=acc, out_dtype=tl.float32)
+        c_rows = (row_start + om).to(tl.int64)
+        tl.store(
+            c_ptr + c_rows[:, None] * stride_cm + on64[None, :] * stride_cn,
+            acc.to(c_ptr.dtype.element_ty),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
+    @triton.jit
+    def _bf16_det_modal_dw_kernel(
+        dy_ptr,
+        x_ptr,
+        dw_ptr,
+        n_out,
+        k_in,
+        c0,
+        c1,
+        c2,
+        stride_dy,
+        stride_x,
+        stride_dw_m,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        mod = pid % 3
+        tile = pid // 3
+        num_pid_m = tl.cdiv(n_out, BLOCK_M)
+        num_pid_n = tl.cdiv(k_in, BLOCK_N)
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = tile // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+        local = tile % num_pid_in_group
+        pid_m = first_pid_m + (local % group_size_m)
+        pid_n = local // group_size_m
+        if mod == 0:
+            count = c0
+            row_start = 0
+        elif mod == 1:
+            count = c1
+            row_start = c0
+        else:
+            count = c2
+            row_start = c0 + c1
+        om = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        on = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = om < n_out
+        n_mask = on < k_in
+        om64 = om.to(tl.int64)
+        on64 = on.to(tl.int64)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, count, BLOCK_K):
+            ok = k0 + tl.arange(0, BLOCK_K)
+            k_mask = ok < count
+            tok_rows = (row_start + ok).to(tl.int64)
+            a = tl.load(
+                dy_ptr + tok_rows[None, :] * stride_dy + om64[:, None],
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            b = tl.load(
+                x_ptr + tok_rows[:, None] * stride_x + on64[None, :],
+                mask=k_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            )
+            acc = tl.dot(a, b, acc=acc, out_dtype=tl.float32)
+        dw_base = dw_ptr + mod.to(tl.int64) * stride_dw_m
+        tl.store(
+            dw_base + om64[:, None] * k_in + on64[None, :],
+            acc.to(dw_ptr.dtype.element_ty),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
+    @triton.jit
     def _modal_rmsnorm_fwd_kernel(
         x_ptr,
         mods_ptr,
@@ -175,29 +321,44 @@ if HAS_TRITON:
         D,
         eps,
         BLOCK_D: tl.constexpr,
+        SINGLE_D: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         mod = tl.load(mods_ptr + row).to(tl.int64)
         base = row * D
         wbase = mod * D
-        ssq = tl.zeros((BLOCK_D,), dtype=tl.float32)
-        for d0 in range(0, D, BLOCK_D):
-            od = d0 + tl.arange(0, BLOCK_D)
-            mask = od < D
-            xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
-            ssq = ssq + xv * xv
-        rstd = tl.rsqrt(tl.sum(ssq, axis=0) / D.to(tl.float32) + eps)
-        tl.store(rstd_ptr + row, rstd)
-        for d0 in range(0, D, BLOCK_D):
-            od = d0 + tl.arange(0, BLOCK_D)
+        if SINGLE_D:
+            od = tl.arange(0, BLOCK_D)
             mask = od < D
             xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
             wv = tl.load(w_ptr + wbase + od, mask=mask, other=0.0).to(tl.float32) + 1.0
+            ssq = tl.zeros((BLOCK_D,), dtype=tl.float32) + xv * xv
+            rstd = tl.rsqrt(tl.sum(ssq, axis=0) / D.to(tl.float32) + eps)
+            tl.store(rstd_ptr + row, rstd)
             tl.store(
                 y_ptr + base + od,
                 (xv * rstd * wv).to(y_ptr.dtype.element_ty),
                 mask=mask,
             )
+        else:
+            ssq = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            for d0 in range(0, D, BLOCK_D):
+                od = d0 + tl.arange(0, BLOCK_D)
+                mask = od < D
+                xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+                ssq = ssq + xv * xv
+            rstd = tl.rsqrt(tl.sum(ssq, axis=0) / D.to(tl.float32) + eps)
+            tl.store(rstd_ptr + row, rstd)
+            for d0 in range(0, D, BLOCK_D):
+                od = d0 + tl.arange(0, BLOCK_D)
+                mask = od < D
+                xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+                wv = tl.load(w_ptr + wbase + od, mask=mask, other=0.0).to(tl.float32) + 1.0
+                tl.store(
+                    y_ptr + base + od,
+                    (xv * rstd * wv).to(y_ptr.dtype.element_ty),
+                    mask=mask,
+                )
 
     @triton.jit
     def _modal_rmsnorm_bwd_dx_kernel(
@@ -209,33 +370,49 @@ if HAS_TRITON:
         dx_ptr,
         D,
         BLOCK_D: tl.constexpr,
+        SINGLE_D: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
         mod = tl.load(mods_ptr + row).to(tl.int64)
         base = row * D
         wbase = mod * D
         rstd = tl.load(rstd_ptr + row)
-        dot_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
-        for d0 in range(0, D, BLOCK_D):
-            od = d0 + tl.arange(0, BLOCK_D)
+        if SINGLE_D:
+            od = tl.arange(0, BLOCK_D)
             mask = od < D
             xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
             wv = tl.load(w_ptr + wbase + od, mask=mask, other=0.0).to(tl.float32) + 1.0
             dyv = tl.load(dy_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
-            dot_acc = dot_acc + (dyv * wv) * xv
-        coeff = tl.sum(dot_acc, axis=0) * (rstd * rstd) / D.to(tl.float32)
-        for d0 in range(0, D, BLOCK_D):
-            od = d0 + tl.arange(0, BLOCK_D)
-            mask = od < D
-            xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
-            wv = tl.load(w_ptr + wbase + od, mask=mask, other=0.0).to(tl.float32) + 1.0
-            dyv = tl.load(dy_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+            dot_acc = tl.zeros((BLOCK_D,), dtype=tl.float32) + (dyv * wv) * xv
+            coeff = tl.sum(dot_acc, axis=0) * (rstd * rstd) / D.to(tl.float32)
             dxv = (dyv * wv - xv * coeff) * rstd
             tl.store(
                 dx_ptr + base + od,
                 dxv.to(dx_ptr.dtype.element_ty),
                 mask=mask,
             )
+        else:
+            dot_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            for d0 in range(0, D, BLOCK_D):
+                od = d0 + tl.arange(0, BLOCK_D)
+                mask = od < D
+                xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+                wv = tl.load(w_ptr + wbase + od, mask=mask, other=0.0).to(tl.float32) + 1.0
+                dyv = tl.load(dy_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+                dot_acc = dot_acc + (dyv * wv) * xv
+            coeff = tl.sum(dot_acc, axis=0) * (rstd * rstd) / D.to(tl.float32)
+            for d0 in range(0, D, BLOCK_D):
+                od = d0 + tl.arange(0, BLOCK_D)
+                mask = od < D
+                xv = tl.load(x_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+                wv = tl.load(w_ptr + wbase + od, mask=mask, other=0.0).to(tl.float32) + 1.0
+                dyv = tl.load(dy_ptr + base + od, mask=mask, other=0.0).to(tl.float32)
+                dxv = (dyv * wv - xv * coeff) * rstd
+                tl.store(
+                    dx_ptr + base + od,
+                    dxv.to(dx_ptr.dtype.element_ty),
+                    mask=mask,
+                )
 
     @triton.jit
     def _rmsnorm_dw_chunk_kernel(
@@ -478,6 +655,141 @@ def bf16_det_gemm(
     return out
 
 
+def bf16_det_modal_gemm(
+    a: torch.Tensor,
+    w3d: torch.Tensor,
+    counts: tuple[int, int, int],
+    *,
+    out: torch.Tensor,
+    b_t: bool = True,
+) -> torch.Tensor:
+    _require(HAS_TRITON, "Triton is required for MAGI-2 attention IO kernels")
+    _require(
+        len(counts) == 3 and w3d.ndim == 3 and int(w3d.shape[0]) == 3,
+        "modal GEMM requires 3 modality counts and weights",
+    )
+    _require(
+        a.ndim == 2 and out.ndim == 2 and out.is_contiguous() and w3d.is_contiguous(),
+        "modal GEMM expects contiguous 2-D A/out and 3-D weights",
+    )
+    tokens, k_red = int(a.shape[0]), int(a.shape[1])
+    _require(sum(counts) == tokens, f"modal counts {counts} != tokens {tokens}")
+    if b_t:
+        n_out = int(w3d.shape[1])
+        _require(
+            w3d.shape[2] == k_red and tuple(out.shape) == (tokens, n_out),
+            "modal GEMM b_t=True weight/output shapes do not match A",
+        )
+        stride_bk, stride_bn = 1, k_red
+    else:
+        n_out = int(w3d.shape[2])
+        _require(
+            w3d.shape[1] == k_red and tuple(out.shape) == (tokens, n_out),
+            "modal GEMM b_t=False weight/output shapes do not match A",
+        )
+        stride_bk, stride_bn = n_out, 1
+    _require(out.dtype == a.dtype and out.device == a.device, "modal GEMM output mismatch")
+    grid_m = sum(triton.cdiv(int(count), _BF16_GEMM_CFG["BLOCK_M"]) for count in counts)
+    grid_n = triton.cdiv(n_out, _BF16_GEMM_CFG["BLOCK_N"])
+    total_tiles = grid_m * grid_n
+    if total_tiles == 0:
+        return out
+    num_stages = (
+        _BF16_GEMM_SMALL_TILE_STAGES
+        if total_tiles <= 2 * _sm_count(a.device)
+        else _BF16_GEMM_CFG["num_stages"]
+    )
+    w_mod_stride = int(w3d.shape[1]) * int(w3d.shape[2])
+    with _device_ctx(a):
+        _bf16_det_modal_gemm_kernel[(total_tiles,)](
+            a,
+            w3d,
+            out,
+            n_out,
+            k_red,
+            int(counts[0]),
+            int(counts[1]),
+            int(counts[2]),
+            a.stride(0),
+            a.stride(1),
+            stride_bk,
+            stride_bn,
+            out.stride(0),
+            out.stride(1),
+            w_mod_stride,
+            BLOCK_M=_BF16_GEMM_CFG["BLOCK_M"],
+            BLOCK_N=_BF16_GEMM_CFG["BLOCK_N"],
+            BLOCK_K=_BF16_GEMM_CFG["BLOCK_K"],
+            GROUP_M=_BF16_GEMM_GROUP_M,
+            num_warps=_BF16_GEMM_CFG["num_warps"],
+            num_stages=num_stages,
+            enable_fp_fusion=False,
+        )
+    return out
+
+
+def bf16_det_modal_dw(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    counts: tuple[int, int, int],
+    *,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    _require(HAS_TRITON, "Triton is required for MAGI-2 attention IO kernels")
+    _require(
+        len(counts) == 3
+        and dy.ndim == 2
+        and x.ndim == 2
+        and out.ndim == 3
+        and int(out.shape[0]) == 3
+        and dy.is_contiguous()
+        and x.is_contiguous()
+        and out.is_contiguous(),
+        "modal dW expects 3 modality counts, contiguous 2-D dy/x, and 3-D out",
+    )
+    tokens = int(dy.shape[0])
+    _require(int(x.shape[0]) == tokens and sum(counts) == tokens, "modal dW token mismatch")
+    n_out, k_in = int(dy.shape[1]), int(x.shape[1])
+    _require(
+        tuple(out.shape) == (3, n_out, k_in)
+        and out.dtype == dy.dtype
+        and out.device == dy.device,
+        "modal dW output shape/dtype/device mismatch",
+    )
+    grid_m = triton.cdiv(n_out, _BF16_GEMM_CFG["BLOCK_M"])
+    grid_n = triton.cdiv(k_in, _BF16_GEMM_CFG["BLOCK_N"])
+    total_tiles = 3 * grid_m * grid_n
+    if tokens == 0 or total_tiles == 0:
+        return out
+    num_stages = (
+        _BF16_GEMM_SMALL_TILE_STAGES
+        if total_tiles <= 2 * _sm_count(dy.device)
+        else _BF16_GEMM_CFG["num_stages"]
+    )
+    with _device_ctx(dy):
+        _bf16_det_modal_dw_kernel[(total_tiles,)](
+            dy,
+            x,
+            out,
+            n_out,
+            k_in,
+            int(counts[0]),
+            int(counts[1]),
+            int(counts[2]),
+            dy.stride(0),
+            x.stride(0),
+            n_out * k_in,
+            BLOCK_M=_BF16_GEMM_CFG["BLOCK_M"],
+            BLOCK_N=_BF16_GEMM_CFG["BLOCK_N"],
+            BLOCK_K=_BF16_GEMM_CFG["BLOCK_K"],
+            GROUP_M=_BF16_GEMM_GROUP_M,
+            num_warps=_BF16_GEMM_CFG["num_warps"],
+            num_stages=num_stages,
+            enable_fp_fusion=False,
+        )
+    return out
+
+
 def modal_rmsnorm_fwd(
     x: torch.Tensor,
     modality_ids: torch.Tensor,
@@ -495,6 +807,7 @@ def modal_rmsnorm_fwd(
     if r == 0:
         return y, rstd
     block_d = _block_size(d, _RMS_BLOCK_MAX)
+    num_warps = 4 if block_d <= 128 else 8
     with _device_ctx(x):
         _modal_rmsnorm_fwd_kernel[(r,)](
             x,
@@ -505,7 +818,8 @@ def modal_rmsnorm_fwd(
             d,
             float(eps),
             BLOCK_D=block_d,
-            num_warps=8,
+            SINGLE_D=d <= block_d,
+            num_warps=num_warps,
             enable_fp_fusion=False,
         )
     return y, rstd
@@ -526,6 +840,7 @@ def modal_rmsnorm_bwd_dx(
     if r == 0:
         return dx
     block_d = _block_size(d, _RMS_BLOCK_MAX)
+    num_warps = 4 if block_d <= 128 else 8
     with _device_ctx(x):
         _modal_rmsnorm_bwd_dx_kernel[(r,)](
             x,
@@ -536,7 +851,8 @@ def modal_rmsnorm_bwd_dx(
             dx,
             d,
             BLOCK_D=block_d,
-            num_warps=8,
+            SINGLE_D=d <= block_d,
+            num_warps=num_warps,
             enable_fp_fusion=False,
         )
     return dx
