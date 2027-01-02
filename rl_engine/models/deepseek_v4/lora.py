@@ -48,7 +48,8 @@ shared-expert adapter is an ordinary data-parallel parameter.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 
 import torch
 from torch import Tensor
@@ -104,16 +105,98 @@ class LoraAdapter:
         return cls(a, b, alpha)
 
 
-def _padded(ad: LoraAdapter) -> tuple[Tensor, Tensor]:
+class _RolloutAdapter(LoraAdapter):
+    """Logical A/B views into the captured GEMM weights. Only for reserved rollout slots."""
+
+    joint_a: Tensor
+    joint_index: int
+
+    def __init__(self, ad: LoraAdapter):
+        self.storage = _padded(ad)
+        a, b = self.storage
+        super().__init__(a[: ad.rank], b[:, : ad.rank], ad.alpha)
+
+
+def reserve_padded(ad: LoraAdapter) -> LoraAdapter:
+    """Allocate once. Updates through a/b change the very storage replay reads."""
+    if isinstance(ad, _RolloutAdapter) or ad.rank % _RANK_ALIGN == 0:
+        return ad
+    return _RolloutAdapter(ad)
+
+
+def _padded_a(ad: LoraAdapter) -> Tensor:
+    """Prepare only the down projection. Training always reads the current weights."""
+    if isinstance(ad, _RolloutAdapter):
+        return ad.storage[0]
     r = ad.rank
     rp = -(-r // _RANK_ALIGN) * _RANK_ALIGN
     if rp == r:
-        return ad.a.detach().contiguous(), ad.b.detach().contiguous()
-    a = torch.zeros(rp, ad.in_features, dtype=torch.bfloat16, device=ad.a.device)
-    b = torch.zeros(ad.out_features, rp, dtype=torch.bfloat16, device=ad.b.device)
+        return ad.a.detach().contiguous()
+    a = ad.a.new_zeros((rp, ad.in_features))
     a[:r] = ad.a.detach()
+    return a
+
+
+def _padded_b(ad: LoraAdapter) -> Tensor:
+    """Prepare only the up projection, without retaining a copy across updates."""
+    if isinstance(ad, _RolloutAdapter):
+        return ad.storage[1]
+    r = ad.rank
+    rp = -(-r // _RANK_ALIGN) * _RANK_ALIGN
+    if rp == r:
+        return ad.b.detach().contiguous()
+    b = ad.b.new_zeros((ad.out_features, rp))
     b[:, :r] = ad.b.detach()
-    return a, b
+    return b
+
+
+def _padded(ad: LoraAdapter) -> tuple[Tensor, Tensor]:
+    if isinstance(ad, _RolloutAdapter):
+        return ad.storage
+    return _padded_a(ad), _padded_b(ad)
+
+
+def prepare_rollout_adapters(
+    adapters: list[tuple[dict, MoeLora | None]],
+) -> list[tuple[dict, MoeLora | None]]:
+    """Build rollout-owned containers without replacing the caller's adapter slots.
+
+    Aligned and already reserved adapters keep their storage. Only unaligned
+    adapters need new padded buffers before capture.
+    """
+    join_a = _fused_epilogue_enabled()
+    prepared = []
+    for attention, moe in adapters:
+        slots = {
+            name: reserve_padded(ad) if ad is not None else None for name, ad in attention.items()
+        }
+        # Keep disjoint 64-row padded views for the unfused reference and IPC updates.
+        # Joining the output columns changes neither the K dimension nor its traversal.
+        a0, a1 = slots.get("wq_a"), slots.get("wkv")
+        if (
+            join_a
+            and isinstance(a0, _RolloutAdapter)
+            and isinstance(a1, _RolloutAdapter)
+            # Never rebind storage that a caller may already have captured.
+            and a0 is not attention["wq_a"]
+            and a1 is not attention["wkv"]
+            and a0.rank == a1.rank == 16
+            and a0.in_features == a1.in_features
+            and a0.a.is_cuda
+            and a0.a.device == a0.b.device == a1.a.device == a1.b.device
+            and torch.cuda.get_device_capability(a0.a.device) == (9, 0)
+        ):
+            joint = torch.cat((a0.storage[0], a1.storage[0]))
+            for index, ad in enumerate((a0, a1)):
+                buf = joint.narrow(0, index * 64, 64)
+                ad.storage = (buf, ad.storage[1])
+                ad.a = buf[: ad.rank]
+                ad.joint_a = joint
+                ad.joint_index = index
+        if moe is not None:
+            moe = replace(moe, **{name: reserve_padded(ad) for name, ad in moe.adapters()})
+        prepared.append((slots, moe))
+    return prepared
 
 
 def _gemm_nt(x: Tensor, w: Tensor) -> Tensor:
@@ -128,8 +211,7 @@ def _gemm_nt(x: Tensor, w: Tensor) -> Tensor:
 
 def lora_hidden(x: Tensor, ad: LoraAdapter) -> Tensor:
     """``h = BF16(x @ A^T)`` ``[T, r]`` (the unpadded rank)."""
-    a, _ = _padded(ad)
-    return _a_projection(x, a)[:, : ad.rank]
+    return _a_projection(x, _padded_a(ad), rank=ad.rank)
 
 
 def lora_delta(x: Tensor, ad: LoraAdapter) -> Tensor:
@@ -144,7 +226,7 @@ def lora_delta(x: Tensor, ad: LoraAdapter) -> Tensor:
 def lora_up(h: Tensor, ad: LoraAdapter) -> Tensor:
     """``scale * (h B^T)`` FP32 for ``h = lora_hidden(x)`` (BF16 ``[n, r]``): the second half
     of :func:`lora_delta`, byte-equal to it row for row."""
-    _, b = _padded(ad)
+    b = _padded_b(ad)
     rp = b.shape[1]
     if h.shape[1] != rp:
         hp = torch.zeros(h.shape[0], rp, dtype=torch.bfloat16, device=h.device)
@@ -154,10 +236,11 @@ def lora_up(h: Tensor, ad: LoraAdapter) -> Tensor:
 
 
 def _fused_epilogue_enabled() -> bool:
-    """Opt-in fused dense-LoRA forward epilogue (`lora-v2`). Off by default so the shipped
-    output stays byte-identical to `dsv4-lora-v1`; enable with ``RLK_LORA_FUSED_EPILOGUE=1`` on
-    SM12x, and enable it consistently across every byte-exact consumer (rollout / gate /
-    reference), since the fused accumulation order is not bit-identical to the materialized path."""
+    """Enable fused LoRA forward paths using the shared default-off switch.
+
+    On SM12x the dense path selects the opt-in v2 numeric profile. On SM90
+    the rollout slice path keeps the v1 rounding order and output bytes.
+    """
     return os.environ.get("RLK_LORA_FUSED_EPILOGUE", "0").strip().lower() in (
         "1",
         "true",
@@ -218,13 +301,19 @@ def _mm_strict_fp32(a: Tensor, b: Tensor) -> Tensor:
         torch.set_float32_matmul_precision(prev)
 
 
-def _a_projection(x: Tensor, a: Tensor) -> Tensor:
+def _a_projection(x: Tensor, a: Tensor, *, rank: int | None = None) -> Tensor:
     """``BF16(x A^T)``: DeepGEMM on SM90, batch-invariant deterministic Triton GEMM elsewhere."""
     if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 9:
-        return _gemm_nt(x, a).to(torch.bfloat16)
-    if x.is_cuda:
-        return _det_gemm_fp32(x, a.t()).to(torch.bfloat16)
-    return _mm_strict_fp32(x.float(), a.float().t()).to(torch.bfloat16)
+        out = _gemm_nt(x, a)
+    elif x.is_cuda:
+        out = _det_gemm_fp32(x, a.t())
+    else:
+        out = _mm_strict_fp32(x.float(), a.float().t())
+    # Split projections need a compact hidden tensor. Trim before the BF16 cast
+    # so it packs the logical columns without a separate contiguous copy.
+    if rank is not None:
+        out = out[:, :rank]
+    return out.to(torch.bfloat16)
 
 
 def _delta_fp32(h: Tensor, b: Tensor) -> Tensor:
@@ -237,14 +326,30 @@ def _delta_fp32(h: Tensor, b: Tensor) -> Tensor:
     return _mm_strict_fp32(h.float(), b.float().t())
 
 
-def lora_apply(y_base: Tensor, x: Tensor, ad: LoraAdapter) -> Tensor:
-    """``BF16(FP32(y_base) + scale * (BF16(x A^T) B^T))``; ``x`` BF16 ``[T, in]``.
+def lora_apply(
+    y_base: Tensor,
+    x: Tensor,
+    ad: LoraAdapter | Mapping[str, LoraAdapter | None],
+    *,
+    slices: Sequence[tuple[str, int, int]] | None = None,
+) -> Tensor:
+    """Add one LoRA adapter, or named adapters on ordered output column slices.
 
-    When ``RLK_LORA_FUSED_EPILOGUE`` is set and the run is eligible (SM12x, bf16 h/B,
-    contiguous, rank <= 256, no gradient through the inputs), the B-projection and the additive
-    base are fused into one deterministic FP32-accumulate epilogue (``lora-v2``), avoiding the
-    full ``[T, out]`` FP32 delta materialization and add. Otherwise the materialized path is used.
+    Set ``RLK_LORA_FUSED_EPILOGUE=1`` before rollout adapter preparation and graph
+    capture to use the SM90 slice path or the eligible SM12x dense epilogue.
+    The SM90 path retains the v1 numeric profile.
     """
+    fused = _fused_epilogue_enabled()
+    if slices is None:
+        if not isinstance(ad, LoraAdapter):
+            raise TypeError("A dense projection requires one LoRA adapter")
+        return _lora_apply_dense(y_base, x, ad, fused=fused)
+    if not isinstance(ad, Mapping):
+        raise TypeError("Sliced projections require a mapping of LoRA adapters")
+    return _lora_apply_slices(y_base, x, slices, ad, fused=fused)
+
+
+def _lora_apply_dense(y_base: Tensor, x: Tensor, ad: LoraAdapter, *, fused: bool) -> Tensor:
     a, b = _padded(ad)
     if x.dtype != torch.bfloat16 or x.shape[-1] != ad.in_features:
         raise ValueError(f"x must be BF16 [T, {ad.in_features}]")
@@ -252,21 +357,118 @@ def lora_apply(y_base: Tensor, x: Tensor, ad: LoraAdapter) -> Tensor:
     # must flow through the inputs (the models run this forward inside a Function.forward).
     needs_grad = torch.is_grad_enabled() and (x.requires_grad or y_base.requires_grad)
     h = None
-    if _fused_epilogue_enabled() and not needs_grad:
+    if fused and not needs_grad:
         from rl_engine.backends.shared.triton.gemm.lora_epilogue import fused_lora_apply
 
         # Fused is SM12x-only, where DeepGEMM (SM90-only) cannot compute the A-projection, so
         # use the portable GEMM there; on SM90 this is still DeepGEMM (paths with fused
         # ineligible fall back with the same h).
         h = _a_projection(x, a)
-        fused = fused_lora_apply(y_base, h, b, ad.scale)
-        if fused is not None:
+        out = fused_lora_apply(y_base, h, b, ad.scale)
+        if out is not None:
             logger.info_once("DSv4 LoRA numeric profile: %s", FUSED_PROFILE)
-            return fused
+            return out
     if h is None:
         h = _a_projection(x, a)
     logger.info_once("DSv4 LoRA numeric profile: %s", PROFILE)
     return (y_base.float() + _delta_fp32(h, b) * ad.scale).to(torch.bfloat16)
+
+
+def _lora_apply_slices(
+    y: Tensor,
+    x: Tensor,
+    slices: Sequence[tuple[str, int, int]],
+    adapters: Mapping[str, LoraAdapter | None],
+    *,
+    fused: bool,
+) -> Tensor:
+    active = [(lo, hi, ad) for k, lo, hi in slices if (ad := adapters.get(k)) is not None]
+    if not active:
+        return y
+
+    # Check every active slice before launching even the first projection.
+    if x.ndim != 2 or y.ndim != 2 or x.shape[0] != y.shape[0] or x.dtype != torch.bfloat16:
+        raise ValueError("expected BF16 x and 2D base with matching rows")
+    last = 0
+    for lo, hi, ad in active:
+        if not 0 <= last <= lo < hi <= y.shape[1] or hi - lo != ad.out_features:
+            raise ValueError("invalid DSv4 LoRA slice bounds")
+        if x.shape[1] != ad.in_features:
+            raise ValueError("invalid DSv4 LoRA projection input")
+        if not x.device == y.device == ad.a.device == ad.b.device:
+            raise ValueError("DSv4 LoRA slice operands must share a device")
+        last = hi
+
+    # As in the dense path, never bypass autograd for an input that needs it.
+    needs_grad = torch.is_grad_enabled() and (x.requires_grad or y.requires_grad)
+    if (
+        fused
+        and not needs_grad
+        and y.is_cuda
+        and y.dtype == torch.bfloat16
+        and y.stride(1) == 1
+        and torch.cuda.get_device_capability(y.device) == (9, 0)
+    ):
+        logger.info_once("DSv4 LoRA numeric profile: %s", PROFILE)
+        with torch.cuda.device(y.device):
+            return _apply_sm90_slices(y, x, active)
+
+    parts, last = [], 0
+    for lo, hi, ad in active:
+        parts += [y[:, last:lo], _lora_apply_dense(y[:, lo:hi], x, ad, fused=fused)]
+        last = hi
+    parts.append(y[:, last:])
+    return torch.cat([part for part in parts if part.shape[1]], dim=1)
+
+
+def _apply_sm90_slices(y: Tensor, x: Tensor, active: list[tuple[int, int, LoraAdapter]]) -> Tensor:
+    """Write covered columns once and batch adjacent WQ-A / WKV in one launch."""
+    from rl_engine.backends.shared.triton.gemm.dsv4_lora_store import store_delta, store_pair
+
+    def project(ad):
+        a, b = _padded(ad)
+        h = _gemm_nt(x, a).to(torch.bfloat16)
+        return _gemm_nt(h, b)
+
+    # Only reserved SM90 rollout slots have zero-filled rank padding. The original
+    # projection path remains available for partial slices, training and other ranks.
+    if y.numel() and all(isinstance(ad, _RolloutAdapter) and ad.rank == 16 for _, _, ad in active):
+        from rl_engine.backends.shared.triton.gemm.dsv4_lora_sm90 import up
+
+        if len(active) == 2:
+            (lo, split, ad0), (start, end, ad1) = active
+            if (
+                lo == 0
+                and split == start
+                and split % 128 == 0
+                and end == y.shape[1]
+                and isinstance(ad0, _RolloutAdapter)
+                and isinstance(ad1, _RolloutAdapter)
+                and getattr(ad0, "joint_index", None) == 0
+                and getattr(ad1, "joint_index", None) == 1
+                and ad0.joint_a is ad1.joint_a
+            ):
+                h = _gemm_nt(x, ad0.joint_a)
+                return up(y, h, ad0.b, ad0.scale, second=(ad1.b, ad1.scale))
+        if len(active) == 1 and active[0][:2] == (0, y.shape[1]):
+            ad = active[0][2]
+            h = _gemm_nt(x, _padded_a(ad))
+            return up(y, h[:, :16], ad.b, ad.scale)
+    result = torch.empty_like(y, memory_format=torch.contiguous_format)
+    if len(active) == 2:
+        (start, split, first), (second_start, end, second) = active
+        if start == 0 and split == second_start and end == y.shape[1]:
+            store_pair(y, project(first), first.scale, project(second), second.scale, result)
+            return result
+    last = 0
+    for lo, hi, ad in active:
+        if last < lo:
+            result[:, last:lo].copy_(y[:, last:lo])
+        store_delta(y[:, lo:hi], project(ad), ad.scale, result[:, lo:hi])
+        last = hi
+    if last < y.shape[1]:
+        result[:, last:].copy_(y[:, last:])
+    return result
 
 
 def lora_backward(dy: Tensor, x: Tensor, ad: LoraAdapter) -> tuple[Tensor, Tensor, Tensor]:
