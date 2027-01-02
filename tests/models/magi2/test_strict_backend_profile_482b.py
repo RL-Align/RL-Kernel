@@ -45,11 +45,12 @@ def _engine_readback(**overrides: Any) -> SideBackendReadback:
         side="engine",
         platform="cuda",
         observation_source="synthetic",
+        probe_source="synthetic",
         quality_level="exact",
         global_deterministic_flag=True,
         deterministic_warn_only=False,
-        attention_backend="sglang.flash_attn_4",
-        attention_requested_backend="sglang.flash_attn_4",
+        attention_backend="flash_attn_4",
+        attention_requested_backend="flash_attn_4",
         attention_deterministic=True,
         topology=Magi2Topology(8, 8, 8),
         nccl_algo="Ring",
@@ -77,11 +78,12 @@ def _trainer_readback(**overrides: Any) -> SideBackendReadback:
         side="trainer",
         platform="cuda",
         observation_source="synthetic",
+        probe_source="synthetic",
         quality_level=None,
         global_deterministic_flag=False,
         deterministic_warn_only=False,
-        attention_backend="miles.flash_attn_4",
-        attention_requested_backend="miles.flash_attn_4",
+        attention_backend="flash_attn_4",
+        attention_requested_backend="flash_attn_4",
         attention_deterministic=True,
         topology=Magi2Topology(8, 8, 8),
         nccl_algo="Ring",
@@ -143,6 +145,15 @@ def test_482b_profile_lookup_is_separate_from_preview() -> None:
     assert profile_482b.to_dict()["schema_version"] == BACKEND_PROFILE_SCHEMA_VERSION
     assert profile_482b.approved_shapes == (MAGI2_482B_FULL_SHAPE,)
     assert profile_482b.allow_approved_fallbacks is False
+
+
+def test_482b_profile_does_not_require_cublas_workspace_config() -> None:
+    # The 482B readback records and compares the four numerics switches but does
+    # not observe CUBLAS_WORKSPACE_CONFIG; the flag must not claim to enforce it.
+    assert MAGI2_482B_CUDA_STRICT_PROFILE.require_cublas_workspace_config is False
+    assert (
+        get_strict_backend_profile(CUDA_STRICT_PROFILE_ID).require_cublas_workspace_config is True
+    )
 
 
 def test_preview_reader_keeps_rejecting_new_keys() -> None:
@@ -269,6 +280,9 @@ def test_side_readback_round_trip_digest_and_cp_size() -> None:
     payload = readback.to_dict()
     assert payload["schema_version"] == BACKEND_PROFILE_SCHEMA_VERSION
     assert payload["topology"]["cp_size"] == 8
+    assert payload["probe_source"] == "synthetic"
+    assert payload["field_source"]["attention_backend"] == "synthetic"
+    assert payload["field_source"]["torch_version"] == "synthetic"
     serialized = json.dumps(payload, sort_keys=True)
     assert "sp_size" not in serialized
     assert readback.to_json()
@@ -293,6 +307,26 @@ def test_side_readback_round_trip_digest_and_cp_size() -> None:
         _trainer_readback(offload="none", field_status={"offload": "not_applicable"})
     with pytest.raises(StrictBackendProfileError, match="readback_digest mismatch"):
         _engine_readback(readback_digest="0" * 64)
+
+    # Field sources must name real sources; probe-owned fields inherit probe_source.
+    with pytest.raises(StrictBackendProfileError, match="field_source"):
+        _engine_readback(field_source={"allow_tf32": "made_up"})
+    with pytest.raises(StrictBackendProfileError, match="probe_source"):
+        _engine_readback(probe_source="made_up")
+    mixed = _engine_readback(probe_source="synthetic", field_source={"allow_tf32": "live_gpu"})
+    assert mixed.source_of("allow_tf32") == "live_gpu"
+    assert mixed.source_of("attention_backend") == "synthetic"
+
+    # Duplicate operator keys are rejected before comparison.
+    op = OperatorReadback(
+        operator="det_gemm",
+        requested_backend_id="rlkernel.det_gemm.sm90.v1",
+        actual_backend_id="rlkernel.det_gemm.sm90.v1",
+        requested_dtype="bfloat16",
+        actual_dtype="bfloat16",
+    )
+    with pytest.raises(StrictBackendProfileError, match="duplicate OperatorReadback"):
+        _engine_readback(operators=(op, op))
 
 
 # ---------------------------------------------------------------------------
@@ -325,9 +359,20 @@ def test_strict_compare_accepts_equal_sides_and_reports_allowed_differences() ->
     assert differences["offload"]["engine"] == "layerwise:32/40"
     assert differences["offload"]["engine_status"] == "observed"
     assert differences["offload"]["trainer_status"] == "not_applicable"
-    assert differences["attention_backend"]["engine"] == "sglang.flash_attn_4"
-    assert differences["attention_backend"]["trainer"] == "miles.flash_attn_4"
-    assert comparison.to_dict()["schema_version"] == BACKEND_PROFILE_SCHEMA_VERSION
+    assert "attention_backend" not in differences
+    assert "attention_requested_backend" not in differences
+    assert comparison.engine_observation_source == "synthetic"
+    assert comparison.trainer_observation_source == "synthetic"
+    assert comparison.engine_probe_source == "synthetic"
+    assert comparison.trainer_probe_source == "synthetic"
+    assert comparison.operators_checked is False
+    assert comparison.operator_count == 0
+    payload = comparison.to_dict()
+    assert payload["schema_version"] == BACKEND_PROFILE_SCHEMA_VERSION
+    assert payload["operators_checked"] is False
+    assert payload["operator_count"] == 0
+    assert payload["engine_observation_source"] == "synthetic"
+    assert payload["trainer_probe_source"] == "synthetic"
 
     # A missing/unavailable version on one side is also shown, not rejected.
     missing_triton = _trainer_readback(triton_version=None)
@@ -337,6 +382,7 @@ def test_strict_compare_accepts_equal_sides_and_reports_allowed_differences() ->
         trainer=missing_triton,
     )
     assert comparison2.allowed_differences["triton_version"]["trainer_status"] == "unavailable"
+    assert comparison2.operators_checked is False
 
 
 def test_switches_need_not_be_off_but_must_match_across_sides() -> None:
@@ -354,24 +400,43 @@ def test_switches_need_not_be_off_but_must_match_across_sides() -> None:
     assert comparison.profile_id == MAGI2_482B_CUDA_STRICT_PROFILE_ID
 
 
-def test_operator_readbacks_valid_pass_and_leave_sides_independent() -> None:
+def _det_gemm_op(
+    backend_id: str = "rlkernel.det_gemm.sm90.v1",
+    *,
+    layer: int | None = None,
+) -> OperatorReadback:
+    return OperatorReadback(
+        operator="det_gemm",
+        requested_backend_id=backend_id,
+        actual_backend_id=backend_id,
+        requested_dtype="bfloat16",
+        actual_dtype="bfloat16",
+        layer=layer,
+    )
+
+
+def test_matching_operator_readbacks_pass_and_report_checked_count() -> None:
     engine_ops = (
+        _det_gemm_op(),
         OperatorReadback(
             operator="mhc_sinkhorn",
             requested_backend_id="cuda.magi2.mhc_sinkhorn",
             actual_backend_id="cuda.magi2.mhc_sinkhorn",
             requested_dtype="bfloat16",
             actual_dtype="bfloat16",
+            layer=2,
         ),
     )
     trainer_ops = (
         OperatorReadback(
             operator="mhc_sinkhorn",
-            requested_backend_id="cuda.magi2.mhc_sinkhorn.triton",
-            actual_backend_id="cuda.magi2.mhc_sinkhorn.triton",
+            requested_backend_id="cuda.magi2.mhc_sinkhorn",
+            actual_backend_id="cuda.magi2.mhc_sinkhorn",
             requested_dtype="bfloat16",
             actual_dtype="bfloat16",
+            layer=2,
         ),
+        _det_gemm_op(),
     )
     comparison = compare_strict_backend_profiles(
         MAGI2_482B_CUDA_STRICT_PROFILE,
@@ -379,6 +444,167 @@ def test_operator_readbacks_valid_pass_and_leave_sides_independent() -> None:
         trainer=_trainer_readback(operators=trainer_ops),
     )
     assert comparison.profile_id == MAGI2_482B_CUDA_STRICT_PROFILE_ID
+    assert comparison.operators_checked is True
+    assert comparison.operator_count == 2
+    assert comparison.to_dict()["operators_checked"] is True
+    assert comparison.to_dict()["operator_count"] == 2
+
+
+def test_operator_actual_backend_mismatch_rejected_naming_module() -> None:
+    with pytest.raises(StrictBackendProfileError) as exc_info:
+        compare_strict_backend_profiles(
+            MAGI2_482B_CUDA_STRICT_PROFILE,
+            engine=_engine_readback(operators=(_det_gemm_op(),)),
+            trainer=_trainer_readback(
+                operators=(_det_gemm_op("rlkernel.det_gemm.cublaslt_nosplitk.v1"),)
+            ),
+        )
+    text = str(exc_info.value)
+    assert "magi2.operator.det_gemm" in text
+    assert "actual_backend_id differs" in text
+    assert "rlkernel.det_gemm.sm90.v1" in text
+    assert "rlkernel.det_gemm.cublaslt_nosplitk.v1" in text
+
+
+@pytest.mark.parametrize("recorded_side", ["engine", "trainer"])
+def test_operator_recorded_on_only_one_side_rejected_naming_module(recorded_side: str) -> None:
+    engine_ops = (_det_gemm_op(),) if recorded_side == "engine" else ()
+    trainer_ops = (_det_gemm_op(),) if recorded_side == "trainer" else ()
+    with pytest.raises(StrictBackendProfileError) as exc_info:
+        compare_strict_backend_profiles(
+            MAGI2_482B_CUDA_STRICT_PROFILE,
+            engine=_engine_readback(operators=engine_ops),
+            trainer=_trainer_readback(operators=trainer_ops),
+        )
+    text = str(exc_info.value)
+    assert "magi2.operator.det_gemm" in text
+    assert "recorded only on" in text
+    assert recorded_side in text
+
+
+def test_operator_layer_key_and_compute_actual_dtype_mismatch_rejected() -> None:
+    # Same operator recorded on different layers is not a match.
+    with pytest.raises(StrictBackendProfileError) as layer_exc:
+        compare_strict_backend_profiles(
+            MAGI2_482B_CUDA_STRICT_PROFILE,
+            engine=_engine_readback(operators=(_det_gemm_op(layer=1),)),
+            trainer=_trainer_readback(operators=(_det_gemm_op(layer=2),)),
+        )
+    layer_text = str(layer_exc.value)
+    assert "magi2.operator.det_gemm" in layer_text
+    assert "layer=1" in layer_text and "layer=2" in layer_text
+
+    engine_sinkhorn = OperatorReadback(
+        operator="mhc_sinkhorn",
+        requested_backend_id="cuda.magi2.mhc_sinkhorn",
+        actual_backend_id="cuda.magi2.mhc_sinkhorn",
+        requested_dtype="bfloat16",
+        actual_dtype="bfloat16",
+        compute_dtype="float32",
+    )
+    trainer_sinkhorn = OperatorReadback(
+        operator="mhc_sinkhorn",
+        requested_backend_id="cuda.magi2.mhc_sinkhorn",
+        actual_backend_id="cuda.magi2.mhc_sinkhorn",
+        requested_dtype="bfloat16",
+        actual_dtype="bfloat16",
+        compute_dtype=None,
+    )
+    with pytest.raises(StrictBackendProfileError) as compute_exc:
+        compare_strict_backend_profiles(
+            MAGI2_482B_CUDA_STRICT_PROFILE,
+            engine=_engine_readback(operators=(engine_sinkhorn,)),
+            trainer=_trainer_readback(operators=(trainer_sinkhorn,)),
+        )
+    compute_text = str(compute_exc.value)
+    assert "magi2.operator.mhc_sinkhorn" in compute_text
+    assert "compute_dtype differs" in compute_text
+    assert "float32" in compute_text and "None" in compute_text
+
+    # Both BF16 and FP32 I/O are approved for modal_dense_swiglu7, but the two
+    # sides must still execute the same dtype.
+    engine_swiglu = OperatorReadback(
+        operator="modal_dense_swiglu7",
+        requested_backend_id="cuda.magi2.modal_dense_swiglu7",
+        actual_backend_id="cuda.magi2.modal_dense_swiglu7",
+        requested_dtype="bfloat16",
+        actual_dtype="bfloat16",
+        compute_dtype="float32",
+    )
+    trainer_swiglu = OperatorReadback(
+        operator="modal_dense_swiglu7",
+        requested_backend_id="cuda.magi2.modal_dense_swiglu7",
+        actual_backend_id="cuda.magi2.modal_dense_swiglu7",
+        requested_dtype="float32",
+        actual_dtype="float32",
+        compute_dtype="float32",
+    )
+    with pytest.raises(StrictBackendProfileError) as dtype_exc:
+        compare_strict_backend_profiles(
+            MAGI2_482B_CUDA_STRICT_PROFILE,
+            engine=_engine_readback(operators=(engine_swiglu,)),
+            trainer=_trainer_readback(operators=(trainer_swiglu,)),
+        )
+    dtype_text = str(dtype_exc.value)
+    assert "magi2.operator.modal_dense_swiglu7" in dtype_text
+    assert "actual_dtype differs" in dtype_text
+    assert "bfloat16" in dtype_text and "float32" in dtype_text
+
+
+def test_attention_kernel_mismatch_rejected_across_sides() -> None:
+    with pytest.raises(StrictBackendProfileError) as exc_info:
+        compare_strict_backend_profiles(
+            MAGI2_482B_CUDA_STRICT_PROFILE,
+            engine=_engine_readback(
+                attention_backend="sglang.flash_attn_4",
+                attention_requested_backend="sglang.flash_attn_4",
+            ),
+            trainer=_trainer_readback(
+                attention_backend="torch.sdpa",
+                attention_requested_backend="torch.sdpa",
+            ),
+        )
+    text = str(exc_info.value)
+    assert "magi2.attention.backend" in text
+    assert "attention kernel differs" in text
+    assert "flash_attn_4" in text and "sdpa" in text
+
+
+def test_legacy_framework_prefixed_attention_names_compare_by_kernel() -> None:
+    comparison = compare_strict_backend_profiles(
+        MAGI2_482B_CUDA_STRICT_PROFILE,
+        engine=_engine_readback(
+            attention_backend="sglang.flash_attn_4",
+            attention_requested_backend="sglang.flash_attn_4",
+        ),
+        trainer=_trainer_readback(
+            attention_backend="miles.flash_attn_4",
+            attention_requested_backend="miles.flash_attn_4",
+        ),
+    )
+    assert comparison.profile_id == MAGI2_482B_CUDA_STRICT_PROFILE_ID
+    assert "attention_backend" not in comparison.allowed_differences
+
+    # A bare kernel name also compares equal to a legacy framework-prefixed one.
+    bare_vs_legacy = compare_strict_backend_profiles(
+        MAGI2_482B_CUDA_STRICT_PROFILE,
+        engine=_engine_readback(),
+        trainer=_trainer_readback(
+            attention_backend="miles.flash_attn_4",
+            attention_requested_backend="miles.flash_attn_4",
+        ),
+    )
+    assert bare_vs_legacy.profile_id == MAGI2_482B_CUDA_STRICT_PROFILE_ID
+
+    with pytest.raises(StrictBackendProfileError, match="magi2.attention.backend"):
+        compare_strict_backend_profiles(
+            MAGI2_482B_CUDA_STRICT_PROFILE,
+            engine=_engine_readback(),
+            trainer=_trainer_readback(
+                attention_backend="sdpa",
+                attention_requested_backend="sdpa",
+            ),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -448,8 +674,8 @@ def test_attention_fallback_rejected_naming_module() -> None:
         compare_strict_backend_profiles(
             MAGI2_482B_CUDA_STRICT_PROFILE,
             engine=_engine_readback(
-                attention_requested_backend="sglang.flash_attn_4",
-                attention_backend="sglang.sdpa",
+                attention_requested_backend="flash_attn_4",
+                attention_backend="sdpa",
                 attention_fallback_triggered=True,
                 attention_fallback_reason="fa4_unavailable",
             ),
@@ -458,7 +684,7 @@ def test_attention_fallback_rejected_naming_module() -> None:
     text = str(exc_info.value)
     assert "magi2.engine.attention.fallback" in text
     assert "attention_backend" in text
-    assert "sglang.flash_attn_4" in text and "sglang.sdpa" in text
+    assert "flash_attn_4" in text and "sdpa" in text
     assert "fa4_unavailable" in text
 
 
@@ -466,22 +692,19 @@ def test_attention_silent_switch_and_nondeterministic_rejected() -> None:
     with pytest.raises(StrictBackendProfileError) as silent:
         compare_strict_backend_profiles(
             MAGI2_482B_CUDA_STRICT_PROFILE,
-            engine=_engine_readback(attention_backend="sglang.sdpa"),
+            engine=_engine_readback(attention_backend="sdpa"),
             trainer=_trainer_readback(),
         )
     silent_text = str(silent.value)
     assert "magi2.engine.attention.backend" in silent_text
     assert "silent attention backend switch" in silent_text
-    assert "sglang.flash_attn_4" in silent_text and "sglang.sdpa" in silent_text
+    assert "flash_attn_4" in silent_text and "sdpa" in silent_text
 
     with pytest.raises(StrictBackendProfileError) as flag_fallback:
         compare_strict_backend_profiles(
             MAGI2_482B_CUDA_STRICT_PROFILE,
             engine=_engine_readback(),
-            trainer=_trainer_readback(
-                attention_backend="miles.flash_attn_4",
-                attention_fallback_triggered=True,
-            ),
+            trainer=_trainer_readback(attention_fallback_triggered=True),
         )
     assert "magi2.trainer.attention.fallback" in str(flag_fallback.value)
 
@@ -659,8 +882,8 @@ def test_platform_mismatch_and_cpu_contract_rejected() -> None:
 def test_injected_probe_and_environment_are_merged_into_engine_readback() -> None:
     state = BackendProbeState(
         quality_level="exact",
-        attention_backend="sglang.flash_attn_4",
-        attention_requested_backend="sglang.flash_attn_4",
+        attention_backend="flash_attn_4",
+        attention_requested_backend="flash_attn_4",
         attention_deterministic=True,
         topology=Magi2Topology(8, 8, 8),
         offload="layerwise:32/40",
@@ -675,7 +898,7 @@ def test_injected_probe_and_environment_are_merged_into_engine_readback() -> Non
     assert readback.side == "engine"
     assert readback.profile_id == MAGI2_482B_CUDA_STRICT_PROFILE_ID
     assert readback.quality_level == "exact"
-    assert readback.attention_backend == "sglang.flash_attn_4"
+    assert readback.attention_backend == "flash_attn_4"
     assert readback.attention_deterministic is True
     assert readback.topology == Magi2Topology(8, 8, 8)
     assert readback.offload == "layerwise:32/40"
@@ -686,6 +909,34 @@ def test_injected_probe_and_environment_are_merged_into_engine_readback() -> Non
     assert readback.status_of("attention_backend") == "observed"
     assert readback.status_of("topology") == "observed"
     assert readback.status_of("nccl_algo") == "observed"
+    assert readback.probe_source == "synthetic"
+    for probe_field in (
+        "quality_level",
+        "attention_backend",
+        "attention_requested_backend",
+        "attention_deterministic",
+        "topology",
+        "offload",
+    ):
+        assert readback.source_of(probe_field) == "synthetic"
+    for process_field in ("nccl_algo", "nccl_proto", "torch_version", "triton_version"):
+        assert readback.source_of(process_field) == readback.observation_source
+
+
+def test_static_probe_source_is_declared_and_validated() -> None:
+    state = BackendProbeState(attention_backend="flash_attn_4")
+    assert StaticEngineBackendProbe(state).probe_source == "synthetic"
+    engine_probe = StaticEngineBackendProbe(state, probe_source="live_engine")
+    readback = BackendProfileReadbackProvider(
+        side="engine",
+        profile=MAGI2_482B_CUDA_STRICT_PROFILE,
+        probe=engine_probe,
+        environ={},
+    ).read_backend_readback()
+    assert readback.probe_source == "live_engine"
+    assert readback.source_of("attention_backend") == "live_engine"
+    with pytest.raises(StrictBackendProfileError, match="probe_source"):
+        StaticEngineBackendProbe(state, probe_source="made_up")
 
 
 def test_cpu_only_provider_does_not_claim_live_gpu_strict_observation(
@@ -708,12 +959,15 @@ def test_cpu_only_provider_does_not_claim_live_gpu_strict_observation(
     readback = provider.read_backend_readback()
     assert readback.platform == "cpu"
     assert readback.observation_source == "cpu_contract"
+    assert readback.probe_source == "synthetic"
     assert readback.status_of("quality_level") == "not_applicable"
     assert readback.status_of("offload") == "not_applicable"
     assert readback.status_of("attention_backend") == "observed"
     assert readback.status_of("topology") == "observed"
     assert readback.status_of("nccl_algo") == "observed"
     assert readback.nccl_algo == ""
+    for probe_field in ("quality_level", "offload", "attention_backend", "topology"):
+        assert readback.source_of(probe_field) == "synthetic"
     for gpu_field in (
         "device_name",
         "cuda_version",
@@ -725,6 +979,7 @@ def test_cpu_only_provider_does_not_claim_live_gpu_strict_observation(
         "global_deterministic_flag",
     ):
         assert readback.status_of(gpu_field) == "unavailable"
+        assert readback.source_of(gpu_field) == "cpu_contract"
 
     with pytest.raises(StrictBackendProfileError) as exc_info:
         verify_side_backend_readback(
@@ -748,8 +1003,8 @@ def test_cpu_only_provider_does_not_claim_live_gpu_strict_observation(
 def test_482b_trainer_live_gpu_readback_json() -> None:
     profile = MAGI2_482B_CUDA_STRICT_PROFILE
     state = BackendProbeState(
-        attention_backend="miles.flash_attn_4",
-        attention_requested_backend="miles.flash_attn_4",
+        attention_backend="flash_attn_4",
+        attention_requested_backend="flash_attn_4",
         attention_deterministic=True,
         topology=Magi2Topology(1, 1, 1),
         not_applicable_fields=("quality_level", "offload"),
@@ -761,17 +1016,51 @@ def test_482b_trainer_live_gpu_readback_json() -> None:
     ).read_backend_readback()
     assert trainer.platform == "cuda"
     assert trainer.observation_source == "live_gpu"
+    assert trainer.probe_source == "synthetic"
     assert trainer.torch_version
     assert trainer.cuda_version
     assert trainer.status_of("allow_tf32") == "observed"
     assert trainer.status_of("float32_matmul_precision") == "observed"
     assert trainer.float32_matmul_precision in {"highest", "high", "medium"}
+    # Real torch/env readings are live_gpu, while fixed StaticEngineBackendProbe
+    # values are sourced from the synthetic probe and must not claim live_gpu.
+    for process_field in (
+        "allow_tf32",
+        "allow_cudnn_tf32",
+        "float32_matmul_precision",
+        "allow_bf16_reduced_precision_reduction",
+        "global_deterministic_flag",
+        "torch_version",
+        "triton_version",
+        "cuda_version",
+        "driver_version",
+        "device_name",
+        "nccl_algo",
+        "nccl_proto",
+    ):
+        assert trainer.source_of(process_field) == "live_gpu"
+    for probe_field in (
+        "attention_backend",
+        "attention_requested_backend",
+        "attention_deterministic",
+        "topology",
+        "quality_level",
+        "offload",
+    ):
+        assert trainer.source_of(probe_field) == "synthetic"
+        assert trainer.source_of(probe_field) != "live_gpu"
+    payload = trainer.to_dict()
+    assert payload["observation_source"] == "live_gpu"
+    assert payload["probe_source"] == "synthetic"
+    assert payload["field_source"]["attention_backend"] == "synthetic"
+    assert payload["field_source"]["topology"] == "synthetic"
+    assert payload["field_source"]["allow_tf32"] == "live_gpu"
 
     # The engine run is row 27; this synthetic engine readback mirrors the
     # trainer's observed switches so the pair contract can be exercised live.
     engine = _engine_readback(
-        attention_backend="sglang.flash_attn_4",
-        attention_requested_backend="sglang.flash_attn_4",
+        attention_backend="flash_attn_4",
+        attention_requested_backend="flash_attn_4",
         topology=trainer.topology,
         nccl_algo=trainer.nccl_algo,
         nccl_proto=trainer.nccl_proto,
@@ -787,4 +1076,8 @@ def test_482b_trainer_live_gpu_readback_json() -> None:
     )
     comparison = compare_strict_backend_profiles(profile, engine=engine, trainer=trainer)
     assert comparison.profile_id == profile.profile_id
+    assert comparison.engine_observation_source == "synthetic"
+    assert comparison.trainer_observation_source == "live_gpu"
+    assert comparison.engine_probe_source == "synthetic"
+    assert comparison.trainer_probe_source == "synthetic"
     print("MAGI2_482B_TRAINER_READBACK_JSON=" + json.dumps(trainer.to_dict(), sort_keys=True))

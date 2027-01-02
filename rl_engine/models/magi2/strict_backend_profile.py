@@ -11,12 +11,14 @@ RFC #1654 row 03 (``strict_backend_profile`` for the 482B model):
   Row 04 :class:`~rl_engine.models.magi2.evidence.EvidenceManifest` records.
 - 482B: its own profile ID/schema (``magi2-482b-backend-profile-v1``) and a
   per-side :class:`SideBackendReadback` covering engine quality level, the
-  global deterministic flag, attention backend + ``deterministic`` keyword,
-  sequence/expert-parallel topology, ``NCCL_ALGO``/``NCCL_PROTO``, offload,
-  the four numerics switches, and torch/Triton/CUDA/driver versions. Strict
-  runs reject non-``exact`` quality (``lossless``/``high``), any fallback or
-  silent backend switch, and mismatched protocol switches/fields with stable
-  module-named diagnostics.
+  global deterministic flag, attention backend kernel + ``deterministic``
+  keyword, sequence/expert-parallel topology, ``NCCL_ALGO``/``NCCL_PROTO``,
+  offload, the four numerics switches, and torch/Triton/CUDA/driver versions.
+  Strict runs reject non-``exact`` quality (``lossless``/``high``), any
+  fallback or silent backend switch, mismatched protocol switches/fields, and
+  cross-side differences in operator ``(operator, layer)`` records or attention
+  kernel names with stable module-named diagnostics. Probe-sourced fields carry
+  the probe's declared source separately from live process readings.
 """
 
 from __future__ import annotations
@@ -1085,6 +1087,9 @@ MAGI2_ROCM_STRICT_PROFILE = StrictBackendProfile(
 # ``magi2-482b-backend-profile-v1``; Preview records keep the v1 schema above.
 # Numerics switches are recorded per side and compared for equality; they are
 # not required to be off (RFC #1654 §3 point 6 and fusheng-ji's reply).
+# ``require_cublas_workspace_config`` is False to match the rest of the 482B
+# contract: this readback records the four numerics switches and does not
+# enforce CUBLAS_WORKSPACE_CONFIG (Preview still enforces it via its profile).
 MAGI2_482B_CUDA_STRICT_PROFILE = StrictBackendProfile(
     profile_id=MAGI2_482B_CUDA_STRICT_PROFILE_ID,
     platform="cuda",
@@ -1104,7 +1109,7 @@ MAGI2_482B_CUDA_STRICT_PROFILE = StrictBackendProfile(
     require_deterministic_algorithms=False,
     require_cudnn_deterministic=False,
     require_cudnn_benchmark_disabled=False,
-    require_cublas_workspace_config=True,
+    require_cublas_workspace_config=False,
 )
 
 BUILTIN_STRICT_PROFILES: Mapping[str, StrictBackendProfile] = MappingProxyType(
@@ -2084,8 +2089,6 @@ _ALLOWED_DIFFERENCE_FIELDS: tuple[str, ...] = (
     "global_deterministic_flag",
     "deterministic_warn_only",
     "offload",
-    "attention_backend",
-    "attention_requested_backend",
 )
 _PROBE_OWNED_FIELDS = frozenset(
     {
@@ -2116,6 +2119,34 @@ def _validate_backend_field_value(field_name: str, value: Any) -> Any:
     return stripped
 
 
+_ATTENTION_FRAMEWORK_PREFIXES = MappingProxyType({"engine": "sglang", "trainer": "miles"})
+_ATTENTION_KNOWN_FRAMEWORKS = frozenset({"sglang", "miles", "torch"})
+
+
+def _attention_kernel_name(side: str, backend: str) -> str:
+    """Return a side-independent attention kernel name (``flash_attn_4``, ``sdpa``).
+
+    New records use the bare kernel name because the framework is implied by
+    ``side``. Legacy records that still carry a known ``framework.kernel``
+    prefix (for example ``sglang.flash_attn_4`` / ``miles.flash_attn_4``) stay
+    readable and compare equal to their bare kernel name.
+    """
+    value = backend.strip()
+    framework = _ATTENTION_FRAMEWORK_PREFIXES.get(side)
+    prefixes = ([framework] if framework else []) + sorted(
+        _ATTENTION_KNOWN_FRAMEWORKS - {framework}
+    )
+    for prefix in prefixes:
+        if value.startswith(prefix + "."):
+            remainder = value[len(prefix) + 1 :].strip()
+            _require(
+                bool(remainder),
+                f"attention backend {backend!r} has an empty kernel name",
+            )
+            return remainder
+    return value
+
+
 @dataclass(frozen=True)
 class BackendProfileViolation:
     """One stable, module-named strict 482B backend profile violation."""
@@ -2139,9 +2170,11 @@ class SideBackendReadback:
     """Observed backend/profile readback for one side (``engine`` or ``trainer``).
 
     Fields carry raw observed values plus a canonical ``field_status`` mapping
-    (``observed`` / ``not_applicable`` / ``unavailable``) and a side-level
-    ``observation_source`` so CPU-only or synthetic records cannot masquerade as
-    live GPU strict observations.
+    (``observed`` / ``not_applicable`` / ``unavailable``), a side-level
+    ``observation_source`` for fields read from the process, an optional
+    ``probe_source`` declared by the injected probe, and a canonical
+    ``field_source`` mapping that distinguishes live process readings from
+    synthetic probe values on the same side.
     """
 
     schema_version: str
@@ -2174,6 +2207,8 @@ class SideBackendReadback:
     operators: tuple[OperatorReadback, ...] = ()
     field_status: Mapping[str, str] = MappingProxyType({})
     readback_digest: str = ""
+    probe_source: str | None = None
+    field_source: Mapping[str, str] = MappingProxyType({})
 
     def __post_init__(self) -> None:
         _require(
@@ -2201,6 +2236,39 @@ class SideBackendReadback:
             f"readback.observation_source must be one of {sorted(OBSERVATION_SOURCES)}, "
             f"got {self.observation_source!r}",
         )
+        if self.probe_source is not None:
+            probe_source = _require_nonempty_str(self.probe_source, "readback.probe_source")
+            _require(
+                probe_source in OBSERVATION_SOURCES,
+                f"readback.probe_source must be one of {sorted(OBSERVATION_SOURCES)}, "
+                f"got {self.probe_source!r}",
+            )
+            object.__setattr__(self, "probe_source", probe_source)
+        _require(
+            isinstance(self.field_source, Mapping),
+            "readback.field_source must be a mapping",
+        )
+        requested_sources = dict(self.field_source)
+        unknown_sources = sorted(set(requested_sources) - set(BACKEND_READBACK_VALUE_FIELDS))
+        _require(
+            not unknown_sources,
+            f"readback.field_source has unexpected field(s): {unknown_sources}",
+        )
+        canonical_sources: dict[str, str] = {}
+        for field_name in BACKEND_READBACK_VALUE_FIELDS:
+            source = requested_sources.get(field_name)
+            if source is None:
+                if field_name in _PROBE_OWNED_FIELDS and self.probe_source is not None:
+                    source = self.probe_source
+                else:
+                    source = self.observation_source
+            _require(
+                isinstance(source, str) and source in OBSERVATION_SOURCES,
+                f"readback.field_source[{field_name!r}] must be one of "
+                f"{sorted(OBSERVATION_SOURCES)}, got {source!r}",
+            )
+            canonical_sources[field_name] = source
+        object.__setattr__(self, "field_source", MappingProxyType(canonical_sources))
         _require_bool(self.attention_fallback_triggered, "readback.attention_fallback_triggered")
         if self.attention_fallback_reason is not None:
             _require_nonempty_str(
@@ -2210,11 +2278,17 @@ class SideBackendReadback:
             isinstance(self.operators, (tuple, list)),
             "readback.operators must be a tuple of OperatorReadback",
         )
+        seen_operator_keys: set[tuple[str, int | None]] = set()
         for idx, op in enumerate(self.operators):
             _require(
                 isinstance(op, OperatorReadback),
                 f"readback.operators[{idx}] must be an OperatorReadback",
             )
+            _require(
+                op.key not in seen_operator_keys,
+                f"readback.operators has duplicate OperatorReadback for operator key {op.key!r}",
+            )
+            seen_operator_keys.add(op.key)
         ordered_ops = tuple(
             sorted(
                 self.operators,
@@ -2294,6 +2368,14 @@ class SideBackendReadback:
     def is_observed(self, field_name: str) -> bool:
         return self.status_of(field_name) == "observed"
 
+    def source_of(self, field_name: str) -> str:
+        """Return the observation source for ``field_name`` (probe vs process)."""
+        _require(
+            field_name in self.field_source,
+            f"unknown backend readback field {field_name!r}",
+        )
+        return self.field_source[field_name]
+
     def _body_dict(self) -> dict[str, Any]:
         body: dict[str, Any] = {
             "schema_version": self.schema_version,
@@ -2302,10 +2384,12 @@ class SideBackendReadback:
             "side": self.side,
             "platform": self.platform,
             "observation_source": self.observation_source,
+            "probe_source": self.probe_source,
             "attention_fallback_triggered": self.attention_fallback_triggered,
             "attention_fallback_reason": self.attention_fallback_reason,
             "operators": [op.to_dict() for op in self.operators],
             "field_status": {k: self.field_status[k] for k in sorted(self.field_status)},
+            "field_source": {k: self.field_source[k] for k in sorted(self.field_source)},
         }
         for field_name in BACKEND_READBACK_VALUE_FIELDS:
             value = getattr(self, field_name)
@@ -2330,10 +2414,12 @@ class SideBackendReadback:
             "side",
             "platform",
             "observation_source",
+            "probe_source",
             "attention_fallback_triggered",
             "attention_fallback_reason",
             "operators",
             "field_status",
+            "field_source",
             "readback_digest",
             *BACKEND_READBACK_VALUE_FIELDS,
         }
@@ -2349,6 +2435,11 @@ class SideBackendReadback:
         ops = tuple(OperatorReadback.from_dict(item) for item in raw_ops)
         raw_status = data["field_status"]
         _require(isinstance(raw_status, Mapping), "readback report field_status must be a mapping")
+        raw_sources = data["field_source"]
+        _require(
+            isinstance(raw_sources, Mapping),
+            "readback report field_source must be a mapping",
+        )
         raw_topology = data["topology"]
         if raw_topology is None:
             topology = None
@@ -2365,11 +2456,13 @@ class SideBackendReadback:
             "side": data["side"],
             "platform": data["platform"],
             "observation_source": data["observation_source"],
+            "probe_source": data["probe_source"],
             "attention_fallback_triggered": data["attention_fallback_triggered"],
             "attention_fallback_reason": data["attention_fallback_reason"],
             "topology": topology,
             "operators": ops,
             "field_status": dict(raw_status),
+            "field_source": dict(raw_sources),
             "readback_digest": data["readback_digest"],
         }
         for field_name in BACKEND_READBACK_VALUE_FIELDS:
@@ -2426,7 +2519,12 @@ class BackendProbeState:
 
 @runtime_checkable
 class EngineBackendProbe(Protocol):
-    """Injected probe for engine/trainer state not readable from PyTorch alone."""
+    """Injected probe for engine/trainer state not readable from PyTorch alone.
+
+    Probes may declare a ``probe_source`` attribute (one of
+    :data:`OBSERVATION_SOURCES`); missing declarations default to
+    ``"synthetic"`` so fixed probe values never masquerade as live readings.
+    """
 
     def read_backend_state(self) -> BackendProbeState:
         """Return observed quality/attention/topology/offload state for one side."""
@@ -2435,9 +2533,15 @@ class EngineBackendProbe(Protocol):
 class StaticEngineBackendProbe:
     """Deterministic probe used by tests and by rows 27/28 before live wiring lands."""
 
-    def __init__(self, state: BackendProbeState) -> None:
+    def __init__(self, state: BackendProbeState, *, probe_source: str = "synthetic") -> None:
         _require(isinstance(state, BackendProbeState), "state must be a BackendProbeState")
+        source = _require_nonempty_str(probe_source, "probe_source")
+        _require(
+            source in OBSERVATION_SOURCES,
+            f"probe_source must be one of {sorted(OBSERVATION_SOURCES)}, got {probe_source!r}",
+        )
         self._state = state
+        self.probe_source = source
 
     def read_backend_state(self) -> BackendProbeState:
         return self._state
@@ -2533,7 +2637,17 @@ class BackendProfileReadbackProvider:
         is_rocm = bool(getattr(torch.version, "hip", None))
         platform = ("rocm" if is_rocm else "cuda") if cuda_available else "cpu"
         source = self._observation_source or ("live_gpu" if cuda_available else "cpu_contract")
-        state = self._probe.read_backend_state() if self._probe is not None else BackendProbeState()
+        probe_source: str | None = None
+        state = BackendProbeState()
+        if self._probe is not None:
+            raw_probe_source = getattr(self._probe, "probe_source", "synthetic")
+            _require(
+                isinstance(raw_probe_source, str) and raw_probe_source in OBSERVATION_SOURCES,
+                f"probe_source must be one of {sorted(OBSERVATION_SOURCES)}, "
+                f"got {raw_probe_source!r}",
+            )
+            probe_source = raw_probe_source
+            state = self._probe.read_backend_state()
 
         values: dict[str, Any] = {field_name: None for field_name in BACKEND_READBACK_VALUE_FIELDS}
         nccl_algo = self._environ.get("NCCL_ALGO", "")
@@ -2584,6 +2698,7 @@ class BackendProfileReadbackProvider:
             side=self._side,
             platform=platform,
             observation_source=source,
+            probe_source=probe_source,
             attention_fallback_triggered=state.attention_fallback_triggered,
             attention_fallback_reason=state.attention_fallback_reason,
             operators=state.operator_readbacks,
@@ -3056,6 +3171,87 @@ def _json_backend_value(value: Any) -> Any:
     return value
 
 
+def _operator_key_sort(key: tuple[str, int | None]) -> tuple[str, int]:
+    return (key[0], -1 if key[1] is None else key[1])
+
+
+def _compare_operator_readbacks(
+    engine: SideBackendReadback,
+    trainer: SideBackendReadback,
+    violations: list[BackendProfileViolation],
+) -> int:
+    """Compare operator records by ``(operator, layer)`` across both sides.
+
+    Returns the number of distinct operator keys checked. An empty operator
+    list on both sides returns 0 so callers can state that nothing was checked.
+    """
+    cross_side = "engine->trainer"
+    engine_ops = {rb.key: rb for rb in engine.operators}
+    trainer_ops = {rb.key: rb for rb in trainer.operators}
+    all_keys = sorted(set(engine_ops) | set(trainer_ops), key=_operator_key_sort)
+    for key in all_keys:
+        op_name, layer = key
+        module = f"magi2.operator.{op_name}"
+        field = "operator" if layer is None else f"operator[layer={layer}]"
+        label = op_name if layer is None else f"{op_name}[layer={layer}]"
+        engine_op = engine_ops.get(key)
+        trainer_op = trainer_ops.get(key)
+        if engine_op is None or trainer_op is None:
+            present = "trainer" if engine_op is None else "engine"
+            missing = "engine" if engine_op is None else "trainer"
+            violations.append(
+                _backend_violation(
+                    module,
+                    field,
+                    cross_side,
+                    f"operator {label!r} is recorded only on {present} side; "
+                    f"missing on {missing} side",
+                    expected=present,
+                    actual=missing,
+                )
+            )
+            continue
+        if engine_op.actual_backend_id != trainer_op.actual_backend_id:
+            violations.append(
+                _backend_violation(
+                    module,
+                    field,
+                    cross_side,
+                    f"actual_backend_id differs for operator {label!r}: "
+                    f"engine={engine_op.actual_backend_id!r}, "
+                    f"trainer={trainer_op.actual_backend_id!r}",
+                    expected=engine_op.actual_backend_id,
+                    actual=trainer_op.actual_backend_id,
+                )
+            )
+        if engine_op.actual_dtype != trainer_op.actual_dtype:
+            violations.append(
+                _backend_violation(
+                    module,
+                    field,
+                    cross_side,
+                    f"actual_dtype differs for operator {label!r}: "
+                    f"engine={engine_op.actual_dtype!r}, trainer={trainer_op.actual_dtype!r}",
+                    expected=engine_op.actual_dtype,
+                    actual=trainer_op.actual_dtype,
+                )
+            )
+        if engine_op.compute_dtype != trainer_op.compute_dtype:
+            violations.append(
+                _backend_violation(
+                    module,
+                    field,
+                    cross_side,
+                    f"compute_dtype differs for operator {label!r}: "
+                    f"engine={engine_op.compute_dtype!r}, "
+                    f"trainer={trainer_op.compute_dtype!r}",
+                    expected=engine_op.compute_dtype,
+                    actual=trainer_op.compute_dtype,
+                )
+            )
+    return len(all_keys)
+
+
 def _collect_allowed_differences(
     engine: SideBackendReadback,
     trainer: SideBackendReadback,
@@ -3088,6 +3284,12 @@ class BackendProfileComparison:
     engine_readback_digest: str
     trainer_readback_digest: str
     allowed_differences: Mapping[str, Mapping[str, Any]] = MappingProxyType({})
+    engine_observation_source: str = "cpu_contract"
+    trainer_observation_source: str = "cpu_contract"
+    engine_probe_source: str | None = None
+    trainer_probe_source: str | None = None
+    operators_checked: bool = False
+    operator_count: int = 0
 
     def __post_init__(self) -> None:
         _require(isinstance(self.allowed_differences, Mapping), "allowed_differences must map")
@@ -3096,6 +3298,35 @@ class BackendProfileComparison:
             _require(isinstance(value, Mapping), "allowed_differences entries must map")
             frozen[str(key)] = MappingProxyType(dict(value))
         object.__setattr__(self, "allowed_differences", MappingProxyType(frozen))
+        for name, source in (
+            ("engine_observation_source", self.engine_observation_source),
+            ("trainer_observation_source", self.trainer_observation_source),
+        ):
+            _require(
+                source in OBSERVATION_SOURCES,
+                f"{name} must be one of {sorted(OBSERVATION_SOURCES)}, got {source!r}",
+            )
+        for name, probe_source in (
+            ("engine_probe_source", self.engine_probe_source),
+            ("trainer_probe_source", self.trainer_probe_source),
+        ):
+            if probe_source is not None:
+                _require(
+                    probe_source in OBSERVATION_SOURCES,
+                    f"{name} must be None or one of {sorted(OBSERVATION_SOURCES)}, "
+                    f"got {probe_source!r}",
+                )
+        _require_bool(self.operators_checked, "comparison.operators_checked")
+        _require(
+            isinstance(self.operator_count, int)
+            and not isinstance(self.operator_count, bool)
+            and self.operator_count >= 0,
+            "comparison.operator_count must be an integer >= 0",
+        )
+        _require(
+            self.operators_checked == (self.operator_count > 0),
+            "comparison.operators_checked must be True iff operator_count > 0",
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -3107,6 +3338,12 @@ class BackendProfileComparison:
             "allowed_differences": {
                 key: dict(value) for key, value in self.allowed_differences.items()
             },
+            "engine_observation_source": self.engine_observation_source,
+            "trainer_observation_source": self.trainer_observation_source,
+            "engine_probe_source": self.engine_probe_source,
+            "trainer_probe_source": self.trainer_probe_source,
+            "operators_checked": self.operators_checked,
+            "operator_count": self.operator_count,
         }
 
 
@@ -3119,8 +3356,13 @@ def compare_strict_backend_profiles(
     """Verify both 482B sides and reject quality, fallback, or switch/field drift.
 
     Rejections always carry a stable module name plus the field and both side
-    values. Version, global-flag, offload, and attention-backend differences are
-    recorded in ``allowed_differences`` instead of failing.
+    values. Operators are compared by ``(operator, layer)`` across sides: a
+    different actual backend or compute/actual dtype, or an operator present on
+    only one side, is rejected. Attention backends are compared by side-
+    independent kernel name (``flash_attn_4``, ``sdpa``). Version, global-flag,
+    deterministic-warn, and offload differences are recorded in
+    ``allowed_differences`` instead of failing. When both sides have no operator
+    records yet, the comparison passes with ``operators_checked=False``.
     """
     _require(isinstance(profile, StrictBackendProfile), "profile must be a StrictBackendProfile")
     _require(isinstance(engine, SideBackendReadback), "engine must be a SideBackendReadback")
@@ -3170,6 +3412,26 @@ def compare_strict_backend_profiles(
                         actual=act_val,
                     )
                 )
+
+    if engine_parsed.is_observed("attention_backend") and trainer_parsed.is_observed(
+        "attention_backend"
+    ):
+        exp_kernel = _attention_kernel_name("engine", engine_parsed.attention_backend or "")
+        act_kernel = _attention_kernel_name("trainer", trainer_parsed.attention_backend or "")
+        if exp_kernel != act_kernel:
+            violations.append(
+                _backend_violation(
+                    "magi2.attention.backend",
+                    "attention_backend",
+                    cross_side,
+                    f"attention kernel differs between sides: engine={exp_kernel!r}, "
+                    f"trainer={act_kernel!r}",
+                    expected=exp_kernel,
+                    actual=act_kernel,
+                )
+            )
+
+    operator_count = _compare_operator_readbacks(engine_parsed, trainer_parsed, violations)
 
     for field_name in _NUMERICS_SWITCH_FIELDS:
         if not (engine_parsed.is_observed(field_name) and trainer_parsed.is_observed(field_name)):
@@ -3225,6 +3487,12 @@ def compare_strict_backend_profiles(
         engine_readback_digest=engine_parsed.readback_digest,
         trainer_readback_digest=trainer_parsed.readback_digest,
         allowed_differences=_collect_allowed_differences(engine_parsed, trainer_parsed),
+        engine_observation_source=engine_parsed.observation_source,
+        trainer_observation_source=trainer_parsed.observation_source,
+        engine_probe_source=engine_parsed.probe_source,
+        trainer_probe_source=trainer_parsed.probe_source,
+        operators_checked=operator_count > 0,
+        operator_count=operator_count,
     )
 
 
