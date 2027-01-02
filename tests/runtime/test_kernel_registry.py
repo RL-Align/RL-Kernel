@@ -7,6 +7,19 @@ from rl_engine.runtime import registry as registry_module
 from rl_engine.runtime.registry import KernelRegistry, OpBackend
 
 
+def test_moe_router_dispatch():
+    from rl_engine.reference.moe import NativeMoERouterOp
+
+    registry = KernelRegistry()
+    assert isinstance(registry.get_op("moe_router", device="cpu"), NativeMoERouterOp)
+    assert registry._priority_map["cuda"]["moe_router"] == [
+        OpBackend.CUDA_MOE_ROUTER,
+        OpBackend.PYTORCH_MOE_ROUTER,
+    ]
+    for platform in ("rocm", "musa", "npu"):
+        assert registry._priority_map[platform]["moe_router"] == [OpBackend.PYTORCH_MOE_ROUTER]
+
+
 def test_qwen3_6_partial_rope_dispatch_is_separate_from_full_rope(monkeypatch):
     """The partial/external-table contract must not replace existing Qwen3 RoPE."""
     from rl_engine.reference.rope import NativeQwen3_6PartialRoPEOp, NativeRoPEOp

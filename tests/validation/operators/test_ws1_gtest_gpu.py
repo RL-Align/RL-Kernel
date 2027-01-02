@@ -61,6 +61,7 @@ def test_all_ws1_single_ops_are_registered():
         ("swiglu", "triton"),
         ("rope", "triton"),
         ("pack", "pytorch"),
+        ("moe_router", "cuda"),
     ],
 )
 def test_check_operator_runs_ported_ops(op, candidate):

@@ -18,6 +18,8 @@ DEFAULT_VOCAB = 151936
 DEFAULT_ROPE_THETA = 1.0e6
 DEFAULT_QWEN3_6_ROPE_THETA = 1.0e7
 DEFAULT_RMS_EPS = 1.0e-6
+DEFAULT_NUM_EXPERTS = 256  # Qwen3.6-35B-A3B
+DEFAULT_MOE_TOP_K = 8
 
 
 def make_operator_inputs(
@@ -40,6 +42,7 @@ def make_operator_inputs(
         "batch_invariant_logp": _make_batch_invariant_logp_inputs,
         "rope": _make_rope_inputs,
         "qwen3_6_partial_rope": _make_qwen3_6_partial_rope_inputs,
+        "moe_router": _make_moe_router_inputs,
         "silu": _make_silu_inputs,
         "swiglu": _make_swiglu_inputs,
         "final_logit_softcap": _make_final_logit_softcap_inputs,
@@ -72,6 +75,8 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "batch_invariant_logp": f"{batch}x{seq}x{vocab}",
         "rope": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
         "qwen3_6_partial_rope": f"{batch * seq}x{_arg_int(args, 'n_heads', 16)}x256",
+        "moe_router": f"{batch * seq}x{_arg_int(args, 'num_experts', DEFAULT_NUM_EXPERTS)}"
+        f"x{_arg_int(args, 'top_k', DEFAULT_MOE_TOP_K)}",
         "silu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "swiglu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "final_logit_softcap": f"{batch}x{seq}x{vocab}",
@@ -293,6 +298,19 @@ def _make_qwen3_6_partial_rope_inputs(
         "cos": angles.cos(),
         "sin": angles.sin(),
         "positions": (torch.arange(seq, device=device, dtype=torch.int64) + offset).repeat(batch),
+    }
+
+
+def _make_moe_router_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    """Router logits ``[batch * seq, num_experts]``; ``--input-mode constant`` makes every
+    expert tie, which exercises the lower-ID tie rule."""
+    batch, seq = _batch_seq(args)
+    num_experts = _arg_int(args, "num_experts", DEFAULT_NUM_EXPERTS)
+    return {
+        "logits": _floating_tensor((batch * seq, num_experts), args, dtype, device, offset=0),
+        "top_k": _arg_int(args, "top_k", DEFAULT_MOE_TOP_K),
     }
 
 

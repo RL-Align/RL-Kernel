@@ -175,6 +175,9 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
         "rl_engine.backends.shared.triton.rope.qwen3_6_partial_rope.TritonQwen3_6PartialRoPEOp"
     )
     CUDA_ROPE_SM90 = "rl_engine.kernels.ops.cuda.rotary_embedding.rope.RoPESM90Op"
+    # MoE router (moe.router.v1, RFC #642 task 29).
+    PYTORCH_MOE_ROUTER = "rl_engine.reference.moe.router.NativeMoERouterOp"
+    CUDA_MOE_ROUTER = "rl_engine.backends.cuda.moe.router.MoERouterCudaOp"
     ASCEND_ROPE = "rl_engine.kernels.ops.ascend.rotary_embedding.rope.RoPEAscendOp"
     PYTORCH_NATIVE_SILU = "rl_engine.kernels.ops.pytorch.activation.swiglu.NativeSiLUOp"
     PYTORCH_NATIVE_SWIGLU = "rl_engine.kernels.ops.pytorch.activation.swiglu.NativeSwiGLUOp"
@@ -631,6 +634,7 @@ class KernelRegistry:
                     OpBackend.TRITON_QWEN3_6_PARTIAL_ROPE,
                     OpBackend.PYTORCH_QWEN3_6_PARTIAL_ROPE,
                 ],
+                "moe_router": [OpBackend.CUDA_MOE_ROUTER, OpBackend.PYTORCH_MOE_ROUTER],
             },
             "rocm": {
                 "logp": [
@@ -658,6 +662,7 @@ class KernelRegistry:
                     OpBackend.TRITON_QWEN3_6_PARTIAL_ROPE,
                     OpBackend.PYTORCH_QWEN3_6_PARTIAL_ROPE,
                 ],
+                "moe_router": [OpBackend.PYTORCH_MOE_ROUTER],
                 "linear_logp": [
                     OpBackend.TRITON_LINEAR_LOGP,
                     OpBackend.PYTORCH_LINEAR_LOGP,
@@ -705,6 +710,7 @@ class KernelRegistry:
                 ],
                 "rope": [OpBackend.TRITON_ROPE, OpBackend.PYTORCH_NATIVE_ROPE],
                 "qwen3_6_partial_rope": [OpBackend.PYTORCH_QWEN3_6_PARTIAL_ROPE],
+                "moe_router": [OpBackend.PYTORCH_MOE_ROUTER],
                 "linear_logp": [
                     OpBackend.TRITON_LINEAR_LOGP,
                     OpBackend.PYTORCH_LINEAR_LOGP,
@@ -745,6 +751,7 @@ class KernelRegistry:
                 "grpo_loss": [OpBackend.PYTORCH_GRPO_LOSS],
                 "rope": [OpBackend.PYTORCH_NATIVE_ROPE],
                 "qwen3_6_partial_rope": [OpBackend.PYTORCH_QWEN3_6_PARTIAL_ROPE],
+                "moe_router": [OpBackend.PYTORCH_MOE_ROUTER],
                 "linear_logp": [OpBackend.PYTORCH_LINEAR_LOGP],
                 "ratio_kl": [OpBackend.PYTORCH_RATIO_KL],
                 "pack": [OpBackend.PYTORCH_PACK],
