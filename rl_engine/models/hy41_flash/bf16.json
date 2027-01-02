@@ -1,0 +1,679 @@
+{
+  "revisions": {
+    "tencent/Hy4.1-flash": "0db369642c550cab91645d0c4a6bc1739da2ac0c",
+    "Tencent-Hunyuan/Hy4.1-flash": "8e12b6e426a4f7218dedde0b1669415dffda4445"
+  },
+  "tensor_count": 1968,
+  "sidecars": {
+    "LICENSE": "52755a6786f2f4b83b48cd7246aa9e34f7aac98563e4e60808ab02390799fdbd",
+    "chat_template.jinja": "11b12531403da5726b7e1f6003f479043b05999e6746d39af949cbcdfd715c35",
+    "config.json": "ea28c5a4cd67012f4d5ba4a23f0fe6f7b7032eed2cc5c7cc700bbe721a3abb6f",
+    "generation_config.json": "38dbc352f8019bb74b69a3c95a32e3baf54cf636358505e2045cbef62643327a",
+    "model.safetensors.index.json": "e1d21bca48e9888666211021ab48d8b1de9d1bf2224e01da24b3218a4d66238a",
+    "processor_config.json": "bed717e31ba958715337179ea9439bc6ff5591ca3a01b01b7e772cfdad0f766b",
+    "tokenizer.json": "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83",
+    "tokenizer_config.json": "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc"
+  },
+  "shards": {
+    "model-00001-of-00132.safetensors": {
+      "size": 31681717016,
+      "sha256": "b6d03dab94c06042dfd5a06389cb3465c91e545a2488b198b6c0f2a0a11a145a",
+      "tensor_count": 1
+    },
+    "model-00002-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "1fd4d197abed0baf79e225b0b9c617a3843b8abc5743258b163843a265d9790a",
+      "tensor_count": 1
+    },
+    "model-00003-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "f19671a813d395a07644d926e1dd6bca1a5a62765c7a9d51b1a51cb51924cd96",
+      "tensor_count": 1
+    },
+    "model-00004-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "6ae117090f5681435098cbf884af332e2e17774ca4a160508aa6d7fb3ddde730",
+      "tensor_count": 1
+    },
+    "model-00005-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "8e68b33707c42630b6cfd9eb2ab02da548c90bf3f1152b2feb1b37b856f7796d",
+      "tensor_count": 1
+    },
+    "model-00006-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "574c1684b4a57d7efd6c8bc79b2a1105872792e97eadece60aab141d913e382e",
+      "tensor_count": 1
+    },
+    "model-00007-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "4f00a6d782b2c1151317f3f880b0202206e5180097ba61337033e414c065de31",
+      "tensor_count": 1
+    },
+    "model-00008-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "c85c544ead8b379934d977b7115e77c1696fd8557a9cca1c3b8d08c9665fc20f",
+      "tensor_count": 1
+    },
+    "model-00009-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "a7158feab923caec37e747c37f603c39224a6a31ddfde50878ee0f276e2b15f9",
+      "tensor_count": 1
+    },
+    "model-00010-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "6cdd299bf5f473dcbba8f8b45e56ec20e3301e4a1648222abf6fc34b127df594",
+      "tensor_count": 1
+    },
+    "model-00011-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "d55af619dff2c9bfc7c3ea422f15b2ae031806bad8326eec7bc495162f8c7109",
+      "tensor_count": 1
+    },
+    "model-00012-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "861c90ea4165bbccf9b5ab6d15a03ed686a5c9ea57a339f529677fff7c2fcbf9",
+      "tensor_count": 1
+    },
+    "model-00013-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "7829dca7c0db825c134ba2c69bf993cec453a25f64b9adab679b0b94deb4dbee",
+      "tensor_count": 1
+    },
+    "model-00014-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "c53d4b86044d42369f26534b853a611640f5e5a640d2cd65fb73d608e4f91e5b",
+      "tensor_count": 1
+    },
+    "model-00015-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "745f846b14b8941344108f12d4f1b78f82270fe97e4ff2bb51e2de4c8bf4246e",
+      "tensor_count": 1
+    },
+    "model-00016-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "b59340dc6e206007ce7e6aa254929967988e442070a257b0fe2add54e9f74f44",
+      "tensor_count": 1
+    },
+    "model-00017-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "81d2dd81a4e6f86957d735ca4170a094ed747f86046e0f633dbd304472b5cfed",
+      "tensor_count": 1
+    },
+    "model-00018-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "4f1f6a6574a1f10cae612dc9d42d5107295647fe1aed29c96a6cd90c56a91c16",
+      "tensor_count": 1
+    },
+    "model-00019-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "3cf6f9931e7ab35068c0ac3cc314d72c8ebf131b3c033a917d33397cf8193206",
+      "tensor_count": 1
+    },
+    "model-00020-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "0db71dd96ed706e7fd071de7d07543e8a27f7c872adc25be21a9806e7da634a3",
+      "tensor_count": 1
+    },
+    "model-00021-of-00132.safetensors": {
+      "size": 1069618456,
+      "sha256": "2afa55339ef6c2d60d48ba18a840cede16054ae2be0b75b3a209dbe78fa62350",
+      "tensor_count": 45
+    },
+    "model-00022-of-00132.safetensors": {
+      "size": 1030542116,
+      "sha256": "9454172e8f941cd070ef04e2e131438db29ba0c0f0fa8725cfa43c35797633ad",
+      "tensor_count": 109
+    },
+    "model-00023-of-00132.safetensors": {
+      "size": 1066043112,
+      "sha256": "eeb88b447bd271dd752ed7773c9ad4ad16544acc542e2487cb03feffb6160309",
+      "tensor_count": 15
+    },
+    "model-00024-of-00132.safetensors": {
+      "size": 1057690808,
+      "sha256": "6ffb8db3bcb0c404a797303c5c90b1db232bd183481bd13b8ace4f02dbe30c6b",
+      "tensor_count": 141
+    },
+    "model-00025-of-00132.safetensors": {
+      "size": 301990240,
+      "sha256": "42351bccbf883bf94e19e4cb1c68662d6da4fdfd3da5970d47a20a3f496c7cd8",
+      "tensor_count": 3
+    },
+    "model-00026-of-00132.safetensors": {
+      "size": 286721808,
+      "sha256": "ac29378f4399a9f757fafc56b3e0b215a5228689acd3069b2398c06a4074370c",
+      "tensor_count": 67
+    },
+    "model-00027-of-00132.safetensors": {
+      "size": 100663424,
+      "sha256": "1804dea5a004278842126b93d86627feca5edd6addd76ac631f96ab2f2c26959",
+      "tensor_count": 1
+    },
+    "model-00028-of-00132.safetensors": {
+      "size": 29971120,
+      "sha256": "f6b44620dfb9c775a021e7491198bbd71b6f7f810bd2953218ec40ba6882a675",
+      "tensor_count": 6
+    },
+    "model-00029-of-00132.safetensors": {
+      "size": 14680184,
+      "sha256": "35c218c48485fbf21fe7cbaa9cf057439668a1fce41685d6c785dafe9a258ff7",
+      "tensor_count": 1
+    },
+    "model-00030-of-00132.safetensors": {
+      "size": 3145944,
+      "sha256": "99b39901227a8288b64e0c582b4c8df91328d503cd5a9f9479c513358d2e8b9f",
+      "tensor_count": 2
+    },
+    "model-00031-of-00132.safetensors": {
+      "size": 1182064,
+      "sha256": "e8d7b6e2660b71e4053faa444c773c481eca35fe87ab966be02b666695b51c55",
+      "tensor_count": 3
+    },
+    "model-00032-of-00132.safetensors": {
+      "size": 561936,
+      "sha256": "9ae4151d8fa9ab428d047ed3f6f6b6e9782c3b46624f0808c7bd9b7b98500dcc",
+      "tensor_count": 4
+    },
+    "model-00033-of-00132.safetensors": {
+      "size": 16824,
+      "sha256": "184f886687ce818cc9a4ae05e428dfaec9c6c45ad08443f38741d085007f1d7d",
+      "tensor_count": 4
+    },
+    "model-00034-of-00132.safetensors": {
+      "size": 6624,
+      "sha256": "cd2be5301fa9c9e8db4cedd7aa28f65a3ca18fd45175aa0154d16ca65255e828",
+      "tensor_count": 2
+    },
+    "model-00035-of-00132.safetensors": {
+      "size": 490424,
+      "sha256": "866780b80cf82f3cf2ee445ba39d0872667d2131d1c7ad7ffbe05a482458e500",
+      "tensor_count": 4
+    },
+    "model-00036-of-00132.safetensors": {
+      "size": 6256,
+      "sha256": "f1df1bc462e7affb85c464da53e91fbee5c86406f5912a72df9c9b4f9f6d8d9f",
+      "tensor_count": 1
+    },
+    "model-00037-of-00132.safetensors": {
+      "size": 3296,
+      "sha256": "fb62b18d57c12d053e2c838e30e03b9e99242b3d3ab7f7f02dd515479f7e28a5",
+      "tensor_count": 2
+    },
+    "model-00038-of-00132.safetensors": {
+      "size": 2168,
+      "sha256": "9c447cbecf9b867987177525c780ea50924e3f642fb0e42fc44b16a0b5dd226a",
+      "tensor_count": 1
+    },
+    "model-00039-of-00132.safetensors": {
+      "size": 112,
+      "sha256": "6bae92b77daeeac990acf8d7090244617fb48ffdbc0283fa3efc56094c98d052",
+      "tensor_count": 1
+    },
+    "model-00040-of-00132.safetensors": {
+      "size": 31680784664,
+      "sha256": "52cb7a7910fd1b2195404d08c51c091c2dfcf99828a92277684d0c7deb35936b",
+      "tensor_count": 1
+    },
+    "model-00041-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "432152f243435845bcbcf19f774323e292305fe6b35ae263e2753f9ff1dabb7d",
+      "tensor_count": 1
+    },
+    "model-00042-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "975ec51ee6d4ad2e88976602d74b8c82b9dc8583ee7e97875ebf0a8162e5d0b0",
+      "tensor_count": 1
+    },
+    "model-00043-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "136845f7fd88c8404ea491df73e6ab76e080c3209c39acafde8722d32ba86eb4",
+      "tensor_count": 1
+    },
+    "model-00044-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "a7dc2af80cc77975d55ecb069328444d2d0c89035c71ef08d8122b0ed152bcbd",
+      "tensor_count": 1
+    },
+    "model-00045-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "14db051f62e4c1370d4ee2a5ec6b980730b8f08dcc1bfd968fc31b079fc236c5",
+      "tensor_count": 1
+    },
+    "model-00046-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "22760aff93c96d0719c32ec4c6b030b4088cc814be40da79f5c36c97495f8986",
+      "tensor_count": 1
+    },
+    "model-00047-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "6a2f9f21c6344eae7e08f5f0c593d537b7c3b6a587c423c2c9fd6680abfafc6b",
+      "tensor_count": 1
+    },
+    "model-00048-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "70eda498e04e57430541dd431c68cf8d506cf0ec2d21ba322f1b01899688fa4d",
+      "tensor_count": 1
+    },
+    "model-00049-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "7a92fde4f1417a91cbd6d540146a67f9255ba9a3ca86f617c7f0a3c766ebfddc",
+      "tensor_count": 1
+    },
+    "model-00050-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "2e9bbc8ae7431122f69f24d1f8a58c2d48583438f588413e07126d136697376f",
+      "tensor_count": 1
+    },
+    "model-00051-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "415cab52ea8749a665f07964e72cb452a6f0add74947f8f783c5b733c1693610",
+      "tensor_count": 1
+    },
+    "model-00052-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "eec49443f09cd65db056761e86b54870ae17c3affadc4039a19e83e9acb9a46c",
+      "tensor_count": 1
+    },
+    "model-00053-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "8dd2e9364eb2b396a1966becdfb466ea45055cf5b38cf18d77856262a3483813",
+      "tensor_count": 1
+    },
+    "model-00054-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "21ee1e436be52ad070f88bfb35d8fd2f172348233b7891d165dd013acee16fbe",
+      "tensor_count": 1
+    },
+    "model-00055-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "aa93c3bf23a1bf519f9d2af45c9c10bd1eaa3efc6fe31dc9754e8f7df52b4504",
+      "tensor_count": 1
+    },
+    "model-00056-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "789f9823aa153757b1e9afb3b480577a9dd439e10cd85f6396a0bcd2b1316316",
+      "tensor_count": 1
+    },
+    "model-00057-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "3dc84c2d908bcdd71a35f7070fb2af39779db853507a4c04db0ab0b3ddf168c6",
+      "tensor_count": 1
+    },
+    "model-00058-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "aef6c576d1cebaad9fb79d500c95cc96aa3c9ca5dfa7c5f72d4985cba2e47831",
+      "tensor_count": 1
+    },
+    "model-00059-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "7c0e8226c81197d2508549f156323cb7ef2f005394201d7810c3db76417baf04",
+      "tensor_count": 1
+    },
+    "model-00060-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "91df6091e751d6765e1c3f718062700310c327b064c8f2d1aea410653045436b",
+      "tensor_count": 1
+    },
+    "model-00061-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "ed87679e01c516026e749879c7fce24597e4bed09bbfb8ac6780123b7047cb34",
+      "tensor_count": 1
+    },
+    "model-00062-of-00132.safetensors": {
+      "size": 982514880,
+      "sha256": "8c0c51f883e46b2867bc0339a58a54ca31f440f755bc0e45179237838bca131f",
+      "tensor_count": 122
+    },
+    "model-00063-of-00132.safetensors": {
+      "size": 1022563056,
+      "sha256": "80e2d0465d8b7795aa993cbe8bc3b91afa67463c0d17d79b259a8bd601e3e77f",
+      "tensor_count": 233
+    },
+    "model-00064-of-00132.safetensors": {
+      "size": 1059282896,
+      "sha256": "31f7db945f5d517de1ea28b5fe42740c18c36b5fbe3a958e5c87ba5c6174c26e",
+      "tensor_count": 48
+    },
+    "model-00065-of-00132.safetensors": {
+      "size": 1048577792,
+      "sha256": "dbba8970f9bc3b0d58b3ac85817d8bc643263994570b0640fb8f48c231c3ae99",
+      "tensor_count": 15
+    },
+    "model-00066-of-00132.safetensors": {
+      "size": 501042008,
+      "sha256": "2a084cd3975916120a769c78b7c8b5822c55f15eeef38d69ea00ef99cc61778f",
+      "tensor_count": 61
+    },
+    "model-00067-of-00132.safetensors": {
+      "size": 174964472,
+      "sha256": "57ac10f646166175ebf9eabb7d781e93e4c7f19ebba5265192e0af2496d878dc",
+      "tensor_count": 22
+    },
+    "model-00068-of-00132.safetensors": {
+      "size": 35664568,
+      "sha256": "bbdf16fba98ebce882f3d78a3950244a3780a9c2a58ea6c409f8ed6a60827fa4",
+      "tensor_count": 6
+    },
+    "model-00069-of-00132.safetensors": {
+      "size": 18877008,
+      "sha256": "ff351157354db5f65d89dc89e8571266bc9c4113269940e21028691e01d389c7",
+      "tensor_count": 4
+    },
+    "model-00070-of-00132.safetensors": {
+      "size": 9934512,
+      "sha256": "cabdf55b099465561df1718cd9260da62f93f6242021ecdd73019691b59a2c7f",
+      "tensor_count": 6
+    },
+    "model-00071-of-00132.safetensors": {
+      "size": 9437312,
+      "sha256": "3e08ded47fdcb4e9614e22bc832df83652cecff78ff7bb34db86abb5333ff20a",
+      "tensor_count": 1
+    },
+    "model-00072-of-00132.safetensors": {
+      "size": 31679809688,
+      "sha256": "41465ab1dcb2013f5cfd680391f80b64fc8c00912c36f2cfb382d1f9c62f1da0",
+      "tensor_count": 1
+    },
+    "model-00073-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "b6f64089b33015c9bf52134da4f1590f925b738c6635ec250e91c63f2e632991",
+      "tensor_count": 1
+    },
+    "model-00074-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "0230a02a957c46df0c9586eccd15c5bd8fe3225642dc3d36ae8c8ebc2d77e183",
+      "tensor_count": 1
+    },
+    "model-00075-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "8d898a8c45cc0218fbc70fae865e7bbbefad8c60b0575d025c84eca8891a0f16",
+      "tensor_count": 1
+    },
+    "model-00076-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "9f91fa50f1f8cd99eb1d4bc960df6cc8e50ebc26965579116296dff67cde2995",
+      "tensor_count": 1
+    },
+    "model-00077-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "c4087f3f53e36fd3a3d712cae3f02aef5da2de18ceb3ebbff59266c292c35dcb",
+      "tensor_count": 1
+    },
+    "model-00078-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "cf645e8a20ee8e9dee336762ebe0764569fb1c2b4411c276b5f7f09525220e36",
+      "tensor_count": 1
+    },
+    "model-00079-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "7f265e3d3efbc555f709ebd51a8c4fd2b1a07fec29a4b3e175e1e17906a0d685",
+      "tensor_count": 1
+    },
+    "model-00080-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "6078df38d8ddd05d3cf2469eefc080aec188640b058d917b41e2f4f70eb44e9f",
+      "tensor_count": 1
+    },
+    "model-00081-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "677910ae6305f98b7d59768024906e9b70f9d03252a5c03c2261ad0e4c0778c0",
+      "tensor_count": 1
+    },
+    "model-00082-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "1bf0af82a372067eb709287f27a0c54c425e06c6a54f7761c21aa3af3dea06b3",
+      "tensor_count": 1
+    },
+    "model-00083-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "54609da02a4cbd177595f0c0a59c63ddee5cd20dc75838509acf300a223df3de",
+      "tensor_count": 1
+    },
+    "model-00084-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "3de28e9ad2769e0107e0d23c649dc8f544c67e10e28b211b441423533ade2cec",
+      "tensor_count": 1
+    },
+    "model-00085-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "7624e98287a89dbc5206805571c18ad1569695161953983d37b622045006afc3",
+      "tensor_count": 1
+    },
+    "model-00086-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "fe42f7c8cb8dcb0bce75c4f9736bb3aca910cdef22d92135dcb50c7dde2214ef",
+      "tensor_count": 1
+    },
+    "model-00087-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "aa7435316cb403179d2d2d7932670659f9a99d9b66a1e6e3bf03503e43e45ae7",
+      "tensor_count": 1
+    },
+    "model-00088-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "572aeb22336e6a8ca7a19c8f86c9dc21340883198e32312a6879fb9415936098",
+      "tensor_count": 1
+    },
+    "model-00089-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "3aa9506c1104467bac4387c81e7dcdbeb492cf77d4664ca58c3c898262799f14",
+      "tensor_count": 1
+    },
+    "model-00090-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "d862ec8916a1b69c1f8c103008d4bd9ae135577bee0384ae17e08aaacabb2ede",
+      "tensor_count": 1
+    },
+    "model-00091-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "e1fdcea03f28ee17df57269dfa58d54db90e302261196a3adc616a8831153799",
+      "tensor_count": 1
+    },
+    "model-00092-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "9578b58d1712c258023d7c331c56e86a5b0e7542c7be9c61de1d85e37d02e722",
+      "tensor_count": 1
+    },
+    "model-00093-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "72b31b63b12f46447de2a60fc28320060604d07045a03ffaa0f26d3a16213b7f",
+      "tensor_count": 1
+    },
+    "model-00094-of-00132.safetensors": {
+      "size": 1064074032,
+      "sha256": "4977b564e6e3d3cb606502a74af4cd5d0290a66609a42ffd3449413e285f4f26",
+      "tensor_count": 132
+    },
+    "model-00095-of-00132.safetensors": {
+      "size": 990102792,
+      "sha256": "baaa914685edd6eaa1d674ae8286b2b808338ab92d363569a239a9557e10dca8",
+      "tensor_count": 145
+    },
+    "model-00096-of-00132.safetensors": {
+      "size": 247261176,
+      "sha256": "b6c9a142e17b15d4fe2ee469d3e39dc79cf0e3eead07a2a9d401b40fe20a6089",
+      "tensor_count": 58
+    },
+    "model-00097-of-00132.safetensors": {
+      "size": 143131936,
+      "sha256": "a2dc93da67c3c80e15321e982169545866dfe6003574b936a601180f5cbd1881",
+      "tensor_count": 11
+    },
+    "model-00098-of-00132.safetensors": {
+      "size": 38797560,
+      "sha256": "df40e09427d5af08770e8b823c87051d1d9a1127ecc6e3966437722b3dec9994",
+      "tensor_count": 2
+    },
+    "model-00099-of-00132.safetensors": {
+      "size": 33554800,
+      "sha256": "30e705a96ad03da7b1de284e73e0bb71e2061908988718ce38290a3dde1303ab",
+      "tensor_count": 3
+    },
+    "model-00100-of-00132.safetensors": {
+      "size": 9999160,
+      "sha256": "13989bafdbc466137b8d6a4eb077dc7ecad416bc8705bf0b6ddd82b5ebf1f4aa",
+      "tensor_count": 22
+    },
+    "model-00101-of-00132.safetensors": {
+      "size": 9933888,
+      "sha256": "d298b6c0e146d7e3e19a40acd63febbcac4dc51d306b17eda7a169b0895e1069",
+      "tensor_count": 5
+    },
+    "model-00102-of-00132.safetensors": {
+      "size": 31678921112,
+      "sha256": "eaa46c6446f4074bdc1ad58e7740579706231c0923e0ca5f0ea243af16dcbd1b",
+      "tensor_count": 1
+    },
+    "model-00103-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "eaffd1352310576112a3bceeab9addc326570142d6adc7e0a5058d0ba55abdd5",
+      "tensor_count": 1
+    },
+    "model-00104-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "46086106e7b826bd62863850804015339f214eb0056b5dd38ca7e93dc5a920ba",
+      "tensor_count": 1
+    },
+    "model-00105-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "d75a2203c9637e7ec7daf9eb29cfe2fc265c4c5ff1ef14839e8e1f4d75fb25f1",
+      "tensor_count": 1
+    },
+    "model-00106-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "a62de72d99b57d506549251461b904954bd98086d0f9946067cb84d48e9fae5f",
+      "tensor_count": 1
+    },
+    "model-00107-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "3acc068c18d614a83607d5da4cbac970cdb1b6ae511cf0097f27cde02779675c",
+      "tensor_count": 1
+    },
+    "model-00108-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "2c813c1cb7b57d344ca291ebcf5999d8cf13cc7d71d2ad5ac0d7aacaeb1a0b6c",
+      "tensor_count": 1
+    },
+    "model-00109-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "9bb527d36b11ede1cbe33c3b090e0d8d327a18afc47fb97dc18b54c008127507",
+      "tensor_count": 1
+    },
+    "model-00110-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "ed52fd0e809df9b9f6dcbd6ac1576a8fc91f077582c7c4fa41faa462bc786cab",
+      "tensor_count": 1
+    },
+    "model-00111-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "8293ad027978b85d7b7784febdd95f2afa1f7b37e227414b52a178dbc72e0e5f",
+      "tensor_count": 1
+    },
+    "model-00112-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "6b60fbd26c3924cbdfa77a1bc3ae246a6e3753132e3a149cf52f407109a7d602",
+      "tensor_count": 1
+    },
+    "model-00113-of-00132.safetensors": {
+      "size": 4831838336,
+      "sha256": "63790aa520c3c13c05d4b67bbcd31d53b30e2dfdbafc03a51a74ea5fa6c4cc2b",
+      "tensor_count": 1
+    },
+    "model-00114-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "6ca130e1b8c3c48cbfea7a673909b56c9176e59bfac239568687a9a80b019d2b",
+      "tensor_count": 1
+    },
+    "model-00115-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "4a607a015795d3d5105f004a809f9b81d6e0f7f800b2b0dd5a7d6cb3e2e14995",
+      "tensor_count": 1
+    },
+    "model-00116-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "09dae8d760e6aad557614f928a0aed850f275cabdff23e1b677d19d03b37e986",
+      "tensor_count": 1
+    },
+    "model-00117-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "005c041f4b1c1c8f5bceb949a886869a2dc8abcef11f68246d19141247d9f42c",
+      "tensor_count": 1
+    },
+    "model-00118-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "37b1382c6093382f687a165d1a7f709a921e5e6ce2b750b174e56f5b28e35bef",
+      "tensor_count": 1
+    },
+    "model-00119-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "71767495e392fa0d150bbc2063e2fa41baf2302bd07a1ee1a77438284d8c0c22",
+      "tensor_count": 1
+    },
+    "model-00120-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "784ebfd118b3509295d27e915ecf9a738d23a63c34edb91edcd49de0686d0b8f",
+      "tensor_count": 1
+    },
+    "model-00121-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "eb2abfe6510907652a96508299616b5d56501e468d78c041a6e7a469bd6bf1ed",
+      "tensor_count": 1
+    },
+    "model-00122-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "e887bc4474ccc03dc88ca09022107608a4390a7c5e9659e021400c8f56013a54",
+      "tensor_count": 1
+    },
+    "model-00123-of-00132.safetensors": {
+      "size": 2415919224,
+      "sha256": "70e83820ac6bb10402ba1bf3b2e00ce9db8f12be26ed0b0477c366e5ae5646c0",
+      "tensor_count": 1
+    },
+    "model-00124-of-00132.safetensors": {
+      "size": 1065552552,
+      "sha256": "a6a0fbbe7cb2d4fc75ee671590906176a5c52e54883e048c189d20c635d632ff",
+      "tensor_count": 421
+    },
+    "model-00125-of-00132.safetensors": {
+      "size": 677383704,
+      "sha256": "b1885b83df5a1ed26fdf2dbc7a9b2eb68f0399e8de9cac36eec036444e46349a",
+      "tensor_count": 29
+    },
+    "model-00126-of-00132.safetensors": {
+      "size": 546604344,
+      "sha256": "5e545f76aef9fb394563efd8facc81c22d9d88b5a0d3a0bbfe0dffd062475096",
+      "tensor_count": 11
+    },
+    "model-00127-of-00132.safetensors": {
+      "size": 193463472,
+      "sha256": "17019a32a624c52729eb773f0e74d8c2e5dd6bf827ee3c1673367a50cc595c44",
+      "tensor_count": 10
+    },
+    "model-00128-of-00132.safetensors": {
+      "size": 52429168,
+      "sha256": "d475858d6f112430c64cf67958e6ac10ab1e1ed956e92770465fcb43702e69f0",
+      "tensor_count": 3
+    },
+    "model-00129-of-00132.safetensors": {
+      "size": 23593656,
+      "sha256": "682cc4f27ceb898a24d44ca5ff3c877499789ca9d7908de92af7aab92c58a9f7",
+      "tensor_count": 6
+    },
+    "model-00130-of-00132.safetensors": {
+      "size": 18874624,
+      "sha256": "01e526c0427165d012419c362b5db56c7743c109531c2d196e21718cf74581b0",
+      "tensor_count": 2
+    },
+    "model-00131-of-00132.safetensors": {
+      "size": 9437312,
+      "sha256": "b2f4680d7cd606e7a8a7fbf9b778aa0a3eb1a88c1e307be04cac0e19f9d5c9bc",
+      "tensor_count": 1
+    },
+    "model-00132-of-00132.safetensors": {
+      "size": 1704241544,
+      "sha256": "0017e72ef2670e5b4ac205c8d5538b6ee4c6bd1ae5e94fc5c83c0fb61197e172",
+      "tensor_count": 91
+    }
+  }
+}
