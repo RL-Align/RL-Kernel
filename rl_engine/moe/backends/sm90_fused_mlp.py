@@ -190,19 +190,34 @@ class Sm90FusedMoeMlp:
         p_s: torch.Tensor,
         z_add: torch.Tensor | None = None,
         token: torch.Tensor | None = None,
+        valid_rows: torch.Tensor | None = None,
     ) -> tuple[MXTensor, torch.Tensor]:
         """FP32 ``z [M, 2F]`` -> (``h_q`` MXFP8, BF16 ``h``): the fused fc1 epilogue on its
         own (``csrc/cuda/moe/moe_swiglu_quant.cu``, byte-equal). For the LoRA path: with
         ``z_add`` FP32 ``[T, 2F]`` and ``token`` ``[M]``, row ``r`` uses
-        ``z[r] + z_add[token[r]]`` (FP32 add)."""
+        ``z[r] + z_add[token[r]]`` (FP32 add). Optional ``valid_rows`` (int32 ``[1]``)
+        skips padded rows on device without a host sync."""
         codes, scales, h = self._ext.moe_swiglu_quant(
             z.contiguous(),
             p_s.float().contiguous(),
             None if z_add is None else z_add.float().contiguous(),
             None if token is None else token.long().contiguous(),
+            valid_rows,
         )
         f = z.shape[1] // 2
         return MXTensor(codes=codes, scales=scales, elem_format="e4m3", shape=(z.shape[0], f)), h
+
+    def lora_scale_add_bf16(
+        self,
+        y_base: torch.Tensor,
+        delta: torch.Tensor,
+        scale: float,
+        valid_rows: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Fused ``BF16(FP32(delta * scale) + FP32(y_base))`` guarded by ``valid_rows``."""
+        return self._ext.moe_lora_scale_add_bf16(
+            y_base.contiguous(), delta.float().contiguous(), float(scale), valid_rows
+        )
 
     def fc3(self, batch: ExpertBatch, h_q: MXTensor) -> torch.Tensor:
         """fc3 (down projection): BF16 y [M, H]."""

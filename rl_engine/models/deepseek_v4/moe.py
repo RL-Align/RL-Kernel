@@ -60,6 +60,17 @@ from rl_engine.moe.contract import ExpertBatch
 from rl_engine.moe.mx_format import MXTensor
 
 
+def _valid_row_enabled() -> bool:
+    """Opt-in PERF-06: guard routed-expert elementwise and LoRA fc2 epilogue work with
+    device-resident ``offsets[-1:]`` so padded static-EP rows are skipped without host sync."""
+    return os.environ.get("RL_KERNEL_DSV4_MOE_VALID_ROW", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _routed_backend():
     """``RL_KERNEL_DSV4_PERSIST_W8=0``: expand the E4M3 expert weights per call instead of
     keeping every expert expanded (same bytes). Keeping them costs E x N x K bytes per
@@ -399,11 +410,23 @@ class Dsv4MoE:
             )
         batch, x_q = self._expert_batch(rows, hidden)
         z = self._routed.fc1_z(batch, x_q)
-        h_q, h = self._routed.swiglu_quant(z, rows.p_s, z_add, z_token)
+        use_valid = _valid_row_enabled() and hasattr(self._routed, "lora_scale_add_bf16")
+        valid_rows = rows.offsets[-1:] if use_valid else None
+        if use_valid:
+            h_q, h = self._routed.swiglu_quant(z, rows.p_s, z_add, z_token, valid_rows=valid_rows)
+        else:
+            h_q, h = self._routed.swiglu_quant(z, rows.p_s, z_add, z_token)
         del z
         y = self._routed.fc3(batch, h_q)
         if lo.fc2 is not None:
-            y = lora_delta(h, lo.fc2).add_(y).to(torch.bfloat16)
+            if use_valid:
+                from rl_engine.models.deepseek_v4.lora import _a_projection, _delta_fp32, _padded
+
+                a_pad, b_pad = _padded(lo.fc2)
+                delta = _delta_fp32(_a_projection(h, a_pad), b_pad)
+                y = self._routed.lora_scale_add_bf16(y, delta, lo.fc2.scale, valid_rows=valid_rows)
+            else:
+                y = lora_delta(h, lo.fc2).add_(y).to(torch.bfloat16)
         return y, h
 
     def _routed_lora_forward(
