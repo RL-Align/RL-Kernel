@@ -9,7 +9,8 @@ The token fields have the names of AReaL's ``ModelResponse``. Tensors are kept o
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass, fields
+from dataclasses import dataclass, fields
+from functools import partial
 from itertools import zip_longest
 from pathlib import Path
 from typing import NamedTuple
@@ -21,7 +22,7 @@ from rl_engine.validation.common.batch_invariance import bits_equal
 
 CHUNK_SAMPLES = 6400  # 400 ms at 16 kHz
 DENSE_LAYERS = 1  # layer 0 has no experts
-MOE_LAYERS = 23
+EXPERT_LAYERS = 23
 EXPERTS_PER_TOKEN = 8
 STATES = ("listen", "silence", "response", "backchannel", "invalid")
 
@@ -41,26 +42,31 @@ def _keep(record: object, name: str, dtype: torch.dtype, *shapes: tuple[int, ...
 class DraftRound:
     """One self-speculative round. It emits the accepted tokens and one token of the verify pass.
 
-    ``proposal_probs`` holds the probability of each drafted token. ``random_numbers`` are in the
-    order of use: one per draft, one per acceptance and one for the last token. Both are empty in a
-    greedy round.
+    ``proposal_probabilities`` holds the probability of each drafted token. ``random_numbers`` are
+    in the order of use: one per draft, one per acceptance and one for the last token. Both are
+    empty in a greedy round.
     """
 
     draft: Tensor  # [D] int64, without the token that the round starts from
-    proposal_probs: Tensor  # [D] or [0] float32
+    proposal_probabilities: Tensor  # [D] or [0] float32
     random_numbers: Tensor  # [2 D + 1] or [0] float32
     accepted: int
 
     def __post_init__(self) -> None:
         drafted = self.draft.numel()
+        sampled = self.random_numbers.numel() > 0
         _keep(self, "draft", torch.int64, (drafted,))
-        if self.random_numbers.numel():
-            _keep(self, "proposal_probs", torch.float32, (drafted,))
-            _keep(self, "random_numbers", torch.float32, (2 * drafted + 1,))
-        else:
-            _keep(self, "proposal_probs", torch.float32, (0,))
-            _keep(self, "random_numbers", torch.float32, (0,))
-        object.__setattr__(self, "accepted", int(self.accepted))
+        _keep(self, "proposal_probabilities", torch.float32, (drafted if sampled else 0,))
+        _keep(self, "random_numbers", torch.float32, (2 * drafted + 1 if sampled else 0,))
+
+
+# A decode step emits one token, like a round without a draft.
+_DECODE = DraftRound(
+    draft=torch.empty(0, dtype=torch.int64),
+    proposal_probabilities=torch.empty(0),
+    random_numbers=torch.empty(0),
+    accepted=0,
+)
 
 
 @dataclass(frozen=True, eq=False, kw_only=True)
@@ -92,7 +98,6 @@ class DuplexChunk:
             raise ValueError(f"state {self.state!r} does not fit {self.pcm.numel()} samples")
         if self.output_logprobs[~self.sampled].any():
             raise ValueError("a token that was not sampled must have log-probability 0")
-        object.__setattr__(self, "rounds", tuple(self.rounds))
         start = 1
         for index, draft_round in enumerate(self.rounds):
             accepted = draft_round.accepted
@@ -132,16 +137,18 @@ class DuplexSession:
     routed_experts: Tensor  # [tokens - 1, 23, 8] int32, in the order of the router
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "sampling", dict(self.sampling))
-        object.__setattr__(self, "chunks", tuple(self.chunks))
         _keep(self, "prompt_tokens", torch.int64, (self.prompt_tokens.numel(),))
         tokens = self.prompt_tokens.numel() + sum(
             chunk.input_tokens.numel() + chunk.output_tokens.numel() for chunk in self.chunks
         )
-        _keep(self, "routed_experts", torch.int32, (tokens - 1, MOE_LAYERS, EXPERTS_PER_TOKEN))
+        _keep(self, "routed_experts", torch.int32, (tokens - 1, EXPERT_LAYERS, EXPERTS_PER_TOKEN))
 
     def save(self, path: str | Path) -> None:
-        torch.save(asdict(self), path)
+        chunks = [
+            {**vars(chunk), "rounds": [vars(draft_round) for draft_round in chunk.rounds]}
+            for chunk in self.chunks
+        ]
+        torch.save({**vars(self), "chunks": chunks}, path)
 
     @classmethod
     def load(cls, path: str | Path) -> DuplexSession:
@@ -151,33 +158,85 @@ class DuplexSession:
         values["chunks"] = tuple(DuplexChunk(**kwargs) for kwargs in values["chunks"])
         return cls(**values)
 
-    def _observations(self) -> Iterator[tuple[DuplexMismatch, object]]:
-        """Every recorded value with its place, in the order in which the engine produces it."""
-        token = 0
-        experts = [*self.routed_experts, None]  # the last token has none
-        for value in self.prompt_tokens:
-            yield DuplexMismatch("prompt_tokens", None, token), value
-            yield DuplexMismatch("routed_experts", None, token), experts[token]
-            token += 1
-        for index, chunk in enumerate(self.chunks):
-            yield DuplexMismatch("pcm", index), chunk.pcm
-            for value in chunk.input_tokens:
-                yield DuplexMismatch("input_tokens", index, token), value
-                yield DuplexMismatch("routed_experts", index, token), experts[token]
-                token += 1
-            yield DuplexMismatch("state", index, token), chunk.state
-            rounds, next_round = iter(chunk.rounds), 1
-            for step in range(chunk.output_tokens.numel()):
-                for name in ("output_tokens", "sampled", "output_versions", "output_logprobs"):
-                    yield DuplexMismatch(name, index, token), getattr(chunk, name)[step]
-                # The round after this token drafts first, then routes this token in its verify.
-                if step + 1 == next_round and (draft_round := next(rounds, None)):
-                    for name in ("random_numbers", "draft", "proposal_probs", "accepted"):
-                        place = DuplexMismatch(name, index, token + 1)
-                        yield place, getattr(draft_round, name)
-                    next_round += draft_round.accepted + 1
-                yield DuplexMismatch("routed_experts", index, token), experts[token]
-                token += 1
+
+def _token_difference(
+    name: str, chunk: int | None, start: int, lhs: Tensor, rhs: Tensor
+) -> Iterator[DuplexMismatch]:
+    """The first token whose value differs in its bits, or that only one side has."""
+    if lhs.is_floating_point():
+        lhs, rhs = lhs.view(torch.int32), rhs.view(torch.int32)
+    common = min(len(lhs), len(rhs))
+    different = (lhs[:common] != rhs[:common]).nonzero()
+    if len(different):
+        yield DuplexMismatch(name, chunk, start + int(different[0]))
+    elif len(lhs) != len(rhs):
+        yield DuplexMismatch(name, chunk, start + common)
+
+
+def _output_difference(
+    index: int, token: int, left: DuplexChunk, right: DuplexChunk, start: int, end: int, *names: str
+) -> Iterator[DuplexMismatch]:
+    """Compare the output tokens ``start`` to ``end`` of a chunk whose first one is ``token``."""
+    for name in names:
+        lhs, rhs = (getattr(side, name)[start:end] for side in (left, right))
+        yield from _token_difference(name, index, token + start, lhs, rhs)
+
+
+def _differences(expected: DuplexSession, actual: DuplexSession) -> Iterator[DuplexMismatch]:
+    """Differences in the order of the engine. Only the first is valid, the caller stops there.
+
+    A pass runs all its tokens through one layer after the other. The last token of a chunk enters
+    the model in the prefill of the next one.
+    """
+    routed = 0
+
+    def expert_difference(chunk: int | None, end: int) -> Iterator[DuplexMismatch]:
+        nonlocal routed
+        lhs, rhs = (side.routed_experts[routed:end] for side in (expected, actual))
+        for layer, token in (lhs != rhs).any(-1).T.nonzero().tolist()[:1]:
+            yield DuplexMismatch("routed_experts", chunk, routed + token, DENSE_LAYERS + layer)
+        routed = end
+
+    yield from _token_difference(
+        "prompt_tokens", None, 0, expected.prompt_tokens, actual.prompt_tokens
+    )
+    token = expected.prompt_tokens.numel()
+    yield from expert_difference(None, token)
+    for index, (left, right) in enumerate(zip_longest(expected.chunks, actual.chunks)):
+        if left is None or right is None or not torch.equal(left.pcm, right.pcm):
+            yield DuplexMismatch("pcm", index)
+        yield from _token_difference(
+            "input_tokens", index, token, left.input_tokens, right.input_tokens
+        )
+        token += left.input_tokens.numel()
+        outputs = partial(_output_difference, index, token, left, right)
+        yield from outputs(0, 1, "output_versions")
+        yield from expert_difference(index, token)
+        yield from outputs(0, 1, "output_tokens", "sampled", "output_logprobs")
+        if left.state != right.state:
+            yield DuplexMismatch("state", index, token)
+        emitted = 1
+        steps = (
+            side.rounds or (_DECODE,) * (side.output_tokens.numel() - 1) for side in (left, right)
+        )
+        for lhs, rhs in zip_longest(*steps):
+            start = token + emitted
+            if lhs is None or rhs is None:
+                yield DuplexMismatch("output_tokens", index, start)
+            common = min(lhs.accepted, rhs.accepted)
+            end = emitted + common + 1
+            yield from outputs(emitted, end, "output_versions")
+            if not bits_equal(lhs.random_numbers, rhs.random_numbers):
+                yield DuplexMismatch("random_numbers", index, start)
+            for name in ("draft", "proposal_probabilities"):
+                sides = getattr(lhs, name), getattr(rhs, name)
+                yield from _token_difference(name, index, start, *sides)
+            yield from expert_difference(index, start + common)
+            if lhs.accepted != rhs.accepted:
+                yield DuplexMismatch("accepted", index, start)
+            yield from outputs(emitted, end, "output_tokens", "sampled", "output_logprobs")
+            emitted = end
+        token += emitted
 
 
 def compare_sessions(expected: DuplexSession, actual: DuplexSession) -> DuplexMismatch | None:
@@ -186,18 +245,4 @@ def compare_sessions(expected: DuplexSession, actual: DuplexSession) -> DuplexMi
         lhs, rhs = getattr(expected, field.name), getattr(actual, field.name)
         if lhs != rhs:
             raise ValueError(f"{field.name} differs: {lhs!r} and {rhs!r}")
-    for left, right in zip_longest(expected._observations(), actual._observations()):
-        if left is None or right is None:
-            return (left or right)[0]
-        (place, lhs), (other, rhs) = left, right
-        if place != other:  # one chunk has more tokens, rounds or samples
-            return min(place, other, key=lambda p: -1 if p.chunk is None else p.chunk)
-        if not (isinstance(lhs, Tensor) and isinstance(rhs, Tensor)):
-            if lhs is not rhs and lhs != rhs:
-                return place
-        elif not bits_equal(lhs, rhs):
-            if place.field == "routed_experts":
-                layer = int((lhs != rhs).any(-1).nonzero()[0])
-                return place._replace(layer=DENSE_LAYERS + layer)
-            return place
-    return None
+    return next(_differences(expected, actual), None)
