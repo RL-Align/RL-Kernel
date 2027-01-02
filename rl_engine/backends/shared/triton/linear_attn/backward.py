@@ -5,9 +5,10 @@
 
 Same contracts and formulas as ``rl_engine.backends.cuda.linear_attn.backward`` (documented in
 ``docs/operators/gdn-backward.md``): FP32 arithmetic, the gradient of every dtype rounding is the
-identity, no atomics, one fixed order per sum. ``tl.sum`` has its own order and last-bit
-behavior, so the bits are not equal to the CUDA path; the ports are held to the FP64 golden, to
-run-to-run reproducibility and to their own batch / slot / packing invariance.
+identity, no atomics, one fixed order per sum. The replay of the recurrence repeats the arithmetic
+of the row 20 forward. The other sums still use ``tl.sum``, whose order the compiler chooses, so the
+bits are not equal to the CUDA path; the ports are held to the FP64 golden, to run-to-run
+reproducibility and to their own batch / slot / packing invariance.
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ from rl_engine.backends.cuda.linear_attn.recurrence import (
 BACKWARD_BACKEND_ID = "rlkernel.gdn_backward.triton.v1"
 
 if _TRITON_AVAILABLE:
+    from rl_engine.backends.shared.triton.linear_attn.recurrence import declared_sum
 
     # ---- conv -------------------------------------------------------------------------
 
@@ -306,6 +308,7 @@ if _TRITON_AVAILABLE:
         HV: tl.constexpr,
         DIM: tl.constexpr,
         BV: tl.constexpr,
+        LANES: tl.constexpr,
     ):
         vb = tl.program_id(0)
         hv = tl.program_id(1)
@@ -318,6 +321,9 @@ if _TRITON_AVAILABLE:
             rows = vb * BV + ar
             cols = tl.arange(0, DIM)
             head = hv // (HV // HEADS)
+            TILES: tl.constexpr = DIM // LANES
+            tile = tl.arange(0, TILES)
+            tcols = tile[:, None] * LANES + tl.arange(0, LANES)[None, :]  # [TILES, LANES]
             offs = ((slot * HV + hv) * DIM + rows[:, None]) * DIM + cols[None, :]
             dS = tl.load(DNEW + offs)
             length = end - start
@@ -328,20 +334,24 @@ if _TRITON_AVAILABLE:
                 c0 = ci * INTERVAL
                 n = tl.minimum(length - c0, INTERVAL)
                 cb = ((seq.to(tl.int64) * NCHUNKS + ci) * HV + hv) * DIM
-                S = tl.load(CKPT + (cb + rows[:, None]) * DIM + cols[None, :]).to(tl.float32)
-                # replay the forward of this chunk, keeping the state before every token
+                S = tl.load(CKPT + (cb + rows[None, :, None]) * DIM + tcols[:, None, :]).to(
+                    tl.float32
+                )
+                # replay the forward of this chunk (the arithmetic of _recurrence_kernel), keeping
+                # the state before every token
                 for ti in range(0, n):
                     t = tl.cast(start + c0 + ti, tl.int64)
                     decay = tl.exp(tl.load(G + t * HV + hv))
                     b = tl.load(BETA + t * HV + hv)
                     vv = tl.load(V + (t * HV + hv) * DIM + rows).to(tl.float32)
-                    kk = tl.load(K_ + (t * HEADS + head) * DIM + cols)
-                    tl.store(SCR_S + ((blk + ti) * BV + ar[:, None]) * DIM + cols[None, :], S)
-                    D = S * decay
-                    a = tl.sum(D * kk[None, :], axis=1)
+                    kt = tl.load(K_ + (t * HEADS + head) * DIM + tcols)[:, None, :]
+                    soffs = ((blk + ti) * BV + ar[None, :, None]) * DIM + tcols[:, None, :]
+                    tl.store(SCR_S + soffs, S)
+                    D = libdevice.mul_rn(S, decay)
+                    a = declared_sum(libdevice.mul_rn(D, kt), tile, TILES, BV, LANES)
                     tl.store(SCR_A + (blk + ti) * BV + ar, a)
-                    delta = (vv - a) * b
-                    U = D + delta[:, None] * kk[None, :]
+                    delta = libdevice.mul_rn(libdevice.sub_rn(vv, a), b)
+                    U = libdevice.add_rn(D, libdevice.mul_rn(delta[None, :, None], kt))
                     S = U.to(CKPT.dtype.element_ty).to(tl.float32)
                 tl.debug_barrier()
                 for tj in range(0, n):
@@ -625,6 +635,8 @@ def gdn_recurrence_backward_triton(
                 HV=hv,
                 DIM=dim,
                 BV=block,
+                LANES=min(dim, 32),
+                num_warps=2,  # as in the forward; the bits of the tl.sum calls depend on it
             )
 
     def fold_blocks(x: torch.Tensor) -> torch.Tensor:

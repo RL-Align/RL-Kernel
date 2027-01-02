@@ -53,7 +53,9 @@ the per-token rows and a keyed reduction, which this operator does not expose ye
 
 `rl_engine/backends/shared/triton/linear_attn/backward.py` (`gdn_conv_backward_triton`, `gdn_gates_l2norm_backward_triton`,
 `gdn_recurrence_backward_triton`) and `gdn_recurrence_with_checkpoints_triton` in `recurrence.py` follow the same
-contracts and formulas (RFC #954 §4 item 13). `tl.sum` has its own reduction order and last-bit behavior, so the bits are
+contracts and formulas (RFC #954 §4 item 13). The replay inside the recurrence backward repeats the arithmetic of the row 20
+Triton forward, so it reproduces the states of the forward bit for bit at any `interval`. The other sums still use `tl.sum`,
+whose order the compiler chooses (it changes with the warp count), so they deviate from the declared order and the bits are
 not equal to the CUDA path: the ports are held to the FP64 autograd golden with the CUDA bounds, to run-to-run
 reproducibility and to the same per-sequence invariances, and the CUDA-vs-Triton distance is measured
 (`[triton-vs-cuda ...]`, about 1e-7 in FP32). The recurrence port splits the 128 value rows into 8 blocks of 16;
