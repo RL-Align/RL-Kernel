@@ -682,9 +682,13 @@ std::vector<torch::Tensor> moe_swiglu_quant(torch::Tensor z, torch::Tensor p_s,
                                             c10::optional<torch::Tensor> token);
 // DSv4 MoE route plan (csrc/cuda/moe/moe_route_plan.cu)
 std::vector<torch::Tensor> moe_route_plan(torch::Tensor ids, int64_t num_experts);
+// Hy4.1-flash Top-16 instance of the same counting sort
+std::vector<torch::Tensor> moe_route_plan_top16(torch::Tensor ids, int64_t num_experts);
 // DSv4 MoE combine / backward fan-in (csrc/cuda/moe/moe_slot_sum.cu)
 void moe_slot_sum(torch::Tensor rows, torch::Tensor inv, std::optional<torch::Tensor> shared,
                   std::optional<torch::Tensor> residual, torch::Tensor out);
+// Kimi-K3.1 MoE combine / fan-in, any slot count <= 32 (csrc/cuda/moe/k31_moe_combine.cu)
+void k31_moe_combine(torch::Tensor rows, torch::Tensor inv, torch::Tensor out);
 // DSv4 indexer stable per-row top-k (csrc/cuda/topk/stable_topk.cu)
 void stable_topk_per_row_out(torch::Tensor logits, torch::Tensor row_starts,
                              torch::Tensor row_ends, torch::Tensor indices, int64_t top_k,
@@ -789,10 +793,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("moe_route_plan", &moe_route_plan,
           "DSv4 MoE route plan: stable counting sort of (token, slot) pairs by expert"
           " -> (perm, token, inv, expert_offsets)");
+    m.def("moe_route_plan_top16", &moe_route_plan_top16,
+          "Hy4.1-flash MoE route plan: moe_route_plan for ids [T, 16]");
     m.def("moe_slot_sum", &moe_slot_sum,
           "DSv4 MoE combine / dX fan-in: slot-ordered FP32 sum + shared + residual",
           py::arg("rows"), py::arg("inv"), py::arg("shared"), py::arg("residual"),
           py::arg("out"));
+    m.def("k31_moe_combine", &k31_moe_combine,
+          "Kimi-K3.1 MoE combine / dX fan-in: fixed slot-order FP32 sum of S dispatched rows",
+          py::arg("rows"), py::arg("inv"), py::arg("out"));
     m.def("stable_topk_per_row_out", &stable_topk_per_row_out,
           "DSv4 indexer top-k: (score, local index) descending, vLLM ds4_bi order",
           py::arg("logits"), py::arg("row_starts"), py::arg("row_ends"),
