@@ -277,8 +277,10 @@ class DeterministicAttentionOp:
                 f"k/v shape mismatch: k={tuple(k.shape)}, v={tuple(v.shape)}, "
                 f"expected k/v [B={b}, Hkv, Skv, D={d}]"
             )
-        if d != _HEAD_DIM:
-            raise ValueError(f"head dim D must be {_HEAD_DIM}, got {d}")
+        if d != _HEAD_DIM and not (
+            d == 256 and q.dtype == torch.bfloat16 and torch.version.hip is None
+        ):
+            raise ValueError(f"head dim D must be {_HEAD_DIM} (or 256 for CUDA BF16), got {d}")
         if hq % hkv != 0:
             raise ValueError(f"Hq={hq} not divisible by Hkv={hkv} (GQA group)")
         fp32_allowed = attention_mask is not None and q.dtype == torch.float32

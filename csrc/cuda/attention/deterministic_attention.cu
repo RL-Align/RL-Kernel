@@ -223,10 +223,14 @@ void check_deterministic_attention_inputs(
   const int64_t Hkv = k.size(1);
   const int64_t Skv = k.size(2);
 
-  TORCH_CHECK(D == kDeterministicAttentionHeadDim,
+  bool supported_width = D == kDeterministicAttentionHeadDim;
+#if !defined(USE_ROCM)
+  supported_width |= D == 256 && q.scalar_type() == at::kBFloat16;
+#endif
+  TORCH_CHECK(supported_width,
               "deterministic_attention: head dim D must be ",
               kDeterministicAttentionHeadDim,
-              ", got ",
+              " (or 256 for CUDA BF16), got ",
               D);
   TORCH_CHECK(k.size(0) == B && v.size(0) == B,
               "deterministic_attention: batch size mismatch between q/k/v");
