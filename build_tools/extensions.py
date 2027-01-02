@@ -253,6 +253,8 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/attention/prefix_shared_attention.cu")
             # DSv4 FP8 activation quantization for DeepGEMM (uses cuda_fp8.h).
             cuda_sources.append("csrc/cuda/quant/fp8_group_quant.cu")
+            # Vidu S3 group-wise W8A8 linear (Mini backbones and refiners).
+            cuda_sources.append("csrc/cuda/quant/int8_w8a8_linear.cu")
             # DSv4 shared-expert clamped SwiGLU (fused with the FP8 quant above).
             cuda_sources.append("csrc/cuda/activation/silu_and_mul_clamp.cu")
             # DSv4 indexer stable top-k (uses CUB block radix sort).
@@ -275,8 +277,12 @@ def get_extensions():
             cuda_sources.append("csrc/cuda/router/dsv4_router.cu")
             # DSv4 MoE combine / backward fan-in (fixed slot order).
             cuda_sources.append("csrc/cuda/moe/moe_slot_sum.cu")
-            # DSv4 MoE route plan (counting sort by expert).
+            # MoE route plan (counting sort by expert, any top-K).
             cuda_sources.append("csrc/cuda/moe/moe_route_plan.cu")
+            # Vidu S3 weighted combine (FP32 fma in slot order) and its backward.
+            cuda_sources.append("csrc/cuda/moe/moe_fma_combine.cu")
+            # Vidu S3 router selection (sigmoid, biased top-K, replay, backward).
+            cuda_sources.append("csrc/cuda/router/vidu_router.cu")
             # P5 routed experts: standalone clamp-SwiGLU * p_s -> MXFP8 (LoRA path).
             cuda_sources.append("csrc/cuda/moe/moe_swiglu_quant.cu")
             # P5-1 MXFP8 activation quantization (was JIT-only).
