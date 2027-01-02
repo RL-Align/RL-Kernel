@@ -24,13 +24,13 @@ from rl_engine.runtime.provenance.readback import Readback, load
 OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
     "embedding": (torch.bfloat16, {(157248, 1536)}),
     "rms_norm": (torch.bfloat16, {(1536,), (256,), (512,)}),
-    # In and out features: KDA, also with its six projections in one, MLA, dense and shared MLP,
-    # head, audio encoder, projector.
+    # In and out features: KDA, MLA, dense and shared MLP, head, audio encoder, projector. Engines
+    # also pack the projections of one input: all six of KDA, two of MLA, gate and up of an MLP.
     "linear": (
         torch.bfloat16,
         {(1536, 2048), (1536, 16), (1536, 10256), (2048, 1536)}
-        | {(1536, 256), (256, 3072), (1536, 576), (512, 4096)}
-        | {(1536, 4608), (4608, 1536), (1536, 512), (512, 1536)}
+        | {(1536, 256), (256, 3072), (1536, 576), (1536, 832)}
+        | {(1536, 4608), (1536, 9216), (4608, 1536), (1536, 512), (1536, 1024), (512, 1536)}
         | {(1536, 157248)}
         | {(7680, 1280), (1280, 1280), (1280, 5120), (5120, 1280)}
         | {(1280, 1536)},
@@ -39,9 +39,11 @@ OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
     "kda_scan": (torch.bfloat16, {(16, 128)}),
     "gated_rms_norm": (torch.bfloat16, {(128,)}),
     # The draft pass only.
-    "right_conv": (torch.bfloat16, {(2048, 3)}),
+    "right_conv": (torch.bfloat16, {(2048, 3), (6144, 3)}),
     "backward_kda_scan": (torch.bfloat16, {(16, 128)}),
     "rope": (torch.bfloat16, {(64,)}),
+    # Heads, in and out features: the key and the value half of ``kv_b_proj``, absorbed.
+    "head_linear": (torch.bfloat16, {(16, 128, 512), (16, 512, 128)}),
     # Absorbed form: heads, query and key width with the rotated 64, latent value width.
     "mla_attention": (torch.bfloat16, {(16, 576, 512)}),
     "head_gate": (torch.bfloat16, {(16,)}),
@@ -53,6 +55,7 @@ OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
     "log_softmax": (torch.bfloat16, {(157248,)}),
     "token_draw": (torch.float32, {(157248,)}),
     "rejection_accept": (torch.float32, {(157248,)}),
+    "greedy_accept": (torch.bfloat16, {(157248,)}),
     "whisper_features": (torch.int16, {(6400,)}),
     "conv2d": (torch.bfloat16, {(1, 480), (480, 480)}),
     # Exact form, after the convolutions, in the encoder MLP and in the projector.
@@ -64,7 +67,8 @@ OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
 # The form of the released model. The row of an operator replaces its entry by the strict kernel.
 KERNELS: dict[str, str] = dict.fromkeys(OPERATORS, "pytorch-eager")
 
-PACKAGES = ("torch", "triton", "transformers")
+# PyTorch for ROCm may bring Triton under its own name.
+PACKAGES = ("torch", "triton", "pytorch-triton-rocm", "transformers")
 
 
 @dataclass(frozen=True)
@@ -137,8 +141,9 @@ def check_runs(
         if record["profile"] != records[0]["profile"]:
             raise ValueError(f"{where} ran another profile than {records[0]['side']}")
         for name, state in record["ops"].items():
+            approved = record["profile"]["kernels"][name]
             for module, counts in state["entries"].items():
-                if counts.keys() != {state["requested"]}:
+                if counts.keys() != {approved}:
                     raise ValueError(f"{where}: {module} ran {name} on {sorted(counts)}")
         visited = {name for name, state in record["ops"].items() if state["entries"]}
         if missing := set(operators[record["side"]]) - visited:
