@@ -3123,8 +3123,10 @@ def validate_magi2_482b_checkpoint(
                     continue
                 exp_dtype, exp_shape = expected_spec
                 raw_shape = entry.get("shape")
-                if entry.get("dtype") != exp_dtype or not isinstance(raw_shape, (list, tuple)) or (
-                    tuple(raw_shape) != exp_shape
+                if (
+                    entry.get("dtype") != exp_dtype
+                    or not isinstance(raw_shape, (list, tuple))
+                    or (tuple(raw_shape) != exp_shape)
                 ):
                     issues.append(
                         ValidationIssue(
