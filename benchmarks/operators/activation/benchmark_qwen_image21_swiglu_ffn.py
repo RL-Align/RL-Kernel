@@ -25,7 +25,7 @@ def _native_ffn(x, gate, proj, out):
 
 
 def _run(name, rows, backward, ops):
-    from benchmarks.operators.gemm.benchmark_token_linear import _measure
+    from benchmarks.operators.gemm.token_linear_benchmark import _measure
 
     def draw(m, n, scale=1.0):
         return (torch.randn(m, n, device="cuda") * scale).bfloat16()
