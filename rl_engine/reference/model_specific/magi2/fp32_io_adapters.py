@@ -52,6 +52,26 @@ def sinusoidal_embedding_1d_fp32(dim: int, position: torch.Tensor) -> torch.Tens
     return emb
 
 
+def packed_time_features(sigmas: torch.Tensor, time_ids: torch.Tensor, valid: int) -> torch.Tensor:
+    """Gather video, audio and clean time features from unscaled stream sigmas."""
+    _require_fp32("sigmas", sigmas)
+    if (
+        sigmas.shape != (2,)
+        or time_ids.ndim != 1
+        or time_ids.dtype not in (torch.int32, torch.int64)
+    ):
+        raise ValueError("Expected two MAGI-2 stream sigmas and one integer time id per row")
+    if type(valid) is not int or not 0 <= valid <= time_ids.numel():
+        raise ValueError("Invalid MAGI-2 valid row count")
+    if sigmas.device != time_ids.device:
+        raise ValueError("MAGI-2 sigmas and time ids must share a device")
+    ids = time_ids[:valid]
+    if ((ids < 0) | (ids > MODALITY_TEXT)).any():
+        raise ValueError("Invalid MAGI-2 time id")
+    table = sinusoidal_embedding_1d_fp32(TIME_CHANNEL_DIM, torch.cat([sigmas, sigmas.new_zeros(1)]))
+    return F.pad(table.index_select(0, ids), (0, 0, 0, time_ids.numel() - valid))
+
+
 def _require_fp32(name: str, tensor: torch.Tensor) -> None:
     if tensor.dtype != torch.float32:
         raise TypeError(
@@ -139,9 +159,9 @@ def validate_pre_adapter_inputs(
 def validate_post_adapter_inputs(
     x: torch.Tensor,
     modality_ids: torch.Tensor,
-    video_norm_w: torch.Tensor,
+    video_norm_w: torch.Tensor | None,
     video_out_w: torch.Tensor,
-    audio_norm_w: torch.Tensor,
+    audio_norm_w: torch.Tensor | None,
     audio_out_w: torch.Tensor,
     *,
     eps: float = RMSNORM_EPS,
@@ -153,12 +173,13 @@ def validate_post_adapter_inputs(
     """
     for name, tensor in (
         ("x", x),
-        ("video_norm_w", video_norm_w),
         ("video_out_w", video_out_w),
-        ("audio_norm_w", audio_norm_w),
         ("audio_out_w", audio_out_w),
     ):
         _require_fp32(name, tensor)
+    if video_norm_w is not None and audio_norm_w is not None:
+        _require_fp32("video_norm_w", video_norm_w)
+        _require_fp32("audio_norm_w", audio_norm_w)
     if not (eps > 0.0):
         raise ValueError(f"eps must be positive, got {eps}")
     if x.ndim != 2:
@@ -170,7 +191,11 @@ def validate_post_adapter_inputs(
         )
     if modality_ids.dtype not in (torch.int32, torch.int64):
         raise TypeError(f"modality_ids must be int32 or int64, got {modality_ids.dtype}")
-    if video_norm_w.shape != (adapter_dim,) or audio_norm_w.shape != (adapter_dim,):
+    if (video_norm_w is None) != (audio_norm_w is None):
+        raise ValueError("Provide both MAGI-2 norm weights or neither")
+    if video_norm_w is not None and (
+        video_norm_w.shape != (adapter_dim,) or audio_norm_w.shape != (adapter_dim,)
+    ):
         raise ValueError(f"norm weights must have shape ({adapter_dim},)")
     video_c, vw_in = video_out_w.shape
     audio_c, aw_in = audio_out_w.shape
@@ -234,17 +259,17 @@ def magi2_pre_adapter_reference_fp32(
         torch.backends.cuda.matmul.allow_tf32 = prev_matmul
 
 
-def _rmsnorm_bias1_fp32(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+def _rmsnorm_bias1_fp32(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
     rstd = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
-    return x * rstd * (weight + RMSNORM_WEIGHT_BIAS)
+    return x * rstd if weight is None else x * rstd * (weight + RMSNORM_WEIGHT_BIAS)
 
 
 def magi2_post_adapter_reference_fp32(
     x: torch.Tensor,
     modality_ids: torch.Tensor,
-    video_norm_w: torch.Tensor,
+    video_norm_w: torch.Tensor | None,
     video_out_w: torch.Tensor,
-    audio_norm_w: torch.Tensor,
+    audio_norm_w: torch.Tensor | None,
     audio_out_w: torch.Tensor,
     *,
     eps: float = RMSNORM_EPS,
@@ -297,6 +322,7 @@ __all__ = [
     "VIDEO_IN_CHANNELS",
     "magi2_post_adapter_reference_fp32",
     "magi2_pre_adapter_reference_fp32",
+    "packed_time_features",
     "sinusoidal_embedding_1d_fp32",
     "validate_post_adapter_inputs",
     "validate_pre_adapter_inputs",

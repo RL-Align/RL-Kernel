@@ -33,6 +33,7 @@ from rl_engine.reference.model_specific.magi2.fp32_io_adapters import (
     MODALITY_VIDEO,
     RMSNORM_EPS,
     TIME_CHANNEL_DIM,
+    packed_time_features,
     sinusoidal_embedding_1d_fp32,
     validate_post_adapter_inputs,
     validate_pre_adapter_inputs,
@@ -77,7 +78,7 @@ class _Fp32RMSNormBias1Fn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, eps):
         x_c = x.detach().contiguous()
-        w_c = weight.detach().contiguous()
+        w_c = None if weight is None else weight.detach().contiguous()
         y, rstd = triton_ops.rmsnorm_bias1_fwd(x_c, w_c, eps)
         ctx.save_for_backward(x_c, w_c, rstd)
         return y
@@ -114,8 +115,24 @@ def magi2_pre_adapter(
     time_channel_dim: int = TIME_CHANNEL_DIM,
     check_text_zero_timestep: bool = True,
     overwrite_time_channels: bool = True,
+    time_ids: torch.Tensor | None = None,
+    valid: int | None = None,
 ) -> torch.Tensor:
-    """Run strict FP32 MAGI-2 PreAdapter (+ optional first-``time_channel_dim`` overwrite)."""
+    """For 482B, pass two unscaled sigmas as timesteps plus time_ids and valid."""
+    packed = None
+    if time_ids is not None or valid is not None:
+        if time_ids is None or valid is None or time_ids.shape != modality_ids.shape:
+            raise ValueError("Expected MAGI-2 time_ids and valid for the packed sequence")
+        if time_channel_dim != TIME_CHANNEL_DIM or not overwrite_time_channels:
+            raise ValueError("Packed MAGI-2 requires the 64-channel time overwrite")
+        packed = packed_time_features(timesteps, time_ids, valid)
+        # Reuse the per-row Preview checks for clean text and reference rows.
+        timesteps = torch.cat([timesteps, timesteps.new_zeros(1)]).index_select(
+            0,
+            torch.nn.functional.pad(
+                time_ids[:valid], (0, time_ids.numel() - valid), value=MODALITY_TEXT
+            ),
+        )
     t_len, adapter_dim, video_c, audio_c, text_c = validate_pre_adapter_inputs(
         x,
         modality_ids,
@@ -172,21 +189,23 @@ def magi2_pre_adapter(
             out = torch.empty_like(out_sorted).index_copy(0, order, out_sorted)
     if not overwrite_time_channels:
         return out
-    time_emb = sinusoidal_embedding_1d_fp32(time_channel_dim, timesteps)
+    time_emb = (
+        packed if packed is not None else sinusoidal_embedding_1d_fp32(time_channel_dim, timesteps)
+    )
     return torch.cat([time_emb, out[:, time_channel_dim:]], dim=-1)
 
 
 def magi2_post_adapter(
     x: torch.Tensor,
     modality_ids: torch.Tensor,
-    video_norm_w: torch.Tensor,
+    video_norm_w: torch.Tensor | None,
     video_out_w: torch.Tensor,
-    audio_norm_w: torch.Tensor,
+    audio_norm_w: torch.Tensor | None,
     audio_out_w: torch.Tensor,
     *,
     eps: float = RMSNORM_EPS,
 ) -> torch.Tensor:
-    """Run strict FP32 MAGI-2 PostAdapter (RMSNorm weight+1 + no-bias linear)."""
+    """Pass two None norm weights for 482B, or two weight tensors for Preview."""
     t_len, _, video_c, audio_c = validate_post_adapter_inputs(
         x,
         modality_ids,
