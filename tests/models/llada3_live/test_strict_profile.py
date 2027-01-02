@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 import torch
 
+from rl_engine.models.llada3_live import strict_profile
 from rl_engine.models.llada3_live.strict_profile import (
     KERNELS,
     OPERATORS,
@@ -25,6 +26,7 @@ PROFILE = StrictProfile(
     layouts={"rollout": "tp1", "trainer": "dp4-ep4"},
     kernels=KERNELS,
 )
+STRICT = replace(PROFILE, kernels={**KERNELS, "grouped_router": "strict-router"})
 ROUTER = "model.layers.5.mlp.gate"
 DRAFT = {"right_conv", "backward_kda_scan"}
 
@@ -82,6 +84,7 @@ def test_operators() -> None:
 
 def test_approved_runs(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("RANK", "0")
+    monkeypatch.setattr(os, "getpid", lambda: 1)
     both = {"rollout": set(OPERATORS), "trainer": OPERATORS.keys() - DRAFT}
     for side, operators in both.items():
         readback = StrictReadback(PROFILE, side, PROFILE.layouts[side], tmp_path)
@@ -98,7 +101,7 @@ def test_approved_runs(tmp_path, monkeypatch) -> None:
     with pytest.raises(ValueError, match="an unexpected one, of .'draft'"):
         check_runs(tmp_path, {**both, "draft": DRAFT})
     # A second engine with the same rank.
-    monkeypatch.setattr(os, "getpid", lambda: 0)
+    monkeypatch.setattr(os, "getpid", lambda: 2)
     StrictReadback(PROFILE, "rollout", "tp1", tmp_path).flush()
     with pytest.raises(ValueError, match="rollout rank 0 did not run"):
         check_runs(tmp_path, both)
@@ -108,17 +111,17 @@ def test_approved_runs(tmp_path, monkeypatch) -> None:
     "call, message",
     [
         ({"operator": "softmax"}, "'softmax' is not an approved operator"),
-        ({"kernel": "sglang-grouped-topk"}, "grouped_router ran 'sglang-grouped-topk'"),
+        ({"kernel": KERNELS["grouped_router"]}, "grouped_router ran 'pytorch-eager'"),
         ({"dtype": torch.float32}, "got torch.float32"),
         ({"shape": (1536, 512, 8, 8)}, r"got shape \(1536, 512, 8, 8\)"),
     ],
 )
 def test_rejected_call(call: dict[str, Any], message: str) -> None:
     """Another kernel, a fallback included, and an unlisted case name the module."""
-    readback = StrictReadback(PROFILE, "rollout", "tp1")
+    readback = StrictReadback(STRICT, "rollout", "tp1")
     approved: dict[str, Any] = {
         "operator": "grouped_router",
-        "kernel": KERNELS["grouped_router"],
+        "kernel": "strict-router",
         "dtype": torch.bfloat16,
         "shape": (1536, 128, 8, 8),
     }
@@ -127,7 +130,7 @@ def test_rejected_call(call: dict[str, Any], message: str) -> None:
         readback.record_call(ROUTER, **{**approved, **call})
     record = readback.snapshot()
     assert record["extension"] == extension()
-    assert record["ops"]["grouped_router"]["entries"] == {ROUTER: {KERNELS["grouped_router"]: 1}}
+    assert record["ops"]["grouped_router"]["entries"] == {ROUTER: {"strict-router": 1}}
 
 
 @pytest.mark.parametrize(
@@ -147,25 +150,28 @@ def test_other_environment(changes: dict[str, Any], message: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "changes", [{"kernels": {**KERNELS, "rope": "strict-rope"}}, {"profile_id": "another"}]
+    "changes", [{"kernels": {**KERNELS, "rope": "strict-rope"}}, {"platform": "rocm-gfx942"}]
 )
 def test_profile_mismatch(tmp_path, monkeypatch, changes: dict[str, Any]) -> None:
     monkeypatch.setenv("RANK", "0")
     other = replace(PROFILE, **changes)
     for side, profile in (("rollout", PROFILE), ("trainer", other)):
+        monkeypatch.setattr(strict_profile, "read_platform", lambda found=profile.platform: found)
         readback = StrictReadback(profile, side, profile.layouts[side], tmp_path)
         readback.record_call("rotary", "rope", profile.kernels["rope"], torch.bfloat16, (64,))
     with pytest.raises(ValueError, match="trainer rank 0 ran another profile than rollout"):
         check_runs(tmp_path, {"rollout": {"rope"}, "trainer": {"rope"}})
 
 
-@pytest.mark.parametrize("kernels", [("fallback",), (KERNELS["rope"], "fallback")])
+@pytest.mark.parametrize("kernels", [("pytorch-eager",), ("strict-router", "pytorch-eager")])
 def test_recorded_fallback(tmp_path, monkeypatch, kernels: tuple[str, ...]) -> None:
     """A file that holds another kernel is rejected, also beside the approved one."""
     monkeypatch.setenv("RANK", "0")
-    readback = StrictReadback(PROFILE, "rollout", "tp1", tmp_path)
+    readback = StrictReadback(STRICT, "rollout", "tp1", tmp_path)
     for kernel in kernels:
-        readback.visit("rope", kernel, entry="rotary")
+        readback.visit("grouped_router", kernel, entry=ROUTER)
     readback.flush()
-    with pytest.raises(ValueError, match="rollout rank 0: rotary ran rope on .*'fallback'"):
-        check_runs(tmp_path, {"rollout": {"rope"}})
+    with pytest.raises(
+        ValueError, match=f"rollout rank 0: {ROUTER} ran grouped_router on .*'pytorch-eager'"
+    ):
+        check_runs(tmp_path, {"rollout": {"grouped_router"}})

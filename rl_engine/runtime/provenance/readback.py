@@ -67,9 +67,8 @@ class Readback:
         with self._lock:
             counts = self._entries[operator].setdefault(entry, {})
             counts[actual] = counts.get(actual, 0) + 1
-            due = time.monotonic() - self._last_flush > _FLUSH_SECONDS
-        if due:
-            self.flush()
+            if time.monotonic() - self._last_flush > _FLUSH_SECONDS:
+                self.flush()
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:

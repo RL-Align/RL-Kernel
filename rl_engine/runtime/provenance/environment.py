@@ -33,8 +33,8 @@ def extension() -> dict[str, Any]:
     except ImportError as exc:
         return {"loaded": False, "error": repr(exc)}
     path = os.path.realpath(_C.__file__)
-    with open(path, "rb") as file:
-        return {"loaded": True, "path": path, "sha256": hashlib.sha256(file.read()).hexdigest()}
+    with open(path, "rb") as handle:
+        return {"loaded": True, "path": path, "sha256": hashlib.sha256(handle.read()).hexdigest()}
 
 
 def read_platform() -> str:

@@ -4,6 +4,7 @@
 import atexit
 import hashlib
 import json
+import os
 import sys
 import threading
 from types import SimpleNamespace
@@ -21,17 +22,18 @@ from rl_engine.runtime.provenance.readback import Readback, load
 def test_last_line(tmp_path, monkeypatch) -> None:
     """Counters are cumulative, each flush appends, and the last line of a process counts."""
     monkeypatch.setenv("RANK", "3")
+    folder = tmp_path / "run" / "readback"
     readback = Readback(
-        "rollout", requested={"norm": "a", "gemm": "b"}, header={"id": 1}, out_dir=tmp_path
+        "rollout", requested={"norm": "a", "gemm": "b"}, header={"id": 1}, out_dir=str(folder)
     )
     readback.visit("norm", "a", entry="layers.0")
     readback.visit("norm", "a", entry="layers.0")
     readback.visit("norm", "c", entry="layers.1")
     readback.flush()
-    (path,) = tmp_path.iterdir()
-    assert path.name.startswith("rollout-r3-p")
+    (path,) = folder.iterdir()
+    assert path.name == f"rollout-r3-p{os.getpid()}.jsonl"
     assert len(path.read_text().splitlines()) == 2  # the first visit flushes too
-    (record,) = load(tmp_path)
+    (record,) = load(folder)
     assert record["id"] == 1 and record["side"] == "rollout" and record["rank"] == 3
     assert record["ops"] == {
         "norm": {"requested": "a", "entries": {"layers.0": {"a": 2}, "layers.1": {"c": 1}}},
@@ -114,8 +116,19 @@ def test_distributed_rank(monkeypatch) -> None:
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 3, raising=False)
     readback = Readback("trainer", requested={}, header={})
     for initialized, rank in ((False, 0), (True, 3), (False, 3)):
-        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: initialized, raising=False)
+        monkeypatch.setattr(
+            torch.distributed, "is_initialized", lambda found=initialized: found, raising=False
+        )
         assert readback.snapshot()["rank"] == rank
+
+
+def test_missing_distributed(monkeypatch) -> None:
+    """A PyTorch build without distributed support has no ``is_initialized``."""
+    for name in LAUNCHERS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: False)
+    monkeypatch.delattr(torch.distributed, "is_initialized", raising=False)
+    assert Readback("trainer", requested={}, header={}).rank == 0
 
 
 def test_versions(monkeypatch) -> None:
