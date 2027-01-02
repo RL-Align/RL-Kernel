@@ -24,6 +24,7 @@ nav:
     - Operators:
       - operators/README.md
       - operators/activation.md
+      - operators/swiglu-two-roundings.md
       - operators/hash-route.md
       - operators/stable-topk6.md
       - operators/router-sqrt-softplus.md

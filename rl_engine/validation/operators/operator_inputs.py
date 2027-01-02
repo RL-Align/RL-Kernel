@@ -26,6 +26,11 @@ def make_operator_inputs(
     dtype: torch.dtype,
     device: torch.device,
 ) -> dict[str, Any]:
+    if op_name == "swiglu_two_roundings" and getattr(args, "packed_order", None) is not None:
+        raise ValueError(
+            "swiglu_two_roundings requires separate gate and up inputs. Omit packed_order."
+        )
+
     builders = {
         "rms_norm": _make_rms_norm_inputs,
         "qk_norm": _make_qk_norm_inputs,
@@ -41,6 +46,7 @@ def make_operator_inputs(
         "rope": _make_rope_inputs,
         "silu": _make_silu_inputs,
         "swiglu": _make_swiglu_inputs,
+        "swiglu_two_roundings": _make_swiglu_inputs,
         "final_logit_softcap": _make_final_logit_softcap_inputs,
         "embedding": _make_embedding_inputs,
         "lm_head": _make_lm_head_inputs,
@@ -77,6 +83,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "rope": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
         "silu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "swiglu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
+        "swiglu_two_roundings": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "final_logit_softcap": f"{batch}x{seq}x{vocab}",
         "embedding": f"{batch}x{seq}x{vocab}x{_normalized_dim(args)}",
         "lm_head": f"{batch}x{seq}x{_normalized_dim(args)}x{vocab}",
