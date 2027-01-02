@@ -55,6 +55,25 @@ def _block_size(dim: int, maximum: int | None = None) -> int:
 def _modality_counts_and_grouped(
     modality_ids: torch.Tensor, num_modalities: int
 ) -> tuple[tuple[int, ...], bool]:
+    if (
+        HAS_TRITON
+        and modality_ids.is_cuda
+        and modality_ids.ndim == 1
+        and num_modalities == 3
+        and modality_ids.numel() > 0
+    ):
+        rows = int(modality_ids.numel())
+        blocks = triton.cdiv(rows, 4096)
+        partials = torch.empty((blocks, 5), dtype=torch.int32, device=modality_ids.device)
+        _modality_meta_kernel[(blocks,)](
+            modality_ids, partials, rows, BLOCK=4096, num_warps=8
+        )
+        values = partials.tolist()
+        if not any(row[4] for row in values):
+            return (
+                tuple(sum(row[col] for row in values) for col in range(3)),
+                not any(row[3] for row in values),
+            )
     counts = torch.bincount(modality_ids, minlength=num_modalities)
     if modality_ids.numel() > 1:
         grouped = torch.all(modality_ids[1:] >= modality_ids[:-1]).to(counts.dtype)
@@ -65,6 +84,32 @@ def _modality_counts_and_grouped(
 
 
 if HAS_TRITON:
+
+    @triton.jit
+    def _modality_meta_kernel(
+        mods_ptr,
+        out_ptr,
+        R,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < R
+        m = tl.load(mods_ptr + offs, mask=mask, other=0)
+        c0 = tl.sum(tl.where(mask & (m == 0), 1, 0), axis=0).to(tl.int32)
+        c1 = tl.sum(tl.where(mask & (m == 1), 1, 0), axis=0).to(tl.int32)
+        c2 = tl.sum(tl.where(mask & (m == 2), 1, 0), axis=0).to(tl.int32)
+        prev = tl.load(mods_ptr + offs - 1, mask=mask & (offs > 0), other=0)
+        bad = tl.sum(tl.where(mask & (offs > 0) & (m < prev), 1, 0), axis=0).to(tl.int32)
+        range_bad = tl.sum(
+            tl.where(mask & ((m < 0) | (m >= 3)), 1, 0), axis=0
+        ).to(tl.int32)
+        base = pid * 5
+        tl.store(out_ptr + base + 0, c0)
+        tl.store(out_ptr + base + 1, c1)
+        tl.store(out_ptr + base + 2, c2)
+        tl.store(out_ptr + base + 3, tl.where(bad == 0, 0, 1))
+        tl.store(out_ptr + base + 4, tl.where(range_bad == 0, 0, 1))
 
     @triton.jit
     def _bf16_det_gemm_kernel(

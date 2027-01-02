@@ -82,18 +82,19 @@ def _validate_modality_mapping(
     )
     tags = modality_mapping.to(torch.int64)
     if tags.numel() > 0:
-        lo = int(tags.min().item())
-        hi = int(tags.max().item())
+        lo, hi = torch.aminmax(tags)
+        lo = int(lo.item())
+        hi = int(hi.item())
         _require(
             lo >= MAGI2_MODALITY_VIDEO and hi <= MAGI2_MODALITY_TIME,
             f"modality tags must be in [0, {MAGI2_MODALITY_TIME}], got [{lo}, {hi}]",
         )
     mapped = torch.where(tags == MAGI2_MODALITY_TIME, MAGI2_MODALITY_TEXT, tags)
     if mapped.numel() > 0:
-        hi = int(mapped.max().item())
+        mapped_hi = min(hi, MAGI2_MODALITY_TEXT)
         _require(
-            hi < num_modalities,
-            f"mapped modality tags must be in [0, {num_modalities}), got max {hi}",
+            mapped_hi < num_modalities,
+            f"mapped modality tags must be in [0, {num_modalities}), got max {mapped_hi}",
         )
     return mapped.contiguous()
 
