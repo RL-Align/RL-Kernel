@@ -15,18 +15,8 @@ import pytest
 import torch
 
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
-from rl_engine.validation.distributed.h3_ws2 import run_world
 from rl_engine.validation.models import h3_parallel_model as pm
-
-needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-
-
-def gpus(n):
-    return pytest.mark.skipif(torch.cuda.device_count() < n, reason=f"needs {n} GPUs")
-
-
-def _world(world, target, inputs, **kwargs):
-    return run_world(world, target, inputs, deterministic_collective=False, **kwargs)
+from tests.models.minimax_h3._grid import gpus, needs_gpu, strict_extension, world
 
 
 class TestSpans:
@@ -309,9 +299,7 @@ def _slice_gather_target(collective, dummy, *, tp, cp, sp, length):
 )
 def test_slice_then_gather_is_the_identity_with_an_identity_adjoint(tp, cp, sp, length):
     """Slicing to rank rows and gathering back is the identity, forward and backward."""
-    ranks = _world(
-        tp * cp, _slice_gather_target, {"dummy": torch.zeros(1)}, tp=tp, cp=cp, sp=sp, length=length
-    )
+    ranks = world(tp * cp, _slice_gather_target, tp=tp, cp=cp, sp=sp, length=length)
     for r in ranks:
         assert all(int(v) == 1 for k, v in r.items() if k != "rank"), r
 
@@ -419,22 +407,9 @@ def test_chained_blocks_equal_the_canonical_chain_bitwise(
     """
     del h3_block_weights_cuda
     pytest.importorskip("triton")
-    from rl_engine.backends.cuda.attention import h3_full_attention as fa
-
-    try:
-        fa._extension()
-    except RuntimeError as exc:
-        pytest.skip(str(exc))
-    ranks = _world(
-        tp * cp,
-        _chain_target,
-        {"dummy": torch.zeros(1)},
-        tp=tp,
-        cp=cp,
-        sp=sp,
-        cp_mode=mode,
-        depth=3,
-        through=through,
+    strict_extension()
+    ranks = world(
+        tp * cp, _chain_target, tp=tp, cp=cp, sp=sp, cp_mode=mode, depth=3, through=through
     )
     for r in ranks:
         bad = [k for k, v in r.items() if k != "rank" and int(v) != 1]

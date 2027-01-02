@@ -305,15 +305,6 @@ done
 
 These commands target NVIDIA. ROCm and NPU acceptance is pending.
 
-### Formatting and Documentation Checks
-
-```bash
-python -m pip install pre-commit mypy -r requirements/docs.txt
-pre-commit run --all-files
-mypy --ignore-missing-imports rl_engine/
-mkdocs build --strict -f mkdocs.yaml
-```
-
 ## Known Limitations
 
 - Fixed `C=24`, patch `(1,2,2)`, and token width 96; other configurations are unsupported.

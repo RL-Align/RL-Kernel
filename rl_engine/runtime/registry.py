@@ -306,6 +306,32 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     )
 
 
+# Descriptors freeze a copy of these, so sharing one dict between them is safe.
+_SINGLE_GPU = {"world_size": (1,), "tensor_parallel_size": (1,), "context_parallel_size": (1,)}
+_SINGLE_GPU_UNSHARDED = {
+    "rollout": _SINGLE_GPU,
+    "training": {"world_size": (1,), "sharding": ("unsharded",)},
+}
+
+# The MiniMax-H3 references: the only candidate of their op on ROCm, MUSA and the CPU (on ROCm,
+# h3_mm_rope_3axis_partial uses it until the Triton path is qualified there).
+_H3_REFERENCES = {
+    "timestep_sinusoid_h3": OpBackend.PYTORCH_H3_TIMESTEP_SINUSOID,
+    "timestep_mlp_fp32": OpBackend.PYTORCH_H3_TIMESTEP_MLP,
+    "audio_input_projection_fp32": OpBackend.PYTORCH_H3_AUDIO_INPUT_PROJECTION,
+    "audio_output_projection_fp32": OpBackend.PYTORCH_H3_AUDIO_OUTPUT_PROJECTION,
+    "text_context_projection": OpBackend.PYTORCH_H3_TEXT_CONTEXT_PROJECTION,
+    "h3_qkv_gemm": OpBackend.PYTORCH_H3_QKV_GEMM,
+    "adaln_projection_3mod": OpBackend.PYTORCH_H3_ADALN_PROJECTION,
+    "adaln_row_gather": OpBackend.PYTORCH_H3_ADALN_ROW_GATHER,
+    "h3_rmsnorm": OpBackend.PYTORCH_H3_RMSNORM,
+    "h3_qk_rmsnorm_d128": OpBackend.PYTORCH_H3_QK_RMSNORM,
+    "h3_mm_rope_3axis_partial": OpBackend.PYTORCH_H3_MM_ROPE,
+    "adaln_gate_residual": OpBackend.PYTORCH_H3_GATE_RESIDUAL,
+    "final_adaln_out": OpBackend.PYTORCH_H3_FINAL_ADALN_OUT,
+}
+
+
 def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
     return (
         OperatorBackendDescriptor(
@@ -314,11 +340,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             supported_targets=frozenset({"rollout", "training"}),
             supported_devices=frozenset({"cuda"}),
             supported_dtypes=frozenset({"bfloat16", "float32"}),
-            supported_topologies={
-                "world_size": (1,),
-                "tensor_parallel_size": (1,),
-                "context_parallel_size": (1,),
-            },
+            supported_topologies=_SINGLE_GPU,
             determinism_or_alignment_properties={
                 "deterministic": True,
                 "batch_invariant": True,
@@ -339,43 +361,30 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             fallback_policy=OperatorFallbackPolicy.ERROR,
             version_or_build_fingerprint="h3-partial-rope-model-forward-fp32-vjp-v1",
         ),
-        OperatorBackendDescriptor(
-            semantic_op="h3_ffn_gate_up_gemm",
-            backend_id="rlkernel.h3_ffn_gate_up_gemm.triton.fp32_tiles.v1",
-            supported_targets=frozenset({"rollout", "training"}),
-            supported_devices=frozenset({"cuda"}),
-            supported_dtypes=frozenset({"bfloat16"}),
-            supported_topologies={"world_size": (1,), "tensor_parallel_size": (1,)},
-            determinism_or_alignment_properties={
-                "cuda_sm": 90,
-                "tf32": False,
-                "gpu_qualified": False,
-                "strict_observable": True,
-            },
-            lifecycle=OperatorLifecycle.REQUEST,
-            implementation_class_or_factory="rl_engine.ops.gemm.h3_projections.H3FFNGateUpGemmOp",
-            fallback_policy=OperatorFallbackPolicy.ERROR,
-            version_or_build_fingerprint="h3_ffn_gate_up_gemm-candidate-v1",
-            is_smoke_only=True,
-        ),
-        OperatorBackendDescriptor(
-            semantic_op="h3_attention_o_gemm",
-            backend_id="rlkernel.h3_attention_o_gemm.triton.fp32_tiles.v1",
-            supported_targets=frozenset({"rollout", "training"}),
-            supported_devices=frozenset({"cuda"}),
-            supported_dtypes=frozenset({"bfloat16"}),
-            supported_topologies={"world_size": (1,), "tensor_parallel_size": (1,)},
-            determinism_or_alignment_properties={
-                "cuda_sm": 90,
-                "tf32": False,
-                "gpu_qualified": False,
-                "strict_observable": True,
-            },
-            lifecycle=OperatorLifecycle.REQUEST,
-            implementation_class_or_factory="rl_engine.ops.gemm.h3_projections.H3AttentionOGemmOp",
-            fallback_policy=OperatorFallbackPolicy.ERROR,
-            version_or_build_fingerprint="h3_attention_o_gemm-candidate-v1",
-            is_smoke_only=True,
+        *(
+            OperatorBackendDescriptor(
+                semantic_op=semantic_op,
+                backend_id=f"rlkernel.{semantic_op}.triton.fp32_tiles.v1",
+                supported_targets=frozenset({"rollout", "training"}),
+                supported_devices=frozenset({"cuda"}),
+                supported_dtypes=frozenset({"bfloat16"}),
+                supported_topologies={"world_size": (1,), "tensor_parallel_size": (1,)},
+                determinism_or_alignment_properties={
+                    "cuda_sm": 90,
+                    "tf32": False,
+                    "gpu_qualified": False,
+                    "strict_observable": True,
+                },
+                lifecycle=OperatorLifecycle.REQUEST,
+                implementation_class_or_factory=f"rl_engine.ops.gemm.h3_projections.{op_class}",
+                fallback_policy=OperatorFallbackPolicy.ERROR,
+                version_or_build_fingerprint=f"{semantic_op}-candidate-v1",
+                is_smoke_only=True,
+            )
+            for semantic_op, op_class in (
+                ("h3_ffn_gate_up_gemm", "H3FFNGateUpGemmOp"),
+                ("h3_attention_o_gemm", "H3AttentionOGemmOp"),
+            )
         ),
         OperatorBackendDescriptor(
             semantic_op="h3_ffn_down_gemm",
@@ -404,11 +413,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             supported_targets=frozenset({"rollout", "training"}),
             supported_devices=frozenset({"cuda"}),
             supported_dtypes=frozenset({"bfloat16"}),
-            supported_topologies={
-                "world_size": (1,),
-                "tensor_parallel_size": (1,),
-                "context_parallel_size": (1,),
-            },
+            supported_topologies=_SINGLE_GPU,
             determinism_or_alignment_properties={
                 "deterministic": True,
                 "batch_invariant": True,
@@ -432,14 +437,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             supported_targets=frozenset({"rollout", "training"}),
             supported_devices=frozenset({"cuda"}),
             supported_dtypes=frozenset({"float32"}),
-            supported_topologies={
-                "rollout": {
-                    "world_size": (1,),
-                    "tensor_parallel_size": (1,),
-                    "context_parallel_size": (1,),
-                },
-                "training": {"world_size": (1,), "sharding": ("unsharded",)},
-            },
+            supported_topologies=_SINGLE_GPU_UNSHARDED,
             determinism_or_alignment_properties={
                 "algorithm": "fixed_fp32_gemm_canonical_parameter_vjp",
                 "forward_bias": "fp32_epilogue",
@@ -477,14 +475,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             supported_targets=frozenset({"rollout", "training"}),
             supported_devices=frozenset({"cuda"}),
             supported_dtypes=frozenset({"float32"}),
-            supported_topologies={
-                "rollout": {
-                    "world_size": (1,),
-                    "tensor_parallel_size": (1,),
-                    "context_parallel_size": (1,),
-                },
-                "training": {"world_size": (1,), "sharding": ("unsharded",)},
-            },
+            supported_topologies=_SINGLE_GPU_UNSHARDED,
             determinism_or_alignment_properties={
                 "algorithm": "fixed_fp32_gemm_canonical_parameter_vjp",
                 "input_width": 5376,
@@ -507,14 +498,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             supported_targets=frozenset({"rollout", "training"}),
             supported_devices=frozenset({"cpu", "cuda"}),
             supported_dtypes=frozenset({"float32", "float16", "bfloat16"}),
-            supported_topologies={
-                "rollout": {
-                    "world_size": (1,),
-                    "tensor_parallel_size": (1,),
-                    "context_parallel_size": (1,),
-                },
-                "training": {"world_size": (1,), "sharding": ("unsharded",)},
-            },
+            supported_topologies=_SINGLE_GPU_UNSHARDED,
             determinism_or_alignment_properties={
                 "algorithm": "vllm_omni.reshape_einsum_contiguous",
                 "channels": 24,
@@ -537,14 +521,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             supported_targets=frozenset({"rollout", "training"}),
             supported_devices=frozenset({"cuda", "rocm"}),
             supported_dtypes=frozenset({"float32", "float16", "bfloat16"}),
-            supported_topologies={
-                "rollout": {
-                    "world_size": (1,),
-                    "tensor_parallel_size": (1,),
-                    "context_parallel_size": (1,),
-                },
-                "training": {"world_size": (1,), "sharding": ("unsharded",)},
-            },
+            supported_topologies=_SINGLE_GPU_UNSHARDED,
             determinism_or_alignment_properties={
                 "deterministic": True,
                 "batch_invariant": True,
@@ -570,14 +547,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             # CPU-only here keeps the declared capability resolvable.
             supported_devices=frozenset({"cpu"}),
             supported_dtypes=frozenset({"float32", "float16", "bfloat16"}),
-            supported_topologies={
-                "rollout": {
-                    "world_size": (1,),
-                    "tensor_parallel_size": (1,),
-                    "context_parallel_size": (1,),
-                },
-                "training": {"world_size": (1,), "sharding": ("unsharded",)},
-            },
+            supported_topologies=_SINGLE_GPU_UNSHARDED,
             determinism_or_alignment_properties={
                 "algorithm": "torch.elementwise_euler_blend, one declared fp32 program",
                 "deterministic": True,
@@ -600,14 +570,7 @@ def _default_semantic_descriptors() -> tuple[OperatorBackendDescriptor, ...]:
             supported_targets=frozenset({"rollout", "training"}),
             supported_devices=frozenset({"cuda"}),
             supported_dtypes=frozenset({"float32", "float16", "bfloat16"}),
-            supported_topologies={
-                "rollout": {
-                    "world_size": (1,),
-                    "tensor_parallel_size": (1,),
-                    "context_parallel_size": (1,),
-                },
-                "training": {"world_size": (1,), "sharding": ("unsharded",)},
-            },
+            supported_topologies=_SINGLE_GPU_UNSHARDED,
             determinism_or_alignment_properties={
                 "algorithm": "torch.index_select with autograd's one-writer index_add backward",
                 "layout": "strided_rank_ge_1_explicit_dim",
@@ -1155,20 +1118,7 @@ class KernelRegistry:
                 "index_select": [OpBackend.PYTORCH_NATIVE_INDEX_SELECT],
                 "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
-                "timestep_sinusoid_h3": [OpBackend.PYTORCH_H3_TIMESTEP_SINUSOID],
-                "timestep_mlp_fp32": [OpBackend.PYTORCH_H3_TIMESTEP_MLP],
-                "audio_input_projection_fp32": [OpBackend.PYTORCH_H3_AUDIO_INPUT_PROJECTION],
-                "audio_output_projection_fp32": [OpBackend.PYTORCH_H3_AUDIO_OUTPUT_PROJECTION],
-                "text_context_projection": [OpBackend.PYTORCH_H3_TEXT_CONTEXT_PROJECTION],
-                "h3_qkv_gemm": [OpBackend.PYTORCH_H3_QKV_GEMM],
-                "adaln_projection_3mod": [OpBackend.PYTORCH_H3_ADALN_PROJECTION],
-                "adaln_row_gather": [OpBackend.PYTORCH_H3_ADALN_ROW_GATHER],
-                "h3_rmsnorm": [OpBackend.PYTORCH_H3_RMSNORM],
-                "h3_qk_rmsnorm_d128": [OpBackend.PYTORCH_H3_QK_RMSNORM],
-                # ROCm uses the reference until this Triton path is qualified there.
-                "h3_mm_rope_3axis_partial": [OpBackend.PYTORCH_H3_MM_ROPE],
-                "adaln_gate_residual": [OpBackend.PYTORCH_H3_GATE_RESIDUAL],
-                "final_adaln_out": [OpBackend.PYTORCH_H3_FINAL_ADALN_OUT],
+                **{op: [reference] for op, reference in _H3_REFERENCES.items()},
                 "final_logit_softcap": [
                     OpBackend.TRITON_FINAL_LOGIT_SOFTCAP,
                     OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP,
@@ -1227,19 +1177,7 @@ class KernelRegistry:
                 "index_select": [OpBackend.PYTORCH_NATIVE_INDEX_SELECT],
                 "silu": [OpBackend.TRITON_SILU, OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.TRITON_SWIGLU, OpBackend.PYTORCH_NATIVE_SWIGLU],
-                "timestep_sinusoid_h3": [OpBackend.PYTORCH_H3_TIMESTEP_SINUSOID],
-                "timestep_mlp_fp32": [OpBackend.PYTORCH_H3_TIMESTEP_MLP],
-                "audio_input_projection_fp32": [OpBackend.PYTORCH_H3_AUDIO_INPUT_PROJECTION],
-                "audio_output_projection_fp32": [OpBackend.PYTORCH_H3_AUDIO_OUTPUT_PROJECTION],
-                "text_context_projection": [OpBackend.PYTORCH_H3_TEXT_CONTEXT_PROJECTION],
-                "h3_qkv_gemm": [OpBackend.PYTORCH_H3_QKV_GEMM],
-                "adaln_projection_3mod": [OpBackend.PYTORCH_H3_ADALN_PROJECTION],
-                "adaln_row_gather": [OpBackend.PYTORCH_H3_ADALN_ROW_GATHER],
-                "h3_rmsnorm": [OpBackend.PYTORCH_H3_RMSNORM],
-                "h3_qk_rmsnorm_d128": [OpBackend.PYTORCH_H3_QK_RMSNORM],
-                "h3_mm_rope_3axis_partial": [OpBackend.PYTORCH_H3_MM_ROPE],
-                "adaln_gate_residual": [OpBackend.PYTORCH_H3_GATE_RESIDUAL],
-                "final_adaln_out": [OpBackend.PYTORCH_H3_FINAL_ADALN_OUT],
+                **{op: [reference] for op, reference in _H3_REFERENCES.items()},
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
                 "conditioning_noise_mix": [],
             },
@@ -1272,19 +1210,7 @@ class KernelRegistry:
                 "index_select": [OpBackend.PYTORCH_NATIVE_INDEX_SELECT],
                 "silu": [OpBackend.PYTORCH_NATIVE_SILU],
                 "swiglu": [OpBackend.PYTORCH_NATIVE_SWIGLU],
-                "timestep_sinusoid_h3": [OpBackend.PYTORCH_H3_TIMESTEP_SINUSOID],
-                "timestep_mlp_fp32": [OpBackend.PYTORCH_H3_TIMESTEP_MLP],
-                "audio_input_projection_fp32": [OpBackend.PYTORCH_H3_AUDIO_INPUT_PROJECTION],
-                "audio_output_projection_fp32": [OpBackend.PYTORCH_H3_AUDIO_OUTPUT_PROJECTION],
-                "text_context_projection": [OpBackend.PYTORCH_H3_TEXT_CONTEXT_PROJECTION],
-                "h3_qkv_gemm": [OpBackend.PYTORCH_H3_QKV_GEMM],
-                "adaln_projection_3mod": [OpBackend.PYTORCH_H3_ADALN_PROJECTION],
-                "adaln_row_gather": [OpBackend.PYTORCH_H3_ADALN_ROW_GATHER],
-                "h3_rmsnorm": [OpBackend.PYTORCH_H3_RMSNORM],
-                "h3_qk_rmsnorm_d128": [OpBackend.PYTORCH_H3_QK_RMSNORM],
-                "h3_mm_rope_3axis_partial": [OpBackend.PYTORCH_H3_MM_ROPE],
-                "adaln_gate_residual": [OpBackend.PYTORCH_H3_GATE_RESIDUAL],
-                "final_adaln_out": [OpBackend.PYTORCH_H3_FINAL_ADALN_OUT],
+                **{op: [reference] for op, reference in _H3_REFERENCES.items()},
                 "final_logit_softcap": [OpBackend.PYTORCH_NATIVE_FINAL_LOGIT_SOFTCAP],
                 "conditioning_noise_mix": [OpBackend.PYTORCH_NATIVE_CONDITIONING_NOISE_MIX],
             },

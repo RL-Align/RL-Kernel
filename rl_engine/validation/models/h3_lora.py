@@ -85,6 +85,31 @@ def make_block_lora(
     return out
 
 
+def _to_device(lora: dict, device) -> dict[str, dict[str, torch.Tensor]]:
+    """One block's LoRA tensors on ``device``."""
+
+    return {t: {p: v.to(device) for p, v in parts.items()} for t, parts in lora.items()}
+
+
+def _nbytes(lora: dict) -> int:
+    return sum(v.numel() * v.element_size() for parts in lora.values() for v in parts.values())
+
+
+def _attr_snapshot(blocks: list, *attrs: str) -> Callable[[], None]:
+    """Remember what every block holds in ``attrs``; the returned call puts it back (a block that
+    held none holds none again)."""
+
+    previous = [{a: b.__dict__[a] for a in attrs if a in b.__dict__} for b in blocks]
+
+    def restore() -> None:
+        for block, held in zip(blocks, previous):
+            for attr in attrs:
+                block.__dict__.pop(attr, None)
+            block.__dict__.update(held)
+
+    return restore
+
+
 def shard_block_lora(lora: dict, tp: int, tp_rank: int) -> dict[str, dict[str, torch.Tensor]]:
     """This TP rank's tensors of a full block LoRA (``A`` / ``B`` or ``B.hidden`` / ``B.gate``)."""
 
@@ -210,17 +235,12 @@ def refiner_math_sdpa(model):
     a refiner LoRA: in another process the unpinned refiner's default SDPA may give the other result
     (H100 G6 with ``refiner_lora=False``, 2026-12-13)."""
 
-    blocks = refiner_blocks(model)
-    saved = [block.__dict__.get(REFINER_MATH_ATTR) for block in blocks]
+    restore = _attr_snapshot(refiner_blocks(model), REFINER_MATH_ATTR)
     pin_refiner_math_sdpa(model)
     try:
         yield
     finally:
-        for block, old in zip(blocks, saved):
-            if old is None:
-                block.__dict__.pop(REFINER_MATH_ATTR, None)
-            else:
-                block.__dict__[REFINER_MATH_ATTR] = old
+        restore()
 
 
 def _patch_refiner(block) -> None:
@@ -259,8 +279,7 @@ def _set_refiner(model, loras: list[dict] | None, scale: float, device) -> None:
             continue
         _check_refiner_parts(i, loras[i])
         _patch_refiner(block)
-        tensors = {t: {p: v.to(device) for p, v in parts.items()} for t, parts in loras[i].items()}
-        setattr(block, REFINER_ATTR, {"scale": scale, "tensors": tensors})
+        setattr(block, REFINER_ATTR, {"scale": scale, "tensors": _to_device(loras[i], device)})
 
 
 def attach_refiner_lora(
@@ -279,9 +298,7 @@ def attach_refiner_lora(
         for i in range(len(refiner_blocks(model)))
     ]
     _set_refiner(model, loras, alpha / rank, device)
-    return sum(
-        v.numel() * v.element_size() for lo in loras for p in lo.values() for v in p.values()
-    )
+    return sum(_nbytes(lora) for lora in loras)
 
 
 @contextmanager
@@ -290,17 +307,13 @@ def refiner_lora_gemm(model, gemm: str):
 
     pl.check_gemm(gemm)
     blocks = refiner_blocks(model)
-    saved = [b.__dict__.get(REFINER_GEMM_ATTR) for b in blocks]
+    restore = _attr_snapshot(blocks, REFINER_GEMM_ATTR)
     try:
         for b in blocks:
             b.__dict__[REFINER_GEMM_ATTR] = gemm
         yield
     finally:
-        for b, old in zip(blocks, saved):
-            if old is None:
-                b.__dict__.pop(REFINER_GEMM_ATTR, None)
-            else:
-                b.__dict__[REFINER_GEMM_ATTR] = old
+        restore()
 
 
 def has_refiner_lora(model) -> bool:
@@ -351,13 +364,8 @@ def attach_lora(
             block.__dict__.pop(pm.LORA_ATTR, None)
             continue
         full = make_block_lora(index, rank=rank, seed=seed, b_zero=b_zero)
-        tensors = {
-            t: {p: v.to(device) for p, v in parts.items()}
-            for t, parts in shard_block_lora(full, tp, tp_rank).items()
-        }
-        held += sum(
-            v.numel() * v.element_size() for parts in tensors.values() for v in parts.values()
-        )
+        tensors = _to_device(shard_block_lora(full, tp, tp_rank), device)
+        held += _nbytes(tensors)
         setattr(
             block,
             pm.LORA_ATTR,
@@ -462,20 +470,12 @@ def install_lora_shards(
             "tp": tp,
             "tp_rank": tp_rank,
             "scale": scale,
-            "tensors": {
-                t: {p: v.to(device) for p, v in parts.items()}
-                for t, parts in parts_by_target.items()
-            },
+            "tensors": _to_device(parts_by_target, device),
         }
         for parts_by_target in shards
     ]
     staged_refiner = (
-        None
-        if refiner is None
-        else [
-            {t: {p: v.to(device) for p, v in parts.items()} for t, parts in by_target.items()}
-            for by_target in refiner
-        ]
+        None if refiner is None else [_to_device(by_target, device) for by_target in refiner]
     )
     restore = lora_snapshot(model)
     try:
@@ -500,23 +500,8 @@ def lora_snapshot(model) -> Callable[[], None]:
 
     from rl_engine.validation.models import h3_parallel_model as pm
 
-    blocks = list(model.transformer_blocks)
-    refiners = refiner_blocks(model)
-    previous = [block.__dict__.get(pm.LORA_ATTR) for block in blocks]
-    previous_refiner = [block.__dict__.get(REFINER_ATTR) for block in refiners]
-
-    def restore() -> None:
-        for attr, owners, olds in (
-            (pm.LORA_ATTR, blocks, previous),
-            (REFINER_ATTR, refiners, previous_refiner),
-        ):
-            for block, old in zip(owners, olds):
-                if old is None:
-                    block.__dict__.pop(attr, None)
-                else:
-                    setattr(block, attr, old)
-
-    return restore
+    blocks = [*model.transformer_blocks, *refiner_blocks(model)]
+    return _attr_snapshot(blocks, pm.LORA_ATTR, REFINER_ATTR)
 
 
 LEAVES_PER_BLOCK = sum(len(leaf_names(t)) for t in SHAPES)  # 13

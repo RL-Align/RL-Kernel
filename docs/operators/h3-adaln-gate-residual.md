@@ -114,6 +114,7 @@ There is no reuse candidate beyond diffusers' residual + gate.index_select(...) 
 ```bash
 export RL_KERNEL_H3_WEIGHTS=<dir written by tools/weights/prepare_h3_weights.py>
 python -m pytest tests/models/minimax_h3/test_h3_adaln_gate_residual.py -v   # operator
+python -m pytest tests/models/minimax_h3/test_h3_native_validation.py -v     # native argument and tile checks
 python -m pytest tests/models/minimax_h3/test_h3_conditioning_e2e.py -v      # end to end, incl. the gated residual
 python tools/validation/operators/check_operator.py --op adaln_gate_residual --candidate cuda --device cuda \
     --dtype bf16 --batch 3 --seq 1365 --normalized-dim 5376 --check-grad

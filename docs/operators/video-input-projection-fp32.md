@@ -217,7 +217,8 @@ requirements. Run module commands from the repository root.
 
 ```bash
 export OMP_NUM_THREADS=4
-python3.11 -m pytest tests/ops/gemm/test_video_input_projection_fp32.py -v
+python3.11 -m pytest tests/ops/gemm/test_video_input_projection_fp32.py \
+  tests/ops/gemm/test_video_projections_fp32.py -v
 python3.11 -m pytest tests/ops/gemm/test_det_gemm.py -v
 python3.11 -m tools.validation.operators.check_operator \
   --op video_input_projection_fp32 --candidate triton --device cuda --dtype fp32 \

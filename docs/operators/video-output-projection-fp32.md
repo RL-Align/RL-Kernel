@@ -289,7 +289,8 @@ selects PyTorch 2.4.1+cu124 and Triton 3.0.0. Keep the resolved image digest and
 
 ```bash
 export OMP_NUM_THREADS=4
-python3.11 -m pytest tests/ops/gemm/test_video_output_projection_fp32.py -v
+python3.11 -m pytest tests/ops/gemm/test_video_output_projection_fp32.py \
+  tests/ops/gemm/test_video_projections_fp32.py -v
 python3.11 -m pytest tests/runtime/test_kernel_registry.py \
   tests/validation/operators/test_operator_inputs.py \
   tests/validation/operators/test_op_checks.py -k video_output_projection -v

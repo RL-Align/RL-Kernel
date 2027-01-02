@@ -25,14 +25,14 @@ import triton.language as tl
 from torch import Tensor
 from torch.autograd.function import once_differentiable
 
+from rl_engine.reference.rope.h3_mm_rope import _validate_inputs as _validate_shapes_and_tables
+
 # H3 rotates 48 pairs out of each 128-channel head. Triton pads the pair vector to 64.
 _HEAD_DIM = tl.constexpr(128)
 _ROTARY_DIM = tl.constexpr(96)
 _BLOCK_PAIRS = tl.constexpr(64)
 # Triton 3.3 introduced runtime tuple arguments together with tl.tuple.
 _SUPPORTS_TUPLE_ARGS = hasattr(tl, "tuple")
-_SUPPORTED_DTYPES = (torch.bfloat16, torch.float32)
-_TABLE_DTYPE = torch.float32
 # ROCm builds of PyTorch normally expose their tensors as "cuda".
 _SUPPORTED_DEVICES = ("cuda", "hip", "xpu", "musa")
 
@@ -217,35 +217,10 @@ def _layout_args(src: Tensor, cos: Tensor, sin: Tensor) -> tuple:
 
 
 def _validate_inputs(x: Tensor, cos: Tensor, sin: Tensor) -> None:
-    """Validate H3's shape/device contract without reading GPU tensor values.
-
-    Head count may vary for head-sharded execution. Strided input/table views
-    are accepted; empty inputs and trainable position tables are not supported.
-    """
-    if x.ndim != 4 or x.shape[-1] != _HEAD_DIM.value:
-        raise ValueError(f"x must have shape [B, S, H, {_HEAD_DIM.value}], got {tuple(x.shape)}.")
-    if x.numel() == 0:
-        raise ValueError(
-            f"x must have nonempty batch, sequence, and head dimensions, got {tuple(x.shape)}."
-        )
-    if x.dtype not in _SUPPORTED_DTYPES:
-        raise TypeError(f"x must have dtype in {_SUPPORTED_DTYPES}, got {x.dtype}.")
+    """The reference contract, for GPU tensors only; no GPU tensor values are read."""
+    _validate_shapes_and_tables(x, cos, sin)
     if x.device.type not in _SUPPORTED_DEVICES:
         raise ValueError(f"x must have device type in {_SUPPORTED_DEVICES}, got {x.device}.")
-    expected_table_shape = (x.shape[1], _ROTARY_DIM.value)
-    for name, table in (("cos", cos), ("sin", sin)):
-        if table.shape != expected_table_shape:
-            raise ValueError(
-                f"{name} must have shape {expected_table_shape}, got {tuple(table.shape)}."
-            )
-        if table.device != x.device:
-            raise ValueError(f"{name} must be on x.device ({x.device}), got {table.device}.")
-        if table.dtype != _TABLE_DTYPE:
-            raise TypeError(f"{name} must have dtype {_TABLE_DTYPE}, got {table.dtype}.")
-        if table.requires_grad:
-            raise ValueError(
-                f"{name} must not require gradients, got requires_grad={table.requires_grad}."
-            )
 
 
 def _launch_h3_mm_rope_fwd(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:

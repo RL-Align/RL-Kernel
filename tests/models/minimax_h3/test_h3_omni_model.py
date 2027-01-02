@@ -19,6 +19,7 @@ import torch
 
 from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
 from rl_engine.validation.models.h3_weights import sha256_file
+from tests.models.minimax_h3._probe import probe_json
 
 
 def _request(
@@ -453,13 +454,8 @@ class TestSleepPool:
         ``empty_cache`` (as on the G6 rollout ranks); ``return_released_pool_memory`` gives
         them back. Runs in a subprocess: the allocator is a process-wide singleton."""
 
-        import subprocess
-        import sys
-        import textwrap
-
         pytest.importorskip("vllm.device_allocator.cumem")
-        code = textwrap.dedent(
-            """
+        code = """
             import gc, json, torch
             from vllm.device_allocator.cumem import CuMemAllocator
             from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
@@ -484,15 +480,8 @@ class TestSleepPool:
             print(json.dumps(dict(released=released, returned=returned, in_pool=in_pool,
                                   after_empty_cache=free1 - free0, after_return=free2 - free0,
                                   keep=float(keep[0]))))
-            """
-        )
-        out = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
-        )
-        assert out.returncode == 0, out.stderr[-4000:]
-        import json
-
-        r = json.loads(out.stdout.strip().splitlines()[-1])
+        """
+        r = probe_json(code)
         n = 64 << 20
         assert r["in_pool"] >= 5 * n  # the weights really are in vLLM's pool (on the device)
         assert r["released"] == 4 * n and r["keep"] == 1.0
@@ -1093,9 +1082,18 @@ class TestInstallLifecycle:
             ext.rlk_h3_install("ckpt", release_weights=True, attention="fa4")
         assert ext._rlk_h3 is None and "forward" not in dit.__dict__ and not dit.w.is_meta
 
-    @pytest.mark.parametrize("attention", ["h3_full", "fa4"])
-    def test_the_actor_attention_reaches_the_rollout_grid(self, monkeypatch, attention):
-        """``rlk_h3_install(attention=...)`` builds the rollout grid with that attention."""
+    @pytest.mark.parametrize(
+        "chosen",
+        [
+            {"attention": "h3_full"},
+            {"attention": "fa4"},
+            {"lora_gemm": "ieee"},
+            {"lora_gemm": "fast"},
+        ],
+        ids=str,
+    )
+    def test_the_actor_programs_reach_the_rollout_grid(self, monkeypatch, chosen):
+        """``rlk_h3_install`` builds the rollout grid with the chosen attention and LoRA GEMM."""
 
         from rl_engine.backends.cuda.model_specific.minimax_h3 import fa4_attention
         from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
@@ -1110,26 +1108,8 @@ class TestInstallLifecycle:
             return stub(*args, **kwargs)
 
         monkeypatch.setattr(om, "tp_grid_from_group", capture)
-        assert len(ext.rlk_h3_install("ckpt", attention=attention)) == 4
-        assert seen == {"attention": attention, "lora_gemm": "ieee"}
-
-    @pytest.mark.parametrize("lora_gemm", ["ieee", "fast"])
-    def test_the_actor_lora_gemm_reaches_the_rollout_grid(self, monkeypatch, lora_gemm):
-        """``rlk_h3_install(lora_gemm=...)`` builds the rollout grid with that LoRA program."""
-
-        from rl_engine.integrations.engines.rollout.vllm import h3_omni_model as om
-
-        ext = self._ext(monkeypatch, [])
-        stub = om.tp_grid_from_group
-        seen = {}
-
-        def capture(*args, **kwargs):
-            seen.update(kwargs)
-            return stub(*args, **kwargs)
-
-        monkeypatch.setattr(om, "tp_grid_from_group", capture)
-        assert len(ext.rlk_h3_install("ckpt", lora_gemm=lora_gemm)) == 4
-        assert seen == {"attention": "h3_full", "lora_gemm": lora_gemm}
+        assert len(ext.rlk_h3_install("ckpt", **chosen)) == 4
+        assert seen == {"attention": "h3_full", "lora_gemm": "ieee"} | chosen
 
     def test_an_unknown_lora_gemm_is_refused_before_anything_changes(self, monkeypatch):
         ext = self._ext(monkeypatch, [])

@@ -23,31 +23,14 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
 
 #include <cstdint>
 #include <vector>
 
+#include "scalar_types.cuh"
 #include "tile_metadata.cuh"
 
 namespace {
-
-__device__ __forceinline__ float to_f(float v) { return v; }
-__device__ __forceinline__ float to_f(__nv_bfloat16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ float to_f(__half v) { return __half2float(v); }
-
-template <typename T>
-__device__ __forceinline__ T from_f(float v);
-template <>
-__device__ __forceinline__ float from_f<float>(float v) { return v; }
-template <>
-__device__ __forceinline__ __nv_bfloat16 from_f<__nv_bfloat16>(float v) { return __float2bfloat16(v); }
-template <>
-__device__ __forceinline__ __half from_f<__half>(float v) { return __float2half(v); }
-
-template <typename T>
-__device__ __forceinline__ float round_t(float v) { return to_f(from_f<T>(v)); }
 
 struct Gate {
   const void* rows;      // (R, N) view, row stride `stride`
@@ -135,16 +118,6 @@ __global__ void gate_grad_fold_kernel(const float* __restrict__ partial,
   for (int64_t t = seg_first_tile[seg]; t < seg_first_tile[seg + 1]; ++t) acc += partial[t * n + j];
   out[seg * n + j] = from_f<T>(acc);
 }
-
-#define H3_DISPATCH(TYPE, NAME, ...)                                                       \
-  [&] {                                                                                    \
-    switch (TYPE) {                                                                        \
-      case at::kFloat: { using T = float; __VA_ARGS__(); break; }                          \
-      case at::kHalf: { using T = __half; __VA_ARGS__(); break; }                          \
-      case at::kBFloat16: { using T = __nv_bfloat16; __VA_ARGS__(); break; }               \
-      default: TORCH_CHECK(false, NAME, ": unsupported dtype ", TYPE);                     \
-    }                                                                                      \
-  }()
 
 Gate make_gate(const torch::Tensor& gate, const torch::Tensor& index, const torch::Tensor& x) {
   TORCH_CHECK(gate.is_cuda() && gate.device() == x.device() && gate.scalar_type() == x.scalar_type(),

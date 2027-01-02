@@ -32,17 +32,32 @@ def _load_object(path: str) -> Any:
     return getattr(module, object_name)
 
 
-OP_SPECS = {
-    "h3_mm_rope_3axis_partial": OperatorSpec(
-        name="h3_mm_rope_3axis_partial",
-        op_class="elementwise",
-        gold_path="rl_engine.reference.rope.h3_mm_rope.NativeH3MMRoPEOp",
+def _reference_spec(name, op_class, reference, grad_input_names, **candidates):
+    """An operator whose FP32 reference is both the gold and the ``pytorch`` candidate.
+
+    The harness calls the candidate through ``forward`` (public entry, dtype cast and
+    validation) and the gold through ``forward_fp32``, so the ``pytorch`` comparison covers
+    that path rather than discriminating numerics.
+    """
+    return OperatorSpec(
+        name=name,
+        op_class=op_class,
+        gold_path=reference,
         gold_method="forward_fp32",
-        candidate_paths={
-            "pytorch": "rl_engine.reference.rope.h3_mm_rope.NativeH3MMRoPEOp",
-            "triton": "rl_engine.backends.shared.triton.rope.h3_mm_rope.TritonH3MMRoPEOp",
-        },
-        grad_input_names=("x",),
+        candidate_paths={"pytorch": reference, **candidates},
+        grad_input_names=grad_input_names,
+    )
+
+
+_H3_CUDA = "rl_engine.backends.cuda.model_specific.minimax_h3."
+
+OP_SPECS = {
+    "h3_mm_rope_3axis_partial": _reference_spec(
+        "h3_mm_rope_3axis_partial",
+        "elementwise",
+        "rl_engine.reference.rope.h3_mm_rope.NativeH3MMRoPEOp",
+        ("x",),
+        triton="rl_engine.backends.shared.triton.rope.h3_mm_rope.TritonH3MMRoPEOp",
     ),
     "h3_full_attention": OperatorSpec(
         name="h3_full_attention",
@@ -54,44 +69,25 @@ OP_SPECS = {
         },
         grad_input_names=("q", "k", "v"),
     ),
-    "video_input_projection_fp32": OperatorSpec(
-        name="video_input_projection_fp32",
-        op_class="reduction",
-        gold_path=(
-            "rl_engine.reference.gemm.video_input_projection_fp32.NativeVideoInputProjectionFP32Op"
+    "video_input_projection_fp32": _reference_spec(
+        "video_input_projection_fp32",
+        "reduction",
+        "rl_engine.reference.gemm.video_input_projection_fp32.NativeVideoInputProjectionFP32Op",
+        ("x", "weight", "bias"),
+        triton=(
+            "rl_engine.backends.shared.triton.gemm.video_input_projection_fp32."
+            "TritonVideoInputProjectionFP32Op"
         ),
-        gold_method="forward_fp32",
-        candidate_paths={
-            "pytorch": (
-                "rl_engine.reference.gemm.video_input_projection_fp32."
-                "NativeVideoInputProjectionFP32Op"
-            ),
-            "triton": (
-                "rl_engine.backends.shared.triton.gemm.video_input_projection_fp32."
-                "TritonVideoInputProjectionFP32Op"
-            ),
-        },
-        grad_input_names=("x", "weight", "bias"),
     ),
-    "video_output_projection_fp32": OperatorSpec(
-        name="video_output_projection_fp32",
-        op_class="reduction",
-        gold_path=(
-            "rl_engine.reference.gemm.video_output_projection_fp32."
-            "NativeVideoOutputProjectionFP32Op"
+    "video_output_projection_fp32": _reference_spec(
+        "video_output_projection_fp32",
+        "reduction",
+        "rl_engine.reference.gemm.video_output_projection_fp32.NativeVideoOutputProjectionFP32Op",
+        ("x", "weight", "bias"),
+        triton=(
+            "rl_engine.backends.shared.triton.gemm.video_output_projection_fp32."
+            "TritonVideoOutputProjectionFP32Op"
         ),
-        gold_method="forward_fp32",
-        candidate_paths={
-            "pytorch": (
-                "rl_engine.reference.gemm.video_output_projection_fp32."
-                "NativeVideoOutputProjectionFP32Op"
-            ),
-            "triton": (
-                "rl_engine.backends.shared.triton.gemm.video_output_projection_fp32."
-                "TritonVideoOutputProjectionFP32Op"
-            ),
-        },
-        grad_input_names=("x", "weight", "bias"),
     ),
     "index_select": OperatorSpec(
         name="index_select",
@@ -371,119 +367,63 @@ OP_SPECS = {
     # MiniMax-H3 (RFC #420) conditioning path. The op is FP32 end to end, so
     # its FP32 rows are the declared contract; other dtypes only change the
     # timestep input's storage dtype.
-    "timestep_sinusoid_h3": OperatorSpec(
-        name="timestep_sinusoid_h3",
-        op_class="elementwise",
-        gold_path="rl_engine.reference.minimax_h3.timestep_sinusoid.NativeH3TimestepSinusoidOp",
-        gold_method="forward_fp32",
-        candidate_paths={
-            "pytorch": (
-                "rl_engine.reference.minimax_h3.timestep_sinusoid.NativeH3TimestepSinusoidOp"
-            ),
-            "cuda": (
-                "rl_engine.backends.cuda.model_specific.minimax_h3."
-                "timestep_sinusoid.H3TimestepSinusoidCudaOp"
-            ),
-        },
-        grad_input_names=("timestep",),
+    "timestep_sinusoid_h3": _reference_spec(
+        "timestep_sinusoid_h3",
+        "elementwise",
+        "rl_engine.reference.minimax_h3.timestep_sinusoid.NativeH3TimestepSinusoidOp",
+        ("timestep",),
+        cuda=_H3_CUDA + "timestep_sinusoid.H3TimestepSinusoidCudaOp",
     ),
-    "timestep_mlp_fp32": OperatorSpec(
-        name="timestep_mlp_fp32",
-        op_class="reduction",
-        gold_path="rl_engine.reference.minimax_h3.timestep_mlp.NativeH3TimestepMLPOp",
-        gold_method="forward_fp32",
-        candidate_paths={
-            "pytorch": "rl_engine.reference.minimax_h3.timestep_mlp.NativeH3TimestepMLPOp",
-            "cuda": (
-                "rl_engine.backends.cuda.model_specific.minimax_h3."
-                "timestep_mlp.H3TimestepMLPCudaOp"
-            ),
-        },
-        grad_input_names=("x", "w1", "b1", "w2", "b2"),
+    "timestep_mlp_fp32": _reference_spec(
+        "timestep_mlp_fp32",
+        "reduction",
+        "rl_engine.reference.minimax_h3.timestep_mlp.NativeH3TimestepMLPOp",
+        ("x", "w1", "b1", "w2", "b2"),
+        cuda=_H3_CUDA + "timestep_mlp.H3TimestepMLPCudaOp",
     ),
-    "adaln_projection_3mod": OperatorSpec(
-        name="adaln_projection_3mod",
-        op_class="reduction",
-        gold_path=("rl_engine.reference.minimax_h3.adaln_projection.NativeH3AdaLNProjectionOp"),
-        gold_method="forward_fp32",
-        candidate_paths={
-            "pytorch": (
-                "rl_engine.reference.minimax_h3.adaln_projection.NativeH3AdaLNProjectionOp"
-            ),
-            "cuda": (
-                "rl_engine.backends.cuda.model_specific.minimax_h3."
-                "adaln_projection.H3AdaLNProjectionCudaOp"
-            ),
-        },
-        grad_input_names=("temb", "weight", "bias"),
+    "adaln_projection_3mod": _reference_spec(
+        "adaln_projection_3mod",
+        "reduction",
+        "rl_engine.reference.minimax_h3.adaln_projection.NativeH3AdaLNProjectionOp",
+        ("temb", "weight", "bias"),
+        cuda=_H3_CUDA + "adaln_projection.H3AdaLNProjectionCudaOp",
     ),
     # The gather's forward is a copy (asserted bitwise in tests/models/minimax_h3), but its VJP
     # sums every packed position of a table row, so it is judged as a reduction.
-    "adaln_row_gather": OperatorSpec(
-        name="adaln_row_gather",
-        op_class="reduction",
-        gold_path="rl_engine.reference.minimax_h3.adaln_row_gather.NativeH3AdaLNRowGatherOp",
-        gold_method="forward_fp32",
-        candidate_paths={
-            "pytorch": ("rl_engine.reference.minimax_h3.adaln_row_gather.NativeH3AdaLNRowGatherOp"),
-            "cuda": (
-                "rl_engine.backends.cuda.model_specific.minimax_h3."
-                "adaln_row_gather.H3AdaLNRowGatherCudaOp"
-            ),
-        },
-        grad_input_names=("rows",),
+    "adaln_row_gather": _reference_spec(
+        "adaln_row_gather",
+        "reduction",
+        "rl_engine.reference.minimax_h3.adaln_row_gather.NativeH3AdaLNRowGatherOp",
+        ("rows",),
+        cuda=_H3_CUDA + "adaln_row_gather.H3AdaLNRowGatherCudaOp",
     ),
-    "h3_rmsnorm": OperatorSpec(
-        name="h3_rmsnorm",
-        op_class="reduction",
-        gold_path="rl_engine.reference.minimax_h3.rmsnorm.NativeH3RMSNormOp",
-        gold_method="forward_fp32",
-        candidate_paths={
-            "pytorch": "rl_engine.reference.minimax_h3.rmsnorm.NativeH3RMSNormOp",
-            "cuda": "rl_engine.backends.cuda.model_specific.minimax_h3.rmsnorm.H3RMSNormCudaOp",
-        },
-        grad_input_names=("x", "weight"),
+    "h3_rmsnorm": _reference_spec(
+        "h3_rmsnorm",
+        "reduction",
+        "rl_engine.reference.minimax_h3.rmsnorm.NativeH3RMSNormOp",
+        ("x", "weight"),
+        cuda=_H3_CUDA + "rmsnorm.H3RMSNormCudaOp",
     ),
-    "h3_qk_rmsnorm_d128": OperatorSpec(
-        name="h3_qk_rmsnorm_d128",
-        op_class="reduction",
-        gold_path="rl_engine.reference.minimax_h3.qk_rmsnorm.NativeH3QKRMSNormOp",
-        gold_method="forward_fp32",
-        candidate_paths={
-            "pytorch": "rl_engine.reference.minimax_h3.qk_rmsnorm.NativeH3QKRMSNormOp",
-            "cuda": (
-                "rl_engine.backends.cuda.model_specific.minimax_h3.qk_rmsnorm.H3QKRMSNormCudaOp"
-            ),
-        },
-        grad_input_names=("x", "weight"),
+    "h3_qk_rmsnorm_d128": _reference_spec(
+        "h3_qk_rmsnorm_d128",
+        "reduction",
+        "rl_engine.reference.minimax_h3.qk_rmsnorm.NativeH3QKRMSNormOp",
+        ("x", "weight"),
+        cuda=_H3_CUDA + "qk_rmsnorm.H3QKRMSNormCudaOp",
     ),
-    "adaln_gate_residual": OperatorSpec(
-        name="adaln_gate_residual",
-        op_class="reduction",  # forward is elementwise; the gate VJP sums positions
-        gold_path="rl_engine.reference.minimax_h3.gate_residual.NativeH3GateResidualOp",
-        gold_method="forward_fp32",
-        candidate_paths={
-            "pytorch": "rl_engine.reference.minimax_h3.gate_residual.NativeH3GateResidualOp",
-            "cuda": (
-                "rl_engine.backends.cuda.model_specific.minimax_h3."
-                "gate_residual.H3GateResidualCudaOp"
-            ),
-        },
-        grad_input_names=("residual", "y", "gate"),
+    "adaln_gate_residual": _reference_spec(
+        "adaln_gate_residual",
+        "reduction",  # forward is elementwise; the gate VJP sums positions
+        "rl_engine.reference.minimax_h3.gate_residual.NativeH3GateResidualOp",
+        ("residual", "y", "gate"),
+        cuda=_H3_CUDA + "gate_residual.H3GateResidualCudaOp",
     ),
-    "final_adaln_out": OperatorSpec(
-        name="final_adaln_out",
-        op_class="reduction",
-        gold_path="rl_engine.reference.minimax_h3.final_adaln_out.NativeH3FinalAdaLNOutOp",
-        gold_method="forward_fp32",
-        candidate_paths={
-            "pytorch": ("rl_engine.reference.minimax_h3.final_adaln_out.NativeH3FinalAdaLNOutOp"),
-            "cuda": (
-                "rl_engine.backends.cuda.model_specific.minimax_h3."
-                "final_adaln_out.H3FinalAdaLNOutCudaOp"
-            ),
-        },
-        grad_input_names=("x", "norm_weight", "temb", "weight", "bias"),
+    "final_adaln_out": _reference_spec(
+        "final_adaln_out",
+        "reduction",
+        "rl_engine.reference.minimax_h3.final_adaln_out.NativeH3FinalAdaLNOutOp",
+        ("x", "norm_weight", "temb", "weight", "bias"),
+        cuda=_H3_CUDA + "final_adaln_out.H3FinalAdaLNOutCudaOp",
     ),
     "pack": OperatorSpec(
         name="pack",
@@ -495,16 +435,12 @@ OP_SPECS = {
         },
         grad_input_names=("x",),
     ),
-    "packed_index_copy": OperatorSpec(
-        name="packed_index_copy",
-        op_class="elementwise",
-        gold_path="rl_engine.reference.packing.packed_index_copy.NativePackedIndexCopyOp",
-        gold_method="forward_fp32",
-        candidate_paths={
-            "pytorch": "rl_engine.reference.packing.packed_index_copy.NativePackedIndexCopyOp",
-            "cuda": "rl_engine.backends.cuda.packing.packed_index_copy.PackedIndexCopyCudaOp",
-        },
-        grad_input_names=("text", "video", "audio"),
+    "packed_index_copy": _reference_spec(
+        "packed_index_copy",
+        "elementwise",
+        "rl_engine.reference.packing.packed_index_copy.NativePackedIndexCopyOp",
+        ("text", "video", "audio"),
+        cuda="rl_engine.backends.cuda.packing.packed_index_copy.PackedIndexCopyCudaOp",
     ),
     "video_patch_pack_unpack": OperatorSpec(
         name="video_patch_pack_unpack",
@@ -520,20 +456,12 @@ OP_SPECS = {
     ),
     # MiniMax-H3 deterministic rectified-flow Euler step (RFC #420 h3_ode_step).
     # Element-wise, no reduction: Axis-A batch invariance is expected bitwise.
-    "h3_ode_step": OperatorSpec(
-        name="h3_ode_step",
-        op_class="elementwise",
-        gold_path="rl_engine.reference.flow.ode_step.NativeH3OdeStepOp",
-        gold_method="forward_fp32",
-        # ``pytorch`` is the declared reference candidate, as in the other
-        # reference-backed specs: the harness calls it through ``forward`` (public
-        # entry, dtype cast and validation) while the gold uses ``forward_fp32``,
-        # so the comparison covers that path rather than discriminating numerics.
-        candidate_paths={
-            "pytorch": "rl_engine.reference.flow.ode_step.NativeH3OdeStepOp",
-            "triton": ("rl_engine.backends.shared.triton.flow.ode_step.H3OdeStepTritonOp"),
-        },
-        grad_input_names=("xt", "v"),
+    "h3_ode_step": _reference_spec(
+        "h3_ode_step",
+        "elementwise",
+        "rl_engine.reference.flow.ode_step.NativeH3OdeStepOp",
+        ("xt", "v"),
+        triton="rl_engine.backends.shared.triton.flow.ode_step.H3OdeStepTritonOp",
     ),
 }
 

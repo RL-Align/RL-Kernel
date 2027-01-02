@@ -125,10 +125,39 @@ def row_local(op, x, w, dy):
 
 
 def run_case(x, w, dy, label, repeats, *, kind):
-    input_dim, output_dim = SPECS[kind]
+    op = H3ProjectionOp(kind)
+    return check_and_time(
+        op,
+        x,
+        w,
+        dy,
+        label,
+        repeats,
+        extension=_require_backend(x.device, op.backend),
+        weight_gradient=_weight_gradient,
+        weight_gradient_name="candidate_dw_canonical_order",
+        max_rows=H3_MAX_ROWS,
+    )
+
+
+def check_and_time(
+    op,
+    x,
+    w,
+    dy,
+    label,
+    repeats,
+    *,
+    extension,
+    weight_gradient,
+    weight_gradient_name,
+    max_rows,
+    vllm_probe=None,
+):
+    """One matrix case; validate_h3_ffn_down.py runs it for the down projection."""
+    output_dim, input_dim = w.shape
     rows = x.shape[0]
     keys = logical_keys(rows, x.device)
-    op = H3ProjectionOp(kind)
     case = {
         "rows": rows,
         "input_family": label,
@@ -143,6 +172,8 @@ def run_case(x, w, dy, label, repeats, *, kind):
     }
     reference = reference_projection(x, w, dy)
     add_checks(case, canonical, reference, "fp32_reference", accuracy=True)
+    if vllm_probe is not None:
+        case["vllm_comparison"] = vllm_probe(reference)
     del reference
     repeat, _ = training_projection(op, x, w, dy, keys)
     add_checks(case, repeat, canonical, "repeat")
@@ -167,7 +198,7 @@ def run_case(x, w, dy, label, repeats, *, kind):
     add_checks(case, layout, canonical, "strided_input_and_weight")
     del layout, layout_x, layout_w
     pad = 17
-    if rows + pad <= H3_MAX_ROWS:
+    if rows + pad <= max_rows:
         padded_x = torch.cat((x, torch.ones(pad, input_dim, device=x.device, dtype=x.dtype)))
         padded_dy = torch.cat((dy, torch.zeros(pad, output_dim, device=x.device, dtype=dy.dtype)))
         padded_keys = torch.cat(
@@ -185,7 +216,7 @@ def run_case(x, w, dy, label, repeats, *, kind):
         case["inapplicable_transforms"].append(
             {
                 "transform": "inactive_padding",
-                "reason": f"adding {pad} rows would exceed the row limit of {H3_MAX_ROWS}",
+                "reason": f"adding {pad} rows would exceed the row limit of {max_rows}",
             }
         )
     if rows % 2 == 0:
@@ -228,13 +259,13 @@ def run_case(x, w, dy, label, repeats, *, kind):
             check.update(tensor=("y", "dx")[i], transform=name)
             case["checks"].append(check)
     del one, mutated, mutated_x, mutated_dy, canonical
-    extension = _require_backend(x.device, op.backend)
     case["benchmarks"]["candidate_forward"] = timed(lambda: op(x, w), repeats)
     case["benchmarks"]["candidate_dx"] = timed(
         lambda: extension.det_gemm_fwd(dy.contiguous(), w.contiguous()), repeats
     )
-    case["benchmarks"]["candidate_dw_canonical_order"] = timed(
-        lambda: _weight_gradient(extension, x, dy), repeats
+    # Time the reducer in physical row order, outside the canonical session.
+    case["benchmarks"][weight_gradient_name] = timed(
+        lambda: weight_gradient(extension, x, dy), repeats
     )
     case["benchmarks"]["candidate_forward_backward"] = timed(
         lambda: training_projection(op, x, w, dy, keys), repeats
@@ -254,12 +285,14 @@ def run_case(x, w, dy, label, repeats, *, kind):
     return case
 
 
-def make_inputs(rows, family, seed, kind):
-    input_dim, output_dim = SPECS[kind]
+def make_inputs(rows, family, seed, input_dim, output_dim):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     x = torch.randn(rows, input_dim, device="cuda", generator=generator)
     w = torch.randn(output_dim, input_dim, device="cuda", generator=generator) / input_dim**0.5
-    if family == "cancellation":
+    if family == "swiglu_like":
+        x = torch.nn.functional.silu(x) * torch.randn(x.shape, device="cuda", generator=generator)
+    elif family == "cancellation":
+        # Adjacent +/- activation pairs and nearly identical weights create near-zero sums.
         even_columns, odd_columns = slice(0, None, 2), slice(1, None, 2)
         x[:, odd_columns] = -x[:, even_columns]
         w[:, odd_columns] = w[:, even_columns] + 1e-5
@@ -367,7 +400,7 @@ def main(argv=None):
             _require_backend(torch.device("cuda"), H3ProjectionOp(kind).backend)
             for family in families:
                 for count in rows:
-                    values = make_inputs(count, family, args.seed, kind)
+                    values = make_inputs(count, family, args.seed, *SPECS[kind])
                     case = run_case(*values, family, args.repeats, kind=kind)
                     case["semantic_op"] = kind
                     case["task_layouts"] = [layout for layout in layouts if layout["rows"] == count]

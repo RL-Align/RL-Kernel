@@ -50,18 +50,6 @@ PROMPTS = {
     "A": "A paper boat crosses a rain-filled street while distant traffic and water sound in sync.",
     "B": "At night, three cats march into a bedroom playing tiny brass instruments, then file out.",
 }
-MODEL_KEYS = (
-    "hidden_states",
-    "audio_hidden_states",
-    "encoder_hidden_states",
-    "timestep",
-    "timestep_indices",
-    "token_tags",
-    "position_ids",
-    "video_indices",
-    "audio_indices",
-    "text_indices",
-)
 
 
 def _write(path: Path, data: dict) -> None:
@@ -618,6 +606,8 @@ def _actor(args) -> dict[str, Any]:
         MiniMaxH3PipelineWithLogProb,
     )
 
+    from rl_engine.validation.models.h3_pipeline import REQUEST
+
     engine = json.loads((args.out / "engine.json").read_text())
     rows = []
     for path, rec in _listed_captures(args, engine):
@@ -669,7 +659,7 @@ def _actor(args) -> dict[str, Any]:
             0,
         )
         diffs = []
-        for key in MODEL_KEYS:
+        for key in REQUEST:
             a, b = actor[key].cpu(), mine[key]
             if not _same_bytes(a, b):
                 diffs.append(

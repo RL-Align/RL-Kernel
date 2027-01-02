@@ -78,7 +78,7 @@ elif args == ["-"]:
 elif args[:3] == ["-m", "pip", "freeze"]:
     print("simulated-package==0")
 elif args[:2] == ["-m", "pytest"]:
-    if "-k" not in args:
+    if "not on_gpu" not in args[-1]:
         print("simulated GPU test result")
         sys.exit(int(os.environ["H3_TEST_GPU_STATUS"]))
 elif args[0] == "tools/validation/operators/validate_h3_ffn_down.py":

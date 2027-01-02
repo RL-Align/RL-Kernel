@@ -16,6 +16,7 @@ from types import MethodType
 
 import torch
 
+from rl_engine.runtime.registry import OpBackend
 from rl_engine.validation.models import h3_block
 
 MODEL_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
@@ -206,29 +207,13 @@ _NON_LINEAR_BOUNDARIES = frozenset({"token_refiner", "time_embedder", "norm_out"
 # the projection rows' lists hold their CUDA op alone. Strict mode checks every row, so a
 # reference added to a list later is refused too.
 _CUDA_ROW_OPS = {
-    "video_input_projection_fp32": (
-        "rl_engine.backends.shared.triton.gemm.video_input_projection_fp32."
-        "TritonVideoInputProjectionFP32Op"
-    ),
-    "video_output_projection_fp32": (
-        "rl_engine.backends.shared.triton.gemm.video_output_projection_fp32."
-        "TritonVideoOutputProjectionFP32Op"
-    ),
-    "audio_input_projection_fp32": (
-        "rl_engine.backends.cuda.model_specific.minimax_h3.projection.H3AudioInputProjectionCudaOp"
-    ),
-    "audio_output_projection_fp32": (
-        "rl_engine.backends.cuda.model_specific.minimax_h3.projection.H3AudioOutputProjectionCudaOp"
-    ),
-    "text_context_projection": (
-        "rl_engine.backends.cuda.model_specific.minimax_h3.projection.H3TextContextProjectionCudaOp"
-    ),
-    "timestep_mlp_fp32": (
-        "rl_engine.backends.cuda.model_specific.minimax_h3.timestep_mlp.H3TimestepMLPCudaOp"
-    ),
-    "final_adaln_out": (
-        "rl_engine.backends.cuda.model_specific.minimax_h3.final_adaln_out.H3FinalAdaLNOutCudaOp"
-    ),
+    "video_input_projection_fp32": OpBackend.TRITON_VIDEO_INPUT_PROJECTION_FP32.value,
+    "video_output_projection_fp32": OpBackend.TRITON_VIDEO_OUTPUT_PROJECTION_FP32.value,
+    "audio_input_projection_fp32": OpBackend.CUDA_H3_AUDIO_INPUT_PROJECTION.value,
+    "audio_output_projection_fp32": OpBackend.CUDA_H3_AUDIO_OUTPUT_PROJECTION.value,
+    "text_context_projection": OpBackend.CUDA_H3_TEXT_CONTEXT_PROJECTION.value,
+    "timestep_mlp_fp32": OpBackend.CUDA_H3_TIMESTEP_MLP.value,
+    "final_adaln_out": OpBackend.CUDA_H3_FINAL_ADALN_OUT.value,
 }
 
 
@@ -410,7 +395,7 @@ def _packed_rows(model, trace):
     """Bind the available scatter and gather independently and record which rows ran."""
 
     from rl_engine.reference.embedding.index_select import NativeIndexSelectOp
-    from rl_engine.runtime.registry import OpBackend, kernel_registry
+    from rl_engine.runtime.registry import kernel_registry
     from rl_engine.validation.models import h3_packed_forward as hpf
 
     try:

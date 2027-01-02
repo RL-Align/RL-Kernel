@@ -37,6 +37,7 @@ import numpy as np
 import torch
 
 from rl_engine.models.minimax_h3 import packed_layout as pl
+from rl_engine.models.minimax_h3.ref2va import ref2va_presentation
 
 if TYPE_CHECKING:  # Pillow is not a base dependency; only the keyframe path imports it
     from PIL import Image
@@ -146,23 +147,8 @@ def fl2va_presentation(
     ``image_token_counts`` is ``image_grid_thw.prod() // merge_size ** 2`` per keyframe.
     """
 
-    if not isinstance(prompt, str):
-        raise ValueError("MiniMax-H3 packs one request into one sequence; prompt must be a str")
-    token_ids: list[int] = []
-    token_tags: list[int] = []
-    for index, count in enumerate(image_token_counts):
-        label = list(tokenize(f"<Picture {index + 1}>: "))
-        vision = (
-            [token_id("<|vision_start|>")]
-            + [token_id("<|image_pad|>")] * int(count)
-            + [token_id("<|vision_end|>")]
-        )
-        token_ids += label + vision
-        token_tags += [pl.TEXT_TAG] * len(label) + [pl.VIDEO_TAG] * len(vision)
-    prompt_ids = list(tokenize(prompt))
-    token_ids += prompt_ids
-    token_tags += [pl.TEXT_TAG] * len(prompt_ids)
-    return token_ids, token_tags
+    keyframes = [("image", False)] * len(image_token_counts)
+    return ref2va_presentation(tokenize, token_id, prompt, keyframes, image_token_counts, (), ())
 
 
 def build_fl2va_layout(
@@ -188,62 +174,17 @@ def build_fl2va_layout(
         raise pl.VariantMismatch(f"workflow {workflow!r} is not an FL2VA workflow")
     text_token_tags = pl.check_text_token_tags(text_token_tags)
     target = pl.target_geometry(height, width, num_frames)
-    num_latent_frames, num_audio_latents = target["num_latent_frames"], target["num_audio_latents"]
-    latent_height, latent_width = target["latent_height"], target["latent_width"]
-
-    _, patch_h, patch_w = pl.PATCH_SIZE
-    rows_per_frame = (latent_height // patch_h) * (latent_width // patch_w)
-    num_text = int(text_token_tags.shape[0])
-    num_condition_rows = len(anchors) * rows_per_frame
-    num_audio_rows = num_audio_latents * pl.AUDIO_CHANNELS
-    num_video_rows = num_latent_frames * rows_per_frame
-    sequence_length = num_text + num_condition_rows + num_audio_rows + num_video_rows
-    condition_start = num_text
-    audio_start = condition_start + num_condition_rows
-    video_start = audio_start + num_audio_rows
-
-    position_ids = torch.zeros(sequence_length, 3, dtype=torch.float64)
-    position_ids[:num_text, 0] = torch.arange(num_text, dtype=torch.float64)
-    frame_grid, width_grid = pl.frame_position_grid(latent_height, latent_width)
-    for index, anchor in enumerate(anchors):
-        if anchor == "first":
-            anchor_time = float(num_text)
-        else:
-            anchor_time = (
-                float(num_text)
-                + pl.last_anchor_span_pairwise(num_latent_frames)
-                - pl.ROPE_FRAME_RESCALE
-            )
-        rows = slice(
-            condition_start + index * rows_per_frame, condition_start + (index + 1) * rows_per_frame
-        )
-        position_ids[rows, 0] = anchor_time
-        position_ids[rows, 1:] = frame_grid
-    pl.fill_audio_positions(
-        position_ids,
-        slice(audio_start, video_start),
-        num_audio_latents,
-        float(num_text),
-        width_grid,
-    )
-    video = torch.empty(num_latent_frames, rows_per_frame, 3, dtype=torch.float64)
-    video[:, :, 0] = pl.temporal_position_grid(num_latent_frames, float(num_text))[:, None]
-    video[:, :, 1:] = frame_grid[None]
-    position_ids[video_start:] = video.reshape(-1, 3)
-
-    video_indices = torch.cat(
-        [torch.arange(condition_start, audio_start), torch.arange(video_start, sequence_length)]
-    )
-    audio_indices = torch.arange(audio_start, video_start)
-    return pl.build_layout(
+    start = float(text_token_tags.shape[0])
+    frame_grid, _ = pl.frame_position_grid(target["latent_height"], target["latent_width"])
+    last = start + pl.last_anchor_span_pairwise(target["num_latent_frames"]) - pl.ROPE_FRAME_RESCALE
+    times = {"first": start, "last": last}
+    return pl.assemble_layout(
         workflow=workflow,
         text_token_tags=text_token_tags,
-        position_ids=position_ids,
-        video_indices=video_indices,
-        audio_indices=audio_indices,
-        num_condition_video_rows=num_condition_rows,
-        num_condition_audio_rows=0,
-        geometry={**target, "keyframe_anchors": list(anchors)},
+        conditions=[("video", pl.video_positions([times[a]], frame_grid)) for a in anchors],
+        target=target,
+        rotary_time=start,
+        geometry={"keyframe_anchors": list(anchors)},
     )
 
 
@@ -270,23 +211,12 @@ def fl2va_initial_rows(
             f"{len(condition_latents)} keyframe latents for anchors "
             f"{layout.geometry['keyframe_anchors']}"
         )
-    video_rows: list[torch.Tensor] = []
-    if condition_latents:
-        condition_rows = pl.pack_condition_rows(
-            condition_latents, generator=generator, device=device
-        )
-        if condition_rows.shape[0] != layout.num_condition_video_rows:
-            raise ValueError(
-                f"layout reserved {layout.num_condition_video_rows} keyframe rows, the latents "
-                f"pack into {condition_rows.shape[0]}: canvas and keyframes disagree"
-            )
-        video_rows.append(condition_rows)
-    target_video, audio_rows = pl.draw_generated_rows(
-        layout.geometry,
+    return pl.draw_initial_rows(
+        layout,
+        condition_latents,
+        "layout reserved {} keyframe rows, the latents pack into {}: canvas and keyframes disagree",
         generator=generator,
         device=device,
         latent_channels=latent_channels,
         audio_latent_channels=audio_latent_channels,
     )
-    video_rows.append(target_video)
-    return torch.cat(video_rows), audio_rows

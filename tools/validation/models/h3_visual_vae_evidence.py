@@ -161,6 +161,10 @@ def _sweep(fn: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor) -> dict[
     }
 
 
+def _all_equal(comparisons: dict[str, dict[str, Any]]) -> bool:
+    return all(c["bitwise_equal"] for c in comparisons.values())
+
+
 def write_report(path: Path, report: dict[str, Any]) -> None:
     """Strict JSON: a non-finite float raises instead of being written as ``NaN``."""
 
@@ -324,16 +328,13 @@ def main() -> int:
             x = vv.preprocess_pixels(pixels.cuda())
             return vae.encode(x, return_dict=False)[0].mode().cpu()
 
-    def batched_decode(latents: torch.Tensor) -> torch.Tensor:
-        return diffusers_decode(latents)
-
     bi: dict[str, Any] = {}
     for label, deterministic in (("default_flags", False), ("pinned_flags", True)):
         with _flags(deterministic):
             bi[f"diffusers_batched_{label}"] = {
                 "encode_keyframe": _sweep(batched_encode_mode, keyframe),
                 "encode_video": _sweep(batched_encode_mode, video),
-                "decode_video": _sweep(batched_decode, vid_out.tensor),
+                "decode_video": _sweep(diffusers_decode, vid_out.tensor),
             }
     bi["contract_per_row"] = {
         "encode_keyframe": all(
@@ -409,25 +410,18 @@ def main() -> int:
 
     # 6. Latency (batch 1, tiled release path).
     one_key, one_vid, one_lat = keyframe[:1], video[:1], vid_out.tensor[:1]
-    timing = {
-        "contract": {
-            "encode_keyframe": _time(lambda: contract.encode(one_key), args.timing_repeats),
-            "encode_video": _time(lambda: contract.encode(one_vid), args.timing_repeats),
-            "decode_video": _time(lambda: contract.decode(one_lat), args.timing_repeats),
-        },
-    }
-    with _flags(False):
-        timing["diffusers_default_flags"] = {
-            "encode_keyframe": _time(lambda: diffusers_encode(one_key), args.timing_repeats),
-            "encode_video": _time(lambda: diffusers_encode(one_vid), args.timing_repeats),
-            "decode_video": _time(lambda: diffusers_decode(one_lat), args.timing_repeats),
+
+    def latency(encode: Callable[..., Any], decode: Callable[..., Any]) -> dict[str, Any]:
+        return {
+            "encode_keyframe": _time(lambda: encode(one_key), args.timing_repeats),
+            "encode_video": _time(lambda: encode(one_vid), args.timing_repeats),
+            "decode_video": _time(lambda: decode(one_lat), args.timing_repeats),
         }
-    with _flags(True):
-        timing["diffusers_pinned_flags"] = {
-            "encode_keyframe": _time(lambda: diffusers_encode(one_key), args.timing_repeats),
-            "encode_video": _time(lambda: diffusers_encode(one_vid), args.timing_repeats),
-            "decode_video": _time(lambda: diffusers_decode(one_lat), args.timing_repeats),
-        }
+
+    timing = {"contract": latency(contract.encode, contract.decode)}
+    for label, deterministic in (("default_flags", False), ("pinned_flags", True)):
+        with _flags(deterministic):
+            timing[f"diffusers_{label}"] = latency(diffusers_encode, diffusers_decode)
     timing["contract_untiled"] = timing_untiled
     report["timing"] = timing
 
@@ -441,25 +435,19 @@ def main() -> int:
     report["peak_memory_gib"] = torch.cuda.max_memory_allocated() / 2**30
 
     verdicts = {
-        "run_to_run": all(v["bitwise_equal"] for v in checks["run_to_run"].values()),
+        "run_to_run": _all_equal(checks["run_to_run"]),
         "layout": all(checks["layout"].values()),
-        "diffusers_parity_pinned": all(
-            v["bitwise_equal"] for v in parity["diffusers_pinned"].values()
-        ),
-        "diffusers_parity_default_flags": all(
-            v["bitwise_equal"] for v in parity["diffusers_default_flags"].values()
-        ),
+        "diffusers_parity_pinned": _all_equal(parity["diffusers_pinned"]),
+        "diffusers_parity_default_flags": _all_equal(parity["diffusers_default_flags"]),
         "contract_batch_invariant": all(bi["contract_per_row"].values())
-        and all(v["bitwise_equal"] for v in bi["contract_cases"].values()),
-        "diffusers_batched_batch_invariant_default_flags": all(
-            v["bitwise_equal"] for v in bi["diffusers_batched_default_flags"].values()
+        and _all_equal(bi["contract_cases"]),
+        "diffusers_batched_batch_invariant_default_flags": _all_equal(
+            bi["diffusers_batched_default_flags"]
         ),
         "tiling_deterministic": checks["tiling"]["tiled_run_to_run_equal"]
         and checks["tiling"]["record_plan_sha256_matches"],
         "lut_equals_cuda_release": checks["preprocessing"]["lut_equals_cuda_release"],
-        "normalization_cpu_cuda_bitwise": all(
-            v["bitwise_equal"] for v in checks["normalization"].values()
-        ),
+        "normalization_cpu_cuda_bitwise": _all_equal(checks["normalization"]),
     }
     report["verdicts"] = verdicts
     write_report(args.out, report)

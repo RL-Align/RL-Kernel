@@ -5,57 +5,34 @@
 
 from __future__ import annotations
 
-import json
-import os
-import subprocess
-import sys
-from pathlib import Path
-
 import numpy as np
 import pytest
 import torch
 
-try:  # the keyframe tests need Pillow; the T2VA tests and the no-Pillow check do not
-    from PIL import Image
-except ImportError:
-    Image = None
 from rl_engine.models.minimax_h3 import fl2va
 from rl_engine.models.minimax_h3 import packed_layout as pl
 from rl_engine.models.minimax_h3.trajectory import tensor_digest
-
-REPO = Path(__file__).resolve().parents[3]
-
-
-class FakeTokenizer:
-    """One id per character, a fixed id per special token: enough to check the tags."""
-
-    SPECIAL = {"<|vision_start|>": 900001, "<|image_pad|>": 900002, "<|vision_end|>": 900003}
-
-    def tokenize(self, text: str) -> list[int]:
-        return [ord(c) for c in text]
-
-    def token_id(self, token: str) -> int:
-        return self.SPECIAL[token]
+from tests.models.minimax_h3._preprocessing import (
+    FakeTokenizer,
+    check_layout_and_plan,
+    check_pillow_is_optional,
+    check_repeats_on_one_thread,
+    in_fresh_process,
+    random_image,
+)
 
 
 def _pillow():
     """``PIL.Image``, or skip the calling test (a keyframe test) when Pillow is missing."""
 
-    if Image is None:
-        pytest.skip("keyframe tests need Pillow")
-    return Image
-
-
-def _image(width: int, height: int, seed: int) -> Image.Image:
-    rng = np.random.default_rng(seed)
-    return _pillow().fromarray(rng.integers(0, 256, (height, width, 3), dtype=np.uint8))
+    return pytest.importorskip("PIL.Image")
 
 
 def fl2va_preprocess(anchors: tuple[str, ...], *, device: str = "cpu") -> dict:
     """The whole FL2VA preprocessing chain on synthetic media; returns the sealed artifact."""
 
-    first = _image(1280, 720, 1) if "first" in anchors else None
-    last = _image(1000, 1000, 2) if "last" in anchors else None
+    first = random_image(1280, 720, 1) if "first" in anchors else None
+    last = random_image(1000, 1000, 2) if "last" in anchors else None
     keyframes = fl2va.prepare_keyframes(first, last)
     tok = FakeTokenizer()
     # 768x1344 at Qwen3-VL's 32x32 merged patches: 24 * 42 tokens per keyframe.
@@ -137,7 +114,7 @@ def test_anchor_signatures_outside_the_released_four_are_refused():
 
 
 def test_keyframes_resolve_canvas_and_resize_like_the_reference():
-    first, last = _image(1280, 720, 1), _image(1000, 1000, 2)
+    first, last = random_image(1280, 720, 1), random_image(1000, 1000, 2)
     kf = fl2va.prepare_keyframes(first, last)
     assert (kf.height, kf.width, kf.anchors) == (768, 1344, ("first", "last"))
     stretched = first.resize((1344, 768), _pillow().Resampling.LANCZOS)
@@ -208,59 +185,28 @@ def test_initial_rows_draw_conditions_then_video_then_audio():
 
 @pytest.mark.parametrize("anchors", fl2va.ANCHOR_SETS)
 def test_repeated_preprocessing_is_byte_identical(anchors):
-    first = fl2va_preprocess(anchors)
-    threads = torch.get_num_threads()
-    try:
-        torch.set_num_threads(1)
-        second = fl2va_preprocess(anchors)
-    finally:
-        torch.set_num_threads(threads)
-    assert pl.first_difference(first, second) is None
-    assert first == second
+    check_repeats_on_one_thread(fl2va_preprocess, anchors)
 
 
 def test_repeated_preprocessing_in_a_fresh_process_is_byte_identical():
     _pillow()
-    code = (
-        "import json, sys; sys.path.insert(0, sys.argv[1]);"
-        "from tests.models.minimax_h3.test_h3_fl2va_pipeline import fl2va, fl2va_preprocess;"
-        "print(json.dumps([fl2va_preprocess(a) for a in fl2va.ANCHOR_SETS]))"
+    remote = in_fresh_process(
+        "from tests.models.minimax_h3.test_h3_fl2va_pipeline import fl2va, fl2va_preprocess",
+        "[fl2va_preprocess(a) for a in fl2va.ANCHOR_SETS]",
     )
-    env = {**os.environ, "OMP_NUM_THREADS": "3", "PYTHONHASHSEED": "1"}
-    out = subprocess.run(
-        [sys.executable, "-c", code, str(REPO)], capture_output=True, text=True, env=env, check=True
-    )
-    remote = json.loads(out.stdout.strip().splitlines()[-1])
-    local = [fl2va_preprocess(a) for a in fl2va.ANCHOR_SETS]
-    assert remote == local
+    assert remote == [fl2va_preprocess(a) for a in fl2va.ANCHOR_SETS]
 
 
 def test_t2va_runs_without_pillow():
-    # Pillow is not a base dependency: importing the module and the zero-keyframe path must
-    # not need it; a keyframe does.
-    no_pillow = (
-        "import sys; sys.path.insert(0, sys.argv[1]); sys.modules['PIL'] = None;"
-        "import torch; from rl_engine.models.minimax_h3 import fl2va;"
-    )
-    t2va = (
+    check_pillow_is_optional(
+        "fl2va",
         "k = fl2va.prepare_keyframes(height=768, width=1344);"
         "layout = fl2va.build_fl2va_layout(torch.ones(5, dtype=torch.long), height=k.height,"
         " width=k.width, num_frames=124);"
-        "fl2va.fl2va_initial_rows(layout, [], generator=torch.Generator().manual_seed(0));"
-        "print(layout.workflow)"
+        "fl2va.fl2va_initial_rows(layout, [], generator=torch.Generator().manual_seed(0))",
+        "fl2va.prepare_keyframes(object())",
+        workflow="t2va",
     )
-    out = subprocess.run(
-        [sys.executable, "-c", no_pillow + t2va, str(REPO)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert out.stdout.strip().splitlines()[-1] == "t2va"
-    keyframe = "fl2va.prepare_keyframes(object())"
-    failed = subprocess.run(
-        [sys.executable, "-c", no_pillow + keyframe, str(REPO)], capture_output=True, text=True
-    )
-    assert failed.returncode != 0 and "PIL" in failed.stderr.splitlines()[-1]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -395,8 +341,8 @@ def test_preprocessing_matches_the_tiny_diffusers_pipeline(anchors):
     from tests.models.minimax_h3._tiny_pipeline import capture_steps, load_tiny_pipeline
 
     pipe = load_tiny_pipeline()
-    first = _image(80, 48, 1) if "first" in anchors else None
-    last = _image(70, 70, 2) if "last" in anchors else None
+    first = random_image(80, 48, 1) if "first" in anchors else None
+    last = random_image(70, 70, 2) if "last" in anchors else None
     kwargs = {"image": first, "last_image": last} if anchors else {"height": 64, "width": 128}
     with capture_steps() as captured:
         pipe(
@@ -441,19 +387,9 @@ def test_preprocessing_matches_the_tiny_diffusers_pipeline(anchors):
     layout = fl2va.build_fl2va_layout(
         text_tags, height=height, width=width, num_frames=121, anchors=anchors
     )
-    ref = captured["MiniMaxH3PrepareLayoutStep"]
-    for name in pl.LAYOUT_TENSORS:
-        assert torch.equal(getattr(layout, name), ref[name].cpu()), name
-        assert getattr(layout, name).dtype == ref[name].dtype, name
-    assert layout.num_condition_video_rows == ref["num_condition_video_rows"]
-    assert layout.num_condition_audio_rows == ref["num_condition_audio_rows"]
-
-    plan = captured["MiniMaxH3SetTimestepsStep"]
-    ours = pl.row_timestep_plan(
-        layout, plan["timesteps"].tolist(), plan["audio_timesteps"].tolist()
+    check_layout_and_plan(
+        layout, captured["MiniMaxH3PrepareLayoutStep"], captured["MiniMaxH3SetTimestepsStep"]
     )
-    for (a, b), (c, d) in zip(ours, plan["row_timestep_plan"], strict=True):
-        assert torch.equal(a, c.cpu()) and torch.equal(b, d.cpu())
 
     if anchors:
         latents = captured["MiniMaxH3KeyframeVaeEncoderStep"]["condition_latents"]

@@ -15,59 +15,15 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+from rl_engine.reference.flow.ode_step import (
+    _as_sigma,
+    _check_sigma_layout,
+    _check_sigma_values,
+    _check_xt_v,
+)
+
 _GPU_TYPES = ("cuda", "hip", "xpu", "musa")
 _BLOCK = 1024
-
-
-def _row_count(tensor: Tensor) -> int:
-    """Flattened packed-row count: numel divided by the last dim."""
-    width = tensor.shape[-1] if tensor.dim() >= 1 else 1
-    return tensor.numel() // max(width, 1)
-
-
-def _as_sigma(value: Any, xt: Tensor, rows: int, name: str) -> tuple[Tensor, bool]:
-    """Return ``(sigma, per_row)``; ``per_row`` selects the kernel branch.
-
-    Schedule tensors are detached: they are not differentiable inputs, and the
-    kernels expose gradients only for ``xt`` and ``v``.
-    """
-    if not isinstance(value, Tensor):
-        value = torch.as_tensor(value, dtype=torch.float32, device=xt.device)
-    if value.device != xt.device:
-        raise ValueError(f"{name} must be on xt's device, got {value.device} and {xt.device}.")
-    if not value.is_floating_point():
-        raise TypeError(f"{name} must be floating point, got {value.dtype}.")
-    value = value.detach().to(dtype=torch.float32).contiguous()
-    if value.numel() == 1:
-        return value.reshape(()), False
-    if value.numel() == rows:
-        return value.reshape(rows), True
-    raise ValueError(
-        f"{name} must be a scalar or one value per packed row ({rows}), got "
-        f"numel={value.numel()}. Refusing to broadcast implicitly."
-    )
-
-
-def _check_sigma_values(sigma: Tensor, sigma_next: Tensor) -> None:
-    """Reject sigma geometry the pinned H3 shifted grid can never produce.
-
-    The predicates are folded on device and read once, so a per-step call costs a
-    single host sync instead of one per condition (the operator runs inside the
-    per-step flow loop).
-    """
-    ok = (
-        torch.isfinite(sigma)
-        & torch.isfinite(sigma_next)
-        & (sigma > 0)
-        & (sigma_next >= 0)
-        & (sigma_next <= sigma)
-    ).all()
-    if not bool(ok):
-        raise ValueError(
-            "sigma and sigma_next must be finite, with sigma > 0 and "
-            "0 <= sigma_next <= sigma; the H3 grid is monotonically decreasing."
-        )
 
 
 @triton.jit
@@ -237,24 +193,12 @@ class H3OdeStepTritonOp:
         for name, tensor in (("xt", xt), ("v", v)):
             if tensor.device.type not in _GPU_TYPES:
                 raise RuntimeError(f"{name} must be a GPU tensor, got {tensor.device}.")
-            if tensor.dtype not in _SUPPORTED_DTYPES:
-                raise TypeError(f"{name} must have dtype fp16, bf16, or fp32, got {tensor.dtype}.")
-        if xt.device != v.device:
-            raise ValueError(f"xt and v must share a device, got {xt.device} and {v.device}.")
-        if xt.shape != v.shape:
-            raise ValueError(
-                f"xt and v must share a shape, got {tuple(xt.shape)} and {tuple(v.shape)}."
-            )
-        rows = _row_count(xt)
-        s, s_per_row = _as_sigma(sigma, xt, rows, "sigma")
-        sn, sn_per_row = _as_sigma(sigma_next, xt, rows, "sigma_next")
+        _check_xt_v(xt, v)
+        s = _as_sigma(sigma, xt, "sigma")
+        sn = _as_sigma(sigma_next, xt, "sigma_next")
         # ``ROW_SIGMA`` is a single kernel flag applied to both operands, so a
         # mixed pair would index the scalar side by row (out of bounds) or ignore
         # the per-row schedule of the other side.  Fail closed on the mismatch.
-        if s_per_row != sn_per_row:
-            raise ValueError(
-                "sigma and sigma_next must use the same layout: both scalar or both "
-                "one value per packed row."
-            )
+        _check_sigma_layout(s, sn)
         _check_sigma_values(s, sn)
         return s, sn

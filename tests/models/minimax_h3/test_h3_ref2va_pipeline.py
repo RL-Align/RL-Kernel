@@ -5,12 +5,8 @@
 
 from __future__ import annotations
 
-import json
-import os
 import random
-import subprocess
 import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -20,37 +16,17 @@ from rl_engine.models.minimax_h3 import fingerprint as fp
 from rl_engine.models.minimax_h3 import packed_layout as pl
 from rl_engine.models.minimax_h3 import ref2va
 from rl_engine.models.minimax_h3.trajectory import tensor_digest
+from tests.models.minimax_h3._preprocessing import (
+    FakeTokenizer,
+    check_layout_and_plan,
+    check_pillow_is_optional,
+    check_repeats_on_one_thread,
+    in_fresh_process,
+    random_image,
+)
 
 Image = pytest.importorskip("PIL.Image")
-REPO = Path(__file__).resolve().parents[3]
 PROMPT = "<Picture 1> rides <Video 1> while <Audio 1> plays"
-
-
-class FakeTokenizer:
-    """One id per character, fixed ids for the vision specials; also callable like HF's."""
-
-    SPECIAL = {
-        "<|vision_start|>": 900001,
-        "<|image_pad|>": 900002,
-        "<|video_pad|>": 900004,
-        "<|vision_end|>": 900003,
-    }
-
-    def tokenize(self, text: str) -> list[int]:
-        return [ord(c) for c in text]
-
-    def token_id(self, token: str) -> int:
-        return self.SPECIAL[token]
-
-    def __call__(self, text: str, add_special_tokens: bool = False) -> dict:
-        return {"input_ids": self.tokenize(text)}
-
-    convert_tokens_to_ids = token_id
-
-
-def _image(width: int, height: int, seed: int) -> Image.Image:
-    rng = np.random.default_rng(seed)
-    return Image.fromarray(rng.integers(0, 256, (height, width, 3), dtype=np.uint8))
 
 
 def _frames(count: int, height: int, width: int, seed: int) -> np.ndarray:
@@ -72,7 +48,7 @@ def ref2va_preprocess(
 
     height, width, num_frames = ref2va.resolve_ref2va_plan(num_frames=121, height=128, width=224)
     refs = [
-        ref2va.ImageReference(_image(300, 200, 1)),
+        ref2va.ImageReference(random_image(300, 200, 1)),
         ref2va.VideoReference(
             _frames(80, 90, 160, 2), fps=30.0, audio=_wave(1, 44100 * 3, 3), sample_rate=44100
         ),
@@ -167,7 +143,7 @@ def ref2va_preprocess(
 
 
 def test_reference_limits_and_audio_alone_are_refused():
-    img = ref2va.ImageReference(_image(8, 8, 0))
+    img = ref2va.ImageReference(random_image(8, 8, 0))
     aud = ref2va.AudioReference(_wave(1, 10, 0), 32000)
     vid = ref2va.VideoReference(_frames(5, 8, 8, 0), fps=24.0)
     assert ref2va.validate_references([img, aud]) == ["image", "audio"]
@@ -192,7 +168,7 @@ def test_plan_defaults_to_16_9_and_aligns_frames():
 
 
 def test_image_reference_goes_to_its_own_2048_short_edge():
-    pil = _image(300, 200, 1)
+    pil = random_image(300, 200, 1)
     out = ref2va.normalize_image_reference(pil)
     assert out.size == (3072, 2048)
     assert np.array_equal(
@@ -202,7 +178,7 @@ def test_image_reference_goes_to_its_own_2048_short_edge():
     for other in (arr, torch.from_numpy(arr).permute(2, 0, 1), arr.astype(np.float32) / 255.0):
         assert np.array_equal(np.array(ref2va.normalize_image_reference(other)), np.array(out))
     with pytest.raises(ValueError, match="1:4"):
-        ref2va.normalize_image_reference(_image(500, 100, 1))
+        ref2va.normalize_image_reference(random_image(500, 100, 1))
 
 
 def test_video_reference_resamples_whole_frames_then_rescales():
@@ -422,57 +398,29 @@ def test_initial_rows_prepend_noised_visuals_and_clean_soundtracks():
 
 def test_repeated_preprocessing_is_byte_identical():
     pytest.importorskip("torchaudio")  # ref2va_preprocess resamples a 44.1 kHz soundtrack
-    first = ref2va_preprocess()
-    threads = torch.get_num_threads()
-    try:
-        torch.set_num_threads(1)
-        second = ref2va_preprocess()
-    finally:
-        torch.set_num_threads(threads)
-    assert pl.first_difference(first, second) is None and first == second
+    check_repeats_on_one_thread(ref2va_preprocess)
 
 
 def test_repeated_preprocessing_in_a_fresh_process_is_byte_identical():
     pytest.importorskip("torchaudio")
-    code = (
-        "import json, sys; sys.path.insert(0, sys.argv[1]);"
-        "from tests.models.minimax_h3.test_h3_ref2va_pipeline import ref2va_preprocess;"
-        "print(json.dumps(ref2va_preprocess()))"
+    remote = in_fresh_process(
+        "from tests.models.minimax_h3.test_h3_ref2va_pipeline import ref2va_preprocess",
+        "ref2va_preprocess()",
     )
-    env = {**os.environ, "OMP_NUM_THREADS": "3", "PYTHONHASHSEED": "1"}
-    out = subprocess.run(
-        [sys.executable, "-c", code, str(REPO)], capture_output=True, text=True, env=env, check=True
-    )
-    assert json.loads(out.stdout.strip().splitlines()[-1]) == ref2va_preprocess()
+    assert remote == ref2va_preprocess()
 
 
 def test_layout_and_rows_run_without_pillow():
-    # Pillow is not a base dependency: the module, the layout and the initial rows must not
-    # need it; normalising an image reference does.
-    no_pillow = (
-        "import sys; sys.path.insert(0, sys.argv[1]); sys.modules['PIL'] = None;"
-        "import torch; from rl_engine.models.minimax_h3 import ref2va;"
-    )
-    rows = (
+    check_pillow_is_optional(
+        "ref2va",
         "blocks = ref2va.reference_blocks([('image', False)], [(1, 24, 1, 4, 6)], []);"
         "layout = ref2va.build_ref2va_layout(torch.ones(5, dtype=torch.long), blocks,"
         " height=64, width=96, num_frames=124);"
         "ref2va.ref2va_initial_rows(layout, [torch.zeros(1, 24, 1, 4, 6)], [],"
-        " generator=torch.Generator().manual_seed(0));"
-        "print(layout.workflow)"
+        " generator=torch.Generator().manual_seed(0))",
+        "ref2va.normalize_image_reference(torch.zeros(3, 64, 64))",
+        workflow="ref2va",
     )
-    out = subprocess.run(
-        [sys.executable, "-c", no_pillow + rows, str(REPO)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert out.stdout.strip().splitlines()[-1] == "ref2va"
-    image = "ref2va.normalize_image_reference(torch.zeros(3, 64, 64))"
-    failed = subprocess.run(
-        [sys.executable, "-c", no_pillow + image, str(REPO)], capture_output=True, text=True
-    )
-    assert failed.returncode != 0 and "PIL" in failed.stderr.splitlines()[-1]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -689,7 +637,7 @@ def test_preprocessing_matches_the_tiny_diffusers_pipeline():
     _, _, _, references = _diffusers()
     rate = pipe.audio_sampling_rate
     refs = [
-        references.MiniMaxH3ImageReference(image=_image(90, 60, 1)),
+        references.MiniMaxH3ImageReference(image=random_image(90, 60, 1)),
         references.MiniMaxH3VideoReference(
             frames=_frames(70, 45, 80, 2), fps=30.0, audio=_wave(1, 4410 * 3, 3), sample_rate=4410
         ),
@@ -776,23 +724,9 @@ def test_preprocessing_matches_the_tiny_diffusers_pipeline():
         num_frames=num_frames,
         span_summation=summation,
     )
-    ref = captured["MiniMaxH3Ref2VAPrepareLayoutStep"]
-    for name in pl.LAYOUT_TENSORS:
-        assert (
-            torch.equal(getattr(layout, name), ref[name].cpu())
-            and getattr(layout, name).dtype == ref[name].dtype
-        ), name
-    assert (layout.num_condition_video_rows, layout.num_condition_audio_rows) == (
-        ref["num_condition_video_rows"],
-        ref["num_condition_audio_rows"],
+    check_layout_and_plan(
+        layout, captured["MiniMaxH3Ref2VAPrepareLayoutStep"], captured["MiniMaxH3SetTimestepsStep"]
     )
-    plan = captured["MiniMaxH3SetTimestepsStep"]
-    for (a, b), (c, d) in zip(
-        pl.row_timestep_plan(layout, plan["timesteps"].tolist(), plan["audio_timesteps"].tolist()),
-        plan["row_timestep_plan"],
-        strict=True,
-    ):
-        assert torch.equal(a, c.cpu()) and torch.equal(b, d.cpu())
     video, audio = ref2va.ref2va_initial_rows(
         layout,
         encoded["condition_latents"],

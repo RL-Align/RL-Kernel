@@ -19,12 +19,15 @@ sys.path.insert(0, str(ROOT))
 
 import torch  # noqa: E402
 
+from rl_engine.ops.gemm.h3_ffn_down import H3_FFN_DIM, H3_HIDDEN_DIM  # noqa: E402
 from rl_engine.ops.gemm.h3_projections import H3_CHECKPOINT_REVISION, SPECS  # noqa: E402
 
 BASE = f"https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/{H3_CHECKPOINT_REVISION}/"
+DOWN = "h3_ffn_down_gemm"
 WEIGHT_KEYS = {
     "h3_ffn_gate_up_gemm": "transformer_blocks.0.ff.net.0.proj.weight",
     "h3_attention_o_gemm": "transformer_blocks.0.attn.to_out.0.weight",
+    DOWN: "transformer_blocks.0.ff.net.2.weight",
 }
 
 
@@ -56,7 +59,7 @@ def tensor_extent(entry, header_size, shape):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True)
-    parser.add_argument("--operator", choices=tuple(SPECS), required=True)
+    parser.add_argument("--operator", choices=tuple(WEIGHT_KEYS), required=True)
     parser.add_argument("--rows", type=int, default=129)
     parser.add_argument("--seed", type=int, default=420)
     parser.add_argument(
@@ -65,7 +68,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not 1 <= args.rows <= 32768:
         parser.error("rows must be in [1,32768]")
-    input_dim, output_dim = SPECS[args.operator]
+    down = args.operator == DOWN
+    input_dim, output_dim = (H3_FFN_DIM, H3_HIDDEN_DIM) if down else SPECS[args.operator]
     shape = [output_dim, input_dim]
     weight_key = WEIGHT_KEYS[args.operator]
     index_url = BASE + args.variant + "/diffusion_pytorch_model.safetensors.index.json"
@@ -89,18 +93,26 @@ def main(argv=None):
         print(f"weight bytes: {len(data)}/{end - start}", flush=True)
     weight = torch.frombuffer(data, dtype=torch.bfloat16).reshape(shape).clone()
     generator = torch.Generator().manual_seed(args.seed)
-    x = torch.randn(args.rows, input_dim, generator=generator).bfloat16()
+    x = torch.randn(args.rows, input_dim, generator=generator)
+    if down:
+        x = torch.nn.functional.silu(x) * torch.randn(args.rows, input_dim, generator=generator)
+    x = x.bfloat16()
     grad = (torch.randn(args.rows, output_dim, generator=generator) * 0.1).bfloat16()
     metadata = {
         "checkpoint_revision": H3_CHECKPOINT_REVISION,
         "model_variant": args.variant,
-        "semantic_op": args.operator,
+        # validate_h3_ffn_down.py has one operator, so its fixtures do not name it.
+        **({} if down else {"semantic_op": args.operator}),
         "weight_key": weight_key,
         "weight_source": url,
         "weight_sha256": hashlib.sha256(data).hexdigest(),
         "index_sha256": hashlib.sha256(index_raw).hexdigest(),
         "header_sha256": hashlib.sha256(header_raw).hexdigest(),
-        "activation_source": "seeded synthetic normal activations, then BF16",
+        "activation_source": (
+            "seeded synthetic FP32 SiLU(gate) * up, then BF16"
+            if down
+            else "seeded synthetic normal activations, then BF16"
+        ),
         "activation_kind": "synthetic",
         "seed": args.seed,
     }

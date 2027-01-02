@@ -24,7 +24,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from typing import Any
 
 import torch
 
@@ -49,6 +50,26 @@ def h3_runtime_policy(mode: str | RLKernelMode | None = None) -> H3RuntimePolicy
     # strict and audit bind the RL-Kernel graph (R/R); auto and off leave the provider (P/P)
     bind = base.enabled and base.provider_mode == "strict"
     return H3RuntimePolicy(base.mode, bind, base.fail_on_fallback, base.report_only, base.case_id)
+
+
+@contextmanager
+def backend_flags(policy: Any):
+    """Set the ``cudnn_*`` and ``matmul_*`` flags a policy dataclass names; restore them after."""
+
+    backends = {"cudnn": torch.backends.cudnn, "matmul": torch.backends.cuda.matmul}
+    flags = []
+    for item in fields(policy):
+        prefix, _, flag = item.name.partition("_")
+        if prefix in backends:
+            flags.append((backends[prefix], flag, getattr(policy, item.name)))
+    saved = [getattr(backend, flag) for backend, flag, _ in flags]
+    try:
+        for backend, flag, value in flags:
+            setattr(backend, flag, value)
+        yield
+    finally:
+        for (backend, flag, _), value in zip(flags, saved, strict=True):
+            setattr(backend, flag, value)
 
 
 @dataclass(frozen=True)

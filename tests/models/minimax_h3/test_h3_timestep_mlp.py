@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -20,20 +22,11 @@ import torch.nn.functional as F
 from rl_engine.reference.minimax_h3.timestep_mlp import NativeH3TimestepMLPOp
 from rl_engine.reference.minimax_h3.timestep_sinusoid import NativeH3TimestepSinusoidOp
 from rl_engine.validation.models.h3_cases import h3_timesteps
+from tests.models.minimax_h3._cuda_ops import cuda_op
 
+_cuda_op = partial(cuda_op, "timestep_mlp")
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 NAMES = ("x", "w1", "b1", "w2", "b2")
-
-
-def _cuda_op():
-    """Construct the CUDA MLP operator, skipping missing native linear kernels."""
-
-    from rl_engine.backends.cuda.model_specific.minimax_h3.det_linear import det_linear_available
-    from rl_engine.backends.cuda.model_specific.minimax_h3.timestep_mlp import H3TimestepMLPCudaOp
-
-    if not det_linear_available():
-        pytest.skip("rl_engine._C lacks h3_det_linear_*")
-    return H3TimestepMLPCudaOp()
 
 
 def _features(num, device="cuda", seed=0):

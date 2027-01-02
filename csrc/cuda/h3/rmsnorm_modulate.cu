@@ -35,14 +35,13 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
 
 #include <cstdint>
 #include <limits>
 #include <utility>
 #include <vector>
 
+#include "scalar_types.cuh"
 #include "tile_metadata.cuh"
 
 namespace {
@@ -50,23 +49,6 @@ namespace {
 constexpr int kVec = 4;           // PyTorch's layer-norm vec_size
 constexpr int kWarps = 4;         // num_threads() / warp_size = 128 / 32
 constexpr int kRowTile = 256;     // dweight row tile
-
-__device__ __forceinline__ float to_f(float v) { return v; }
-__device__ __forceinline__ float to_f(__nv_bfloat16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ float to_f(__half v) { return __half2float(v); }
-
-template <typename T>
-__device__ __forceinline__ T from_f(float v);
-template <>
-__device__ __forceinline__ float from_f<float>(float v) { return v; }
-template <>
-__device__ __forceinline__ __nv_bfloat16 from_f<__nv_bfloat16>(float v) { return __float2bfloat16(v); }
-template <>
-__device__ __forceinline__ __half from_f<__half>(float v) { return __float2half(v); }
-
-// Round to T and back: the value an eager T-dtype op would produce.
-template <typename T>
-__device__ __forceinline__ float round_t(float v) { return to_f(from_f<T>(v)); }
 
 // A row with at most 32 * W vec items (W a power of two below kWarps) is launched with W warps
 // (`row_block`): each thread still takes the items it took among 32 * kWarps threads, and the
@@ -360,16 +342,6 @@ dim3 row_block(int64_t n) {
   while (warps > 1 && n / kVec <= 32 * (warps / 2)) warps /= 2;
   return dim3(32, warps);
 }
-
-#define H3_DISPATCH(TYPE, NAME, ...)                                                       \
-  [&] {                                                                                    \
-    switch (TYPE) {                                                                        \
-      case at::kFloat: { using T = float; __VA_ARGS__(); break; }                          \
-      case at::kHalf: { using T = __half; __VA_ARGS__(); break; }                          \
-      case at::kBFloat16: { using T = __nv_bfloat16; __VA_ARGS__(); break; }               \
-      default: TORCH_CHECK(false, NAME, ": unsupported dtype ", TYPE);                     \
-    }                                                                                      \
-  }()
 
 }  // namespace
 

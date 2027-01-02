@@ -13,8 +13,6 @@ import copy
 import dataclasses
 import hashlib
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +23,7 @@ from rl_engine.models.minimax_h3 import fingerprint as fp
 from rl_engine.models.minimax_h3 import packed_layout as pl
 from rl_engine.models.minimax_h3.packed_layout import H3PackedLayout, H3PackedLayoutError
 from rl_engine.validation.models.h3_provider import provider_adaln_row_gather
+from tests.models.minimax_h3._probe import run_probe
 
 
 def _toy_layout(workflow: str = "t2va", *, origin_shift: float = 0.0, cond: int = 0):
@@ -216,7 +215,7 @@ def test_variants_share_components_except_the_transformer():
     assert fl2va["transformer"] != ref2va["transformer"]
     for name in set(fl2va) - {"transformer"}:
         assert fl2va[name] == ref2va[name], name
-    assert pl.PIPELINES["FL2VA"].recipe_sha256() != pl.PIPELINES["Ref2VA"].recipe_sha256()
+    assert pl.RECIPES["FL2VA"] != pl.RECIPES["Ref2VA"]
     # Same config and tensor table, so nothing but the shards can tell them apart.
     assert fp.transformer_config("FL2VA") == fp.transformer_config("Ref2VA")
     shards = {v: pl.transformer_shard_hashes(v) for v in ("FL2VA", "Ref2VA")}
@@ -358,7 +357,7 @@ def test_artifact_is_sealed_and_names_the_first_difference(tmp_path):
     artifact = pl.layout_artifact(layout, inputs={"condition_rows": "ab" * 32})
     assert artifact == pl.layout_artifact(layout, inputs={"condition_rows": "ab" * 32})
     path = tmp_path / "layout.json"
-    pl.save_artifact(artifact, path)
+    path.write_text(json.dumps(artifact))
     assert pl.load_artifact(path) == artifact
     tampered = json.loads(path.read_text())
     tampered["num_condition_video_rows"] = 0
@@ -738,12 +737,7 @@ layout = H3PackedLayout(
 restored = H3PackedLayout.from_dict(layout.to_dict())
 assert torch.equal(restored.position_ids.view(torch.int64), before)
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script, json.dumps(HAND)],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    result = run_probe(script, json.dumps(HAND))
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -777,12 +771,7 @@ for path, context in (
     actual_bits = struct.pack("<d", context["preparation"]["scale"])
     assert actual_bits == scale_bits, (path, actual_bits.hex())
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script, json.dumps(snapshot)],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    result = run_probe(script, json.dumps(snapshot))
     if result.returncode == 77:
         pytest.skip("CPU flush-to-zero mode unavailable")
     assert result.returncode == 0, result.stdout + result.stderr
@@ -849,9 +838,7 @@ for flush in (False, True):
         else:
             raise AssertionError(('duplicate accepted', flush, duplicate_bits))
 """
-    result = subprocess.run(
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300
-    )
+    result = run_probe(script)
     assert result.returncode == 0, result.stdout + result.stderr
 
 

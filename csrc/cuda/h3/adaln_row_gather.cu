@@ -24,44 +24,13 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
-#include <cuda_bf16.h>
 
 #include <cstdint>
 
+#include "scalar_types.cuh"
 #include "tile_metadata.cuh"
 
 namespace {
-
-__device__ __forceinline__ float to_float(float v) { return v; }
-__device__ __forceinline__ float to_float(__nv_bfloat16 v) { return __bfloat162float(v); }
-__device__ __forceinline__ float to_float(__half v) { return __half2float(v); }
-__device__ __forceinline__ float to_float(double v) { return static_cast<float>(v); }
-
-template <typename T>
-__device__ __forceinline__ T from_float(float v);
-template <>
-__device__ __forceinline__ float from_float<float>(float v) { return v; }
-template <>
-__device__ __forceinline__ __nv_bfloat16 from_float<__nv_bfloat16>(float v) {
-  return __float2bfloat16(v);
-}
-template <>
-__device__ __forceinline__ __half from_float<__half>(float v) { return __float2half(v); }
-template <>
-__device__ __forceinline__ double from_float<double>(float v) { return v; }
-
-template <typename T>
-struct CudaType {
-  using type = T;
-};
-template <>
-struct CudaType<at::BFloat16> {
-  using type = __nv_bfloat16;
-};
-template <>
-struct CudaType<at::Half> {
-  using type = __half;
-};
 
 template <typename idx_t>
 __device__ __forceinline__ int64_t adaln_row(const idx_t* ti, const idx_t* tags, int64_t s,
@@ -115,7 +84,7 @@ __global__ void adaln_row_gather_partial_kernel(const g_t* __restrict__ grad,
   const int64_t end = tile_end[tile];
   float acc = 0.0f;
   for (int64_t p = begin; p < end; ++p) {
-    acc += to_float(g[sorted_pos[p] * hidden]);
+    acc += to_f(g[sorted_pos[p] * hidden]);
   }
   partial[tile * width + j] = acc;
 }
@@ -131,7 +100,7 @@ __global__ void adaln_row_gather_fold_kernel(const float* __restrict__ partial,
   for (int64_t tile = seg_first_tile[r]; tile < seg_first_tile[r + 1]; ++tile) {
     acc += partial[tile * width + j];
   }
-  out[r * width + j] = from_float<out_t>(acc);
+  out[r * width + j] = from_f<out_t>(acc);
 }
 
 void check_index(const torch::Tensor& t, const char* name, int64_t seq,

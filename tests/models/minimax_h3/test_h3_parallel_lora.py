@@ -9,12 +9,7 @@ import torch
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
 from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel_lora as pl
 from rl_engine.validation.models import h3_lora
-
-needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-
-
-def gpus(n):
-    return pytest.mark.skipif(torch.cuda.device_count() < n, reason=f"{n} GPUs required")
+from tests.models.minimax_h3._grid import check_block_on_grid, gpus, needs_gpu, world
 
 
 def _case(k, n, t=40, r=64, seed=0, b_zero=False):
@@ -292,32 +287,17 @@ def test_lora_block_equals_canonical_bitwise(tp, cp, sp, b_zero, lora_gemm, h3_b
     products' program (``lora_gemm``; the canonical run takes the same)."""
 
     pytest.importorskip("triton")
-    from rl_engine.validation.distributed.h3_ws2 import run_world
-    from rl_engine.validation.models import h3_tp
-
-    kw = dict(backward=True, lora_rank=64, lora_seed=4, lora_b_zero=b_zero)
-    ranks = run_world(
-        tp * cp,
-        h3_tp.block_target,
-        {"dummy": torch.zeros(1)},
-        tp=tp,
-        cp=cp,
+    ranks, ref = check_block_on_grid(
+        tp,
+        cp,
+        h3_block_weights_cuda,
         sp=sp,
         lora_gemm=lora_gemm,
-        **kw,
+        deterministic_collective=True,
+        lora_rank=64,
+        lora_seed=4,
+        lora_b_zero=b_zero,
     )
-    canonical_grid = h3_tp.Grid(1, 1, 0, 0, lora_gemm=lora_gemm)
-    ref = h3_tp.block_case(h3_block_weights_cuda, canonical_grid, **kw)
-    pieces = {}
-    for r in ranks:
-        span = tuple(int(v) for v in r["rows"])
-        for key in ("out", "dx"):
-            if (span, key) in pieces:
-                assert torch.equal(pieces[(span, key)], r[key])
-            pieces[(span, key)] = r[key]
-    for key in ("out", "dx"):
-        got = torch.cat([pieces[(s, k)] for (s, k) in sorted(pieces) if k == key], dim=1)
-        assert torch.equal(got.cpu(), ref[key].cpu()), key
     # base weight gradients: each rank's shard is the canonical gradient cut like its weight
     from rl_engine.validation.models import h3_parallel_model as pm
 
@@ -414,14 +394,13 @@ def test_uneven_sequence_parallel_forward_equals_canonical_bitwise(
     the canonical Grid(1, 1) run's bitwise, with and without LoRA (``lora_gemm="fast"``)."""
 
     pytest.importorskip("triton")
-    from rl_engine.validation.distributed.h3_ws2 import run_world
     from rl_engine.validation.models import h3_tp
 
     kw = dict(seq_len=length, lora_rank=lora_rank, lora_seed=4)
-    ranks = run_world(
+    ranks = world(
         tp * cp,
         h3_tp.block_target,
-        {"dummy": torch.zeros(1)},
+        deterministic_collective=True,
         tp=tp,
         cp=cp,
         sp=True,

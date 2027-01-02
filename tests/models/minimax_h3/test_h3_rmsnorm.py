@@ -13,11 +13,7 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
-import textwrap
-from pathlib import Path
+from functools import partial
 
 import pytest
 import torch
@@ -25,7 +21,10 @@ import torch
 from rl_engine.reference.minimax_h3.rmsnorm import NativeH3RMSNormOp
 from rl_engine.validation.models.h3_cases import h3_packed_layout
 from rl_engine.validation.models.h3_provider import provider_norm_modulate
+from tests.models.minimax_h3._cuda_ops import cuda_op
+from tests.models.minimax_h3._probe import assert_probe_fails, run_probe
 
+_cuda_op = partial(cuda_op, "rmsnorm")
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 NORMS = (
     "transformer_blocks.0.norm1.weight",
@@ -33,17 +32,6 @@ NORMS = (
     "token_refiner.final_norm.weight",
     "norm_out.norm.weight",
 )
-
-
-def _cuda_op():
-    from rl_engine.backends.cuda.model_specific.minimax_h3.rmsnorm import (
-        H3RMSNormCudaOp,
-        h3_rmsnorm_available,
-    )
-
-    if not h3_rmsnorm_available():
-        pytest.skip("rl_engine._C lacks h3_rmsnorm_*")
-    return H3RMSNormCudaOp()
 
 
 def _x(shape, dtype=torch.bfloat16, seed=0, scale=2.0, device="cuda"):
@@ -367,44 +355,32 @@ class TestCudaBackward:
         )
 
 
-def _index_probe(entry: str, bad: int):
-    """Run one native entry point with a table-row index outside the table, in a child process."""
+# One native entry point with a table-row index outside the table.
+_INDEX_PROBE = """
+import sys
+import torch
+from rl_engine.backends.extension import _C
 
-    probe = textwrap.dedent(
-        """
-        import sys
-        import torch
-        from rl_engine.backends.extension import _C
-
-        entry, bad = sys.argv[1], int(sys.argv[2])
-        rows, hidden, table_rows = 600, 64, 4
-        x = torch.randn(rows, hidden, device="cuda").bfloat16()
-        w = torch.ones(hidden, device="cuda").bfloat16()
-        table = torch.randn(table_rows, 2 * hidden, device="cuda").bfloat16()
-        shift, scale = table.chunk(2, dim=-1)
-        index = torch.arange(rows, device="cuda") % table_rows
-        index[rows - 3] = bad  # the last tile of rows, past the first dx blocks
-        if entry == "forward":
-            _C.h3_rmsnorm_forward(x, w, 1e-5, shift, scale, index)
-        else:
-            from rl_engine.backends.cuda.model_specific.minimax_h3.adaln_row_gather import (
-                _segment_tiles,
-            )
-            valid = index.clamp(0, table_rows - 1)
-            y, rstd = _C.h3_rmsnorm_forward(x, w, 1e-5, shift, scale, valid)
-            tiles = _segment_tiles(valid, table_rows)
-            _C.h3_rmsnorm_backward(torch.ones_like(x), x, w, rstd, shift, scale, index, *tiles)
-        torch.cuda.synchronize()
-        """
+entry, bad = sys.argv[1], int(sys.argv[2])
+rows, hidden, table_rows = 600, 64, 4
+x = torch.randn(rows, hidden, device="cuda").bfloat16()
+w = torch.ones(hidden, device="cuda").bfloat16()
+table = torch.randn(table_rows, 2 * hidden, device="cuda").bfloat16()
+shift, scale = table.chunk(2, dim=-1)
+index = torch.arange(rows, device="cuda") % table_rows
+index[rows - 3] = bad  # the last tile of rows, past the first dx blocks
+if entry == "forward":
+    _C.h3_rmsnorm_forward(x, w, 1e-5, shift, scale, index)
+else:
+    from rl_engine.backends.cuda.model_specific.minimax_h3.adaln_row_gather import (
+        _segment_tiles,
     )
-    return subprocess.run(
-        [sys.executable, "-c", probe, entry, str(bad)],
-        cwd=Path(__file__).resolve().parents[3],
-        env={**os.environ, "CUDA_LAUNCH_BLOCKING": "1"},
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
+    valid = index.clamp(0, table_rows - 1)
+    y, rstd = _C.h3_rmsnorm_forward(x, w, 1e-5, shift, scale, valid)
+    tiles = _segment_tiles(valid, table_rows)
+    _C.h3_rmsnorm_backward(torch.ones_like(x), x, w, rstd, shift, scale, index, *tiles)
+torch.cuda.synchronize()
+"""
 
 
 @requires_cuda
@@ -418,10 +394,9 @@ def test_a_modulation_index_outside_the_table_stops_the_kernels(entry, bad):
     """
 
     _cuda_op()
-    assert _index_probe(entry, 1).returncode == 0  # the control: the same call with a valid index
-    done = _index_probe(entry, bad)
-    assert done.returncode != 0, entry
-    assert "device-side assert triggered" in done.stderr, done.stderr
+    control = run_probe(_INDEX_PROBE, entry, 1)  # the same call with a valid index
+    assert control.returncode == 0, control.stderr
+    assert_probe_fails(_INDEX_PROBE, entry, bad)
 
 
 @pytest.mark.parametrize("missing", ["shift", "scale", "index"])

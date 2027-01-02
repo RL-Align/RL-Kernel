@@ -106,7 +106,7 @@ computed.
 needed). The rotary `inv_freq` buffers are bitwise equal to a full load. The
 loader fails unless every parameter came from the checkpoint and every skipped
 key belongs to a layer >= 50. The 50-layer stack reads 12 of the 14 shards
-(`required_shards`): shards 1-11 hold the embeddings and layers 0-49, and shard
+(`required_weight_keys`): shards 1-11 hold the embeddings and layers 0-49, and shard
 14 holds the vision tower, the final norm and `lm_head`, which the stack loads
 but the feature never uses. Shards 12 and 13 hold only layers >= 50.
 `from_pretrained` opens every shard the index lists, so loading still needs the

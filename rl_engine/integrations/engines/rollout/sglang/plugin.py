@@ -138,10 +138,8 @@ def install_in_worker(
         handle.assert_ran(handle.forwards)
         return out
 
-    handle._restore.append((model, model.__dict__.get("forward", adapter._ABSENT)))
-    model.forward = forward
+    handle.replace(model, "forward", forward)
     handle.overrides.append("forward: guarded (sampling settings, readback after every forward)")
-    handle._attributes.append((model, HANDLE, model.__dict__.get(HANDLE, adapter._ABSENT)))
-    setattr(model, HANDLE, handle)
+    handle.replace(model, HANDLE, handle)
     write()
     return handle

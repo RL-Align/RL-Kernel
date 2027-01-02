@@ -28,48 +28,11 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT))
 
-ROWS = {
-    # row: (kind, K, N, op class)
-    "h3_attention_o_gemm": (
-        "row",
-        7168,
-        5376,
-        "rl_engine.ops.gemm.h3_projections.H3AttentionOGemmOp",
-    ),
-    "h3_ffn_down_gemm": ("row", 14336, 5376, "rl_engine.ops.gemm.h3_ffn_down.H3FFNDownGemmOp"),
-    "h3_ffn_gate_up_gemm": (
-        "col",
-        5376,
-        28672,
-        "rl_engine.ops.gemm.h3_projections.H3FFNGateUpGemmOp",
-    ),
+ROWS = {  # row: (kind, K, N)
+    "h3_attention_o_gemm": ("row", 7168, 5376),
+    "h3_ffn_down_gemm": ("row", 14336, 5376),
+    "h3_ffn_gate_up_gemm": ("col", 5376, 28672),
 }
-
-
-def _op(path):
-    import importlib
-
-    module, _, name = path.rpartition(".")
-    return getattr(importlib.import_module(module), name)()
-
-
-def _reference(op, x, w, grad):
-    """The row operator's ``y``, ``dX``, ``dW`` at TP=1 (logical keys, one canonical session)."""
-
-    import torch
-
-    from rl_engine.ops.autograd.canonical_backward import canonical_backward_session
-
-    xs = x.detach().clone().requires_grad_(True)
-    ws = w.detach().clone().requires_grad_(True)
-    keys = torch.stack(
-        [torch.zeros(x.shape[0], dtype=torch.int64), torch.arange(x.shape[0])], dim=1
-    ).to(x.device)
-    with canonical_backward_session() as session:
-        y = op(xs, ws, logical_keys=keys, parameter_id="w")
-        y.backward(grad)
-        session.validate_complete()
-    return y.detach(), xs.grad, ws.grad
 
 
 def _error_bound(lhs, rhs, terms, a, b):
@@ -97,13 +60,12 @@ def _diff(a, b, bound=None):
 
     import torch
 
+    from rl_engine.validation.operators.h3_projection_validation import raw_equal
+
     same = a.dtype == b.dtype and a.shape == b.shape
-    bitwise = same and torch.equal(
-        a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)
-    )
     finite = bool(torch.isfinite(a).all()) and bool(torch.isfinite(b).all())
     return {
-        "bitwise": bool(bitwise),
+        "bitwise": raw_equal(a, b),
         "finite": finite,
         "max_abs": float((a.float() - b.float()).abs().max()) if (finite and same) else None,
         "within_bound": (
@@ -121,13 +83,21 @@ def check(row: str, rows: int, seed: int) -> dict:
     from rl_engine.backends.cuda.model_specific.minimax_h3 import fixed_fp32_gemm as fx
     from rl_engine.backends.cuda.model_specific.minimax_h3 import parallel as par
     from rl_engine.distributed.algorithms.hierarchical import tree_add
+    from rl_engine.validation.models.h3_block import _gemm_row_op
+    from rl_engine.validation.operators.h3_projection_validation import (
+        logical_keys,
+        training_projection,
+    )
 
-    kind, k, n, path = ROWS[row]
+    kind, k, n = ROWS[row]
     gen = torch.Generator(device="cuda").manual_seed(seed)
     x = torch.randn(rows, k, device="cuda", generator=gen).bfloat16()
     w = (torch.randn(n, k, device="cuda", generator=gen) / k**0.5).bfloat16()
     grad = torch.randn(rows, n, device="cuda", generator=gen).bfloat16()
-    y_ref, dx_ref, dw_ref = _reference(_op(path), x, w, grad)
+    # The row operator at TP=1, with logical keys in one canonical session.
+    (y_ref, dx_ref, dw_ref), _ = training_projection(
+        _gemm_row_op(row), x, w, grad, logical_keys(rows, x.device)
+    )
     out: dict = {"row": row, "kind": kind, "rows": rows, "tp": {}}
     ok = True
     for tp in par.TP_SIZES:

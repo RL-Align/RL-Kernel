@@ -62,7 +62,7 @@ def test_range_download_rejects_invalid_ranges(status, content_range, data, erro
         assert response.read_calls == []
 
 
-@pytest.mark.parametrize("shape", [(28672, 5376), (5376, 7168)])
+@pytest.mark.parametrize("shape", [(28672, 5376), (5376, 7168), (5376, 14336)])
 def test_tensor_extent_rejects_wrong_shape_dtype_or_byte_count(shape):
     size = shape[0] * shape[1] * 2
     entry = {"dtype": "BF16", "shape": list(shape), "data_offsets": [1024, 1024 + size]}
