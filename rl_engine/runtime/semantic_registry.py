@@ -13,7 +13,20 @@ from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
 from types import CodeType, MappingProxyType
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Iterable,
+    Mapping,
+    Optional,
+    Sequence,
+    TypeGuard,
+    cast,
+)
+
+if TYPE_CHECKING:
+    from rl_engine.runtime.performance.schema import ExecutionPhase
 
 
 class OperatorLifecycle(str, Enum):
@@ -27,6 +40,20 @@ class OperatorFallbackPolicy(str, Enum):
     ERROR = "error"
     DECLARED = "declared"
     RUNTIME_MANAGED = "runtime_managed"
+
+
+# ``rl_engine.runtime.performance.schema.ExecutionPhase`` owns the canonical
+# phase vocabulary (TRAIN = "train", PREFILL, DECODE, VERIFY). Accepting its
+# members here keeps descriptor fingerprints and validated workload domains on
+# one spelling; ``training`` remains a text alias from the first draft.
+_PHASE_ALIASES = {
+    "prefill": "prefill",
+    "decode": "decode",
+    "train": "train",
+    "training": "train",
+    "verify": "verify",
+}
+_WILDCARD_VALUES = frozenset({"*", "any"})
 
 
 @dataclass(frozen=True)
@@ -92,6 +119,17 @@ class OperatorRequirements(_JsonRecord):
     topology: Mapping[str, Any] = field(default_factory=dict)
     workload: Optional[WorkloadRequirements] = field(default=None, kw_only=True)
     alignment_properties: Mapping[str, Any] = field(default_factory=dict)
+    # Capability dimensions added for RFC #642 task 50. ``None`` means the
+    # request does not constrain that dimension, which keeps every previously
+    # valid request valid; a declared value must then be satisfied by the
+    # backend descriptor or resolution fails by name. A wildcard is a
+    # declaration, not a request: these must name a concrete value.
+    # ``gradient=False`` is a forward-only request and adds no decision; any
+    # backend satisfies it.
+    phase: Optional[str | ExecutionPhase] = field(default=None, kw_only=True)
+    state_dtype: Optional[str] = field(default=None, kw_only=True)
+    gradient: Optional[bool] = field(default=None, kw_only=True)
+    numerical_profile: Optional[str] = field(default=None, kw_only=True)
     schema_version: str = "rlkernel.semantic_operator.requirements.v1"
 
     def __post_init__(self) -> None:
@@ -100,15 +138,35 @@ class OperatorRequirements(_JsonRecord):
             ("dtype", _normalize_dtype(self.dtype)),
             ("topology", _freeze(self.topology)),
             ("alignment_properties", _freeze(self.alignment_properties)),
+            ("phase", _optional_normalized(self.phase, _normalize_phase)),
+            ("state_dtype", _optional_normalized(self.state_dtype, _normalize_dtype)),
+            (
+                "numerical_profile",
+                _optional_normalized(self.numerical_profile, _normalize_numerical_profile),
+            ),
         )
         for name, value in normalized:
             object.__setattr__(self, name, value)
+        for name in ("phase", "state_dtype", "numerical_profile"):
+            value = getattr(self, name)
+            if value is not None and (not value or value in _WILDCARD_VALUES):
+                raise ValueError(
+                    f"{name} must be a concrete value; "
+                    "'*'/'any' is only valid in a backend declaration"
+                )
+        if self.gradient is not None and not isinstance(self.gradient, bool):
+            raise TypeError("gradient must be a bool or None")
 
     def to_dict(self) -> dict[str, Any]:
         # Keep the serialized identity of existing, unconstrained requests.
         result = super().to_dict()
         if self.workload is None:
             del result["workload"]
+        for name in ("phase", "state_dtype", "gradient", "numerical_profile"):
+            if getattr(self, name) is None:
+                # Unset dimensions are omitted so v1 records keep their exact
+                # serialized shape.
+                result.pop(name)
         return result
 
 
@@ -147,6 +205,13 @@ class OperatorBackendDescriptor(_JsonRecord):
     fallback_policy: OperatorFallbackPolicy
     version_or_build_fingerprint: str
     is_smoke_only: bool = False
+    # Declared capability dimensions (RFC #642 task 50). An empty set or
+    # ``None`` means "not declared", never "supported": a request that
+    # constrains the dimension then fails instead of assuming support.
+    supported_phases: frozenset[str] = field(default_factory=frozenset, kw_only=True)
+    supported_state_dtypes: frozenset[str] = field(default_factory=frozenset, kw_only=True)
+    supports_gradients: Optional[bool] = field(default=None, kw_only=True)
+    numerical_profiles: frozenset[str] = field(default_factory=frozenset, kw_only=True)
     schema_version: str = "rlkernel.semantic_operator.backend_descriptor.v1"
 
     def __post_init__(self) -> None:
@@ -162,9 +227,29 @@ class OperatorBackendDescriptor(_JsonRecord):
                 raise ValueError(f"{name} must not be empty")
         if not self.version_or_build_fingerprint.strip():
             raise ValueError("version_or_build_fingerprint must not be empty")
+        for name in (
+            "supported_targets",
+            "supported_devices",
+            "supported_dtypes",
+            "supported_phases",
+            "supported_state_dtypes",
+            "numerical_profiles",
+        ):
+            if isinstance(getattr(self, name), str):
+                raise TypeError(f"{name} must be a collection of strings, not a single string")
+        if self.supports_gradients is not None and not isinstance(self.supports_gradients, bool):
+            raise TypeError("supports_gradients must be a bool or None")
         values.update(
             supported_topologies=_freeze(self.supported_topologies),
             determinism_or_alignment_properties=_freeze(self.determinism_or_alignment_properties),
+            supported_phases=_normalized_values(self.supported_phases or (), _normalize_phase),
+            supported_state_dtypes=_normalized_values(
+                self.supported_state_dtypes or (), _normalize_dtype
+            ),
+            supports_gradients=self.supports_gradients,
+            numerical_profiles=_normalized_values(
+                self.numerical_profiles or (), _normalize_numerical_profile
+            ),
             lifecycle=OperatorLifecycle(self.lifecycle),
             fallback_policy=OperatorFallbackPolicy(self.fallback_policy),
         )
@@ -196,6 +281,13 @@ class OperatorBackendDescriptor(_JsonRecord):
     def to_dict(self, *, include_descriptor_fingerprint: bool = True) -> dict[str, Any]:
         result = super().to_dict()
         result["implementation_class_or_factory"] = self.implementation_reference
+        for name in ("supported_phases", "supported_state_dtypes", "numerical_profiles"):
+            if not getattr(self, name):
+                # Undeclared dimensions are omitted so v1 descriptors that do
+                # not use the task 50 fields keep their prior fingerprint.
+                result.pop(name)
+        if self.supports_gradients is None:
+            result.pop("supports_gradients")
         if include_descriptor_fingerprint:
             result["descriptor_fingerprint"] = self.descriptor_fingerprint
         return result
@@ -362,6 +454,7 @@ class SemanticOperatorCatalog:
             topology_capabilities,
             requirements.topology,
         )
+        capability_decisions = _capability_decisions(requirements, descriptor)
         decisions = (
             _decision("target", target, descriptor.supported_targets),
             _decision(
@@ -372,6 +465,7 @@ class SemanticOperatorCatalog:
             ),
             _decision("device", requirements.device, descriptor.supported_devices),
             _decision("dtype", requirements.dtype, descriptor.supported_dtypes),
+            *capability_decisions,
             _decision(
                 "topology",
                 requirements.topology,
@@ -682,8 +776,79 @@ def _decision(
     )
 
 
+def _declared_decision(
+    capability: str,
+    requested: Any,
+    supported: Any,
+) -> OperatorCapabilityDecision:
+    """Compare one declared capability dimension against the request."""
+
+    passed = _supports(supported, requested)
+    if passed:
+        reason = f"{capability} is supported"
+    elif not supported:
+        reason = f"{capability} is required but is not declared by this backend"
+    else:
+        declared = sorted(supported) if isinstance(supported, (set, frozenset)) else supported
+        reason = f"{capability} {requested!r} is not among the declared values {declared!r}"
+    return OperatorCapabilityDecision(capability, requested, supported, passed, reason)
+
+
+def _capability_decisions(
+    requirements: OperatorRequirements,
+    descriptor: OperatorBackendDescriptor,
+) -> tuple[OperatorCapabilityDecision, ...]:
+    """Name the capability dimensions a request constrains (RFC #642 task 50).
+
+    A dimension the request does not constrain adds no decision, so existing
+    requests keep their exact decision list. A constrained dimension is
+    compared against the declaration and fails under its own name instead of
+    being folded into a generic verdict.
+    """
+
+    decisions: list[OperatorCapabilityDecision] = []
+    if requirements.phase is not None:
+        decisions.append(
+            _declared_decision("phase", requirements.phase, descriptor.supported_phases)
+        )
+    if requirements.state_dtype is not None:
+        decisions.append(
+            _declared_decision(
+                "state_dtype",
+                requirements.state_dtype,
+                descriptor.supported_state_dtypes,
+            )
+        )
+    if requirements.gradient:
+        supported = descriptor.supports_gradients
+        if supported is True:
+            reason = "gradient support is declared"
+        elif supported is False:
+            reason = "this backend declares no gradient support"
+        else:
+            reason = "gradient support is required but is not declared by this backend"
+        decisions.append(
+            OperatorCapabilityDecision(
+                "gradient",
+                True,
+                supported,
+                supported is True,
+                reason,
+            )
+        )
+    if requirements.numerical_profile is not None:
+        decisions.append(
+            _declared_decision(
+                "numerical_profile",
+                requirements.numerical_profile,
+                descriptor.numerical_profiles,
+            )
+        )
+    return tuple(decisions)
+
+
 def _supports(supported: Any, requested: Any) -> bool:
-    if isinstance(supported, str) and supported in {"*", "any"}:
+    if isinstance(supported, str) and supported in _WILDCARD_VALUES:
         return True
     if isinstance(supported, Mapping):
         if not isinstance(requested, Mapping):
@@ -750,6 +915,33 @@ def _normalize_device(value: Any) -> str:
     if value.startswith("cuda:"):
         return "cuda"
     return {"gpu": "cuda", "hip": "rocm"}.get(value, value)
+
+
+def _normalize_phase(value: Any) -> str:
+    raw = value.value if isinstance(value, Enum) else value
+    text = str(raw).strip().lower()
+    if text in _WILDCARD_VALUES:
+        return "*"
+    canonical = _PHASE_ALIASES.get(text)
+    if canonical is None:
+        raise ValueError(
+            f"unsupported execution phase {value!r}; expected one of "
+            f"{sorted(_PHASE_ALIASES)} or '*'"
+        )
+    return canonical
+
+
+def _normalize_numerical_profile(value: Any) -> str:
+    text = str(value).strip().lower()
+    if text in _WILDCARD_VALUES:
+        return "*"
+    if not text:
+        raise ValueError("numerical profile must not be empty")
+    return text
+
+
+def _optional_normalized(value: Any, normalize: Callable[[Any], str]) -> Optional[str]:
+    return None if value is None else normalize(value)
 
 
 def _normalize_dtype(value: Any) -> str:

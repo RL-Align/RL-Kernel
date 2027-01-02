@@ -182,6 +182,11 @@ class SemanticOperatorHandle:
                     f"{self.semantic_op} runtime device/dtype changed after resolution"
                 )
             return self._instance
+        if tensor.device.type == "meta":
+            raise RuntimeError(
+                f"{self.semantic_op} cannot dispatch a meta tensor; "
+                "meta is tracing-only and has no executable platform"
+            )
         requirements = OperatorRequirements(
             device=_device_name(tensor),
             dtype=_dtype_name(tensor),
