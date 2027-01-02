@@ -9,6 +9,7 @@ import os
 
 import torch
 
+from rl_engine.backends.cuda.model_specific.magi2 import row_invariant_linear as linear_ops
 from rl_engine.backends.shared.triton.model_specific.magi2 import modal_dense_swiglu7 as triton_ops
 from rl_engine.ops.autograd.backward_runtime import record_backward
 from rl_engine.reference.model_specific.magi2.modal_dense_swiglu7 import (
@@ -25,9 +26,9 @@ _AUTO_CAPABILITIES = ((9, 0), (10, 0))
 
 
 def _quack_gemm():
-    from quack.gemm_interface import gemm as quack_gemm
+    from quack.gemm_interface import gemm_tuned
 
-    return quack_gemm
+    return gemm_tuned
 
 
 @functools.lru_cache(maxsize=None)
@@ -50,41 +51,6 @@ def _resolve_backend(choice: str, capability: tuple[int, int]) -> str:
 def backend(device: torch.device | None = None) -> str:
     cap = torch.cuda.get_device_capability(device)
     return _resolve_backend(os.environ.get(ENV, "auto"), tuple(cap))
-
-
-def _tma_layout(t: torch.Tensor) -> bool:
-    if t.dim() != 2 or t.data_ptr() % 16 != 0:
-        return False
-    s0, s1 = t.stride()
-    return (s1 == 1 and s0 % 8 == 0) or (s0 == 1 and s1 % 8 == 0)
-
-
-def _det_gemm(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    *,
-    out_dtype: torch.dtype,
-    a_t: bool = False,
-    b_t: bool = False,
-) -> tuple[torch.Tensor, str]:
-    a2 = a.t() if a_t else a
-    b2 = b.t() if b_t else b
-    if (
-        a2.dtype == torch.bfloat16
-        and b2.dtype == torch.bfloat16
-        and out_dtype in (torch.bfloat16, torch.float32)
-        and a2.shape[0] > 0
-        and a2.shape[1] > 0
-        and b2.shape[1] > 0
-        and _tma_layout(a2)
-        and _tma_layout(b2)
-        and backend(a2.device) == "quack"
-    ):
-        with torch.cuda.device(a2.device):
-            out = _quack_gemm()(a2, b2, out_dtype=out_dtype, tuned=False, split_k=1)
-        return out, "quack.gemm_interface.gemm"
-    out = triton_ops.bf16_det_gemm(a, b, out_dtype=out_dtype, a_t=a_t, b_t=b_t)
-    return out, "triton._bf16_det_gemm_kernel"
 
 
 class _SwiGLU7Fn(torch.autograd.Function):
@@ -156,28 +122,29 @@ class _ModalRMSNormBias1Fn(torch.autograd.Function):
 class _DetLinearNoBiasFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, out_dtype):
-        x_c = x.detach().contiguous()
-        w_c = weight.detach().contiguous()
-        y, _ = _det_gemm(x_c, w_c, out_dtype=out_dtype, b_t=True)
+        impl = "quack" if backend(x.device) == "quack" else "triton"
+        x_c, w_c, y, _ = linear_ops.det_linear_no_bias_forward(
+            x, weight, out_dtype=out_dtype, impl=impl
+        )
         ctx.save_for_backward(x_c, w_c)
         ctx.x_dtype = x_c.dtype
         ctx.w_dtype = w_c.dtype
+        ctx.impl = impl
         return y
 
     @staticmethod
     def backward(ctx, grad_y):
         x_c, w_c = ctx.saved_tensors
-        dy = grad_y.detach().contiguous()
-        dy_b = dy if dy.dtype == torch.bfloat16 else dy.to(torch.bfloat16)
-        dx = None
-        dw = None
-        used = []
-        if ctx.needs_input_grad[0]:
-            dx, kid = _det_gemm(dy_b, w_c, out_dtype=ctx.x_dtype)
-            used.append(kid)
-        if ctx.needs_input_grad[1]:
-            dw, kid = _det_gemm(dy_b, x_c, out_dtype=ctx.w_dtype, a_t=True)
-            used.append(kid)
+        dx, dw, used = linear_ops.det_linear_no_bias_backward(
+            x_c,
+            w_c,
+            grad_y,
+            x_dtype=ctx.x_dtype,
+            w_dtype=ctx.w_dtype,
+            needs_x=ctx.needs_input_grad[0],
+            needs_w=ctx.needs_input_grad[1],
+            impl=ctx.impl,
+        )
         record_backward(
             "modal_dense_swiglu7",
             kernel_id=",".join(dict.fromkeys(used)) if used else "none",
