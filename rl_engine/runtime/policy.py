@@ -25,11 +25,12 @@ class RLKernelModePolicy:
     provider_mode: str | None
     fail_on_fallback: bool
     report_only: bool
+    require_complete_trace: bool = False
 
 
 _POLICIES = {
     RLKernelMode.STRICT: RLKernelModePolicy(
-        RLKernelMode.STRICT, True, "R/R", "strict", True, False
+        RLKernelMode.STRICT, True, "R/R", "strict", True, False, require_complete_trace=True
     ),
     RLKernelMode.AUDIT: RLKernelModePolicy(RLKernelMode.AUDIT, True, "R/R", "strict", False, True),
     RLKernelMode.AUTO: RLKernelModePolicy(RLKernelMode.AUTO, True, "P/P", "auto", False, False),
