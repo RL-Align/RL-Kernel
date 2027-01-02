@@ -16,6 +16,8 @@ from typing import Any
 
 import torch
 
+from rl_engine.contracts.operators.embedding_norm import EMBEDDING_NORM_PROFILE
+from rl_engine.reference.norm.k31_rmsnorm import K31_RMSNORM_PROFILE
 from rl_engine.runtime.provenance.environment import extension, read_platform, versions
 from rl_engine.runtime.provenance.readback import Readback, load
 
@@ -61,8 +63,13 @@ OPERATORS: dict[str, tuple[torch.dtype, set[tuple[int, ...]]]] = {
     "audio_attention": (torch.bfloat16, {(20, 64)}),
 }
 
-# The form of the released model. The row of an operator replaces its entry by the strict kernel.
-KERNELS: dict[str, str] = dict.fromkeys(OPERATORS, "pytorch-eager")
+# The form of the released model where an operator has no strict kernel yet.
+KERNELS: dict[str, str] = {
+    **dict.fromkeys(OPERATORS, "pytorch-eager"),
+    "embedding": EMBEDDING_NORM_PROFILE,
+    # The weight product in FP32 and one rounding.
+    "rms_norm": f"{K31_RMSNORM_PROFILE}:fp32_epilogue",
+}
 
 PACKAGES = ("torch", "triton", "transformers")
 
