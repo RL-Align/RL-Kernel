@@ -217,6 +217,11 @@ jobs:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
             tests/integrations/engines/rollout/vllm/test_vllm_compile_cache_factors.py
 
+      - name: Run Inkling 2 Tests (CPU-safe)
+        run: |
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q \
+            tests/models/inkling2/
+
   docs:
     runs-on: ubuntu-latest
     steps:
