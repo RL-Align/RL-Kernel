@@ -10,6 +10,7 @@ import torch
 from rl_engine.validation.models.vidu_s3_trajectory import (
     EntryKey,
     Ledger,
+    first_drift,
     gate_report,
     tensor_digest,
 )
@@ -105,3 +106,32 @@ def test_an_entry_only_the_candidate_has_is_a_drift():
     assert not r["pass"]
     assert (r["first_drift"]["chunk"], r["first_drift"]["reason"]) == (2, "missing in reference")
     assert gate_report(a, b, keys=[e.key for e in a.entries])["pass"]
+
+
+def test_digest_covers_the_bytes_of_any_dtype():
+    import hashlib
+
+    raw = torch.arange(1, 9, dtype=torch.uint8)
+    want = hashlib.sha256(bytes(range(1, 9))).hexdigest()
+    for dtype in (torch.bfloat16, torch.float32, torch.int8, torch.float8_e4m3fn):
+        assert tensor_digest(raw.view(dtype)) == want
+    assert tensor_digest(torch.zeros(3, 0)) == hashlib.sha256(b"").hexdigest()
+    assert tensor_digest(torch.tensor(1.5)) == tensor_digest(torch.tensor([1.5]))
+
+
+def test_digest_of_a_strided_slice_equals_its_copy():
+    table = torch.arange(12.0).view(3, 4)
+    for part in (table[:1, 1], table[1:2, 2:3], table[:, 1], table[:, ::2], table.t()):
+        assert tensor_digest(part) == tensor_digest(
+            part.clone(memory_format=torch.contiguous_format)
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_ledgers_of_two_devices_compare():
+    a, b = Ledger("cpu", keep=True), Ledger("cuda", keep=True)
+    x = torch.ones(4)
+    a.record(x, chunk=0, name="v")
+    b.record(x.cuda() + 0.5, chunk=0, name="v")
+    assert b.tensor(b.entries[0].key).device.type == "cpu"
+    assert first_drift(a, b).max_abs_diff == 0.5

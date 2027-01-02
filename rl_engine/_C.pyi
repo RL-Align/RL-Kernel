@@ -750,6 +750,15 @@ def moe_slot_sum(
     residual: torch.Tensor | None,
     out: torch.Tensor,
 ) -> None: ...
+def int8_w8a8_quantize(x: torch.Tensor, group_size: int) -> list[torch.Tensor]: ...
+def int8_w8a8_matmul(
+    q: torch.Tensor,
+    scales: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out: torch.Tensor,
+    tile_rows: int = 0,
+) -> None: ...
 def moe_fma_combine(
     values: torch.Tensor, inv: torch.Tensor, weights: torch.Tensor, out: torch.Tensor
 ) -> None: ...
