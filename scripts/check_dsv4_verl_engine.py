@@ -9,7 +9,9 @@ data contract, without Ray: data-parallel ranks under torchrun, each with its ow
    identical, and change the log-probs; ``disable_adapter`` gives the base model's bytes.
 3. After training, (1) still holds (nonzero adapters).
 4. ``get_per_tensor_param`` exports the adapters' bytes; a checkpoint round trip restores
-   the log-probs byte for byte.
+   the log-probs byte for byte, and replaying the next optimizer update reproduces the
+   uninterrupted update's manifest step, parameter seeds and BF16 checksum (guards
+   optimizer, LR scheduler and rounding counter restoration).
 5. Expert parallelism (``--ep E``): the same checks with the routed experts split over
    groups of E ranks. Every rank gets the same number of sequences, since each forward is
    a collective of the EP group. ``--dump DIR`` saves a run's log-probs and grad norms;
@@ -124,6 +126,7 @@ def main() -> int:
             lora_seed=3,
             expert_parallel_size=args.ep,
             activation_recompute=args.recompute,
+            update_manifest_checksum=True,
         ),
         optimizer_config=FSDPOptimizerConfig(lr=2e-3, total_training_steps=10, clip_grad=1.0),
         checkpoint_config=None,
@@ -167,6 +170,7 @@ def main() -> int:
 
     # training steps
     norms = []
+    manifests = []
     for step in range(3):
         td, _ = make_batch(lens, vocab, 200 + 10 * step + rank, T, 1100, False)
         torch.cuda.synchronize()
@@ -176,6 +180,7 @@ def main() -> int:
             out = engine.train_batch(td, loss_function=loss_fn)
         engine.lr_scheduler_step()
         norms.append(out["metrics"]["grad_norm"])
+        manifests.append(engine.update_manifest)
         if rank == 0:
             peak = (torch.cuda.max_memory_allocated() - before) / 2**30
             print(f"step {step}: peak over the weights {peak:.2f} GiB (recompute {args.recompute})")
@@ -190,6 +195,22 @@ def main() -> int:
     dist.broadcast(ref, 0)
     identical = torch.equal(flat.view(torch.int16), ref.view(torch.int16))
     check("adapters identical on every rank", identical)
+    check(
+        "update manifests: stochastic rounding, offsets and checksums",
+        all(
+            m is not None
+            and m["rounding"] == "stochastic"
+            and m["route"] in ("triton", "fallback")
+            and m["parameters"][0]["param_offset"] == 0
+            and all(
+                b["param_offset"] > a["param_offset"]
+                for a, b in zip(m["parameters"], m["parameters"][1:], strict=False)
+            )
+            for m in manifests
+        )
+        and all(m["replica_checksum_match"] for m in manifests if m is not None)
+        and len({m["checksum"] for m in manifests if m is not None}) == len(manifests),
+    )
 
     trained = invariance("trained adapters")
     check("training changed the log-probs", not same(trained, base))
@@ -213,13 +234,49 @@ def main() -> int:
     path = [tempfile.mkdtemp(prefix="rlk-ckpt-") if rank == 0 else None]
     dist.broadcast_object_list(path, 0)
     engine.save_checkpoint(path[0], global_step=3)
-    td, _ = make_batch(lens, vocab, 999 + rank, T, 1100, False)
+    # Run one uninterrupted next optimizer update with a fixed batch, then reload the
+    # checkpoint and replay the same update. This checks restored optimizer and LR
+    # scheduler state as well as the rounding counter, step, seeds and checksum.
+    next_td, _ = make_batch(lens, vocab, 999 + rank, T, 1100, False)
     with engine.train_mode():
-        engine.train_batch(td, loss_function=loss_fn)
+        engine.train_batch(next_td, loss_function=loss_fn)
+    engine.lr_scheduler_step()
     moved, _ = infer(engine, make_batch(lens, vocab, 100 + rank, T, 1 << 16)[0])
+    uninterrupted_next = engine.update_manifest
+    reference_masters = [m.detach().clone() for m in engine.master]
     engine.load_checkpoint(path[0])
     back, _ = infer(engine, make_batch(lens, vocab, 100 + rank, T, 1 << 16)[0])
     check("checkpoint round trip", same(back, trained) and not same(moved, trained))
+    restored = engine.update_manifest
+    check(
+        "checkpoint restores update manifest",
+        restored is not None
+        and restored["checksum"] == manifests[-1]["checksum"]
+        and restored["step"] == manifests[-1]["step"],
+    )
+    replay_td, _ = make_batch(lens, vocab, 999 + rank, T, 1100, False)
+    with engine.train_mode():
+        engine.train_batch(replay_td, loss_function=loss_fn)
+    engine.lr_scheduler_step()
+    resumed, _ = infer(engine, make_batch(lens, vocab, 100 + rank, T, 1 << 16)[0])
+    resumed_next = engine.update_manifest
+    check(
+        "checkpoint replays the next optimizer update",
+        uninterrupted_next is not None
+        and resumed_next is not None
+        and resumed_next["step"] == uninterrupted_next["step"]
+        and resumed_next["rounding"] == uninterrupted_next["rounding"]
+        and resumed_next["route"] == uninterrupted_next["route"]
+        and [entry["seed"] for entry in resumed_next["parameters"]]
+        == [entry["seed"] for entry in uninterrupted_next["parameters"]]
+        and resumed_next["checksum"] == uninterrupted_next["checksum"],
+    )
+    check(
+        "resumed update matches masters",
+        all(torch.equal(a, b) for a, b in zip(reference_masters, engine.master, strict=True)),
+    )
+    check("resumed update matches log-probs", same(resumed, moved))
+    del reference_masters
 
     record = {"base": [t.cpu() for t in base], "norms": norms}
     if args.dump:

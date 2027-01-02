@@ -40,5 +40,23 @@ activation_recompute: False
 
 seed: 42
 
+# Round the FP32 master back to BF16 with stochastic rounding. Both the training
+# forward and the rollout read the same BF16 adapters, so this changes no
+# train/rollout log-probability byte. Set to False for the old round-to-nearest
+# write path (A/B or bitwise reproduction of pre-SR checkpoints).
+stochastic_rounding: True
+
+# 0 uses the engine seed above; set explicitly to decouple the rounding stream.
+stochastic_rounding_seed: 0
+
+# Optional JSONL file where rank 0 appends one update manifest per optimizer step:
+# rounding mode, base seed, per-parameter offset/seed/route/reason, adapter checksums.
+update_manifest_path: ""
+
+# Compute per-parameter SHA-256 checksums and all-gather replica checksums every optimizer
+# step. Off by default: it copies every adapter tensor to the host and adds a world
+# collective. Also enabled when update_manifest_path is set.
+update_manifest_checksum: False
+
 # Longest sequence the model serves (RoPE tables)
 max_model_len: 65536

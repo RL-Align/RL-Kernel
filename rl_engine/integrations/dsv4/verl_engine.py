@@ -53,6 +53,7 @@ Limits: no TP / PP / CP, LoRA only (base weights frozen), no parameter offload,
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -65,6 +66,13 @@ from verl.workers.config import ActorConfig
 from verl.workers.config.engine import EngineConfig
 from verl.workers.engine.base import BaseEngine, BaseEngineCtx, EngineRegistry
 from verl.workers.engine.utils import detach_tree, postprocess_batch_func, prepare_micro_batches
+
+from rl_engine.integrations.common.stochastic_round import (
+    adapter_checksum,
+    copy_parameter_masters_,
+    rounding_route,
+)
+from rl_engine.utils.logger import logger
 
 BACKEND = "rlkernel"
 _MIN_TEMPERATURE = 1e-5
@@ -84,7 +92,19 @@ class RlkEngineConfig(EngineConfig):
     activation recompute in training forwards (``Dsv4Model.forward_train``): one BF16
     ``[T, 4, H]`` tensor per layer instead of the layer's activations, for one more forward
     per layer in the backward. Changes no forward byte. ``max_model_len``: the longest
-    sequence (RoPE tables).
+    sequence (RoPE tables). ``stochastic_rounding`` / ``stochastic_rounding_seed``:
+    round the FP32 master write back to BF16 with stochastic rounding; the seed defaults
+    to the engine's ``seed`` when left at zero. Both rollout and training read the same
+    BF16 tensor, so this changes no train/rollout log-probability byte. Each optimizer
+    update returns an update manifest (rounding mode, base seed, per-parameter
+    offset/seed/route/reason). ``update_manifest_checksum`` (or setting
+    ``update_manifest_path``) adds per-parameter SHA-256 checksums and a replica
+    ``all_gather_object``; that copies every adapter to the host each step, so it is
+    off by default. When ``update_manifest_path`` is set, rank 0 appends one JSON
+    line per update there. Checkpoint resume restores the saved
+    BF16 bytes and validates mode/seed, but future stochastic writes are bitwise
+    reproducible only on the same rounding route (Triton vs fallback); a route change
+    logs a warning.
     """
 
     strategy: str = BACKEND
@@ -98,6 +118,10 @@ class RlkEngineConfig(EngineConfig):
     expert_parallel_size: int = 1
     activation_recompute: bool = False
     max_model_len: int = 65536
+    stochastic_rounding: bool = True
+    stochastic_rounding_seed: int = 0
+    update_manifest_path: str = ""
+    update_manifest_checksum: bool = False
 
     def __post_init__(self):
         assert self.strategy == BACKEND, f"strategy {self.strategy} is not {BACKEND}"
@@ -120,8 +144,6 @@ class RlkActorConfig(ActorConfig):
 def model_family(path: str) -> str:
     """``"dsv41"`` for a DeepSeek-V4.1 checkpoint (``DeepseekV41ForCausalLM``), else
     ``"dsv4"``."""
-    import json
-
     with open(os.path.join(path, "config.json")) as f:
         archs = json.load(f).get("architectures") or []
     return "dsv41" if "DeepseekV41ForCausalLM" in archs else "dsv4"
@@ -200,6 +222,8 @@ class RlkernelEngine(BaseEngine):
         self.ep_size = 1
         self._routed: list[int] = []  # master indices of the routed (EP-summed) adapters
         self.family = "dsv4"
+        self._rounding_step = 0
+        self._last_update_manifest: Optional[dict[str, Any]] = None
 
     # ------------------------------------------------------------------ setup
     @property
@@ -446,6 +470,11 @@ class RlkernelEngine(BaseEngine):
         return out
 
     # -------------------------------------------------------------- optimizer
+    @property
+    def update_manifest(self) -> Optional[dict[str, Any]]:
+        """Latest optimizer update manifest (or the one restored by ``load_checkpoint``)."""
+        return self._last_update_manifest
+
     def _accumulate_grads(self):
         for p, m in zip(self.model.lora_parameters(), self.master):
             if p.grad is not None:
@@ -455,6 +484,72 @@ class RlkernelEngine(BaseEngine):
     def optimizer_zero_grad(self):
         for m in self.master:
             m.grad.zero_()
+
+    def _rounding_seed(self) -> int:
+        cfg = self.engine_config
+        return int(getattr(cfg, "stochastic_rounding_seed", 0) or getattr(cfg, "seed", 0) or 0)
+
+    def _update_checksum_enabled(self) -> bool:
+        cfg = self.engine_config
+        return bool(getattr(cfg, "update_manifest_checksum", False)) or bool(
+            getattr(cfg, "update_manifest_path", "") or ""
+        )
+
+    def _adapter_parameter_names(self) -> list[str]:
+        names = []
+        for name, _ in self.adapters:
+            names.append(f"{name}.lora_A")
+            names.append(f"{name}.lora_B")
+        return names
+
+    def _append_update_manifest(self, manifest: dict[str, Any]) -> None:
+        """Append one manifest JSON line on rank 0; failures are logged, not raised."""
+
+        path = getattr(self.engine_config, "update_manifest_path", "") or ""
+        if not path:
+            return
+        if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
+            return
+        try:
+            directory = os.path.dirname(os.path.abspath(path))
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(manifest, sort_keys=True) + "\n")
+        except (OSError, TypeError, ValueError) as error:
+            logger.warning("rlkernel: could not append update manifest to %s: %s", path, error)
+
+    def _copy_masters_to_parameters(self) -> None:
+        cfg = self.engine_config
+        with_checksum = self._update_checksum_enabled()
+        manifest = copy_parameter_masters_(
+            self.model.lora_parameters(),
+            self.master,
+            enabled=bool(getattr(cfg, "stochastic_rounding", False)),
+            base_seed=self._rounding_seed(),
+            step=self._rounding_step,
+            names=self._adapter_parameter_names(),
+            compute_checksum=with_checksum,
+        )
+        if with_checksum:
+            checksum = manifest["checksum"]
+            if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+                gathered: list[Optional[str]] = [None] * dist.get_world_size()
+                dist.all_gather_object(gathered, checksum)
+                replica_checksums = [str(item) for item in gathered]
+            else:
+                replica_checksums = [str(checksum)]
+            manifest["replica_checksums"] = replica_checksums
+            manifest["replica_checksum_match"] = len(set(replica_checksums)) == 1
+            if not manifest["replica_checksum_match"]:
+                logger.warning(
+                    "rlkernel update manifest checksum differs across replicas at step %s: %s",
+                    manifest["step"],
+                    replica_checksums,
+                )
+        self._last_update_manifest = manifest
+        self._rounding_step += 1
+        self._append_update_manifest(manifest)
 
     def optimizer_step(self):
         grads = [m.grad for m in self.master]
@@ -469,14 +564,18 @@ class RlkernelEngine(BaseEngine):
                 g.copy_(v.view_as(g))
         clip = self.optimizer_config.clip_grad
         grad_norm = torch.nn.utils.clip_grad_norm_(self.master, max_norm=clip)
-        if not torch.isfinite(grad_norm):
+        finite = int(bool(torch.isfinite(grad_norm)))
+        if self.get_data_parallel_size() > 1 and dist.is_available() and dist.is_initialized():
+            flag = torch.tensor([finite], dtype=torch.int32, device=grad_norm.device)
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self.get_data_parallel_group())
+            finite = int(flag.item())
+        if not finite:
             print(f"WARN: rlkernel grad_norm is not finite: {grad_norm}")
             self.optimizer_zero_grad()
         else:
             self.optimizer.step()
             with torch.no_grad():
-                for p, m in zip(self.model.lora_parameters(), self.master):
-                    p.copy_(m.to(p.dtype))
+                self._copy_masters_to_parameters()
         return grad_norm.item()
 
     def lr_scheduler_step(self):
@@ -555,6 +654,9 @@ class RlkernelEngine(BaseEngine):
     def _ckpt_file(self, local_path: str) -> str:
         return os.path.join(local_path, "rlkernel_adapters.pt")
 
+    def _manifest_file(self, local_path: str) -> str:
+        return os.path.join(local_path, "rlkernel_update_manifest.json")
+
     def save_checkpoint(
         self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None, **_
     ):
@@ -564,22 +666,82 @@ class RlkernelEngine(BaseEngine):
                 "global_step": global_step,
                 "names": [n for n, _ in self.adapters],
                 "master": [m.detach().cpu() for m in self.master],
+                "adapters": (
+                    [p.detach().cpu() for p in self.model.lora_parameters()]
+                    if self.model is not None
+                    else []
+                ),
+                "rounding_step": self._rounding_step,
+                "rounding_seed": self._rounding_seed(),
+                "stochastic_rounding": bool(
+                    getattr(self.engine_config, "stochastic_rounding", False)
+                ),
+                "update_manifest": self._last_update_manifest,
                 "optimizer": self.optimizer.state_dict() if self.optimizer else None,
                 "lr_scheduler": self.lr_scheduler.state_dict() if self.lr_scheduler else None,
                 "peft_config": {k: str(v) for k, v in (self.peft_config() or {}).items()},
             }
             torch.save(state, self._ckpt_file(local_path))
+            if self._last_update_manifest is not None:
+                try:
+                    with open(self._manifest_file(local_path), "w", encoding="utf-8") as stream:
+                        json.dump(self._last_update_manifest, stream, indent=2, sort_keys=True)
+                        stream.write("\n")
+                except OSError as error:
+                    logger.warning("rlkernel: could not write update manifest sidecar: %s", error)
         dist.barrier()
 
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=True, **_):
         state = torch.load(self._ckpt_file(local_path), map_location="cpu", weights_only=False)
         if state["names"] != [n for n, _ in self.adapters]:
             raise ValueError("checkpoint adapters do not match the model's")
+        saved_rounding = state.get("stochastic_rounding")
+        current_rounding = bool(getattr(self.engine_config, "stochastic_rounding", False))
+        if saved_rounding is not None and bool(saved_rounding) != current_rounding:
+            raise ValueError(
+                f"checkpoint rounding mode {bool(saved_rounding)} differs from the current "
+                f"config {current_rounding}; resume with the same stochastic_rounding setting"
+            )
+        saved_seed = state.get("rounding_seed")
+        if current_rounding and saved_seed is not None and int(saved_seed) != self._rounding_seed():
+            raise ValueError(
+                f"checkpoint rounding seed {saved_seed} differs from the current rounding "
+                f"seed {self._rounding_seed()}; deterministic resume needs the same seed"
+            )
+        parameters = self.model.lora_parameters()
+        saved_adapters = state.get("adapters")
+        manifest = state.get("update_manifest")
+        if manifest is not None:
+            manifest_checksum = manifest.get("checksum")
+            if manifest_checksum is not None:
+                if saved_adapters is None or len(saved_adapters) != len(parameters):
+                    raise ValueError("checkpoint update manifest has no matching adapter snapshot")
+                if adapter_checksum(saved_adapters) != manifest_checksum:
+                    raise ValueError(
+                        "checkpoint adapter snapshot does not match its update manifest"
+                    )
+            saved_route = manifest.get("route")
+            if current_rounding and parameters and saved_route in ("triton", "fallback", "rne"):
+                selected_route = rounding_route(parameters[0].device, parameters[0].dtype)
+                if selected_route != saved_route:
+                    logger.warning(
+                        "rlkernel checkpoint rounding route %s differs from this host's %s; "
+                        "resume restores the saved adapter bytes, but future stochastic-rounding "
+                        "writes may differ from the original route",
+                        saved_route,
+                        selected_route,
+                    )
         with torch.no_grad():
             for m, saved in zip(self.master, state["master"]):
                 m.copy_(saved)
-            for p, m in zip(self.model.lora_parameters(), self.master):
-                p.copy_(m.to(p.dtype))
+            if saved_adapters is not None and len(saved_adapters) == len(parameters):
+                for p, saved in zip(parameters, saved_adapters, strict=True):
+                    p.copy_(saved.to(device=p.device, dtype=p.dtype))
+            else:
+                for p, m in zip(parameters, self.master, strict=True):
+                    p.copy_(m.to(p.dtype))
+        self._rounding_step = int(state.get("rounding_step", 0))
+        self._last_update_manifest = manifest
         if self.optimizer is not None and state["optimizer"] is not None:
             self.optimizer.load_state_dict(state["optimizer"])
         if self.lr_scheduler is not None and state["lr_scheduler"] is not None:
