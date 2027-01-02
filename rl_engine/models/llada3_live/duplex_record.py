@@ -210,31 +210,32 @@ def _differences(expected: DuplexSession, actual: DuplexSession) -> Iterator[Dup
     """Differences, causes before effects. Only the first is valid, the caller stops there.
 
     A layer depends only on lower layers, so the lowest layer that differs comes first, however the
-    engine splits a prefill. The last token of the system prompt and of each chunk counts to the
-    prefill of the next chunk.
+    engine splits a prefill. The system prompt and the last token of each chunk count to the prefill
+    of the next chunk, whose weight version is recorded.
     """
 
-    def compare_experts(chunk: int | None, start: int, end: int) -> Iterator[DuplexMismatch]:
+    def expert_difference(chunk: int | None, start: int, end: int) -> Iterator[DuplexMismatch]:
         lhs, rhs = (side.routed_experts[start:end] for side in (expected, actual))
-        for layer, token in (lhs != rhs).any(-1).T.nonzero()[:1].tolist():
-            yield DuplexMismatch("routed_experts", chunk, start + token, DENSE_LAYERS + layer)
+        for layer, token in (lhs != rhs).any(-1).T.nonzero().tolist():
+            token += start
+            part = None if token < expected.prompt_tokens.numel() else chunk
+            yield DuplexMismatch("routed_experts", part, token, DENSE_LAYERS + layer)
 
     yield from _token_difference(
         "prompt_tokens", None, 0, expected.prompt_tokens, actual.prompt_tokens
     )
     token = expected.prompt_tokens.numel()
-    routed = max(token - 1, 0)
-    yield from compare_experts(None, 0, routed)
     for chunk, (left, right) in enumerate(zip_longest(expected.chunks, actual.chunks)):
         if left is None or right is None or not torch.equal(left.pcm, right.pcm):
             yield DuplexMismatch("pcm", chunk)
         yield from _token_difference(
             "input_tokens", chunk, token, left.input_tokens, right.input_tokens
         )
+        routed = token - 1 if chunk else 0
         token += left.input_tokens.numel()
         outputs = partial(_output_difference, chunk, token, left, right)
         yield from outputs(0, 1, "output_versions")
-        yield from compare_experts(chunk, routed, token)
+        yield from expert_difference(chunk, routed, token)
         yield from outputs(0, 1, "sampled", "output_tokens", "output_logprobs")
         if left.state != right.state:
             yield DuplexMismatch("state", chunk, token)
@@ -250,14 +251,15 @@ def _differences(expected: DuplexSession, actual: DuplexSession) -> Iterator[Dup
             end = emitted + common + 1
             yield from outputs(emitted, end, "output_versions")
             yield from _draft_difference(chunk, start, lhs, rhs)
-            yield from compare_experts(chunk, start - 1, start + common)
+            yield from expert_difference(chunk, start - 1, start + common)
             yield from outputs(emitted, end, "sampled")
             if lhs.accepted != rhs.accepted:
                 yield DuplexMismatch("accepted", chunk, start)
             yield from outputs(emitted, end, "output_tokens", "output_logprobs")
             emitted = end
         token += emitted
-        routed = token - 1
+    if not expected.chunks:
+        yield from expert_difference(None, 0, token)
 
 
 def compare_sessions(expected: DuplexSession, actual: DuplexSession) -> DuplexMismatch | None:

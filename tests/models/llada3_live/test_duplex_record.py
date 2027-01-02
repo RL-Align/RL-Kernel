@@ -32,6 +32,7 @@ def _make_silence() -> DuplexChunk:
         output_logprobs=torch.zeros(2),
         output_versions=torch.tensor([4, 4]),
         sampled=torch.tensor([False, False]),
+        rounds=(_make_round([21, 22, 23], 0),),
     )
 
 
@@ -73,7 +74,7 @@ def _make_session(*chunks: DuplexChunk) -> DuplexSession:
 
 SESSION = _make_session(_make_silence(), _make_response())
 CHUNK = SESSION.chunks[1]
-ROUTES = SESSION.routed_experts
+ROUTED_EXPERTS = SESSION.routed_experts
 SPOKEN = PROMPT + INPUT + 2 + INPUT + 1  # position of the state token of the second chunk
 
 
@@ -104,11 +105,11 @@ OTHER_SPLIT = (_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 
             DuplexMismatch("prompt_tokens", None, 1),
         ),
         (
-            replace(SESSION, routed_experts=_make_variant(ROUTES, 1, 22, 7)),
+            replace(SESSION, routed_experts=_make_variant(ROUTED_EXPERTS, 1, 22, 7)),
             DuplexMismatch("routed_experts", None, 1, 23),
         ),
         (
-            replace(SESSION, routed_experts=_make_variant(ROUTES, SPOKEN + 2, 5, 3)),
+            replace(SESSION, routed_experts=_make_variant(ROUTED_EXPERTS, SPOKEN + 2, 5, 3)),
             DuplexMismatch("routed_experts", 1, SPOKEN + 2, 6),
         ),
         (_make_response_change(pcm=_make_variant(CHUNK.pcm, 6399)), DuplexMismatch("pcm", 1)),
@@ -144,7 +145,9 @@ OTHER_SPLIT = (_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 
             DuplexMismatch("output_logprobs", 1, SPOKEN),
         ),
         (
-            _make_round_change(random_numbers=_make_variant(CHUNK.rounds[1].random_numbers, 6)),
+            _make_round_change(
+                random_numbers=torch.tensor([-0.0, *CHUNK.rounds[1].random_numbers[1:]])
+            ),
             DuplexMismatch("random_numbers", 1, SPOKEN + 5),
         ),
         (
@@ -156,7 +159,8 @@ OTHER_SPLIT = (_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 
         # Layer 2 of a later token cannot follow from layer 23 of an earlier one.
         (
             replace(
-                SESSION, routed_experts=_make_variant(_make_variant(ROUTES, 3, 22, 0), 4, 1, 0)
+                SESSION,
+                routed_experts=_make_variant(_make_variant(ROUTED_EXPERTS, 3, 22, 0), 4, 1, 0),
             ),
             DuplexMismatch("routed_experts", 0, 4, 2),
         ),
@@ -166,34 +170,69 @@ OTHER_SPLIT = (_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 
             replace(
                 SESSION,
                 chunks=(replace(SESSION.chunks[0], pcm=CHUNK.pcm), CHUNK),
-                routed_experts=_make_variant(ROUTES, PROMPT - 1, 0, 0),
+                routed_experts=_make_variant(ROUTED_EXPERTS, PROMPT - 1, 0, 0),
             ),
             DuplexMismatch("pcm", 0),
         ),
         (
             replace(
                 _make_response_change(pcm=_make_variant(CHUNK.pcm, 0)),
-                routed_experts=_make_variant(ROUTES, PROMPT + INPUT + 1, 0, 0),
+                routed_experts=_make_variant(ROUTED_EXPERTS, PROMPT + INPUT + 1, 0, 0),
             ),
             DuplexMismatch("pcm", 1),
         ),
         (
-            replace(SESSION, routed_experts=_make_variant(ROUTES, PROMPT + INPUT + 1, 0, 0)),
+            replace(
+                SESSION, routed_experts=_make_variant(ROUTED_EXPERTS, PROMPT + INPUT + 1, 0, 0)
+            ),
             DuplexMismatch("routed_experts", 1, PROMPT + INPUT + 1, 1),
         ),
-        # The weight version comes before what the weights compute.
+        # The weight version comes before what the weights compute, the system prompt included.
+        (
+            replace(
+                SESSION,
+                chunks=(
+                    replace(SESSION.chunks[0], output_versions=torch.tensor([5, 4])),
+                    CHUNK,
+                ),
+                routed_experts=_make_variant(ROUTED_EXPERTS, 0, 0, 0),
+            ),
+            DuplexMismatch("output_versions", 0, PROMPT + INPUT),
+        ),
+        # A round that accepts no draft emits one token.
+        (
+            replace(
+                SESSION,
+                chunks=(
+                    replace(SESSION.chunks[0], output_versions=torch.tensor([4, 5])),
+                    CHUNK,
+                ),
+            ),
+            DuplexMismatch("output_versions", 0, PROMPT + INPUT + 1),
+        ),
+        (
+            replace(SESSION, routed_experts=_make_variant(ROUTED_EXPERTS, PROMPT + INPUT, 0, 0)),
+            DuplexMismatch("routed_experts", 0, PROMPT + INPUT, 1),
+        ),
         (
             replace(
                 _make_response_change(output_versions=_make_variant(CHUNK.output_versions, 0)),
-                routed_experts=_make_variant(ROUTES, SPOKEN - 1, 0, 0),
+                routed_experts=_make_variant(ROUTED_EXPERTS, SPOKEN - 1, 0, 0),
             ),
             DuplexMismatch("output_versions", 1, SPOKEN),
+        ),
+        (
+            _make_response_change(
+                output_versions=_make_variant(CHUNK.output_versions, 5),
+                rounds=(CHUNK.rounds[0], _make_round([WORDS[4], 31, 32], 1)),
+            ),
+            DuplexMismatch("output_versions", 1, SPOKEN + 5),
         ),
         # The experts of the prefill come before its output.
         (
             replace(
                 _make_response_change(output_tokens=_make_variant(CHUNK.output_tokens, 0)),
-                routed_experts=_make_variant(ROUTES, SPOKEN - 1, 0, 0),
+                routed_experts=_make_variant(ROUTED_EXPERTS, SPOKEN - 1, 0, 0),
             ),
             DuplexMismatch("routed_experts", 1, SPOKEN - 1, 1),
         ),
@@ -231,26 +270,26 @@ OTHER_SPLIT = (_make_round(WORDS[:3], 2), _make_round([WORDS[3], WORDS[4], 22], 
         (
             replace(
                 _make_round_change(draft=_make_variant(CHUNK.rounds[1].draft, 1)),
-                routed_experts=_make_variant(ROUTES, SPOKEN + 4, 0, 0),
+                routed_experts=_make_variant(ROUTED_EXPERTS, SPOKEN + 4, 0, 0),
             ),
             DuplexMismatch("draft", 1, SPOKEN + 6),
         ),
         (
             replace(
                 _make_response_change(rounds=OTHER_SPLIT),
-                routed_experts=_make_variant(ROUTES, SPOKEN + 2, 0, 0),
+                routed_experts=_make_variant(ROUTED_EXPERTS, SPOKEN + 2, 0, 0),
             ),
             DuplexMismatch("routed_experts", 1, SPOKEN + 2, 1),
         ),
-        (
-            _make_response_change(rounds=OTHER_SPLIT),
-            DuplexMismatch("accepted", 1, SPOKEN + 1),
-        ),
-        # The experts of a token that only one side accepted are not compared.
+        # After a rejection the token differs too, and the experts of a token that only one side
+        # accepted are not compared.
         (
             replace(
-                _make_response_change(rounds=OTHER_SPLIT),
-                routed_experts=_make_variant(ROUTES, SPOKEN + 3, 0, 0),
+                _make_response_change(
+                    output_tokens=torch.tensor([RESPONSE, 11, 12, 99, 14, 15, IM_END]),
+                    rounds=OTHER_SPLIT,
+                ),
+                routed_experts=_make_variant(ROUTED_EXPERTS, SPOKEN + 3, 0, 0),
             ),
             DuplexMismatch("accepted", 1, SPOKEN + 1),
         ),
@@ -286,7 +325,7 @@ def test_greedy_rounds() -> None:
 
 
 def test_decode_steps() -> None:
-    """Without rounds each step routes the last token and emits one."""
+    """Without rounds each step routed_experts the last token and emits one."""
     decoded = _make_response_change(rounds=())
     assert compare_sessions(decoded, decoded) is None
     changed = _make_response_change(
@@ -296,8 +335,10 @@ def test_decode_steps() -> None:
         (SPOKEN + 2, DuplexMismatch("routed_experts", 1, SPOKEN + 2, 1)),
         (SPOKEN + 3, DuplexMismatch("output_logprobs", 1, SPOKEN + 3)),
     ):
-        routes = _make_variant(ROUTES, token, 0, 0)
-        assert compare_sessions(decoded, replace(changed, routed_experts=routes)) == mismatch
+        routed_experts = _make_variant(ROUTED_EXPERTS, token, 0, 0)
+        assert (
+            compare_sessions(decoded, replace(changed, routed_experts=routed_experts)) == mismatch
+        )
 
 
 def _make_text(length: int, sampled: bool = False) -> DuplexSession:
@@ -311,8 +352,10 @@ def _make_text(length: int, sampled: bool = False) -> DuplexSession:
         sampled=torch.tensor([sampled, False, False]),
         rounds=(replace(CHUNK.rounds[0], accepted=1, **GREEDY),),
     )
-    routes = torch.zeros(length + 2, 23, 8, dtype=torch.int32)
-    return replace(SESSION, prompt_tokens=torch.arange(0), chunks=(chunk,), routed_experts=routes)
+    routed_experts = torch.zeros(length + 2, 23, 8, dtype=torch.int32)
+    return replace(
+        SESSION, prompt_tokens=torch.arange(0), chunks=(chunk,), routed_experts=routed_experts
+    )
 
 
 def test_text() -> None:
@@ -321,7 +364,12 @@ def test_text() -> None:
         (_make_text(590), DuplexMismatch("input_tokens", 0, 590)),
         (_make_text(600, sampled=True), DuplexMismatch("sampled", 0, 600)),
         (
-            replace(text, routed_experts=_make_variant(text.routed_experts, 520, 0, 0)),
+            replace(
+                text,
+                routed_experts=_make_variant(
+                    _make_variant(text.routed_experts, 35, 22, 0), 520, 0, 0
+                ),
+            ),
             DuplexMismatch("routed_experts", 0, 520, 1),
         ),
     ):
@@ -329,9 +377,16 @@ def test_text() -> None:
         assert compare_sessions(other, text) == mismatch
 
 
+def test_prompt() -> None:
+    """A session that ended before its first chunk."""
+    prompt = _make_session()
+    other = replace(prompt, routed_experts=_make_variant(prompt.routed_experts, 1, 22, 7))
+    assert compare_sessions(prompt, other) == DuplexMismatch("routed_experts", None, 1, 23)
+
+
 def test_extra_token() -> None:
-    short = _make_session(_make_silence(), _make_silence())
-    chunk = _make_silence()
+    chunk = replace(_make_silence(), rounds=())
+    short = _make_session(chunk, chunk)
     longer = replace(
         chunk,
         output_tokens=torch.tensor([SILENCE, IM_END, IM_END]),
@@ -429,7 +484,7 @@ def test_states(state: str) -> None:
 
 def test_wrong_lengths() -> None:
     with pytest.raises(ValueError, match="routed_experts must be"):
-        replace(SESSION, routed_experts=ROUTES[:-1])
+        replace(SESSION, routed_experts=ROUTED_EXPERTS[:-1])
     with pytest.raises(ValueError, match="random_numbers must be"):
         replace(CHUNK.rounds[0], random_numbers=torch.zeros(6))
     with pytest.raises(ValueError, match="proposal_probabilities must be"):
