@@ -541,7 +541,14 @@ class _Layers:
             kernels=self.kernels,
         )
 
-    def _run_pro(self, args: Any, step: int, pos: Mapping[torch.device, Any], seen: Any) -> Any:
+    def _trace_at(self, chunk: int, step: int, layer: int) -> None:
+        """Announce the block about to run to the operator trace (row 04), if there is one."""
+        if self.kernels.trace is not None:
+            self.kernels.trace.at(chunk, step, layer)
+
+    def _run_pro(
+        self, args: Any, chunk: int, step: int, pos: Mapping[torch.device, Any], seen: Any
+    ) -> Any:
         """All Pro Avatar layers of one evaluation, a pure function of ``args``.
 
         ``pos`` holds the phase tables per device; ``seen(layer, stream, tokens)`` gets every
@@ -562,6 +569,7 @@ class _Layers:
             if dev != x.device:
                 x, audio, refs = x.to(dev), audio.to(dev), refs.to(dev)
                 caption = None if caption is None else caption.to(dev)
+            self._trace_at(chunk, step, i)
             with _on_device(dev):
                 out = self._avatar_block(
                     i,
@@ -594,13 +602,14 @@ class _Layers:
         ).float()
         return velocity, currents, new_caption, new_refs
 
-    def _run_mini(self, args: Any, step: int, pos: Any, seen: Any) -> Any:
+    def _run_mini(self, args: Any, chunk: int, step: int, pos: Any, seen: Any) -> Any:
         """All Mini Avatar layers of one evaluation, a pure function of ``args``."""
         fx, cfg = self.fx, self.fx.cfg
         video, history, conditions, raw_audio = args
         x = patch_embed(cfg, fx.globals, video, kernels=self.kernels)
         currents = []
         for i, (w, tables) in enumerate(zip(fx.blocks, fx.tables)):
+            self._trace_at(chunk, step, i)
             x, kv = mini_avatar_block(
                 cfg,
                 w,
@@ -635,6 +644,8 @@ class _Session(_Layers):
         cache_history: bool = True,
         graphs: GraphCache | None = None,
     ):
+        if graphs is not None and kernels.trace is not None:
+            raise ValueError("an operator trace needs eager runs: a replayed graph calls no kernel")
         super().__init__(fx, kernels)
         self.ledger = ledger
         self.inputs: Any = inputs  # AvatarInputs for Avatar fixtures, EditingInputs for Editing
@@ -648,7 +659,8 @@ class _Session(_Layers):
         self.cond = ConditionCache()
         self.record_layers = record_layers
         self.detach_commits = detach_commits
-        self.cache_history = cache_history
+        # a trace names the calls of every evaluation, so it reuses no prepared history
+        self.cache_history = cache_history and kernels.trace is None
         self._ready: dict[int, ReadyHistory] = {}  # per layer, valid until the next commit
         self._pos: AvatarPositions | None = None
         self.generator = torch.Generator(device="cpu").manual_seed(inputs.seed)
@@ -727,14 +739,16 @@ class _Session(_Layers):
             self._record(t, chunk=chunk, step=step, layer=layer, stream=stream, name="hidden")
 
         if self.graphs is None:
-            return getattr(self, run)(args, step, pos, record if self.record_layers else None)
+            return getattr(self, run)(
+                args, chunk, step, pos, record if self.record_layers else None
+            )
         layers = _Layers(self.fx, self.kernels)  # the graph must not own the whole session
         keep = self.record_layers
 
         def core(a: Any) -> Any:
             hidden: list[tuple[int, str, Tensor]] = []
             seen = (lambda *h: hidden.append(h)) if keep else None
-            return getattr(layers, run)(a, step, pos, seen), hidden
+            return getattr(layers, run)(a, chunk, step, pos, seen), hidden
 
         sig = (id(self.fx), id(self.kernels), run, step, keep, key, self._shapes(args))
         out, hidden = self.graphs.run(sig, core, args)
@@ -832,6 +846,7 @@ class _Session(_Layers):
         )
         self.mini_conditions, self.mini_audio, self.mini_pos = [], [], pos
         for i, (layer, w, tables) in enumerate(zip(fx.layer_ids, fx.blocks, fx.tables)):
+            self._trace_at(chunk, -1, i)
             out = mini_avatar_conditions(
                 cfg,
                 w,
@@ -898,6 +913,7 @@ class _Session(_Layers):
             caption = inputs.caption.to(fx.device)
             pos = editing_reference_positions(cfg, inputs.references.grids, fx.device)
             for i, (layer, w, tables) in enumerate(zip(fx.layer_ids, fx.blocks, fx.tables)):
+                self._trace_at(-1, -1, i)  # prefill: chunk -1, as in the ledger
                 if not fx.is_pro:
                     refs, caption, cond = mini_editing_prefill(
                         cfg, w, layer, tables, refs, caption, pos, kernels=self.kernels
@@ -931,6 +947,7 @@ class _Session(_Layers):
             dev = self._layer_device(i)
             if dev != src.device:
                 src, pos = src.to(dev), self._editing_positions(dev)
+            self._trace_at(chunk, -1, i)
             with _on_device(dev):
                 out = self._editing_source(i, src, pos)
             src = out.source
@@ -952,6 +969,7 @@ class _Session(_Layers):
             dev = self._layer_device(i)
             if dev != x.device:
                 x, pos = x.to(dev), self._editing_positions(dev)
+            self._trace_at(chunk, step, i)
             with _on_device(dev):
                 out = self._editing_target(
                     i,
@@ -987,6 +1005,7 @@ class _Session(_Layers):
         )
         currents = []
         for i, (w, tables) in enumerate(zip(fx.blocks, fx.tables)):
+            self._trace_at(chunk, step, i)
             history = self.cache.editing_history(i, self.kernels.rotary, pos.window)
             out = mini_editing_block(
                 cfg,

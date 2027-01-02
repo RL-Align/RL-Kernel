@@ -57,6 +57,8 @@ class Kernels:
     swiglu_mlp: Callable[[Tensor, Tensor, Tensor], Tensor] | None = None
     moe: Callable[..., tuple[Tensor, ops.Routing]] | None = None  # signature of ``ops.moe``
     positions: Callable[..., Any] | None = None  # signature of ``avatar_positions``
+    # Operator-provenance recorder (row 04); the session announces (chunk, step, layer) to it.
+    trace: Any = None
     # Whole token embed (cfg, x, weight, bias, norm weight) and velocity head (cfg, x, scale
     # table [S, H], step, weight, bias). ``None`` composes them from ``linear`` and ``norm``.
     embed: Callable[..., Tensor] | None = None
