@@ -100,10 +100,12 @@ def test_pair_tree_kernels_read_no_global_constexpr(module):
 
     from triton.runtime.jit import JITFunction
 
+    from rl_engine.backends.shared.triton.autotuning import TunableKernel
+
     mod = importlib.import_module(module)
-    kernels = [
-        k for k in vars(mod).values() if isinstance(k, JITFunction) and k.__module__ == module
-    ]
+    # Tuned kernels are bound to their module name as a wrapper around the JIT function.
+    values = [k.kernel if isinstance(k, TunableKernel) else k for k in vars(mod).values()]
+    kernels = [k for k in values if isinstance(k, JITFunction) and k.__module__ == module]
     assert kernels, f"no Triton kernel in {module}"
     for kernel in [*kernels, _sum_1d, _sum_rows]:
         kernel.cache_key  # noqa: B018 - computes used_global_vals
