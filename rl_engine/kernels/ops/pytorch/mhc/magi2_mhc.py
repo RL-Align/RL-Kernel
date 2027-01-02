@@ -46,6 +46,12 @@ SK_ITERS = 20
 SK_EPS = 1e-12
 POST_MULT = 2.0
 
+# MAGI-2 (482B, RFC #1654 row 11) constants.
+V2_NORM_EPS = 1e-6
+V2_NUM_LOGITS = HC * (HC + 2)  # 24: pre(4), post(4), res(16)
+V2_SUPPORTED_MODALITIES = (1, 3)
+MHC_FORMULAS = ("preview", "482b")
+
 
 def matmul_scale(hidden_size: int, num_streams: int = HC) -> float:
     """``1 / sqrt(num_streams * hidden_size)`` from ``MHCHandler``."""
@@ -142,6 +148,129 @@ def _check_sinkhorn_args(iters: int, eps: float) -> None:
         raise ValueError(f"eps must be a positive finite number, got {eps}")
 
 
+def _check_formula(formula: str) -> str:
+    if formula not in MHC_FORMULAS:
+        raise ValueError(f"formula must be one of {MHC_FORMULAS}, got {formula!r}")
+    return formula
+
+
+def _resolve_out_dtype(out_dtype: torch.dtype | None, default: torch.dtype) -> torch.dtype:
+    resolved = default if out_dtype is None else out_dtype
+    _check_out_dtype(resolved)
+    return resolved
+
+
+def _check_v2_proj_args(
+    streams: Tensor,
+    proj_weight: Tensor,
+    bias: Tensor,
+    modality_ids: Tensor | None,
+    norm_eps: float,
+) -> tuple[int, int, int, Tensor]:
+    """Validate MAGI-2 482B RMSNorm+proj inputs and return ``(T, H, M, W_3d)``."""
+    _check_streams(streams, "streams")
+    t, h = streams.shape[0], streams.shape[2]
+    k = HC * h
+    if proj_weight.dtype != torch.float32:
+        raise ValueError(f"proj_weight must be float32, got {proj_weight.dtype}")
+    if proj_weight.ndim == 2:
+        if proj_weight.shape[1] != k or proj_weight.shape[0] % V2_NUM_LOGITS != 0:
+            raise ValueError(
+                f"proj_weight must have shape [M * {V2_NUM_LOGITS}, {k}], "
+                f"got {tuple(proj_weight.shape)}"
+            )
+        m = proj_weight.shape[0] // V2_NUM_LOGITS
+        w_3d = proj_weight.view(m, V2_NUM_LOGITS, k)
+    elif proj_weight.ndim == 3:
+        if proj_weight.shape[1:] != (V2_NUM_LOGITS, k):
+            raise ValueError(
+                f"proj_weight must have shape [M, {V2_NUM_LOGITS}, {k}], "
+                f"got {tuple(proj_weight.shape)}"
+            )
+        m = proj_weight.shape[0]
+        w_3d = proj_weight
+    else:
+        raise ValueError(
+            f"proj_weight must be 2D [M * {V2_NUM_LOGITS}, {k}] or "
+            f"3D [M, {V2_NUM_LOGITS}, {k}], got {tuple(proj_weight.shape)}"
+        )
+    if m not in V2_SUPPORTED_MODALITIES:
+        raise ValueError(
+            f"482B mHC supports num_modalities in {V2_SUPPORTED_MODALITIES}, got {m}"
+        )
+    if bias.dtype != torch.float32 or tuple(bias.shape) != (V2_NUM_LOGITS,):
+        raise ValueError(
+            f"bias must be float32 with shared shape ({V2_NUM_LOGITS},), "
+            f"got {bias.dtype} {tuple(bias.shape)}"
+        )
+    if proj_weight.device != streams.device or bias.device != streams.device:
+        raise ValueError("streams, proj_weight and bias must be on the same device")
+    if modality_ids is not None:
+        if modality_ids.device != streams.device:
+            raise ValueError("modality_ids must be on the same device as streams")
+        if modality_ids.dtype not in (torch.int32, torch.int64, torch.int16, torch.uint8):
+            raise ValueError(f"modality_ids must have integer dtype, got {modality_ids.dtype}")
+        if modality_ids.ndim != 1 or modality_ids.shape[0] != t:
+            raise ValueError(f"modality_ids must have shape ({t},), got {tuple(modality_ids.shape)}")
+        if t > 0:
+            mn = int(modality_ids.min().item())
+            mx = int(modality_ids.max().item())
+            if mn < 0 or mx >= m:
+                raise ValueError(f"modality_ids values must be in [0, {m}), got [{mn}, {mx}]")
+    elif m > 1:
+        raise ValueError(f"modality_ids is required when num_modalities={m}")
+    if (
+        not isinstance(norm_eps, (int, float))
+        or not math.isfinite(float(norm_eps))
+        or norm_eps <= 0
+    ):
+        raise ValueError(f"norm_eps must be a positive finite number, got {norm_eps}")
+    return t, h, m, w_3d
+
+
+def _check_v2_logits(logits: Tensor) -> int:
+    if logits.ndim != 2 or logits.shape[1] != V2_NUM_LOGITS:
+        raise ValueError(f"logits must have shape [T, {V2_NUM_LOGITS}], got {tuple(logits.shape)}")
+    if logits.dtype != torch.float32:
+        raise ValueError(f"logits must be float32, got {logits.dtype}")
+    return logits.shape[0]
+
+
+def _check_v2_raw_res(raw: Tensor, alpha: Tensor | None, bias: Tensor | None, scale: float | None):
+    if raw.ndim != 3 or tuple(raw.shape[1:]) != (HC, HC):
+        raise ValueError(f"raw_res must have shape [T, {HC}, {HC}], got {tuple(raw.shape)}")
+    if raw.dtype != torch.float32:
+        raise ValueError(f"raw_res must be float32, got {raw.dtype}")
+    if alpha is not None or bias is not None or scale is not None:
+        raise ValueError(
+            "formula='482b' does not accept alpha, bias or matmul_scale_value "
+            "(scales and shared bias are folded into the plain FP32 projection)"
+        )
+
+
+def _sinkhorn_482b_forward(
+    raw: Tensor,
+    iters: int,
+    eps: float,
+) -> tuple[Tensor, Tensor, list[tuple[str, Tensor, Tensor]]]:
+    """482B Sinkhorn: row softmax + eps, then ``iters`` (col, row) normalizations."""
+    row_max = raw.amax(dim=-1, keepdim=True)
+    ex = torch.exp(raw - row_max)
+    s_den = _rows(ex)[:, :, None]
+    s = ex / s_den
+    e = _c(float(eps), raw)
+    m = s + e
+    steps: list[tuple[str, Tensor, Tensor]] = []
+    for _ in range(iters):
+        col_den = _cols(m) + e
+        steps.append(("col", m, col_den))
+        m = m / col_den[:, None, :]
+        row_den = _rows(m) + e
+        steps.append(("row", m, row_den))
+        m = m / row_den[:, :, None]
+    return m, s, steps
+
+
 def _sinkhorn_forward(
     raw: Tensor,
     alpha: Tensor,
@@ -203,30 +332,54 @@ def mhc_post_affine(
 
 def mhc_res_sinkhorn(
     raw: Tensor,
-    alpha: Tensor,
-    bias: Tensor,
-    matmul_scale_value: float,
+    alpha: Tensor | None = None,
+    bias: Tensor | None = None,
+    matmul_scale_value: float | None = None,
     *,
     iters: int = SK_ITERS,
     eps: float = SK_EPS,
     out_dtype: torch.dtype = torch.bfloat16,
+    formula: str = "preview",
 ) -> Tensor:
-    """``[T, 4, 4]`` FP32 raw residual logits -> Sinkhorn ``h_res`` in ``out_dtype``."""
-    _check_affine_inputs(raw, alpha, bias, 3, "raw_res")
+    """``[T, 4, 4]`` FP32 residual logits -> Sinkhorn ``h_res`` in ``out_dtype``.
+
+    - ``formula="preview"`` (default): MAGI-2 Preview (RFC #1114 row 11) global-max
+      ``exp(alpha * scale * raw + bias - amax)`` followed by ``iters`` (col, row) steps.
+    - ``formula="482b"``: MAGI-2 482B (RFC #1654 row 11) row softmax + ``eps`` followed
+      by ``iters`` (col, row) steps; rejects ``alpha``/``bias``/``matmul_scale_value``.
+    """
+    _check_formula(formula)
     _check_out_dtype(out_dtype)
     _check_sinkhorn_args(iters, eps)
+    if formula == "482b":
+        _check_v2_raw_res(raw, alpha, bias, matmul_scale_value)
+        if raw.shape[0] == 0:
+            return raw.new_empty(raw.shape, dtype=out_dtype)
+        m, _, _ = _sinkhorn_482b_forward(raw, iters, eps)
+        return m.to(out_dtype)
+    if alpha is None or bias is None or matmul_scale_value is None:
+        raise ValueError(
+            "formula='preview' requires alpha, bias and matmul_scale_value"
+        )
+    _check_affine_inputs(raw, alpha, bias, 3, "raw_res")
     m, _, _, _ = _sinkhorn_forward(raw, alpha, bias, matmul_scale_value, iters, eps)
     return m.to(out_dtype)
 
 
-def mhc_apply_pre(h_pre: Tensor, streams: Tensor) -> Tensor:
-    """``out[t, c] = sum_i h_pre[t, i] * streams[t, i, c]`` -> stream dtype [T, H]."""
+def mhc_apply_pre(
+    h_pre: Tensor,
+    streams: Tensor,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> Tensor:
+    """``out[t, c] = sum_i h_pre[t, i] * streams[t, i, c]`` -> ``out_dtype`` (default stream)."""
     _check_streams(streams, "streams")
     _check_transform_output(h_pre, 2, streams.dtype, streams.shape[0], "h_pre")
+    resolved_out = _resolve_out_dtype(out_dtype, streams.dtype)
     p = h_pre.float()
     x = streams.float()
     parts = [p[:, i, None] * x[:, i, :] for i in range(HC)]
-    return _tree4(*parts).to(streams.dtype)
+    return _tree4(*parts).to(resolved_out)
 
 
 def mhc_apply_post(
@@ -234,6 +387,8 @@ def mhc_apply_post(
     sublayer_out: Tensor,
     h_post: Tensor,
     h_res: Tensor,
+    *,
+    out_dtype: torch.dtype | None = None,
 ) -> Tensor:
     """``new[t, i] = h_post[t, i] * sublayer_out[t] + sum_j h_res[t, i, j] * streams[t, j]``."""
     _check_streams(streams, "streams")
@@ -243,6 +398,7 @@ def mhc_apply_post(
         raise ValueError("sublayer_out must have the same dtype as streams")
     _check_transform_output(h_post, 2, streams.dtype, t, "h_post")
     _check_transform_output(h_res, 3, streams.dtype, t, "h_res")
+    resolved_out = _resolve_out_dtype(out_dtype, streams.dtype)
     hr = h_res.float()
     hp = h_post.float()
     res = streams.float()
@@ -251,7 +407,7 @@ def mhc_apply_post(
     for i in range(HC):
         mix = _tree4(*[hr[:, i, j, None] * res[:, j, :] for j in range(HC)])
         new_streams.append(mix + hp[:, i, None] * out)
-    return torch.stack(new_streams, dim=1).to(streams.dtype)
+    return torch.stack(new_streams, dim=1).to(resolved_out)
 
 
 # --------------------------------------------------------------------------- backward
@@ -351,17 +507,45 @@ def mhc_post_affine_backward(
 def mhc_res_sinkhorn_backward(
     d_hres: Tensor,
     raw_res: Tensor,
-    alpha_res: Tensor,
-    bias_res: Tensor,
-    matmul_scale_value: float,
+    alpha_res: Tensor | None = None,
+    bias_res: Tensor | None = None,
+    matmul_scale_value: float | None = None,
     *,
     iters: int = SK_ITERS,
     eps: float = SK_EPS,
+    formula: str = "preview",
 ) -> Tensor:
-    """Gradient wrt ``raw_res`` (FP32) of the 20-step Sinkhorn; alpha/bias frozen."""
+    """Gradient wrt ``raw_res`` (FP32) of the 20-step Sinkhorn.
+
+    Supports ``formula="preview"`` (default) and ``formula="482b"``.
+    """
+    _check_formula(formula)
+    _check_sinkhorn_args(iters, eps)
+    if formula == "482b":
+        _check_v2_raw_res(raw_res, alpha_res, bias_res, matmul_scale_value)
+        _check_grad(d_hres, (raw_res.shape[0], HC, HC), "d_hres")
+        if raw_res.shape[0] == 0:
+            return raw_res.new_empty(raw_res.shape, dtype=torch.float32)
+        _, s, steps = _sinkhorn_482b_forward(raw_res, iters, eps)
+        g = d_hres.float()
+        for kind, m_in, den in reversed(steps):
+            prod = g * m_in
+            if kind == "col":
+                sm = _cols(prod)
+                denb = den[:, None, :]
+                g = g / denb - sm[:, None, :] / (denb * denb)
+            else:
+                sm = _rows(prod)
+                denb = den[:, :, None]
+                g = g / denb - sm[:, :, None] / (denb * denb)
+        dot = _rows(g * s)[:, :, None]
+        return s * (g - dot)
+    if alpha_res is None or bias_res is None or matmul_scale_value is None:
+        raise ValueError(
+            "formula='preview' requires alpha_res, bias_res and matmul_scale_value"
+        )
     _check_affine_inputs(raw_res, alpha_res, bias_res, 3, "raw_res")
     _check_grad(d_hres, (raw_res.shape[0], HC, HC), "d_hres")
-    _check_sinkhorn_args(iters, eps)
     _, m0, max_weight, steps = _sinkhorn_forward(
         raw_res, alpha_res, bias_res, matmul_scale_value, iters, eps
     )
@@ -381,3 +565,193 @@ def mhc_res_sinkhorn_backward(
     total = _tree4(row_sums[:, 0], row_sums[:, 1], row_sums[:, 2], row_sums[:, 3])
     g_h = g_h - max_weight * total[:, None, None]
     return g_h * _affine_scale(alpha_res, matmul_scale_value, m0)
+
+
+# --------------------------------------------------------------------------- MAGI-2 482B (RFC #1654 row 11)
+def mhc_v2_rmsnorm_proj_with_stats(
+    streams: Tensor,
+    proj_weight: Tensor,
+    bias: Tensor,
+    modality_ids: Tensor | None = None,
+    *,
+    norm_eps: float = V2_NORM_EPS,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Weightless FP32 RMSNorm of 4 flattened streams + plain FP32 projection + shared bias.
+
+    Strictly token-invariant: each token's projection uses ``slice_dot`` in fixed order
+    with no cross-token reduction. Returns ``(logits [T, 24], rstd [T], y_nobias [T, 24])``.
+    """
+    t, h, m, w_3d = _check_v2_proj_args(streams, proj_weight, bias, modality_ids, norm_eps)
+    if t == 0:
+        empty_l = streams.new_empty((0, V2_NUM_LOGITS), dtype=torch.float32)
+        return empty_l, streams.new_empty((0,), dtype=torch.float32), empty_l
+    k = HC * h
+    x = streams.reshape(t, k).float()
+    ss = slice_dot(x, x)
+    rstd = _c(1.0, ss) / torch.sqrt(ss / _c(float(k), ss) + _c(float(norm_eps), ss))
+    normed = x * rstd[:, None]
+    y_nobias = torch.empty((t, V2_NUM_LOGITS), dtype=torch.float32, device=streams.device)
+    if m == 1:
+        y_nobias = slice_dot(normed[:, None, :], w_3d[0][None, :, :])
+    else:
+        ids = modality_ids.to(torch.long)
+        for mod in range(m):
+            mask = ids == mod
+            if bool(mask.any()):
+                y_nobias[mask] = slice_dot(normed[mask, None, :], w_3d[mod][None, :, :])
+    logits = y_nobias + bias[None, :]
+    return logits, rstd, y_nobias
+
+
+def mhc_v2_rmsnorm_proj(
+    streams: Tensor,
+    proj_weight: Tensor,
+    bias: Tensor,
+    modality_ids: Tensor | None = None,
+    *,
+    norm_eps: float = V2_NORM_EPS,
+) -> Tensor:
+    """482B weightless FP32 RMSNorm + plain FP32 projection + shared bias -> ``[T, 24]`` FP32."""
+    logits, _, _ = mhc_v2_rmsnorm_proj_with_stats(
+        streams, proj_weight, bias, modality_ids, norm_eps=norm_eps
+    )
+    return logits
+
+
+def mhc_v2_rmsnorm_proj_backward(
+    d_logits: Tensor,
+    streams: Tensor,
+    proj_weight: Tensor,
+    modality_ids: Tensor | None = None,
+    *,
+    norm_eps: float = V2_NORM_EPS,
+    bias: Tensor | None = None,
+    rstd: Tensor | None = None,
+    y_nobias: Tensor | None = None,
+) -> Tensor:
+    """Input gradient ``d_streams [T, 4, H]`` (FP32) through 482B RMSNorm + plain FP32 proj."""
+    if bias is None:
+        bias = proj_weight.new_zeros((V2_NUM_LOGITS,), dtype=torch.float32)
+    t, h, m, w_3d = _check_v2_proj_args(streams, proj_weight, bias, modality_ids, norm_eps)
+    _check_grad(d_logits, (t, V2_NUM_LOGITS), "d_logits")
+    if t == 0:
+        return streams.new_empty((0, HC, h), dtype=torch.float32)
+    k = HC * h
+    x = streams.reshape(t, k).float()
+    if rstd is None or y_nobias is None:
+        ss = slice_dot(x, x)
+        rstd = _c(1.0, ss) / torch.sqrt(ss / _c(float(k), ss) + _c(float(norm_eps), ss))
+    g = d_logits.float()
+    d_normed = torch.empty((t, k), dtype=torch.float32, device=streams.device)
+    if m == 1:
+        w = w_3d[0]  # [24, K]
+        d_normed = torch.matmul(g, w)
+    else:
+        ids = modality_ids.to(torch.long)
+        for mod in range(m):
+            mask = ids == mod
+            if bool(mask.any()):
+                d_normed[mask] = torch.matmul(g[mask], w_3d[mod])
+    if y_nobias is not None:
+        # sum_k d_normed[t, k] * x[t, k] == sum_o d_logits[t, o] * y_nobias[t, o] / rstd[t]
+        dot_y = (g * y_nobias).sum(dim=-1)
+        scale_c = dot_y * (rstd / _c(float(k), rstd))
+        d_x = rstd[:, None] * (d_normed - x * scale_c[:, None])
+    else:
+        mean_dx = (d_normed * x).sum(dim=-1) / _c(float(k), rstd)
+        d_x = rstd[:, None] * (d_normed - x * (rstd * rstd * mean_dx)[:, None])
+    return d_x.view(t, HC, h)
+
+
+def mhc_v2_split_weights(
+    logits: Tensor,
+    *,
+    iters: int = SK_ITERS,
+    eps: float = SK_EPS,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Split ``logits [T, 24]`` FP32 into ``(h_pre, h_post, h_res)`` rounded to ``out_dtype``."""
+    t = _check_v2_logits(logits)
+    _check_out_dtype(out_dtype)
+    _check_sinkhorn_args(iters, eps)
+    if t == 0:
+        return (
+            logits.new_empty((0, HC), dtype=out_dtype),
+            logits.new_empty((0, HC), dtype=out_dtype),
+            logits.new_empty((0, HC, HC), dtype=out_dtype),
+        )
+    raw_pre = logits[:, 0:HC]
+    raw_post = logits[:, HC : 2 * HC]
+    raw_res = logits[:, 2 * HC : V2_NUM_LOGITS].view(t, HC, HC)
+    h_pre = _sigmoid(raw_pre).to(out_dtype)
+    h_post = (_c(POST_MULT, raw_post) * _sigmoid(raw_post)).to(out_dtype)
+    h_res = mhc_res_sinkhorn(raw_res, iters=iters, eps=eps, out_dtype=out_dtype, formula="482b")
+    return h_pre, h_post, h_res
+
+
+def mhc_v2_split_weights_backward(
+    d_hpre: Tensor,
+    d_hpost: Tensor,
+    d_hres: Tensor,
+    logits: Tensor,
+    *,
+    iters: int = SK_ITERS,
+    eps: float = SK_EPS,
+) -> Tensor:
+    """Gradient wrt ``logits [T, 24]`` FP32 of :func:`mhc_v2_split_weights`."""
+    t = _check_v2_logits(logits)
+    _check_grad(d_hpre, (t, HC), "d_hpre")
+    _check_grad(d_hpost, (t, HC), "d_hpost")
+    _check_grad(d_hres, (t, HC, HC), "d_hres")
+    _check_sinkhorn_args(iters, eps)
+    if t == 0:
+        return logits.new_empty((0, V2_NUM_LOGITS), dtype=torch.float32)
+    raw_pre = logits[:, 0:HC]
+    raw_post = logits[:, HC : 2 * HC]
+    raw_res = logits[:, 2 * HC : V2_NUM_LOGITS].view(t, HC, HC)
+    sig_pre = _sigmoid(raw_pre)
+    sig_post = _sigmoid(raw_post)
+    one = _c(1.0, sig_pre)
+    d_raw_pre = d_hpre.float() * (sig_pre * (one - sig_pre))
+    d_raw_post = d_hpost.float() * (_c(POST_MULT, sig_post) * (sig_post * (one - sig_post)))
+    d_raw_res = mhc_res_sinkhorn_backward(
+        d_hres, raw_res, iters=iters, eps=eps, formula="482b"
+    ).view(t, HC * HC)
+    return torch.cat((d_raw_pre, d_raw_post, d_raw_res), dim=-1)
+
+
+def mhc_v2_pre(
+    streams: Tensor,
+    proj_weight: Tensor,
+    bias: Tensor,
+    modality_ids: Tensor | None = None,
+    *,
+    norm_eps: float = V2_NORM_EPS,
+    iters: int = SK_ITERS,
+    eps: float = SK_EPS,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """482B mHC pre stage: RMSNorm + proj + softmax/Sinkhorn + pre-mix.
+
+    Returns ``(branch_in [T, H], h_post [T, 4], h_res [T, 4, 4])`` where ``h_post`` and
+    ``h_res`` are rounded to ``streams.dtype`` (BF16 in production) and ``branch_in`` is
+    rounded once to ``out_dtype`` (defaults to ``streams.dtype``).
+    """
+    logits = mhc_v2_rmsnorm_proj(streams, proj_weight, bias, modality_ids, norm_eps=norm_eps)
+    h_pre, h_post, h_res = mhc_v2_split_weights(
+        logits, iters=iters, eps=eps, out_dtype=streams.dtype
+    )
+    branch_in = mhc_apply_pre(h_pre, streams, out_dtype=out_dtype)
+    return branch_in, h_post, h_res
+
+
+def mhc_v2_post(
+    streams: Tensor,
+    sublayer_out: Tensor,
+    h_post: Tensor,
+    h_res: Tensor,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> Tensor:
+    """482B mHC write-back stage: FP32 mix rounded once to ``out_dtype`` (default stream)."""
+    return mhc_apply_post(streams, sublayer_out, h_post, h_res, out_dtype=out_dtype)
