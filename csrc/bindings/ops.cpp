@@ -683,6 +683,15 @@ torch::Tensor dsv41_engram_gate_backward(torch::Tensor dout, torch::Tensor x, to
                                          torch::Tensor qw, torch::Tensor kw,
                                          std::optional<torch::Tensor> mask, double eps,
                                          double clamp, bool bf16_out);
+// MAGI-2 Preview MoE router (csrc/cuda/router/magi2_moe_router.cu)
+void magi2_moe_router_topk(torch::Tensor logits, torch::Tensor bias, double route_scale,
+                           double norm_eps, bool route_norm, torch::Tensor weights,
+                           torch::Tensor ids);
+void magi2_moe_router_backward_logits(torch::Tensor logits, torch::Tensor ids,
+                                      torch::Tensor d_weights, double route_scale,
+                                      double norm_eps, bool route_norm, torch::Tensor d_logits);
+std::vector<torch::Tensor> magi2_moe_router_global_sort(torch::Tensor ids, torch::Tensor weights,
+                                                        int64_t num_experts);
 // DSv4 MoE router (csrc/cuda/router/dsv4_router.cu)
 void dsv4_router_topk(torch::Tensor logits, std::optional<torch::Tensor> bias,
                       std::optional<torch::Tensor> input_ids, std::optional<torch::Tensor> tid2eid,
@@ -812,6 +821,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("routed_scaling_factor"), py::arg("weights"), py::arg("ids"));
     m.def("dsv4_router_backward_dx", &dsv4_router_backward_dx,
           "DSv4 router backward: dL/dweights -> dX through the frozen gate (six-row gather)");
+    m.def("magi2_moe_router_topk", &magi2_moe_router_topk,
+          "MAGI-2 Preview router: per-head sigmoid + bias top-6, L1-normalized scaled weights",
+          py::arg("logits"), py::arg("bias"), py::arg("route_scale"), py::arg("norm_eps"),
+          py::arg("route_norm"), py::arg("weights"), py::arg("ids"));
+    m.def("magi2_moe_router_backward_logits", &magi2_moe_router_backward_logits,
+          "MAGI-2 Preview router backward: dL/dweights -> selected dL/dlogits",
+          py::arg("logits"), py::arg("ids"), py::arg("d_weights"), py::arg("route_scale"),
+          py::arg("norm_eps"), py::arg("route_norm"), py::arg("d_logits"));
+    m.def("magi2_moe_router_global_sort", &magi2_moe_router_global_sort,
+          "MAGI-2 Preview global stable route plan matching flash_mh_moe_global_sort",
+          py::arg("ids"), py::arg("weights"), py::arg("num_experts"));
     m.def("mxfp8_act_quant_forward", &mxfp8_act_quant_forward_cuda,
           "MXFP8 (E4M3 + block-32 E8M0) activation quantization; "
           "returns {codes, scales, nonfinite_flag}",
