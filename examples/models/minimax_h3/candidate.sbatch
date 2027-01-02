@@ -42,10 +42,10 @@ export RL_KERNEL_H3_WEIGHTS="$result_dir/preflight/weights"
 "$python_bin" -c 'import sys,xml.etree.ElementTree as E; r=E.parse(sys.argv[1]); assert all(int(s.get("skipped",0)) == 0 for s in r.iter("testsuite")), "block0 skipped"' "$result_dir/block0.xml"
 "$python_bin" -m tools.validation.models.h3_full_model --checkpoint "$checkpoint" \
   --manifest rl_engine/validation/models/h3_full_manifest.json --mode candidate \
-  --thresholds examples/models/minimax_h3/full-model-thresholds.json \
+  --thresholds "$reference_root/full-model-thresholds.json" \
   --output "$result_dir/candidate" > "$result_dir/candidate.log" 2>&1
 "$python_bin" -m tools.validation.models.h3_full_compare --reference "$reference_root/fp32-reference" \
-  --other "$result_dir/candidate" --thresholds examples/models/minimax_h3/full-model-thresholds.json \
+  --other "$result_dir/candidate" --thresholds "$reference_root/full-model-thresholds.json" \
   --reference-root "$reference_root" --reference-manifest examples/models/minimax_h3/reference-manifest.json \
   --output "$result_dir/full-model-comparison.json" > "$result_dir/comparison.log" 2>&1 || true
 # The single-configuration bounds above are kept as a record; acceptance is the
