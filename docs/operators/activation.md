@@ -90,6 +90,22 @@ The standalone CUDA and Ascend wrappers still use two inputs. Instantiate the
 desired class explicitly for packed input: automatic registry selection does not
 inspect the argument layout and may select a two-input-only backend.
 
+## Gated FFN: `swiglu_ffn`
+
+`rl_engine.ops.ffn.swiglu_ffn.swiglu_ffn(x, project_in, project_out)` computes
+`project_out(SiLU(gate) * value)` with the activation of `TritonSwiGLUOp`. It is tested
+on NVIDIA CUDA only.
+
+- `project_in(x)` returns `[..., 2 * I]` in BF16, gate in the first half; another dtype raises.
+- SiLU and the product run in FP32 and round once to BF16, before `project_out`.
+- `project_out` rounds as it chooses: its values and dtype are returned unchanged, as a view.
+- The projections are callables, for example `partial(token_linear, weight=w)`.
+- Only first-order gradients are supported. A backward from the result with `create_graph=True`
+  raises an error naming `swiglu_ffn`, except through a reentrant checkpoint or under
+  `torch.compile`, which hide the flag.
+- While autograd records the result, an in-place edit of it raises PyTorch's view error; edit a
+  clone.
+
 ## Backends
 
 | Backend | Wrapper | Native symbol | Status |
