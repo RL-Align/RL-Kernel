@@ -191,6 +191,38 @@ def test_backward_matches_float64_autograd(use_state_grad):
         assert torch.equal(first, second)  # run-to-run deterministic
 
 
+def _backward_errors_bf16(use_state_grad, seed=0):
+    """Largest error of each BF16 gradient, relative to its largest entry, vs FP64 autograd."""
+    x, w, state, b, slots, cu = _case([7, 0, 70], channels=150, bias=True, seed=seed)
+    leaves = [t.detach().clone().requires_grad_(True) for t in (x, w, state, b)]
+    y, s = _run(*leaves, slots, cu)
+    assert y.dtype == s.dtype == torch.bfloat16
+    gy = torch.randn_like(y)
+    gs = torch.randn_like(s)
+    loss = (y * gy).sum() + ((s * gs).sum() if use_state_grad else 0)
+    grads = torch.autograd.grad(loss, leaves)
+
+    ref = [t.detach().double().requires_grad_(True) for t in (x, w, state, b)]
+    y64, s64 = _float64_conv(*ref, slots, cu, "silu")
+    loss64 = (y64 * gy.double()).sum() + ((s64 * gs.double()).sum() if use_state_grad else 0)
+    ref_grads = torch.autograd.grad(loss64, ref)
+    errors = []
+    for got, want in zip(grads, ref_grads):
+        assert got.dtype == torch.bfloat16
+        errors.append(((got.double() - want).abs().max() / want.abs().max()).item())
+    return errors
+
+
+@pytest.mark.parametrize("use_state_grad", [False, True])
+def test_bf16_backward_matches_float64_autograd_to_rounding(use_state_grad):
+    # Qwen3.6 trains the conv in BF16: x, weight, bias and state; gradients come back in BF16.
+    # BF16 keeps 8 significant bits (2^-8 = 3.9e-3 per rounding); the gradients are sums of
+    # up to a few hundred rounded terms. Measured on B200 over 5 seeds: at most 3.7e-3 (about one
+    # rounding of the largest entry); the bound allows two.
+    for name, err in zip(("dx", "dw", "dstate", "dbias"), _backward_errors_bf16(use_state_grad)):
+        assert err < 8e-3, (name, err)
+
+
 @pytest.mark.parametrize("silu", [False, True])
 def test_backward_accepts_the_expanded_gradient_of_a_sum(silu):
     x, w, state, b, slots, cu = _case(

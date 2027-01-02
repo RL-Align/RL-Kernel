@@ -197,6 +197,8 @@ jobs:
             tests/layers/test_qwen_ffn.py \
             tests/benchmarks/test_rocm_benchmark_cleanup.py \
             tests/benchmarks/test_rocm_collective_benchmark.py \
+            tests/benchmarks/test_benchmark_deterministic_collectives.py \
+            tests/benchmarks/test_plot_deterministic_collectives.py \
             tests/backends/rocm/test_rocm_paged_workspace.py \
             tests/distributed/collectives/test_collective_ipc_errors.py
 
