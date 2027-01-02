@@ -561,7 +561,11 @@ def test_det_gemm_dispatch_rejects_unknown_mode(monkeypatch):
 @pytest.mark.parametrize(
     "shape",
     [
-        (1, 32, 6272),  # 49 tiles, group 0 reuses slot 0 across tile boundaries
+        (1, 32, 6272),  # 49 one-leaf tiles, some groups get two tiles
+        (1, 32, 65665),  # wrap the ring across one-leaf tiles
+        (17, 97, 4097),  # four leaves, N padding, and a final partial row tile
+        (33, 256, 512),  # eight K leaves in a single KN stripe on 950DT
+        (33, 129, 8192),  # five leaves per tile, wrap within and across tiles
         (1, 32, 3201),  # 26 tiles, one leaf per tile, last AIV has no valid columns
         (17, 65, 1665),  # odd leaf count across a ring wrap, M and N tails
         (33, 280, 193),  # token-length reduction and two partial column halves

@@ -11,14 +11,17 @@ constexpr uint32_t TK = TREE_LEAF;
 constexpr uint32_t HALF_N = TN / 2;
 constexpr uint32_t LANES = TM * HALF_N;
 constexpr uint32_t SLOT = TM * TN;
-constexpr uint32_t SLOTS = 2;
+// Keep more leaves in flight on the 950DT. Host scratch allocation
+// and both device roles must select the same ring size.
+constexpr uint32_t SLOTS = 4;
+static_assert((SLOTS & (SLOTS - 1)) == 0, "ring size must be a power of two");
 // The 950DT used by this experiment has 32 AIC / 64 AIV cores.
 constexpr uint32_t GROUPS = 32;
 static_assert(TK == 32 && TM == 16 && TN == 128, "L0 layouts assume 16x128x32");
 
 // One Cube and both of its Vectors walk the same cyclic output-tile list.
-// Ready flags 0,1 are posted by FIX. Free flags 2,3 are posted by BOTH
-// MTE2 readers after the GM->UB transfer. Sequence numbers span tile
+// FIX posts the lower SLOTS flags. Both Vectors post the upper SLOTS
+// flags after the GM->UB transfer. Sequence numbers span tile
 // boundaries, including one-leaf tiles. There is no device-wide barrier.
 template <uint32_t TN>
 class Producer {
@@ -33,12 +36,14 @@ public:
         a_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(lhs));
         b_.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(rhs));
         ring_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(scratch) + group * SLOTS * SLOT);
-        // NK forms consecutive strips of K in NZ. Keep the MMAD leaf width fixed.
+        // Group complete leaves into one L1 transfer. Wide KN pitches use
+        // the existing per-row fallback, with one leaf per transfer.
+        const bool stripeK = GROUPS == 32 && (nk || nPitch <= 65535);
         const uint32_t stripe = nk && m < TM && TN <= 192 && kPitch % (16 * TK) == 0
                               && GROUPS == 32 ? 16 * TK
-                              : nk && kPitch % (8 * TK) == 0 && GROUPS == 32 ? 8 * TK
-                              : nk && kPitch % (4 * TK) == 0 && GROUPS == 32 ? 4 * TK
-                              : nk && kPitch % (2 * TK) == 0 && GROUPS == 32 ? 2 * TK : TK;
+                              : stripeK && kPitch % (8 * TK) == 0 ? 8 * TK
+                              : stripeK && kPitch % (4 * TK) == 0 ? 4 * TK
+                              : stripeK && kPitch % (2 * TK) == 0 ? 2 * TK : TK;
         pipe.InitBuffer(a1_, 2, TM * stripe * sizeof(bfloat16_t));
         pipe.InitBuffer(b1_, 2, TN * stripe * sizeof(bfloat16_t));
         pipe.InitBuffer(a2_, 2, TM * TK * sizeof(bfloat16_t));
@@ -61,7 +66,7 @@ public:
                 if (nk) {
                     LoadNZ(b, b_[col * kPitch + k], TN, stripe, kPitch, TN);
                 } else {
-                    LoadNZ(b, b_[k * nPitch + col], TK, TN, nPitch, TK);
+                    LoadNZ(b, b_[k * nPitch + col], stripe, TN, nPitch, stripe);
                 }
                 b1_.EnQue(b);
                 if (k == 0) { continue; }
@@ -74,7 +79,7 @@ public:
         // Every issued slot has exactly one paired acknowledgement.
         const uint64_t first = seq > SLOTS ? seq - SLOTS : 0;
         for (uint64_t i = first; i < seq; ++i) {
-            AscendC::CrossCoreWaitFlag<0x2>(SLOTS + (i & 1));
+            AscendC::CrossCoreWaitFlag<0x2>(SLOTS + (i & (SLOTS - 1)));
         }
     }
 
@@ -109,7 +114,9 @@ private:
         auto a1 = a1_.DeQue<bfloat16_t>();
         auto b1 = b1_.DeQue<bfloat16_t>();
         for (uint32_t offset = 0; offset < stripe; offset += TK) {
-            PrepareL0(nk, a1[offset * TM], b1[offset * TN]);
+            // In NZ, NK advances in full N-wide fractals. KN advances
+            // along the rows of the first 16-column fractal instead.
+            PrepareL0(nk, a1[offset * TM], b1[offset * (nk ? TN : 16)], stripe);
             Multiply();
             Publish(seq++, rows);
         }
@@ -119,7 +126,7 @@ private:
 
     __aicore__ inline void PrepareL0(bool nk,
                                      AscendC::LocalTensor<bfloat16_t> a1,
-                                     AscendC::LocalTensor<bfloat16_t> b1)
+                                     AscendC::LocalTensor<bfloat16_t> b1, uint32_t stripe)
     {
         auto a2 = a2_.AllocTensor<bfloat16_t>();
         AscendC::LoadData2DParams p{};
@@ -132,13 +139,13 @@ private:
         auto b2 = b2_.AllocTensor<bfloat16_t>();
         // L0B ZN is [k1,n1,n0,k0]. Physical [N,K] is already in
         // this order after ND->NZ. For [K,N], transpose every fractal
-        // and read every second fractal to group a complete k1 stripe.
+        // and step by the full NZ row pitch to span all column blocks.
         if (nk) {
             p.repeatTimes = TN * TK / 256;
             AscendC::LoadData(b2, b1, p);
         } else {
             p.repeatTimes = TN / 16;
-            p.srcStride = TK / 16;
+            p.srcStride = stripe / 16;
             p.ifTranspose = true;
             for (uint32_t i = 0; i < TK / 16; ++i) {
                 AscendC::LoadData(b2[i * 16 * TN], b1[i * 256], p);
@@ -167,7 +174,7 @@ private:
     __aicore__ inline void Publish(uint64_t seq, uint32_t rows)
     {
         auto c = c1_.DeQue<float>();
-        const uint16_t slot = seq & 1;
+        const uint16_t slot = seq & (SLOTS - 1);
         AscendC::FixpipeParamsV220 p{};
         p.mSize = rows;
         p.nSize = TN;
@@ -240,7 +247,7 @@ public:
             uint32_t sp = 0;
             for (uint32_t leaf = 0; leaf < leaves; ++leaf, ++seq) {
                 // Even an entirely padded column half participates in the handshake.
-                const uint16_t slot = seq & 1;
+                const uint16_t slot = seq & (SLOTS - 1);
                 auto local = in_.AllocTensor<float>();
                 AscendC::DataCopyParams cp{static_cast<uint16_t>(rows),
                     HALF_N * sizeof(float) / 32, (TN - HALF_N) * sizeof(float) / 32, 0};
