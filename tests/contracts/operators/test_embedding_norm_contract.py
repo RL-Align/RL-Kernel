@@ -29,6 +29,7 @@ from rl_engine.contracts.operators.embedding_norm import EmbeddingContract, RMSN
             "round_then_weight requires",
         ),
         ({"hidden": 8, "eps": 1e-5, "act_dtype": torch.int8}, "dtype"),
+        ({"hidden": 8, "eps": 1e-5, "weight_dtype": torch.int8}, "dtype"),
         ({"hidden": 8, "eps": 1e-5, "profile": "x"}, "profile"),
     ],
 )
@@ -51,6 +52,8 @@ def test_rmsnorm_contract_validate():
         c.validate(x, torch.ones(9, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="weight must be torch.bfloat16"):
         c.validate(x, w.float())
+    with pytest.raises(ValueError, match="weight must be on cpu"):
+        c.validate(x, w.to("meta"))
     # FP32-weight (KDA o_norm style) is a fp32_epilogue-only contract.
     RMSNormContract(hidden=8, eps=1e-5, cast_order="fp32_epilogue", weight_dtype=torch.float32)
 
@@ -59,6 +62,8 @@ def test_rmsnorm_contract_validate():
     "kwargs, match",
     [
         ({"vocab_size": 0, "hidden": 8, "padding_idx": None}, "vocab_size"),
+        ({"vocab_size": 16, "hidden": 0, "padding_idx": None}, "hidden"),
+        ({"vocab_size": 16, "hidden": 8, "padding_idx": None, "dtype": torch.int8}, "dtype"),
         ({"vocab_size": 16, "hidden": 8, "padding_idx": 16}, "padding_idx"),
         ({"vocab_size": 16, "hidden": 8, "padding_idx": True}, "padding_idx"),
         ({"vocab_size": 16, "hidden": 8, "padding_idx": None, "scale": 2.0}, "scale"),
@@ -85,3 +90,5 @@ def test_embedding_contract_validate():
         c.validate(torch.tensor([0]), torch.zeros(16, 9, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="weight must be torch.bfloat16"):
         c.validate(torch.tensor([0]), w.float())
+    with pytest.raises(ValueError, match="token_ids must be on meta"):
+        c.validate(torch.tensor([0]), w.to("meta"))

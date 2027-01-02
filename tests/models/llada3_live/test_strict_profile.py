@@ -70,6 +70,12 @@ def test_packages() -> None:
     assert {"torch", "triton", "pytorch-triton-rocm", "transformers"} < PROFILE.versions.keys()
 
 
+def test_kernel_names() -> None:
+    """The profile names the rounding form of the norm and the gradient kernel of the embedding."""
+    assert KERNELS["rms_norm"] == "k31-rmsnorm-v1:fp32_epilogue"
+    assert KERNELS["embedding"] == "k31-embedding-norm-v1:torch:fold"
+
+
 def test_operators() -> None:
     """The widths of the released configuration, in the forms that section 3 of the RFC allows."""
     assert {name: shapes for name, (_, shapes) in OPERATORS.items()} == SHAPES

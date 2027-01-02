@@ -10,7 +10,6 @@ from torch import Tensor
 from rl_engine.backends.extension import _C
 from rl_engine.contracts.numerical import load_contract, resolve_tolerance
 from rl_engine.contracts.operators.embedding_norm import EmbeddingContract, RMSNormContract
-from rl_engine.models.llada3_live.strict_profile import KERNELS
 from rl_engine.ops.embedding.contract_embedding import contract_embedding
 from rl_engine.ops.norm.contract_rmsnorm import contract_rms_norm
 from rl_engine.validation.common.batch_invariance import (
@@ -59,12 +58,6 @@ def _reference(hidden: Tensor, weight: Tensor, dtype: torch.dtype) -> Tensor:
 def _assert_close(actual: Tensor, expected: Tensor, judgment: str, dtype: str) -> None:
     limit = resolve_tolerance(load_contract(), judgment=judgment, op_class="reduction", dtype=dtype)
     torch.testing.assert_close(actual.double(), expected.double(), atol=limit.atol, rtol=limit.rtol)
-
-
-def test_kernel_names() -> None:
-    """The profile names the rounding form of the norm and the gradient kernel of the embedding."""
-    assert KERNELS["rms_norm"] == "k31-rmsnorm-v1:fp32_epilogue"
-    assert KERNELS["embedding"] == "k31-embedding-norm-v1:torch:fold"
 
 
 @pytest.mark.parametrize("width", WIDTHS)
@@ -132,6 +125,13 @@ def test_norm_rows(width: int) -> None:
         assert check(case, 256) == []
 
 
+def test_latent_slice() -> None:
+    """Without gradients, the latent columns of a wider projection give the bits of their copy."""
+    projected, weight = _make_values(8, 576, 1), _make_norm_weight(512)
+    latent = projected[:, :512]
+    assert bits_equal(_norm(latent, weight), _norm(latent.clone(), weight))
+
+
 def test_norm_weight_gradient() -> None:
     """The same bits with padding rows between the tokens, whose gradient is zero."""
     hidden, grad = _make_values(300, HIDDEN, 1), _make_values(300, HIDDEN, 2)
@@ -174,3 +174,9 @@ def test_embedding_rows() -> None:
     part, part_gradient = run(some)
     assert bits_equal(part, output[some])
     assert bits_equal(part_gradient[ids[some]], gradient[ids[some]])
+
+    # The gradient of a sum is one value with zero strides.
+    ones = torch.ones((), dtype=torch.bfloat16, device="cuda").expand_as(grad)
+    output = contract_embedding(ids, table, contract=TABLE, dw_impl="fold")
+    (counts,) = torch.autograd.grad(output, table, ones)
+    assert torch.equal(counts[:, 0], ids.bincount(minlength=VOCABULARY).to(counts.dtype))
