@@ -111,9 +111,21 @@ medians, the median of each round and the GPU model, and compare arms only by th
 within one job. Peak memory is what PyTorch allocated, with the weights, and with the state of the
 optimizer only for the optimizer step.
 
-The times of this protocol are not measured yet. In a trial with one timed call for each arm, a
-training step of 16 samples fits on the L40S with a peak of 25.6 GiB, and the optimizer step with
-35.5 GiB. No precision or chunk size was reduced.
+## Native times
+
+One L40S, SM89, driver 580.196.07, CUDA 12.8, torch 2.11.0, 60 timed calls for each arm:
+
+| Chunk size | Prediction of 16 samples | Peak | Training step of one micro-batch | Peak |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 11,945 ms | 12.2 GiB | 542 ms | 22.5 GiB |
+| 2 | 6,104 ms | 12.3 GiB | 550 ms | 22.5 GiB |
+| 4 | 3,183 ms | 12.6 GiB | 582 ms | 22.5 GiB |
+| 8 | 1,859 ms | 13.2 GiB | 719 ms | 22.6 GiB |
+| 16 | 1,384 ms | 14.3 GiB | 1,032 ms | 25.7 GiB |
+
+The medians of the three rounds are at most 0.2 % apart for a prediction and 1.9 % for a training
+step. The optimizer step takes 194 ms, the median of 20 calls, with a peak of 35.5 GiB. No precision
+or chunk size was reduced to fit the card.
 
 ## Limits
 
