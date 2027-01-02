@@ -564,7 +564,11 @@ def _canonical_column_input_gradient(
     shard split across two ranks rounds each leaf before summing. Preserve
     the latter schedule at every physical TP size, including padded rows.
     """
-    from rl_engine.ops.gemm.det_gemm import det_gemm_linear_input_gradient
+    from rl_engine.ops.gemm.det_gemm import (
+        det_gemm_backend,
+        det_gemm_linear,
+        det_gemm_linear_input_gradient,
+    )
 
     canonical = int(os.getenv("RL_KERNEL_STRICT_CANONICAL_TP", str(tp_world)))
     if tp_world < 1 or canonical < tp_world or canonical % tp_world:
@@ -574,16 +578,21 @@ def _canonical_column_input_gradient(
         raise ValueError("canonical TP chunks must form a balanced binary tree")
     if weight.size(0) != grad_output.size(-1) or weight.size(0) % chunks:
         raise ValueError("column gradient shard does not divide canonical TP")
-    if chunks == 1:
-        return det_gemm_linear_input_gradient(grad_output, weight)
     width = weight.size(0) // chunks
-    partials = [
-        det_gemm_linear_input_gradient(
-            grad_output.narrow(-1, i * width, width).contiguous(),
-            weight.narrow(0, i * width, width).contiguous(),
-        )
-        for i in range(chunks)
-    ]
+    pad = (-width) % 32 if weight.is_cuda and det_gemm_backend() == "sm90" else 0
+    partials = []
+    for i in range(chunks):
+        dy = grad_output.narrow(-1, i * width, width)
+        w = weight.narrow(0, i * width, width)
+        if pad:
+            dy = torch.nn.functional.pad(dy, (0, pad))
+            # SM90 TMA consumes [N,K] for full 64-column tiles. Pad straight
+            # into that layout instead of transposing a second padded shard.
+            if w.size(1) % 64 == 0:
+                partials.append(det_gemm_linear(dy, torch.nn.functional.pad(w.t(), (0, pad))))
+                continue
+            w = torch.nn.functional.pad(w, (0, 0, 0, pad))
+        partials.append(det_gemm_linear_input_gradient(dy.contiguous(), w.contiguous()))
     while len(partials) > 1:
         partials = [partials[i] + partials[i + 1] for i in range(0, len(partials), 2)]
     return partials[0]
