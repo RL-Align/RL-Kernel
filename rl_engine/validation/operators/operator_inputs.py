@@ -9,6 +9,8 @@ from typing import Any
 
 import torch
 
+from rl_engine.ops.moe.fixed_slot_combine import TOP_K as COMBINE_TOP_K
+
 DEFAULT_HIDDEN = 4096
 DEFAULT_N_HEADS = 32
 DEFAULT_N_KV_HEADS = 8
@@ -40,6 +42,7 @@ def make_operator_inputs(
         "batch_invariant_logp": _make_batch_invariant_logp_inputs,
         "rope": _make_rope_inputs,
         "qwen3_6_partial_rope": _make_qwen3_6_partial_rope_inputs,
+        "fixed_slot_combine": _make_fixed_slot_combine_inputs,
         "silu": _make_silu_inputs,
         "swiglu": _make_swiglu_inputs,
         "final_logit_softcap": _make_final_logit_softcap_inputs,
@@ -72,6 +75,7 @@ def operator_shape_name(op_name: str, args: argparse.Namespace) -> str:
         "batch_invariant_logp": f"{batch}x{seq}x{vocab}",
         "rope": f"{batch}x{DEFAULT_N_HEADS}x{seq}x{DEFAULT_HEAD_DIM}",
         "qwen3_6_partial_rope": f"{batch * seq}x{_arg_int(args, 'n_heads', 16)}x256",
+        "fixed_slot_combine": f"{batch * seq}x{COMBINE_TOP_K}x{_normalized_dim(args)}",
         "silu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "swiglu": f"{batch}x{seq}x{DEFAULT_INTERMEDIATE}",
         "final_logit_softcap": f"{batch}x{seq}x{vocab}",
@@ -293,6 +297,22 @@ def _make_qwen3_6_partial_rope_inputs(
         "cos": angles.cos(),
         "sin": angles.sin(),
         "positions": (torch.arange(seq, device=device, dtype=torch.int64) + offset).repeat(batch),
+    }
+
+
+def _make_fixed_slot_combine_inputs(
+    args: argparse.Namespace, dtype: torch.dtype, device: torch.device
+) -> dict[str, Any]:
+    """Use a reproducible permutation and FP32 router weights for all expert dtypes."""
+    batch, seq = _batch_seq(args)
+    tokens = batch * seq
+    rows = tokens * COMBINE_TOP_K
+    scores = _floating_tensor((tokens, COMBINE_TOP_K), args, torch.float32, device, offset=1)
+    slot_to_row = torch.randperm(rows, generator=_generator(args, device, offset=2), device=device)
+    return {
+        "expert_outputs": _floating_tensor((rows, _normalized_dim(args)), args, dtype, device, 0),
+        "gate_weights": scores.softmax(dim=1),
+        "slot_to_row": slot_to_row.view(tokens, COMBINE_TOP_K),
     }
 
 

@@ -174,6 +174,12 @@ class OpBackend(Enum, metaclass=_KernelEnumMeta):
     TRITON_QWEN3_6_PARTIAL_ROPE = (
         "rl_engine.backends.shared.triton.rope.qwen3_6_partial_rope.TritonQwen3_6PartialRoPEOp"
     )
+    PYTORCH_FIXED_SLOT_COMBINE = (
+        "rl_engine.reference.moe.fixed_slot_combine.PyTorchFixedSlotCombineOp"
+    )
+    TRITON_FIXED_SLOT_COMBINE = (
+        "rl_engine.backends.shared.triton.moe.fixed_slot_combine.TritonFixedSlotCombineOp"
+    )
     CUDA_ROPE_SM90 = "rl_engine.kernels.ops.cuda.rotary_embedding.rope.RoPESM90Op"
     ASCEND_ROPE = "rl_engine.kernels.ops.ascend.rotary_embedding.rope.RoPEAscendOp"
     PYTORCH_NATIVE_SILU = "rl_engine.kernels.ops.pytorch.activation.swiglu.NativeSiLUOp"
@@ -631,6 +637,10 @@ class KernelRegistry:
                     OpBackend.TRITON_QWEN3_6_PARTIAL_ROPE,
                     OpBackend.PYTORCH_QWEN3_6_PARTIAL_ROPE,
                 ],
+                "fixed_slot_combine": [
+                    OpBackend.TRITON_FIXED_SLOT_COMBINE,
+                    OpBackend.PYTORCH_FIXED_SLOT_COMBINE,
+                ],
             },
             "rocm": {
                 "logp": [
@@ -657,6 +667,10 @@ class KernelRegistry:
                 "qwen3_6_partial_rope": [
                     OpBackend.TRITON_QWEN3_6_PARTIAL_ROPE,
                     OpBackend.PYTORCH_QWEN3_6_PARTIAL_ROPE,
+                ],
+                "fixed_slot_combine": [
+                    OpBackend.TRITON_FIXED_SLOT_COMBINE,
+                    OpBackend.PYTORCH_FIXED_SLOT_COMBINE,
                 ],
                 "linear_logp": [
                     OpBackend.TRITON_LINEAR_LOGP,
@@ -705,6 +719,7 @@ class KernelRegistry:
                 ],
                 "rope": [OpBackend.TRITON_ROPE, OpBackend.PYTORCH_NATIVE_ROPE],
                 "qwen3_6_partial_rope": [OpBackend.PYTORCH_QWEN3_6_PARTIAL_ROPE],
+                "fixed_slot_combine": [OpBackend.PYTORCH_FIXED_SLOT_COMBINE],
                 "linear_logp": [
                     OpBackend.TRITON_LINEAR_LOGP,
                     OpBackend.PYTORCH_LINEAR_LOGP,
@@ -745,6 +760,7 @@ class KernelRegistry:
                 "grpo_loss": [OpBackend.PYTORCH_GRPO_LOSS],
                 "rope": [OpBackend.PYTORCH_NATIVE_ROPE],
                 "qwen3_6_partial_rope": [OpBackend.PYTORCH_QWEN3_6_PARTIAL_ROPE],
+                "fixed_slot_combine": [OpBackend.PYTORCH_FIXED_SLOT_COMBINE],
                 "linear_logp": [OpBackend.PYTORCH_LINEAR_LOGP],
                 "ratio_kl": [OpBackend.PYTORCH_RATIO_KL],
                 "pack": [OpBackend.PYTORCH_PACK],

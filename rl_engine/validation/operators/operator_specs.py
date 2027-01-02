@@ -224,6 +224,18 @@ OP_SPECS = {
         },
         grad_input_names=("x",),
     ),
+    "fixed_slot_combine": OperatorSpec(
+        name="fixed_slot_combine",
+        op_class="reduction",
+        gold_path="rl_engine.reference.moe.fixed_slot_combine.PyTorchFixedSlotCombineOp",
+        gold_method="forward_fp32",
+        candidate_paths={
+            "pytorch": "rl_engine.reference.moe.fixed_slot_combine.PyTorchFixedSlotCombineOp",
+            "triton": (
+                "rl_engine.backends.shared.triton.moe.fixed_slot_combine.TritonFixedSlotCombineOp"
+            ),
+        },
+    ),
     "silu": OperatorSpec(
         name="silu",
         op_class="elementwise",
