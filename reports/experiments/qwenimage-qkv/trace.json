@@ -1,0 +1,83 @@
+[
+  {
+    "m": 128,
+    "dtype": "torch.bfloat16",
+    "seed": 387,
+    "info": {
+      "operator": "qwenimage_qkv_bias_gemm",
+      "requested_backend": "cuda",
+      "actual_backend": "cuda",
+      "fallback": false,
+      "kernel_id": "rl_engine._C.qwenimage_det_linear_forward",
+      "contract": "qwenimage-ws1-qkv-det-linear-v1",
+      "execution_dtype": "torch.bfloat16",
+      "accumulation_dtype": "float32",
+      "packing": "Q;K;V",
+      "parameter_gradient": "canonical logical rows"
+    },
+    "backward": {
+      "kind": "qwenimage_qkv_bias_gemm",
+      "implementation_ids": [
+        "rl_engine._C.qwenimage_det_linear_backward_input",
+        "rl_engine._C.qwenimage_det_linear_backward_weight",
+        "rl_engine._C.qwenimage_det_linear_backward_bias"
+      ],
+      "kernel_ids": [
+        "rl_engine._C.qwenimage_det_linear_backward_input",
+        "rl_engine._C.qwenimage_det_linear_backward_weight",
+        "rl_engine._C.qwenimage_det_linear_backward_bias"
+      ],
+      "kernel_id": "rl_engine._C.qwenimage_det_linear_backward_input+rl_engine._C.qwenimage_det_linear_backward_weight+rl_engine._C.qwenimage_det_linear_backward_bias",
+      "impl": "qwenimage-ws1-qkv-det-linear-v1",
+      "family": "cuda",
+      "execution_count": 7
+    },
+    "kernels": [
+      "(anonymous namespace)::det_linear_forward_bf16_mma_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, float*, long, long, long, long)",
+      "void (anonymous namespace)::det_fold_chunks_kernel<__nv_bfloat16>(float const*, __nv_bfloat16*, long, long)",
+      "void (anonymous namespace)::det_linear_dbias_kernel<float, __nv_bfloat16>(float const*, __nv_bfloat16*, long, long)",
+      "void (anonymous namespace)::det_linear_dinput_tiled_kernel<__nv_bfloat16, 32, 128, true>(float const*, __nv_bfloat16 const*, float*, long, long, long)",
+      "void (anonymous namespace)::det_linear_dweight_tiled_kernel<__nv_bfloat16, __nv_bfloat16, 32, 64, 32, true>(float const*, __nv_bfloat16 const*, __nv_bfloat16*, long, long, long)"
+    ]
+  },
+  {
+    "m": 128,
+    "dtype": "torch.float32",
+    "seed": 387,
+    "info": {
+      "operator": "qwenimage_qkv_bias_gemm",
+      "requested_backend": "cuda",
+      "actual_backend": "cuda",
+      "fallback": false,
+      "kernel_id": "rl_engine._C.qwenimage_det_linear_forward",
+      "contract": "qwenimage-ws1-qkv-det-linear-v1",
+      "execution_dtype": "torch.float32",
+      "accumulation_dtype": "float32",
+      "packing": "Q;K;V",
+      "parameter_gradient": "canonical logical rows"
+    },
+    "backward": {
+      "kind": "qwenimage_qkv_bias_gemm",
+      "implementation_ids": [
+        "rl_engine._C.qwenimage_det_linear_backward_input",
+        "rl_engine._C.qwenimage_det_linear_backward_weight",
+        "rl_engine._C.qwenimage_det_linear_backward_bias"
+      ],
+      "kernel_ids": [
+        "rl_engine._C.qwenimage_det_linear_backward_input",
+        "rl_engine._C.qwenimage_det_linear_backward_weight",
+        "rl_engine._C.qwenimage_det_linear_backward_bias"
+      ],
+      "kernel_id": "rl_engine._C.qwenimage_det_linear_backward_input+rl_engine._C.qwenimage_det_linear_backward_weight+rl_engine._C.qwenimage_det_linear_backward_bias",
+      "impl": "qwenimage-ws1-qkv-det-linear-v1",
+      "family": "cuda",
+      "execution_count": 28
+    },
+    "kernels": [
+      "void (anonymous namespace)::det_fold_chunks_kernel<float>(float const*, float*, long, long)",
+      "void (anonymous namespace)::det_linear_dbias_kernel<float, float>(float const*, float*, long, long)",
+      "void (anonymous namespace)::det_linear_dinput_tiled_kernel<float, 32, 128, true>(float const*, float const*, float*, long, long, long)",
+      "void (anonymous namespace)::det_linear_dweight_tiled_kernel<float, float, 32, 64, 32, true>(float const*, float const*, float*, long, long, long)"
+    ]
+  }
+]
