@@ -84,13 +84,22 @@ def _is_none_mode(value):
     return name == "NONE" or (name is None and value in (0, "NONE"))
 
 
-def assert_eager(vllm_config):
-    """Fail closed unless the rollout runs eager: no CUDA graphs, no torch.compile."""
-    if not getattr(vllm_config.model_config, "enforce_eager", False):
+def assert_eager(vllm_config, *, decode_graphs=False):
+    """Fail closed unless the rollout runs eager: no CUDA graphs, no torch.compile.
+
+    ``decode_graphs``: graphs of whole decode steps are accepted too.
+    """
+    if not decode_graphs and not getattr(vllm_config.model_config, "enforce_eager", False):
         raise RuntimeError("TP-exact rollout requires enforce_eager=True")
     compilation = vllm_config.compilation_config
     if not _is_none_mode(getattr(compilation, "mode", None)):
         raise RuntimeError(f"TP-exact rollout forbids torch.compile (mode={compilation.mode})")
+    if decode_graphs and compilation.cudagraph_mode.name == "FULL_DECODE_ONLY":
+        # 128 window rows + 65536 / 128 entries: the 640 rows of JointAttentionContract
+        tokens = vllm_config.model_config.max_model_len
+        if tokens > 65536:
+            raise RuntimeError(f"decode graphs require max_model_len <= 65536, got {tokens}")
+        return
     if not _is_none_mode(getattr(compilation, "cudagraph_mode", None)):
         raise RuntimeError(
             f"TP-exact rollout forbids CUDA graphs (cudagraph_mode={compilation.cudagraph_mode})"

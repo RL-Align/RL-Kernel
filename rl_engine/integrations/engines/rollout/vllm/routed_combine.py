@@ -43,34 +43,36 @@ _NUM_EXPERTS = 256
 _FAST: dict[str, dict] = {"count": {}, "plan": {}}
 
 
-def _fast_prepared(y, tokens, experts, num_tokens, run_id):
+def _fast_prepared(y, tokens, experts, num_tokens, run_id, rows=None):
     """Prepared combine with canonical rows built on device, no host reads.
 
     Canonical row (t, s) is ``order[t*6 + s]`` where ``order`` is the stable argsort of
     ``token*256 + expert``: every token owns exactly 6 rows (rows come from a permutation of
-    T*6 slots, all valid, checked by the caller) and slot == position within the token's
+    T*6 slots, checked by the caller) and slot == position within the token's
     expert-ascending run, exactly as in native_combine.prepare_combine_rows. The full
-    host-side validation runs on the first call per shape and every 256th call, and must
-    produce identical rows.
+    host-side validation runs on the first eager call per shape and every 256th one, and must
+    produce identical rows. ``rows``: the canonical rows, if the caller has them.
     """
     from rl_engine.contracts.operators.fixed_output_combine import PreparedFixedOutputCombine
     from rl_engine.contracts.operators.moe import MoEOutputCombinePlan
     from rl_engine.integrations.engines.train.megatron.native_combine import prepare_combine_rows
 
     hidden = y.shape[1]
-    key = (num_tokens, hidden, y.device)
-    count = _FAST["count"].get(key, 0)
-    _FAST["count"][key] = count + 1
-    order = (tokens * 256 + experts).argsort(stable=True)
-    rows = order.view(num_tokens, _TOP_K)
-    if count % _VALIDATE_EVERY == 0:
-        reference = prepare_combine_rows(y, tokens, experts, num_tokens, run_id)
-        if not torch.equal(reference._rows, rows):
-            raise RuntimeError("fast combine rows disagree with prepare_fixed_output_combine")
-        return reference
-    # Device-side stand-ins for the validate() host checks (async, abort on violation).
-    torch._assert_async((experts < _NUM_EXPERTS).all())
-    torch._assert_async(torch.isfinite(y).all())
+    if rows is None:
+        rows = (tokens * 256 + experts).argsort(stable=True).view(num_tokens, _TOP_K)
+    # Eager calls only: a graph cannot read the host, and the two scans would slow every replay.
+    if not (y.is_cuda and torch.cuda.is_current_stream_capturing()):
+        key = (num_tokens, hidden, y.device)
+        count = _FAST["count"].get(key, 0)
+        _FAST["count"][key] = count + 1
+        if count % _VALIDATE_EVERY == 0:
+            reference = prepare_combine_rows(y, tokens, experts, num_tokens, run_id)
+            if not torch.equal(reference._rows, rows):
+                raise RuntimeError("fast combine rows disagree with prepare_fixed_output_combine")
+            return reference
+        # Device-side stand-ins for the validate() host checks (async, abort on violation).
+        torch._assert_async((experts < _NUM_EXPERTS).all())
+        torch._assert_async(torch.isfinite(y).all())
     cached = _FAST["plan"].get(hidden)
     if cached is None:
         plan = MoEOutputCombinePlan(_TOP_K, hidden, expert_weight_applied=True)
@@ -101,7 +103,9 @@ def _fast_prepared(y, tokens, experts, num_tokens, run_id):
     return PreparedFixedOutputCombine.trusted(plan, num_tokens, run_id, provenance, rows, tokens)
 
 
-def fixed_combine_rows(y, tokens, experts, valid, num_tokens, run_id, out, all_valid=None):
+def fixed_combine_rows(
+    y, tokens, experts, valid, num_tokens, run_id, out, all_valid=None, rows=None
+):
     """Combine routed rows ``y`` into ``out`` ([M, K]) in the actor's fixed order.
 
     ``all_valid``: host bool from the caller (one sync per layer); computed here if None.
@@ -119,7 +123,7 @@ def fixed_combine_rows(y, tokens, experts, valid, num_tokens, run_id, out, all_v
         raise ValueError("routed combine requires all 6 expert slots local (no -1 slots)")
     with torch.no_grad():
         y = y.contiguous()
-        prepared = _fast_prepared(y, tokens, experts, num_tokens, run_id)
+        prepared = _fast_prepared(y, tokens, experts, num_tokens, run_id, rows)
         result = output_combine(prepared, y, mapping_run_id=run_id)
     out.copy_(result.reshape(out.shape))
     if not _STATE.get("executed"):
@@ -324,17 +328,19 @@ def bind_rollout_fixed_routed_combine():
         quant_config = self.quant_config
         if quant_config is None:
             quant_config = mod.FUSED_MOE_UNQUANTIZED_CONFIG
-        local_num_experts = w1.shape[0]
-        routing_data, _, _ = self._make_routing_data(topk_ids, topk_weights, local_num_experts)
-        if topk_ids.size(1) != _TOP_K or not hasattr(routing_data, "_rlk_row_valid"):
-            raise RuntimeError("fixed routed combine requires bound top-6 routing data")
         if tp_size != 1:
             # TP>1: vLLM's I/TP-split matmuls would need a cross-rank float reduction.
             # Run the actor's packed W4A16 kernels on N-sharded original weights instead.
             from .routed_experts_tp import tp_exact_unfused_apply
 
-            tp_exact_unfused_apply(self, output, hidden_states, routing_data, activation, mod)
+            tp_exact_unfused_apply(
+                self, output, hidden_states, topk_ids, topk_weights, activation, mod
+            )
             return
+        local_num_experts = w1.shape[0]
+        routing_data, _, _ = self._make_routing_data(topk_ids, topk_weights, local_num_experts)
+        if topk_ids.size(1) != _TOP_K or not hasattr(routing_data, "_rlk_row_valid"):
+            raise RuntimeError("fixed routed combine requires bound top-6 routing data")
         # Verbatim vLLM 3.8 unfused branch up to the combine (LoRA excluded above).
         act_out_dim = self.adjust_N_for_activation(w1.shape[2], activation)
         M, K = hidden_states.shape[-2:]

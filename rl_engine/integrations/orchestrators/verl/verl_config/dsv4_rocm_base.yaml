@@ -46,6 +46,10 @@ actor_rollout_ref:
         # The Actor scores FP8 indexer keys; vLLM's default is MXFP4 on gfx950.
         attention_config:
           indexer_kv_dtype: fp8
+        # With enforce_eager=false (gfx950 only) decode steps replay HIP graphs.
+        compilation_config:
+          mode: 0
+          cudagraph_mode: FULL_DECODE_ONLY
     checkpoint_engine:
       backend: naive
       update_weights_bucket_megabytes: 512

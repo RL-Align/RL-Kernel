@@ -21,6 +21,13 @@ class DSV4ROCmWorker(Worker):
         self._rlk_admission_started = True
         return result
 
+    def execute_model(self, scheduler_output):
+        # Not in the bound ``model.forward``: a replayed decode graph does not call it.
+        if getattr(self, "_rlk_admission_started", False) and not self._rlk_verified:
+            raise RuntimeError("rollout requires verified initial Actor/checkpoint synchronization")
+        with self._rlk_worker.request(self._rlk_worker.version):
+            return super().execute_model(scheduler_output)
+
     def sleep(self, level=1):
         # Frozen packed bases are loaded once, never present in the update stream.
         return super().sleep(level=1)
@@ -74,6 +81,7 @@ class DSV4ROCmWorker(Worker):
         from .routed_combine import bind_rollout_fixed_routed_combine
         from .router_projection import bind_rollout_router_projection
         from .shared_down import bind_shared_down
+        from .tp_exact import assert_eager
 
         if enabled():
             self._rlk_placement = rollout_identity(self)
@@ -94,12 +102,14 @@ class DSV4ROCmWorker(Worker):
         bind_rollout_paged_indexer_logits()
         pin_c128_compressor_schedule()
         tp_exact = get_tensor_model_parallel_world_size() > 1
+        arch = torch.cuda.get_device_properties(self.device).gcnArchName.split(":")[0]
+        # TP1 reads its expert mask on the host, which a graph cannot do.
+        assert_eager(self.vllm_config, decode_graphs=tp_exact and arch == "gfx950")
         if tp_exact:
             from .routed_experts_tp import bind_tp_exact_routed_experts
             from .shared_expert_tp import bind_tp_exact_shared_expert
-            from .tp_exact import assert_eager, bind_exact_embedding, bind_exact_moe_runner
+            from .tp_exact import bind_exact_embedding, bind_exact_moe_runner
 
-            assert_eager(self.vllm_config)
             if get_pp_group().is_first_rank:
                 bind_exact_embedding(model.embed_tokens)
         for index in range(model.start_layer, model.end_layer):
@@ -122,10 +132,6 @@ class DSV4ROCmWorker(Worker):
         original = model.forward
 
         def forward(*args, **kwargs):
-            if getattr(self, "_rlk_admission_started", False) and not self._rlk_verified:
-                raise RuntimeError(
-                    "rollout requires verified initial Actor/checkpoint synchronization"
-                )
             with self._rlk_worker.request(self._rlk_worker.version):
                 return original(*args, **kwargs)
 

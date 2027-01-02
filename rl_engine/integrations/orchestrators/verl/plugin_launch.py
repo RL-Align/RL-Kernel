@@ -110,6 +110,7 @@ def launch_plan(profile, *, checkpoint, train, validation):
         "actor_rollout_ref.rollout.pipeline_model_parallel_size": rollout["pp"],
         "actor_rollout_ref.rollout.data_parallel_size": rollout["dp"],
         "actor_rollout_ref.rollout.expert_parallel_size": rollout["ep"],
+        "actor_rollout_ref.rollout.enforce_eager": hardware["architecture"] != "gfx950",
         "actor_rollout_ref.actor.megatron.seed": profile["grpo"]["seed"],
         "actor_rollout_ref.actor.data_loader_seed": profile["grpo"]["seed"],
         "actor_rollout_ref.rollout.seed": profile["grpo"]["seed"],

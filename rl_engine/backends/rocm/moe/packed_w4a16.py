@@ -139,7 +139,8 @@ class _Projection(torch.autograd.Function):
         return dx.bfloat16(), None, None, None, dgamma
 
 
-def packed_w4a16(x, codes, scales, offsets, gammas=None):
+def packed_w4a16(x, codes, scales, offsets, gammas=None, *, trusted=False):
+    """``trusted``: ``offsets`` come from sorted experts and are not checked on the host."""
     if not torch.version.hip or not x.is_cuda:
         raise RuntimeError("original W4A16 projection requires a ROCm GPU")
     arch = torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0]
@@ -153,10 +154,10 @@ def packed_w4a16(x, codes, scales, offsets, gammas=None):
         raise ValueError("original packed expert codes/scales must be contiguous")
     if offsets.dtype != torch.int64 or offsets.device != x.device:
         raise ValueError("expert offsets must be colocated int64")
-    if (
-        offsets.shape != (codes.shape[0] + 1,)
-        or not offsets.is_contiguous()
-        or int(offsets[0]) != 0
+    if offsets.shape != (codes.shape[0] + 1,) or not offsets.is_contiguous():
+        raise ValueError("expert offsets must exactly tile [0, M)")
+    if not trusted and (
+        int(offsets[0]) != 0
         or int(offsets[-1]) != x.shape[0]
         or bool((offsets[1:] < offsets[:-1]).any())
     ):
